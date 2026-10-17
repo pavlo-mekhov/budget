@@ -1,6 +1,7 @@
 import * as DocumentPicker from 'expo-document-picker';
-import { router, useLocalSearchParams } from 'expo-router';
-import { useMemo, useState } from 'react';
+import { router, useLocalSearchParams, useNavigation } from 'expo-router';
+import type { NavigationProp } from 'expo-router/react-navigation';
+import { useEffect, useMemo, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
 import { AccountEditor, groupColor } from '@/components/finance';
@@ -18,6 +19,7 @@ const MAX_BYTES = 5 * 1024 * 1024;
 
 export default function ImportScreen() {
   const params = useLocalSearchParams<{ account?: string }>();
+  const navigation = useNavigation<NavigationProp<{ import: { account?: string } }>>();
   const theme = useTheme();
   const { isCompact } = useBreakpoint();
   const { accounts, accountsById, categoriesById, rules, store } = useFinance();
@@ -36,6 +38,10 @@ export default function ImportScreen() {
     setSeenAccountParam(params.account);
     if (params.account && accountsById.has(params.account)) setAccountId(params.account);
   }
+  // Clear it once read, so a repeat link to the same account (after picking another chip) still counts as a change.
+  useEffect(() => {
+    if (params.account) navigation.setParams({ account: undefined });
+  }, [params.account, navigation]);
 
   // Tabs stay mounted, so the selection can outlive its account (deleted on the Accounts tab) or predate the accounts loading.
   const accountId = selectedAccountId && accountsById.has(selectedAccountId) ? selectedAccountId : (accounts[0]?.id ?? null);

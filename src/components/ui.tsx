@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import {
   ActivityIndicator,
+  KeyboardAvoidingView,
   Modal,
   Platform,
   Pressable,
@@ -12,7 +13,7 @@ import {
   type TextInputProps,
   type ViewStyle,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { MaxContentWidth, Radius, Spacing } from '@/constants/theme';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
@@ -457,29 +458,37 @@ export function Sheet({
 }) {
   const theme = useTheme();
   const { isCompact } = useBreakpoint();
+  const insets = useSafeAreaInsets();
   return (
     <Modal visible={visible} transparent animationType={isCompact ? 'slide' : 'fade'} onRequestClose={onClose}>
-      <View style={[styles.overlay, { backgroundColor: theme.overlay }, isCompact ? styles.overlayCompact : styles.overlayCentered]}>
-        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="Close" />
-        <View
-          accessibilityViewIsModal
-          style={[
-            styles.sheet,
-            { backgroundColor: theme.surface, borderColor: theme.border },
-            isCompact ? styles.sheetCompact : styles.sheetCentered,
-          ]}>
-          <View style={styles.sheetHeader}>
-            <ThemedText type="subtitle" accessibilityRole="header" style={{ flexShrink: 1 }}>
-              {title}
-            </ThemedText>
-            <Button icon="close" variant="ghost" onPress={onClose} accessibilityLabel="Close" size="sm" />
+      {/* iOS draws the keyboard over modals: pad the overlay so the sheet and its footer sit above it. The bottom sheet
+          already pads for the home indicator, which the keyboard covers, hence the negative offset. */}
+      <KeyboardAvoidingView
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        keyboardVerticalOffset={isCompact ? -insets.bottom : 0}
+        style={[styles.overlay, { backgroundColor: theme.overlay }]}>
+        <View style={[styles.overlay, isCompact ? styles.overlayCompact : styles.overlayCentered]}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="Close" />
+          <View
+            accessibilityViewIsModal
+            style={[
+              styles.sheet,
+              { backgroundColor: theme.surface, borderColor: theme.border },
+              isCompact ? [styles.sheetCompact, { paddingBottom: insets.bottom }] : styles.sheetCentered,
+            ]}>
+            <View style={styles.sheetHeader}>
+              <ThemedText type="subtitle" accessibilityRole="header" style={{ flexShrink: 1 }}>
+                {title}
+              </ThemedText>
+              <Button icon="close" variant="ghost" onPress={onClose} accessibilityLabel="Close" size="sm" />
+            </View>
+            <ScrollView contentContainerStyle={styles.sheetBody} keyboardShouldPersistTaps="handled">
+              {children}
+            </ScrollView>
+            {footer ? <View style={[styles.sheetFooter, { borderTopColor: theme.border }]}>{footer}</View> : null}
           </View>
-          <ScrollView contentContainerStyle={styles.sheetBody} keyboardShouldPersistTaps="handled">
-            {children}
-          </ScrollView>
-          {footer ? <View style={[styles.sheetFooter, { borderTopColor: theme.border }]}>{footer}</View> : null}
         </View>
-      </View>
+      </KeyboardAvoidingView>
     </Modal>
   );
 }

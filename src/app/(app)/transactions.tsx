@@ -1,5 +1,6 @@
-import { router, useLocalSearchParams } from 'expo-router';
-import { useMemo, useState } from 'react';
+import { router, useLocalSearchParams, useNavigation } from 'expo-router';
+import type { NavigationProp } from 'expo-router/react-navigation';
+import { useEffect, useMemo, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
 import { MonthSwitcher, TransactionEditor, TransactionRow } from '@/components/finance';
@@ -17,6 +18,7 @@ type Filter = 'all' | 'uncategorized' | 'in' | 'out';
 
 export default function TransactionsScreen() {
   const params = useLocalSearchParams<{ filter?: string; month?: string }>();
+  const navigation = useNavigation<NavigationProp<{ transactions: { filter?: string; month?: string } }>>();
   const theme = useTheme();
   const { isWide, isCompact } = useBreakpoint();
   const { accounts, accountsById, categoriesById } = useFinance();
@@ -38,6 +40,10 @@ export default function TransactionsScreen() {
     if (params.filter === 'uncategorized') setFilter('uncategorized');
     if (params.month && /^\d{4}-\d{2}$/.test(params.month)) setMonth(params.month);
   }
+  // Clear them once read, so repeating the same link after changing the filter or month still counts as a change.
+  useEffect(() => {
+    if (params.filter || params.month) navigation.setParams({ filter: undefined, month: undefined });
+  }, [params.filter, params.month, navigation]);
 
   const range = useMemo(() => monthRange(month), [month]);
   const transactions = useTransactions(range);

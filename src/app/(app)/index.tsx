@@ -65,7 +65,7 @@ export default function OverviewScreen() {
 
   const right = overview ? (
     <View style={styles.column}>
-      <InsightsCard insights={overview.insights} />
+      <InsightsCard insights={overview.insights} month={overview.summary.month} />
       {isCurrent ? <UpcomingCard upcoming={overview.upcoming} /> : null}
     </View>
   ) : null;
@@ -239,7 +239,7 @@ function TopCategoriesCard({ summary }: { summary: MonthSummary }) {
   );
 }
 
-function InsightsCard({ insights }: { insights: Insight[] }) {
+function InsightsCard({ insights, month }: { insights: Insight[]; month: string }) {
   const { store } = useFinance();
   return (
     <Card title="Insights">
@@ -269,7 +269,7 @@ function InsightsCard({ insights }: { insights: Insight[] }) {
                     <Button
                       size="sm"
                       label="Categorize now"
-                      onPress={() => router.navigate({ pathname: '/transactions', params: { filter: 'uncategorized' } })}
+                      onPress={() => router.navigate({ pathname: '/transactions', params: { filter: 'uncategorized', month } })}
                     />
                   </View>
                 ) : null}
