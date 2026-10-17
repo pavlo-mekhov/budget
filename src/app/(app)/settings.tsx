@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
-import { useConfirm } from '@/components/confirm';
+import { useSheetConfirm } from '@/components/confirm';
 import { groupColor } from '@/components/finance';
 import { Icon } from '@/components/icon';
 import { ThemedText } from '@/components/themed-text';
@@ -113,7 +113,7 @@ function CategoryEditor(props: CategoryEditorProps) {
 
 function CategoryForm({ category, visible, nextOrder, onClose, onDelete }: CategoryEditorProps) {
   const { store } = useFinance();
-  const [confirmDialog, confirm] = useConfirm();
+  const [confirmFooter, confirm] = useSheetConfirm();
   const [name, setName] = useState(category?.name ?? '');
   const [group, setGroup] = useState<CategoryGroup>(category?.group ?? 'wants');
   const [error, setError] = useState<string | null>(null);
@@ -144,24 +144,23 @@ function CategoryForm({ category, visible, nextOrder, onClose, onDelete }: Categ
   }
 
   return (
-    <>
-      <Sheet
-        visible={visible}
-        onClose={onClose}
-        title={category ? 'Edit category' : 'New category'}
-        footer={
+    <Sheet
+      visible={visible}
+      onClose={onClose}
+      title={category ? 'Edit category' : 'New category'}
+      footer={
+        confirmFooter ?? (
           <>
             {category ? <Button label="Delete" icon="delete" variant="ghost" onPress={remove} style={{ marginRight: 'auto' }} /> : null}
             <Button label="Cancel" onPress={onClose} />
             <Button label="Save" variant="primary" onPress={save} />
           </>
-        }>
-        <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Pet care" autoFocus />
-        <ChipGroup label="Group" options={GROUP_ORDER.map((g) => ({ value: g, label: GROUP_LABELS[g] }))} value={group} onChange={setGroup} />
-        <InlineError message={error} />
-      </Sheet>
-      {confirmDialog}
-    </>
+        )
+      }>
+      <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Pet care" autoFocus />
+      <ChipGroup label="Group" options={GROUP_ORDER.map((g) => ({ value: g, label: GROUP_LABELS[g] }))} value={group} onChange={setGroup} />
+      <InlineError message={error} />
+    </Sheet>
   );
 }
 

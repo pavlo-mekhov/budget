@@ -10,15 +10,7 @@ interface ConfirmOptions {
   destructive?: boolean;
 }
 
-/**
- * Promise-based confirm dialog. React Native's Alert does nothing on web, so
- * destructive actions use this instead.
- *
- *   const [confirmDialog, confirm] = useConfirm();
- *   if (await confirm({...})) deleteThing();
- *   return <>{...}{confirmDialog}</>;
- */
-export function useConfirm(): [ReactNode, (options: ConfirmOptions) => Promise<boolean>] {
+function usePendingConfirm() {
   const [options, setOptions] = useState<ConfirmOptions | null>(null);
   const resolver = useRef<((ok: boolean) => void) | null>(null);
 
@@ -34,6 +26,21 @@ export function useConfirm(): [ReactNode, (options: ConfirmOptions) => Promise<b
     resolver.current = null;
     setOptions(null);
   };
+
+  return { options, confirm, close };
+}
+
+/**
+ * Promise-based confirm dialog. React Native's Alert does nothing on web, so
+ * destructive actions use this instead. Inside an open Sheet, use
+ * useSheetConfirm.
+ *
+ *   const [confirmDialog, confirm] = useConfirm();
+ *   if (await confirm({...})) deleteThing();
+ *   return <>{...}{confirmDialog}</>;
+ */
+export function useConfirm(): [ReactNode, (options: ConfirmOptions) => Promise<boolean>] {
+  const { options, confirm, close } = usePendingConfirm();
 
   const dialog = (
     <Sheet
@@ -55,4 +62,29 @@ export function useConfirm(): [ReactNode, (options: ConfirmOptions) => Promise<b
   );
 
   return [dialog, confirm];
+}
+
+/**
+ * useConfirm for an action inside an open Sheet: the question replaces the
+ * Sheet's footer instead of opening a second dialog. iOS presents every Modal
+ * from the screen, which is already presenting the Sheet, so a second one
+ * would never appear.
+ *
+ *   const [confirmFooter, confirm] = useSheetConfirm();
+ *   <Sheet footer={confirmFooter ?? <>...</>}>
+ */
+export function useSheetConfirm(): [ReactNode, (options: ConfirmOptions) => Promise<boolean>] {
+  const { options, confirm, close } = usePendingConfirm();
+
+  const footer = options ? (
+    <>
+      <ThemedText accessibilityRole="alert" style={{ flexBasis: '100%' }}>
+        <ThemedText style={{ fontWeight: 600 }}>{options.title}</ThemedText> {options.message}
+      </ThemedText>
+      <Button label="Cancel" onPress={() => close(false)} />
+      <Button label={options.confirmLabel} variant={options.destructive ? 'danger' : 'primary'} onPress={() => close(true)} />
+    </>
+  ) : null;
+
+  return [footer, confirm];
 }

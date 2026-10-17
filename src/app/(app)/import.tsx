@@ -21,7 +21,7 @@ export default function ImportScreen() {
   const theme = useTheme();
   const { isCompact } = useBreakpoint();
   const { accounts, accountsById, categoriesById, rules, store } = useFinance();
-  const [accountId, setAccountId] = useState<string | null>(params.account ?? accounts[0]?.id ?? null);
+  const [selectedAccountId, setAccountId] = useState<string | null>(params.account ?? accounts[0]?.id ?? null);
   const [creatingAccount, setCreatingAccount] = useState(false);
   const [fileName, setFileName] = useState<string | null>(null);
   const [parsed, setParsed] = useState<ParsedCsv | null>(null);
@@ -37,6 +37,8 @@ export default function ImportScreen() {
     if (params.account && accountsById.has(params.account)) setAccountId(params.account);
   }
 
+  // Tabs stay mounted, so the selection can outlive its account (deleted on the Accounts tab) or predate the accounts loading.
+  const accountId = selectedAccountId && accountsById.has(selectedAccountId) ? selectedAccountId : (accounts[0]?.id ?? null);
   const account = accountId ? accountsById.get(accountId) : undefined;
 
   async function pickFile() {
@@ -44,7 +46,8 @@ export default function ImportScreen() {
     setResult(null);
     const res = await DocumentPicker.getDocumentAsync({
       type: ['text/csv', 'text/comma-separated-values', 'application/vnd.ms-excel', 'text/plain', '.csv'],
-      copyToCacheDirectory: false,
+      // Without the copy Android returns a content:// URI, which fetch can't read (file:// works on iOS and Android).
+      copyToCacheDirectory: true,
       multiple: false,
     });
     if (res.canceled) return;

@@ -13,6 +13,8 @@ export function stableHash(input: string): string {
 
 export function randomId(): string {
   const bytes = new Uint8Array(10);
-  globalThis.crypto.getRandomValues(bytes);
+  // Hermes (iOS/Android) has no Web Crypto. These IDs only need to be unique, not secret.
+  if (globalThis.crypto?.getRandomValues) globalThis.crypto.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }

@@ -2,6 +2,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  documentId,
   getDoc,
   getDocs,
   onSnapshot,
@@ -23,6 +24,7 @@ import type { Account, Category, DateRange, Profile, Rule, Transaction } from '@
 import type { FinanceStore } from './store';
 
 const BATCH_LIMIT = 450; // Firestore allows 500 writes per batch
+const IN_LIMIT = 30; // Firestore allows 30 values in an 'in' filter
 
 function fromDoc<T>(d: QueryDocumentSnapshot<DocumentData>): T {
   return { id: d.id, ...d.data() } as T;
@@ -125,12 +127,13 @@ export function createFirestoreStore(db: Firestore, uid: string): FinanceStore {
 
     async addTransactions(transactions) {
       if (transactions.length === 0) return { added: 0, skipped: 0 };
-      // One range query tells us which IDs already exist (cheaper than a read per row).
-      const dates = transactions.map((t) => t.date).sort();
-      const existing = await getDocs(
-        query(col('transactions'), where('date', '>=', dates[0]), where('date', '<=', dates[dates.length - 1]))
-      );
-      const existingIds = new Set(existing.docs.map((d) => d.id));
+      // Look the IDs up directly. A query on the file's date range would miss one whose date
+      // the user has since edited, and set() would then wipe its category and notes.
+      const ids = transactions.map((t) => t.id);
+      const chunks: string[][] = [];
+      for (let i = 0; i < ids.length; i += IN_LIMIT) chunks.push(ids.slice(i, i + IN_LIMIT));
+      const existing = await Promise.all(chunks.map((chunk) => getDocs(query(col('transactions'), where(documentId(), 'in', chunk)))));
+      const existingIds = new Set(existing.flatMap((s) => s.docs.map((d) => d.id)));
       const fresh = transactions.filter((t) => !existingIds.has(t.id));
       const now = Date.now();
       await commitInChunks(

@@ -22,7 +22,9 @@ export default function TransactionsScreen() {
   const { accounts, accountsById, categoriesById } = useFinance();
   const [month, setMonth] = useState(() => (params.month && /^\d{4}-\d{2}$/.test(params.month) ? params.month : monthKey(todayISO())));
   const [filter, setFilter] = useState<Filter>(params.filter === 'uncategorized' ? 'uncategorized' : 'all');
-  const [accountFilter, setAccountFilter] = useState<string>('all');
+  const [selectedAccountFilter, setAccountFilter] = useState<string>('all');
+  // Tabs stay mounted, so the filter can outlive its account (deleted on the Accounts tab).
+  const accountFilter = accountsById.has(selectedAccountFilter) ? selectedAccountFilter : 'all';
   const [search, setSearch] = useState('');
   const [editing, setEditing] = useState<Transaction | null>(null);
   const [creating, setCreating] = useState(false);

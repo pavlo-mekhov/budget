@@ -119,6 +119,16 @@ describe('CSV import', () => {
     expect(applyMapping(parsed, m).map((r) => r.amountCents)).toEqual([-1649, -4210, 50000]);
   });
 
+  it('keeps a flipped $0.00 row as 0, not -0 (Firestore stores -0 as a double, which the rules reject)', () => {
+    const csv = ['Date,Description,Amount', '2026-10-02,NETFLIX.COM,16.49', '2026-10-03,AMAZON.CA,42.10', '2026-10-04,ANNUAL FEE WAIVED,0.00'].join('\n');
+    const parsed = parseCsvText(csv);
+    const m = detectMapping(parsed, 'credit');
+    expect(m.invertAmounts).toBe(true);
+    const amounts = buildTransactions(applyMapping(parsed, m), 'visa', [], validIds).map((t) => t.amountCents);
+    expect(amounts).toHaveLength(3);
+    expect(amounts.some((a) => Object.is(a, -0))).toBe(false);
+  });
+
   it('reports bad rows instead of guessing', () => {
     const csv = ['Date,Description,Amount', '2026-10-02,NETFLIX.COM,-16.49', 'garbage,THING,-1.00', '2026-10-03,,-3.00'].join('\n');
     const parsed = parseCsvText(csv);

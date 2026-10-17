@@ -193,7 +193,8 @@ export function applyMapping(parsed: ParsedCsv, mapping: CsvMapping): MappedRow[
       const credit = parseAmountToCents(r[mapping.creditColumn] ?? '');
       amountCents = debit == null && credit == null ? null : Math.abs(credit ?? 0) - Math.abs(debit ?? 0);
     }
-    if (amountCents != null && mapping.invertAmounts) amountCents = -amountCents;
+    // `|| 0`: flipping a $0.00 row gives -0, which Firestore stores as a double and the rules reject.
+    if (amountCents != null && mapping.invertAmounts) amountCents = -amountCents || 0;
 
     let error: string | null = null;
     if (!date) error = `Can't read date "${r[mapping.dateColumn] ?? ''}"`;

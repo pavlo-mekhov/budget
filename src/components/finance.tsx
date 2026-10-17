@@ -11,7 +11,7 @@ import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { centsToInput, formatMoney, parseUserMoney } from '@/lib/money';
 import type { Account, Category, CategoryGroup, Transaction } from '@/lib/types';
 
-import { useConfirm } from './confirm';
+import { useSheetConfirm } from './confirm';
 import { Icon } from './icon';
 import { ThemedText } from './themed-text';
 import { Button, ChipGroup, InlineError, Sheet, TextField } from './ui';
@@ -184,7 +184,7 @@ export function TransactionEditor(props: TransactionEditorProps) {
 
 function TransactionForm({ visible, transaction, onClose, defaultAccountId, siblings = [] }: TransactionEditorProps) {
   const { store, accounts } = useFinance();
-  const [confirmDialog, confirm] = useConfirm();
+  const [confirmFooter, confirm] = useSheetConfirm();
   const [description, setDescription] = useState(transaction?.description ?? '');
   const [amount, setAmount] = useState(transaction ? centsToInput(transaction.amountCents) : '');
   const [direction, setDirection] = useState<'out' | 'in'>(transaction && transaction.amountCents > 0 ? 'in' : 'out');
@@ -264,67 +264,66 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   }
 
   return (
-    <>
-      <Sheet
-        visible={visible}
-        onClose={onClose}
-        title={transaction ? 'Edit transaction' : 'Add transaction'}
-        footer={
+    <Sheet
+      visible={visible}
+      onClose={onClose}
+      title={transaction ? 'Edit transaction' : 'Add transaction'}
+      footer={
+        confirmFooter ?? (
           <>
             {transaction ? <Button label="Delete" icon="delete" variant="ghost" onPress={remove} style={{ marginRight: 'auto' }} /> : null}
             <Button label="Cancel" onPress={onClose} />
             <Button label="Save" variant="primary" onPress={save} loading={saving} />
           </>
-        }>
-        <TextField label="Description" value={description} onChangeText={setDescription} placeholder="e.g. Loblaws" />
-        <ChipGroup
-          options={[
-            { value: 'out', label: 'Money out' },
-            { value: 'in', label: 'Money in' },
-          ]}
-          value={direction}
-          onChange={setDirection}
-        />
-        <View style={styles.twoCol}>
-          <TextField label="Amount" prefix="$" value={amount} onChangeText={setAmount} inputMode="decimal" placeholder="0.00" style={styles.twoColItem} />
-          <TextField label="Date" value={date} onChangeText={setDate} placeholder="YYYY-MM-DD" style={styles.twoColItem} />
-        </View>
-        {accounts.length > 1 || !transaction ? (
-          <ChipGroup label="Account" options={accounts.map((a) => ({ value: a.id, label: a.name }))} value={accountId} onChange={setAccountId} />
-        ) : null}
-        <View style={{ gap: 6 }}>
-          <ThemedText type="smallBold">Category</ThemedText>
-          <CategoryPicker value={categoryId} onChange={setCategoryId} />
-        </View>
-        {categoryChanged ? (
-          <View style={styles.rememberBox}>
-            <ChipGroup
-              multiple
-              options={[{ value: 'remember', label: 'Remember this for similar transactions' }]}
-              value={remember ? ['remember'] : []}
-              onChange={() => setRemember((r) => !r)}
+        )
+      }>
+      <TextField label="Description" value={description} onChangeText={setDescription} placeholder="e.g. Loblaws" />
+      <ChipGroup
+        options={[
+          { value: 'out', label: 'Money out' },
+          { value: 'in', label: 'Money in' },
+        ]}
+        value={direction}
+        onChange={setDirection}
+      />
+      <View style={styles.twoCol}>
+        <TextField label="Amount" prefix="$" value={amount} onChangeText={setAmount} inputMode="decimal" placeholder="0.00" style={styles.twoColItem} />
+        <TextField label="Date" value={date} onChangeText={setDate} placeholder="YYYY-MM-DD" style={styles.twoColItem} />
+      </View>
+      {accounts.length > 1 || !transaction ? (
+        <ChipGroup label="Account" options={accounts.map((a) => ({ value: a.id, label: a.name }))} value={accountId} onChange={setAccountId} />
+      ) : null}
+      <View style={{ gap: 6 }}>
+        <ThemedText type="smallBold">Category</ThemedText>
+        <CategoryPicker value={categoryId} onChange={setCategoryId} />
+      </View>
+      {categoryChanged ? (
+        <View style={styles.rememberBox}>
+          <ChipGroup
+            multiple
+            options={[{ value: 'remember', label: 'Remember this for similar transactions' }]}
+            value={remember ? ['remember'] : []}
+            onChange={() => setRemember((r) => !r)}
+          />
+          {remember ? (
+            <TextField
+              label="When the description contains"
+              value={pattern}
+              onChangeText={setPattern}
+              autoCapitalize="characters"
+              hint={
+                matching.length
+                  ? `Also updates ${matching.length} matching transaction${matching.length === 1 ? '' : 's'} on screen.`
+                  : 'Future imports with this text get the same category.'
+              }
+              error={pattern.trim().length > 0 && cleanPattern.length < 3 ? 'Use at least 3 letters or numbers.' : null}
             />
-            {remember ? (
-              <TextField
-                label="When the description contains"
-                value={pattern}
-                onChangeText={setPattern}
-                autoCapitalize="characters"
-                hint={
-                  matching.length
-                    ? `Also updates ${matching.length} matching transaction${matching.length === 1 ? '' : 's'} on screen.`
-                    : 'Future imports with this text get the same category.'
-                }
-                error={pattern.trim().length > 0 && cleanPattern.length < 3 ? 'Use at least 3 letters or numbers.' : null}
-              />
-            ) : null}
-          </View>
-        ) : null}
-        <TextField label="Notes" value={notes} onChangeText={setNotes} multiline placeholder="Optional" />
-        <InlineError message={error} />
-      </Sheet>
-      {confirmDialog}
-    </>
+          ) : null}
+        </View>
+      ) : null}
+      <TextField label="Notes" value={notes} onChangeText={setNotes} multiline placeholder="Optional" />
+      <InlineError message={error} />
+    </Sheet>
   );
 }
 
@@ -367,7 +366,7 @@ function AccountForm({ visible, account, onClose, onSaved }: AccountEditorProps)
         institution: institution.trim(),
         type,
         currency,
-        balanceCents: balanceNegative && !liability ? -cents : cents,
+        balanceCents: balanceNegative && !liability ? -cents || 0 : cents, // no -0 for a $0 balance
         balanceUpdatedAt: Date.now(),
       });
       onSaved?.(id);
