@@ -11,7 +11,7 @@ import { Spacing } from '@/constants/theme';
 import { useFinance } from '@/data/finance';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
-import { applyMapping, buildTransactions, columnLabels, detectMapping, parseCsvText, type CsvMapping, type ParsedCsv } from '@/lib/csv';
+import { applyMapping, buildTransactions, columnLabels, detectMapping, findRemappedRows, parseCsvText, remapLookupDates, type CsvMapping, type ParsedCsv } from '@/lib/csv';
 import { detectDateFormat, formatDay, type DateFormat } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
 
@@ -30,7 +30,7 @@ export default function ImportScreen() {
   const [mapping, setMapping] = useState<CsvMapping | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
-  const [result, setResult] = useState<{ added: number; skipped: number } | null>(null);
+  const [result, setResult] = useState<{ added: number; skipped: number; remapped: number } | null>(null);
 
   // Tabs stay mounted, so the selection can outlive its account (deleted on the Accounts tab) or predate the accounts loading.
   const accountId = selectedAccountId && accountsById.has(selectedAccountId) ? selectedAccountId : (accounts[0]?.id ?? null);
@@ -105,8 +105,9 @@ export default function ImportScreen() {
     return detectDateFormat(rows.map((r) => r[mapping.dateColumn] ?? '')).ambiguous;
   }, [parsed, mapping]);
 
-  // Locked once imported: IDs hash the signed amount, date and description, so re-importing with a
-  // different mapping would add every row again. A new file (or "Import another file") starts over.
+  // Locked once imported: IDs hash the signed amount, date and description, so a different mapping
+  // gives every row a new ID. A new file (or "Import another file") starts over, and runImport then
+  // skips rows that look imported before with other settings.
   const locked = !!result;
   const update = (patch: Partial<CsvMapping>) => {
     if (!locked) setMapping((m) => (m ? { ...m, ...patch } : m));
@@ -117,7 +118,8 @@ export default function ImportScreen() {
     setImporting(true);
     setError(null);
     try {
-      setResult(await store.addTransactions(ready));
+      const remapped = findRemappedRows(ready, await store.getTransactionsOn(remapLookupDates(ready)));
+      setResult({ ...(await store.addTransactions(ready.filter((t) => !remapped.has(t.id)))), remapped: remapped.size });
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Import failed.');
     } finally {
@@ -150,8 +152,9 @@ export default function ImportScreen() {
 
       <Card title="2. Choose the CSV file">
         <ThemedText type="small" themeColor="textSecondary">
-          In your online banking, open the account, look for “Download transactions” (or “Export”), and choose CSV. Re-importing
-          an overlapping date range is safe: transactions already imported are skipped.
+          In your online banking, open the account, look for “Download transactions” (or “Export”), and choose CSV. Overlapping
+          date ranges are fine: transactions already imported are skipped. Importing again doesn’t change them, so check the
+          preview before you import.
         </ThemedText>
         <View style={styles.fileRow}>
           <Button label={fileName ? 'Choose a different file' : 'Choose CSV file'} icon="import" variant={fileName ? 'secondary' : 'primary'} onPress={pickFile} disabled={!accountId} />
@@ -292,17 +295,31 @@ export default function ImportScreen() {
           ) : null}
           {!locked ? (
             <ThemedText type="small" themeColor="textSecondary">
-              Money out should be negative, money in positive (green). If it’s backwards, use “Flip signs” above.
+              Money out should be negative, money in positive (green). If it’s backwards, use “Flip signs” above before you import: importing
+              again later won’t fix it.
             </ThemedText>
           ) : null}
 
           <InlineError message={error} />
           {result ? (
-            <View style={styles.result}>
-              <Badge status="good" label={`Imported ${result.added}${result.skipped ? ` · ${result.skipped} already there` : ''}`} />
-              <Button label="See transactions" variant="primary" onPress={() => router.navigate('/transactions')} />
-              <Button label="Import another file" onPress={reset} />
-            </View>
+            <>
+              {result.remapped ? (
+                <ThemedText type="small" themeColor="textSecondary">
+                  {result.remapped === 1 ? '1 row looks' : `${result.remapped} rows look`} already imported with different column settings
+                  (signs, date format or description), so {result.remapped === 1 ? 'it was' : 'they were'} skipped, not added twice. If
+                  that earlier import was wrong, delete its transactions (or the account on the Accounts tab, which deletes all of its
+                  transactions), then import this file again.
+                </ThemedText>
+              ) : null}
+              <View style={styles.result}>
+                <Badge
+                  status={result.remapped ? 'warning' : 'good'}
+                  label={`Imported ${result.added}${result.skipped ? ` · ${result.skipped} already there` : ''}${result.remapped ? ` · ${result.remapped} skipped` : ''}`}
+                />
+                <Button label="See transactions" variant="primary" onPress={() => router.navigate('/transactions')} />
+                <Button label="Import another file" onPress={reset} />
+              </View>
+            </>
           ) : (
             <Button
               label={`Import ${ready.length} transaction${ready.length === 1 ? '' : 's'}`}

@@ -86,6 +86,10 @@ export function createMemoryStore(seed: () => Omit<State, 'profile'>): FinanceSt
             .sort((a, b) => b.date.localeCompare(a.date)),
         cb
       ),
+    async getTransactionsOn(dates) {
+      const days = new Set(dates);
+      return state.transactions.filter((t) => days.has(t.date));
+    },
 
     async updateProfile(patch) {
       if (state.profile) commit({ ...state, profile: { ...state.profile, ...patch } });

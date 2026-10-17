@@ -65,7 +65,7 @@ Design rules the code sticks to:
 - **Money is integer cents.** Never floats.
 - **Numbers are computed in code.** A future AI layer explains them; it doesn't do the arithmetic.
 - **Storage is behind `FinanceStore`.** Bank sync (an aggregator now, Canada's open-banking APIs once live) only has to produce transactions; the screens don't change.
-- **Imports are idempotent.** Each CSV row gets a deterministic ID, so re-importing an overlapping date range skips what's already there.
+- **Imports don't duplicate.** Each CSV row gets a deterministic ID, so re-importing an overlapping date range skips what's already there. The ID hashes the mapped values, so rows that look already imported with other column settings (flipped signs, the other date order, other description columns) are skipped too, with a message. Re-importing never corrects rows already imported.
 
 ### Safe to spend
 

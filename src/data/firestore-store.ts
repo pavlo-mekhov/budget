@@ -26,6 +26,12 @@ import type { FinanceStore } from './store';
 const BATCH_LIMIT = 450; // Firestore allows 500 writes per batch
 const IN_LIMIT = 30; // Firestore allows 30 values in an 'in' filter
 
+function chunked<T>(values: T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < values.length; i += size) chunks.push(values.slice(i, i + size));
+  return chunks;
+}
+
 function fromDoc<T>(d: QueryDocumentSnapshot<DocumentData>): T {
   return { id: d.id, ...d.data() } as T;
 }
@@ -81,6 +87,11 @@ export function createFirestoreStore(db: Firestore, uid: string): FinanceStore {
       const q = query(col('transactions'), where('date', '>=', range.from), where('date', '<=', range.to), orderBy('date', 'desc'));
       return onSnapshot(q, (s) => cb(s.docs.map((d) => fromDoc<Transaction>(d))));
     },
+    async getTransactionsOn(dates) {
+      // Only one field filtered, so the automatic single-field index serves it (no composite index).
+      const snaps = await Promise.all(chunked(dates, IN_LIMIT).map((chunk) => getDocs(query(col('transactions'), where('date', 'in', chunk)))));
+      return snaps.flatMap((s) => s.docs.map((d) => fromDoc<Transaction>(d)));
+    },
 
     async updateProfile(patch) {
       await setDoc(userRef, clean(patch), { merge: true });
@@ -130,9 +141,7 @@ export function createFirestoreStore(db: Firestore, uid: string): FinanceStore {
       // Look the IDs up directly. A query on the file's date range would miss one whose date
       // the user has since edited, and set() would then wipe its category and notes.
       const ids = transactions.map((t) => t.id);
-      const chunks: string[][] = [];
-      for (let i = 0; i < ids.length; i += IN_LIMIT) chunks.push(ids.slice(i, i + IN_LIMIT));
-      const existing = await Promise.all(chunks.map((chunk) => getDocs(query(col('transactions'), where(documentId(), 'in', chunk)))));
+      const existing = await Promise.all(chunked(ids, IN_LIMIT).map((chunk) => getDocs(query(col('transactions'), where(documentId(), 'in', chunk)))));
       const existingIds = new Set(existing.flatMap((s) => s.docs.map((d) => d.id)));
       const fresh = transactions.filter((t) => !existingIds.has(t.id));
       const now = Date.now();

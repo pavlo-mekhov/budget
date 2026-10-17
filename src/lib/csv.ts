@@ -1,10 +1,10 @@
 import Papa from 'papaparse';
 
 import { categorize } from './categorize';
-import { detectDateFormat, parseDate, type DateFormat } from './dates';
+import { detectDateFormat, parseDate, toISODate, type DateFormat } from './dates';
 import { stableHash } from './hash';
 import { parseAmountToCents } from './money';
-import type { NewTransaction, Rule } from './types';
+import type { NewTransaction, Rule, Transaction } from './types';
 
 /**
  * How the columns of a bank CSV map onto a transaction. Every Canadian bank
@@ -235,4 +235,73 @@ export function buildTransactions(
     });
   }
   return out;
+}
+
+type Row = Pick<NewTransaction, 'accountId' | 'date' | 'amountCents' | 'description'>;
+
+/** The date read the other way round (MM/DD vs DD/MM), or null if that isn't a different valid date. */
+export function swapDayMonth(date: string): string | null {
+  const [y, m, d] = date.split('-').map(Number);
+  return d !== m && d <= 12 ? toISODate(y, d, m) : null;
+}
+
+const rowKey = (t: Row, withDescription = true) =>
+  `${t.accountId}|${t.date}|${t.amountCents}${withDescription ? `|${t.description.toUpperCase()}` : ''}`;
+
+const withDate = (t: Row, date: string | null) => (date ? { ...t, date } : null);
+
+/** Where a bank row lands under other column settings: "Flip signs", the other date order, other description columns. */
+const REMAPS: { shift: (t: Row) => Row | null; key: (t: Row) => string }[] = [
+  { shift: (t) => (t.amountCents ? { ...t, amountCents: -t.amountCents } : null), key: (t) => rowKey(t) },
+  { shift: (t) => withDate(t, swapDayMonth(t.date)), key: (t) => rowKey(t) },
+  { shift: (t) => t, key: (t) => rowKey(t, false) },
+];
+
+/** The days to load stored transactions for before calling findRemappedRows. */
+export function remapLookupDates(incoming: Row[]): string[] {
+  const dates = new Set<string>();
+  for (const t of incoming) {
+    dates.add(t.date);
+    const swapped = swapDayMonth(t.date);
+    if (swapped) dates.add(swapped);
+  }
+  return [...dates];
+}
+
+/**
+ * IDs of incoming rows that look already imported into the account with other column settings.
+ * Their IDs hash the remapped values, so the ID check alone would add the same bank rows again.
+ *
+ * A twin is a stored CSV row in the same account matching one of REMAPS (opposite sign, or the
+ * day/month-swapped date, with the same description and amount; or the same date and amount with
+ * another description). Each stored row pairs once, and stored rows this file re-imports exactly
+ * can't pair, so a same-day refund of a purchase that's also in the file still imports.
+ *
+ * A settings change moves every row, while a refund or a habitual purchase (same coffee on 03-05
+ * and 05-03) lines up only by chance. So one kind of twin counts only when it's at least 2 rows
+ * and more than half of the file's rows whose shifted date already has stored rows in the account.
+ */
+export function findRemappedRows(incoming: NewTransaction[], stored: Transaction[]): Set<string> {
+  const imported = stored.filter((s) => s.source === 'csv');
+  const storedIds = new Set(stored.map((s) => s.id));
+  const incomingIds = new Set(incoming.map((t) => t.id));
+  const storedDays = new Set(imported.map((s) => `${s.accountId}|${s.date}`));
+  const remapped = new Set<string>();
+  for (const { shift, key } of REMAPS) {
+    const pool = new Map<string, number>();
+    for (const s of imported) if (!incomingIds.has(s.id)) pool.set(key(s), (pool.get(key(s)) ?? 0) + 1);
+    let overlapping = 0;
+    const twins: string[] = [];
+    for (const t of incoming) {
+      const shifted = shift(t);
+      if (!shifted || !storedDays.has(`${t.accountId}|${shifted.date}`)) continue;
+      overlapping++;
+      const left = pool.get(key(shifted)) ?? 0;
+      if (storedIds.has(t.id) || !left) continue;
+      pool.set(key(shifted), left - 1);
+      twins.push(t.id);
+    }
+    if (twins.length >= 2 && twins.length * 2 > overlapping) twins.forEach((id) => remapped.add(id));
+  }
+  return remapped;
 }
