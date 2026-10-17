@@ -1,56 +1,89 @@
-# Welcome to your Expo app 👋
+# Budget
 
-This is an [Expo](https://expo.dev) project created with [`create-expo-app`](https://www.npmjs.com/package/create-expo-app).
+A Canadian budgeting web app: import your bank's CSV exports, auto-categorize spending, see a 50/30/20 split and a **safe-to-spend** number that already accounts for upcoming bills and protects savings.
 
-## Get started
+Built with Expo (React Native for web) + Firebase. Web-only for now; the same code can ship to iOS/Android later.
 
-1. Install dependencies
-
-   ```bash
-   npm install
-   ```
-
-2. Start the app
-
-   ```bash
-   npx expo start
-   ```
-
-In the output, you'll find options to open the app in a
-
-- [development build](https://docs.expo.dev/develop/development-builds/introduction/)
-- [Android emulator](https://docs.expo.dev/workflow/android-studio-emulator/)
-- [iOS simulator](https://docs.expo.dev/workflow/ios-simulator/)
-- [Expo Go](https://expo.dev/go), a limited sandbox for trying out app development with Expo
-
-You can start developing by editing the files inside the **app** directory. This project uses [file-based routing](https://docs.expo.dev/router/introduction).
-
-## Get a fresh project
-
-When you're ready, run:
+## Run it
 
 ```bash
-npm run reset-project
+npm install
+npm run web          # http://localhost:8081
 ```
 
-This command will move the starter code to the **app-example** directory and create a blank **app** directory where you can start developing.
+With no Firebase config, the sign-in screen offers **demo mode**: four months of sample data stored only in your browser. Every screen works in demo mode.
 
-### Other setup steps
+```bash
+npm test             # unit tests for money, dates, CSV import, categorizing, budget math
+npm run typecheck
+npm run lint
+```
 
-- To set up ESLint for linting, run `npx expo lint`, or follow our guide on ["Using ESLint and Prettier"](https://docs.expo.dev/guides/using-eslint/)
-- If you'd like to set up unit testing, follow our guide on ["Unit Testing with Jest"](https://docs.expo.dev/develop/unit-testing/)
-- Learn more about the TypeScript setup in this template in our guide on ["Using TypeScript"](https://docs.expo.dev/guides/typescript/)
+## Firebase
 
-## Learn more
+The app uses the Firebase project **`mekhov-budget`** ([console](https://console.firebase.google.com/project/mekhov-budget/overview)), set as the default in [.firebaserc](.firebaserc):
 
-To learn more about developing your project with Expo, look at the following resources:
+- **Firestore** in `northamerica-northeast2` (Toronto). The location can't be changed.
+- **Authentication:** Email/Password and Google. Authorized domains: `localhost`, `mekhov-budget.web.app`, `mekhov-budget.firebaseapp.com`.
+- **Web app** "Budget Web". Its config lives in `.env`, which is git-ignored.
 
-- [Expo documentation](https://docs.expo.dev/): Learn fundamentals, or go into advanced topics with our [guides](https://docs.expo.dev/guides).
-- [Learn Expo tutorial](https://docs.expo.dev/tutorial/introduction/): Follow a step-by-step tutorial where you'll create a project that runs on Android, iOS, and the web.
+On a new machine, recreate `.env` from the CLI, then restart the dev server:
 
-## Join the community
+```bash
+firebase login
+firebase apps:sdkconfig WEB      # copy the values into .env using the names in .env.example
+```
 
-Join our community of developers creating universal apps.
+The `EXPO_PUBLIC_FIREBASE_*` values are bundled into the app by design. They identify the project and aren't secrets. Access control lives in [firestore.rules](firestore.rules).
 
-- [Expo on GitHub](https://github.com/expo/expo): View our open source platform and contribute.
-- [Discord community](https://chat.expo.dev): Chat with Expo users and ask questions.
+### Deploys
+
+Merging a PR into `main` deploys automatically ([.github/workflows/deploy.yml](.github/workflows/deploy.yml)). The workflow builds the web app, publishes it to <https://mekhov-budget.web.app>, and deploys the Firestore rules and indexes. Every PR runs lint, typecheck, tests and a web build first.
+
+The workflow reads the `EXPO_PUBLIC_FIREBASE_*` values from GitHub repository variables (`gh variable set -f .env`). It deploys with the `github-deploy` service account, whose JSON key is stored in the `FIREBASE_SERVICE_ACCOUNT` secret.
+
+To deploy by hand:
+
+```bash
+npm run deploy:rules     # after editing firestore.rules or firestore.indexes.json
+npm run deploy:web       # build to dist/ and publish to https://mekhov-budget.web.app
+```
+
+**iOS/Android:** sign-in persists through AsyncStorage (`src/data/firebase-auth.ts`). Google sign-in is web-only for now: it uses a popup, and native needs iOS/Android OAuth clients and a development build.
+
+## How it works
+
+| Area | Where |
+|---|---|
+| Money parsing, dates, CSV detection, categorizer, budget math, insights (pure, unit-tested) | `src/lib/` |
+| Storage interface + Firestore and in-browser (demo) implementations | `src/data/` |
+| Screens (Expo Router) | `src/app/` |
+| Responsive shell: sidebar ≥768px, bottom tabs on phones | `src/components/app-shell.tsx` |
+
+Design rules the code sticks to:
+
+- **Money is integer cents.** Never floats.
+- **Numbers are computed in code.** A future AI layer explains them; it doesn't do the arithmetic.
+- **Storage is behind `FinanceStore`.** Bank sync (an aggregator now, Canada's open-banking APIs once live) only has to produce transactions; the screens don't change.
+- **Imports are idempotent.** Each CSV row gets a deterministic ID, so re-importing an overlapping date range skips what's already there.
+
+### Safe to spend
+
+`(expected income × (needs% + wants%)) − needs/wants spent so far − recurring bills still due this month`
+
+Expected income is your planned take-home pay if you set it on the Budget tab. Otherwise it's the higher of income received so far and your average from the last three months, because biweekly pay means mid-month income alone is misleading. Savings are never counted as spendable.
+
+## Known limits
+
+- No live bank connection yet: transactions come from CSV, balances are typed in.
+- USD accounts are tracked but excluded from the CAD budget (no FX conversion).
+- Insights are rule-based (duplicates, limits, trends, subscriptions, savings streaks). No AI yet.
+- CSV layouts are auto-detected from headers and contents. Formats vary by bank, so check the preview the first time you import from a new bank.
+
+## Roadmap
+
+1. AI explanations of your month (server-side via Cloud Functions; numbers stay computed in code).
+2. Share a read-only view with a financial advisor and book a session.
+3. TFSA / RRSP / FHSA contribution-room tracking.
+4. Pay-schedule-aware safe-to-spend ("until payday").
+5. Bank linking through an aggregator (Flinks / Plaid), then open banking.
