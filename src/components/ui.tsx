@@ -275,6 +275,7 @@ export function ChipGroup<T extends string | number>({
   label,
   multiple,
   scroll,
+  disabled,
 }: {
   options: ChipOption<T>[];
   value: T | T[] | null;
@@ -283,6 +284,7 @@ export function ChipGroup<T extends string | number>({
   multiple?: boolean;
   /** One horizontally scrolling row instead of wrapping (for filter bars on phones). */
   scroll?: boolean;
+  disabled?: boolean;
 }) {
   const theme = useTheme();
   const selected = (v: T) => (Array.isArray(value) ? value.includes(v) : value === v);
@@ -292,12 +294,14 @@ export function ChipGroup<T extends string | number>({
       <Pressable
         key={String(o.value)}
         onPress={() => onChange(o.value)}
+        disabled={disabled}
         accessibilityRole={multiple ? 'checkbox' : 'radio'}
-        accessibilityState={multiple ? { checked: on } : { selected: on }}
+        accessibilityState={multiple ? { checked: on, disabled: !!disabled } : { selected: on, disabled: !!disabled }}
         style={({ pressed }) => [
           styles.chip,
           { borderColor: on ? theme.text : theme.borderStrong, backgroundColor: on ? theme.backgroundSelected : theme.surfaceRaised },
           pressed && { opacity: 0.8 },
+          disabled && { opacity: 0.45 },
         ]}>
         {o.color ? <View style={[styles.dot, { backgroundColor: o.color }]} /> : null}
         <ThemedText type="small" style={{ fontWeight: on ? 600 : 400 }}>

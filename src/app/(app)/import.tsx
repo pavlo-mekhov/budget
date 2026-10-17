@@ -32,24 +32,33 @@ export default function ImportScreen() {
   const [importing, setImporting] = useState(false);
   const [result, setResult] = useState<{ added: number; skipped: number } | null>(null);
 
+  // Tabs stay mounted, so the selection can outlive its account (deleted on the Accounts tab) or predate the accounts loading.
+  const accountId = selectedAccountId && accountsById.has(selectedAccountId) ? selectedAccountId : (accounts[0]?.id ?? null);
+  const account = accountId ? accountsById.get(accountId) : undefined;
+
+  // The chips, "New account" and the Accounts tab's "Import CSV" link all pick the account through here.
+  function selectAccount(id: string, type = accountsById.get(id)?.type) {
+    setAccountId(id);
+    if (id === accountId) return;
+    // An imported file is final: its IDs include the account, so importing it again elsewhere would duplicate it.
+    if (result) reset();
+    // Re-guess for the new account, so a credit card's positive purchases get flipped.
+    else if (parsed) setMapping(detectMapping(parsed, type));
+  }
+
   // "Import CSV" on an account row deep-links here; follow it even if this tab is already open.
   const [seenAccountParam, setSeenAccountParam] = useState(params.account);
   if (seenAccountParam !== params.account) {
     setSeenAccountParam(params.account);
-    if (params.account && accountsById.has(params.account)) setAccountId(params.account);
+    if (params.account && accountsById.has(params.account)) selectAccount(params.account);
   }
   // Clear it once read, so a repeat link to the same account (after picking another chip) still counts as a change.
   useEffect(() => {
     if (params.account) navigation.setParams({ account: undefined });
   }, [params.account, navigation]);
 
-  // Tabs stay mounted, so the selection can outlive its account (deleted on the Accounts tab) or predate the accounts loading.
-  const accountId = selectedAccountId && accountsById.has(selectedAccountId) ? selectedAccountId : (accounts[0]?.id ?? null);
-  const account = accountId ? accountsById.get(accountId) : undefined;
-
   async function pickFile() {
     setError(null);
-    setResult(null);
     const res = await DocumentPicker.getDocumentAsync({
       type: ['text/csv', 'text/comma-separated-values', 'application/vnd.ms-excel', 'text/plain', '.csv'],
       // Without the copy Android returns a content:// URI, which fetch can't read (file:// works on iOS and Android).
@@ -64,6 +73,8 @@ export default function ImportScreen() {
       const p = parseCsvText(text);
       if (p.rows.length === 0) return setError('That file is empty.');
       if (p.columnCount < 2) return setError('That doesn’t look like a CSV with transactions. Check the export format (CSV, not PDF or QFX).');
+      // Only now: cancelling the picker (or a bad file) must not unlock the file that was just imported.
+      setResult(null);
       setFileName(asset.name);
       setParsed(p);
       setMapping(detectMapping(p, account?.type));
@@ -94,9 +105,11 @@ export default function ImportScreen() {
     return detectDateFormat(rows.map((r) => r[mapping.dateColumn] ?? '')).ambiguous;
   }, [parsed, mapping]);
 
+  // Locked once imported: IDs hash the signed amount, date and description, so re-importing with a
+  // different mapping would add every row again. A new file (or "Import another file") starts over.
+  const locked = !!result;
   const update = (patch: Partial<CsvMapping>) => {
-    setMapping((m) => (m ? { ...m, ...patch } : m));
-    setResult(null);
+    if (!locked) setMapping((m) => (m ? { ...m, ...patch } : m));
   };
 
   async function runImport() {
@@ -127,11 +140,7 @@ export default function ImportScreen() {
           <ChipGroup
             options={accounts.map((a) => ({ value: a.id, label: a.name }))}
             value={accountId}
-            onChange={(id) => {
-              setAccountId(id);
-              setResult(null);
-              if (parsed) setMapping(detectMapping(parsed, accountsById.get(id)?.type));
-            }}
+            onChange={(id) => selectAccount(id)}
           />
         ) : (
           <ThemedText themeColor="textSecondary">You need an account first.</ThemedText>
@@ -161,10 +170,11 @@ export default function ImportScreen() {
       {parsed && mapping ? (
         <Card title="3. Check the columns">
           <ThemedText type="small" themeColor="textSecondary">
-            We guessed the layout. If the preview below looks wrong, adjust it here.
+            {locked ? 'Imported with these columns.' :'We guessed the layout. If the preview below looks wrong, adjust it here.'}
           </ThemedText>
           <ChipGroup
             multiple
+            disabled={locked}
             options={[
               { value: 'header', label: 'First row is a header' },
               { value: 'invert', label: 'Flip signs (purchases show as positive)' },
@@ -172,10 +182,11 @@ export default function ImportScreen() {
             value={[mapping.hasHeader ? 'header' : null, mapping.invertAmounts ? 'invert' : null].filter(Boolean) as string[]}
             onChange={(v) => (v === 'header' ? update({ hasHeader: !mapping.hasHeader }) : update({ invertAmounts: !mapping.invertAmounts }))}
           />
-          <ChipGroup label="Date" options={columnOptions} value={mapping.dateColumn} onChange={(i) => update({ dateColumn: i })} />
+          <ChipGroup label="Date" options={columnOptions} value={mapping.dateColumn} onChange={(i) => update({ dateColumn: i })} disabled={locked} />
           <View style={{ gap: 6 }}>
             <ChipGroup<DateFormat>
               label="Date format"
+              disabled={locked}
               options={[
                 { value: 'MDY', label: 'MM/DD/YYYY' },
                 { value: 'DMY', label: 'DD/MM/YYYY' },
@@ -189,6 +200,7 @@ export default function ImportScreen() {
           <ChipGroup
             multiple
             label="Description (pick one or more)"
+            disabled={locked}
             options={columnOptions}
             value={mapping.descriptionColumns}
             onChange={(i) =>
@@ -201,6 +213,7 @@ export default function ImportScreen() {
           />
           <ChipGroup
             label="Amounts are in"
+            disabled={locked}
             options={[
               { value: 'single', label: 'One column (+/−)' },
               { value: 'split', label: 'Separate debit & credit columns' },
@@ -215,11 +228,11 @@ export default function ImportScreen() {
             }
           />
           {mapping.amountMode === 'single' ? (
-            <ChipGroup label="Amount" options={columnOptions} value={mapping.amountColumn} onChange={(i) => update({ amountColumn: i })} />
+            <ChipGroup label="Amount" options={columnOptions} value={mapping.amountColumn} onChange={(i) => update({ amountColumn: i })} disabled={locked} />
           ) : (
             <>
-              <ChipGroup label="Debit (money out)" options={columnOptions} value={mapping.debitColumn} onChange={(i) => update({ debitColumn: i })} />
-              <ChipGroup label="Credit (money in)" options={columnOptions} value={mapping.creditColumn} onChange={(i) => update({ creditColumn: i })} />
+              <ChipGroup label="Debit (money out)" options={columnOptions} value={mapping.debitColumn} onChange={(i) => update({ debitColumn: i })} disabled={locked} />
+              <ChipGroup label="Credit (money in)" options={columnOptions} value={mapping.creditColumn} onChange={(i) => update({ creditColumn: i })} disabled={locked} />
             </>
           )}
         </Card>
@@ -277,9 +290,11 @@ export default function ImportScreen() {
           {ready.length > 8 ? (
             <ThemedText type="caption">Showing 8 of {ready.length}.</ThemedText>
           ) : null}
-          <ThemedText type="small" themeColor="textSecondary">
-            Money out should be negative, money in positive (green). If it’s backwards, use “Flip signs” above.
-          </ThemedText>
+          {!locked ? (
+            <ThemedText type="small" themeColor="textSecondary">
+              Money out should be negative, money in positive (green). If it’s backwards, use “Flip signs” above.
+            </ThemedText>
+          ) : null}
 
           <InlineError message={error} />
           {result ? (
@@ -302,7 +317,7 @@ export default function ImportScreen() {
         </Card>
       ) : null}
 
-      <AccountEditor visible={creatingAccount} account={null} onClose={() => setCreatingAccount(false)} onSaved={(id) => setAccountId(id)} />
+      <AccountEditor visible={creatingAccount} account={null} onClose={() => setCreatingAccount(false)} onSaved={(id, type) => selectAccount(id, type)} />
     </Screen>
   );
 }

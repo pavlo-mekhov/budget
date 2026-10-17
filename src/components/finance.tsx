@@ -333,7 +333,8 @@ interface AccountEditorProps {
   visible: boolean;
   account: Account | null;
   onClose: () => void;
-  onSaved?: (id: string) => void;
+  /** Gets the type too: a listener on accounts may not have seen the new one yet. */
+  onSaved?: (id: string, type: Account['type']) => void;
 }
 
 export function AccountEditor(props: AccountEditorProps) {
@@ -369,7 +370,7 @@ function AccountForm({ visible, account, onClose, onSaved }: AccountEditorProps)
         balanceCents: balanceNegative && !liability ? -cents || 0 : cents, // no -0 for a $0 balance
         balanceUpdatedAt: Date.now(),
       });
-      onSaved?.(id);
+      onSaved?.(id, type);
       onClose();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not save.');
