@@ -36,6 +36,9 @@ jobs:
 
       - run: npm ci
       - run: npm run lint
+      # expo-env.d.ts and typed routes are git-ignored; the dev server makes them locally.
+      - name: Generate Expo types
+        run: npx expo customize tsconfig.json
       - run: npm run typecheck
       - run: npm test -- --ci
       - run: npx expo export --platform web
