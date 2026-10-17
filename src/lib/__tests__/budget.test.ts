@@ -1,0 +1,136 @@
+import { averageMonthlyIncome, computeSafeToSpend, summarizeMonth } from '../budget';
+import { defaultCategories, DEFAULT_TARGETS } from '../defaults';
+import { findDuplicateCharges, generateInsights } from '../insights';
+import { detectRecurring, upcomingCharges } from '../recurring';
+import type { Profile, Transaction } from '../types';
+
+let n = 0;
+const tx = (date: string, amountCents: number, description: string, categoryId: string | null, accountId = 'chq'): Transaction => ({
+  id: `t${n++}`,
+  accountId,
+  date,
+  amountCents,
+  description,
+  categoryId,
+  notes: '',
+  source: 'manual',
+  createdAt: 0,
+});
+
+const categories = defaultCategories();
+const profile: Profile = { displayName: '', monthlyIncomeCents: null, targets: DEFAULT_TARGETS, createdAt: 0 };
+
+describe('summarizeMonth', () => {
+  const txs = [
+    tx('2026-10-01', 500000, 'PAYROLL', 'salary'),
+    tx('2026-10-01', -185000, 'RENT', 'housing'),
+    tx('2026-10-03', -10000, 'LOBLAWS', 'groceries'),
+    tx('2026-10-05', 2000, 'LOBLAWS REFUND', 'groceries'),
+    tx('2026-10-06', -6000, 'RESTAURANT', 'dining'),
+    tx('2026-10-07', -50000, 'TFSA', 'tfsa'),
+    tx('2026-10-08', -80000, 'VISA PAYMENT', 'cc-payment'),
+    tx('2026-10-09', -1500, 'MYSTERY', null),
+    tx('2026-09-30', -99999, 'LAST MONTH', 'dining'),
+  ];
+
+  it('splits spending into 50/30/20 groups and ignores transfers', () => {
+    const s = summarizeMonth(txs, categories, profile, '2026-10');
+    expect(s.incomeCents).toBe(500000);
+    expect(s.basisIncomeCents).toBe(500000);
+    expect(s.groups.needs.spentCents).toBe(185000 + 10000 - 2000);
+    expect(s.groups.needs.targetCents).toBe(250000);
+    expect(s.groups.wants.spentCents).toBe(6000);
+    expect(s.groups.savings.spentCents).toBe(50000);
+    expect(s.uncategorizedOutCents).toBe(1500);
+    expect(s.uncategorizedCount).toBe(1);
+    expect(s.netCents).toBe(500000 - 193000 - 6000 - 50000 - 1500);
+  });
+
+  it('uses planned income as the basis when set', () => {
+    const s = summarizeMonth(txs, categories, { ...profile, monthlyIncomeCents: 400000 }, '2026-10');
+    expect(s.incomeBasis).toBe('planned');
+    expect(s.groups.wants.targetCents).toBe(120000);
+  });
+
+  it('budgets from average income mid-month when that is higher', () => {
+    const s = summarizeMonth(txs, categories, profile, '2026-10', 650000);
+    expect(s.incomeBasis).toBe('average');
+    expect(s.basisIncomeCents).toBe(650000);
+    expect(summarizeMonth(txs, categories, profile, '2026-10', 100000).incomeBasis).toBe('actual');
+  });
+
+  it('averages income over months that had any', () => {
+    const history = [
+      tx('2026-07-03', 245000, 'PAYROLL', 'salary'),
+      tx('2026-07-17', 245000, 'PAYROLL', 'salary'),
+      tx('2026-07-31', 245000, 'PAYROLL', 'salary'),
+      tx('2026-08-14', 245000, 'PAYROLL', 'salary'),
+      tx('2026-08-28', 245000, 'PAYROLL', 'salary'),
+    ];
+    expect(averageMonthlyIncome(history, categories, ['2026-08', '2026-07', '2026-06'])).toBe(612500);
+    expect(averageMonthlyIncome([], categories, ['2026-08'])).toBeNull();
+  });
+
+  it('computes safe-to-spend with upcoming bills and days left', () => {
+    const s = summarizeMonth(txs, categories, profile, '2026-10');
+    const safe = computeSafeToSpend(s, 10000, '2026-10-12');
+    // 80% of 5000 = 4000; spent 1930 + 60 + 15 = 2005; minus 100 upcoming
+    expect(safe.spendableCents).toBe(400000);
+    expect(safe.spentCents).toBe(200500);
+    expect(safe.safeToSpendCents).toBe(400000 - 200500 - 10000);
+    expect(safe.daysLeft).toBe(20);
+    expect(safe.perDayCents).toBe(Math.floor(189500 / 20));
+  });
+});
+
+describe('recurring + upcoming', () => {
+  const history = [
+    tx('2026-08-03', -1649, 'NETFLIX.COM', 'subscriptions'),
+    tx('2026-09-03', -1649, 'NETFLIX.COM', 'subscriptions'),
+    tx('2026-08-20', -8500, 'ROGERS', 'phone-internet'),
+    tx('2026-09-21', -8500, 'ROGERS', 'phone-internet'),
+    tx('2026-10-20', -8500, 'ROGERS', 'phone-internet'),
+    // weekly coffee: not a bill
+    ...['2026-08-01', '2026-08-08', '2026-08-15', '2026-09-01', '2026-09-08', '2026-09-15'].map((d) => tx(d, -245, 'TIM HORTONS', 'coffee')),
+  ];
+
+  it('detects monthly charges but not frequent spending', () => {
+    const r = detectRecurring(history);
+    expect(r.map((x) => x.key).sort()).toEqual(['NETFLIX COM', 'ROGERS']);
+  });
+
+  it('lists bills still to come this month', () => {
+    const r = detectRecurring(history);
+    const up = upcomingCharges(r, '2026-10', '2026-10-01');
+    expect(up.map((u) => [u.key, u.expectedDate])).toEqual([['NETFLIX COM', '2026-10-03']]);
+    // Netflix was due on the 3rd; by the 10th we stop assuming it's coming.
+    expect(upcomingCharges(r, '2026-10', '2026-10-10')).toEqual([]);
+  });
+});
+
+describe('insights', () => {
+  it('flags duplicate charges within two days', () => {
+    const a = tx('2026-10-04', -4999, 'AMAZON.CA', 'shopping');
+    const b = tx('2026-10-05', -4999, 'AMAZON.CA', 'shopping');
+    const c = tx('2026-10-20', -4999, 'AMAZON.CA', 'shopping');
+    const small = [tx('2026-10-04', -210, 'TIM HORTONS', 'coffee'), tx('2026-10-04', -210, 'TIM HORTONS', 'coffee')];
+    const pairs = findDuplicateCharges([a, b, c, ...small], new Set(['transfer', 'cc-payment']));
+    expect(pairs.map((p) => [p.a.id, p.b.id])).toEqual([[a.id, b.id]]);
+    expect(findDuplicateCharges([a, { ...b, notDuplicate: true }], new Set())).toEqual([]);
+  });
+
+  it('reports over-limit categories and savings streaks', () => {
+    const cats = categories.map((c) => (c.id === 'dining' ? { ...c, monthlyLimitCents: 20000 } : c));
+    const txs = [
+      tx('2026-09-01', 500000, 'PAYROLL', 'salary'),
+      tx('2026-09-02', -100000, 'TFSA', 'tfsa'),
+      tx('2026-10-01', 500000, 'PAYROLL', 'salary'),
+      tx('2026-10-02', -25000, 'RESTAURANT', 'dining'),
+    ];
+    const insights = generateInsights({ transactions: txs, categories: cats, profile, month: '2026-10', recurring: [] });
+    const kinds = insights.map((i) => [i.kind, i.severity]);
+    expect(kinds).toContainEqual(['over-limit', 'critical']);
+    expect(kinds).toContainEqual(['savings-streak', 'good']);
+    expect(insights[0].severity).toBe('critical');
+  });
+});

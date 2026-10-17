@@ -1,0 +1,44 @@
+import { initializeApp, type FirebaseApp } from 'firebase/app';
+import type { Auth } from 'firebase/auth';
+import {
+  initializeFirestore,
+  memoryLocalCache,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  type Firestore,
+} from 'firebase/firestore';
+import { Platform } from 'react-native';
+
+import { createAuth } from './firebase-auth';
+
+// EXPO_PUBLIC_ variables are inlined at build time, so they must be read with
+// static `process.env.X` access. These values identify the Firebase project and
+// are safe to ship to the browser — security comes from firestore.rules.
+const config = {
+  apiKey: process.env.EXPO_PUBLIC_FIREBASE_API_KEY,
+  authDomain: process.env.EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN,
+  projectId: process.env.EXPO_PUBLIC_FIREBASE_PROJECT_ID,
+  storageBucket: process.env.EXPO_PUBLIC_FIREBASE_STORAGE_BUCKET,
+  messagingSenderId: process.env.EXPO_PUBLIC_FIREBASE_MESSAGING_SENDER_ID,
+  appId: process.env.EXPO_PUBLIC_FIREBASE_APP_ID,
+};
+
+export const isFirebaseConfigured = Boolean(config.apiKey && config.projectId && config.appId);
+
+let services: { app: FirebaseApp; auth: Auth; db: Firestore } | null = null;
+
+export function getFirebase() {
+  if (!isFirebaseConfigured) throw new Error('Firebase is not configured. Copy .env.example to .env and fill it in.');
+  if (!services) {
+    const app = initializeApp(config);
+    const auth = createAuth(app);
+    const db = initializeFirestore(app, {
+      localCache:
+        Platform.OS === 'web'
+          ? persistentLocalCache({ tabManager: persistentMultipleTabManager() })
+          : memoryLocalCache(),
+    });
+    services = { app, auth, db };
+  }
+  return services;
+}

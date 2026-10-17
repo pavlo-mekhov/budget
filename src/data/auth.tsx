@@ -1,0 +1,189 @@
+import {
+  createUserWithEmailAndPassword,
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut as firebaseSignOut,
+  updateProfile,
+  type User,
+} from 'firebase/auth';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type PropsWithChildren } from 'react';
+
+import { buildDemoData } from './demo-data';
+import { getFirebase, isFirebaseConfigured } from './firebase';
+import { createFirestoreStore } from './firestore-store';
+import { clearDemoData, createMemoryStore } from './memory-store';
+import type { FinanceStore } from './store';
+
+export interface AppUser {
+  uid: string;
+  email: string | null;
+  displayName: string;
+}
+
+type AuthStatus = 'loading' | 'signedOut' | 'signedIn';
+
+interface AuthContextValue {
+  status: AuthStatus;
+  user: AppUser | null;
+  mode: 'firebase' | 'demo' | null;
+  store: FinanceStore | null;
+  firebaseReady: boolean;
+  signInWithEmail(email: string, password: string): Promise<void>;
+  signUpWithEmail(name: string, email: string, password: string): Promise<void>;
+  signInWithGoogle(): Promise<void>;
+  resetPassword(email: string): Promise<void>;
+  enterDemo(): void;
+  signOut(): Promise<void>;
+}
+
+const AuthContext = createContext<AuthContextValue | null>(null);
+
+const DEMO_FLAG = 'budget-demo-mode';
+const DEMO_USER: AppUser = { uid: 'demo', email: null, displayName: 'Demo' };
+
+function toAppUser(u: User): AppUser {
+  return { uid: u.uid, email: u.email, displayName: u.displayName ?? u.email?.split('@')[0] ?? '' };
+}
+
+function readDemoFlag() {
+  try {
+    return globalThis.localStorage?.getItem(DEMO_FLAG) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeDemoFlag(on: boolean) {
+  try {
+    if (on) globalThis.localStorage?.setItem(DEMO_FLAG, '1');
+    else globalThis.localStorage?.removeItem(DEMO_FLAG);
+  } catch {
+    // ignore
+  }
+}
+
+/** Turn Firebase's error codes into something a person can act on. */
+export function authErrorMessage(error: unknown): string {
+  const code = (error as { code?: string })?.code ?? '';
+  switch (code) {
+    case 'auth/invalid-credential':
+    case 'auth/wrong-password':
+    case 'auth/user-not-found':
+      return 'That email and password don’t match an account.';
+    case 'auth/email-already-in-use':
+      return 'An account with that email already exists. Try signing in.';
+    case 'auth/weak-password':
+      return 'Use at least 8 characters for your password.';
+    case 'auth/invalid-email':
+      return 'That email address doesn’t look right.';
+    case 'auth/popup-closed-by-user':
+    case 'auth/cancelled-popup-request':
+      return 'Google sign-in was closed before it finished.';
+    case 'auth/operation-not-allowed':
+      return 'This sign-in method isn’t enabled in your Firebase project yet (Authentication → Sign-in method).';
+    case 'auth/too-many-requests':
+      return 'Too many attempts. Wait a minute and try again.';
+    case 'auth/network-request-failed':
+      return 'Couldn’t reach the server. Check your connection.';
+    default:
+      return error instanceof Error ? error.message : 'Something went wrong. Please try again.';
+  }
+}
+
+export function AuthProvider({ children }: PropsWithChildren) {
+  const [demo, setDemo] = useState(readDemoFlag);
+  const [firebaseUser, setFirebaseUser] = useState<AppUser | null>(null);
+  const [firebaseLoading, setFirebaseLoading] = useState(isFirebaseConfigured);
+  // Sign-up creates the user before its name is saved. Holding the new user
+  // back until then means first-time setup stores the real name, not the email.
+  const signingUp = useRef(false);
+
+  useEffect(() => {
+    if (!isFirebaseConfigured) return;
+    const { auth } = getFirebase();
+    return onAuthStateChanged(auth, (u) => {
+      if (u && signingUp.current) return;
+      setFirebaseUser(u ? toAppUser(u) : null);
+      setFirebaseLoading(false);
+    });
+  }, []);
+
+  const user = demo ? DEMO_USER : firebaseUser;
+  const mode: AuthContextValue['mode'] = demo ? 'demo' : firebaseUser ? 'firebase' : null;
+  const status: AuthStatus = demo ? 'signedIn' : firebaseLoading ? 'loading' : firebaseUser ? 'signedIn' : 'signedOut';
+
+  const uid = user?.uid;
+  const store = useMemo<FinanceStore | null>(() => {
+    if (!uid) return null;
+    if (demo) return createMemoryStore(() => buildDemoData());
+    return createFirestoreStore(getFirebase().db, uid);
+  }, [uid, demo]);
+
+  const signInWithEmail = useCallback(async (email: string, password: string) => {
+    await signInWithEmailAndPassword(getFirebase().auth, email.trim(), password);
+  }, []);
+
+  const signUpWithEmail = useCallback(async (name: string, email: string, password: string) => {
+    signingUp.current = true;
+    let created: User | null = null;
+    try {
+      created = (await createUserWithEmailAndPassword(getFirebase().auth, email.trim(), password)).user;
+      if (name.trim()) await updateProfile(created, { displayName: name.trim() });
+    } finally {
+      signingUp.current = false;
+      // Sign in even if saving the name failed; the account exists either way.
+      if (created) setFirebaseUser(toAppUser(created));
+    }
+  }, []);
+
+  const signInWithGoogle = useCallback(async () => {
+    await signInWithPopup(getFirebase().auth, new GoogleAuthProvider());
+  }, []);
+
+  const resetPassword = useCallback(async (email: string) => {
+    await sendPasswordResetEmail(getFirebase().auth, email.trim());
+  }, []);
+
+  const enterDemo = useCallback(() => {
+    writeDemoFlag(true);
+    setDemo(true);
+  }, []);
+
+  const signOut = useCallback(async () => {
+    if (demo) {
+      writeDemoFlag(false);
+      clearDemoData();
+      setDemo(false);
+      return;
+    }
+    await firebaseSignOut(getFirebase().auth);
+  }, [demo]);
+
+  const value = useMemo<AuthContextValue>(
+    () => ({
+      status,
+      user,
+      mode,
+      store,
+      firebaseReady: isFirebaseConfigured,
+      signInWithEmail,
+      signUpWithEmail,
+      signInWithGoogle,
+      resetPassword,
+      enterDemo,
+      signOut,
+    }),
+    [status, user, mode, store, signInWithEmail, signUpWithEmail, signInWithGoogle, resetPassword, enterDemo, signOut]
+  );
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+}
+
+export function useAuth() {
+  const ctx = useContext(AuthContext);
+  if (!ctx) throw new Error('useAuth must be used inside <AuthProvider>');
+  return ctx;
+}

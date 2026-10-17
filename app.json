@@ -1,11 +1,11 @@
 {
   "expo": {
-    "name": "Budget_Code",
-    "slug": "Budget_Code",
+    "name": "Budget",
+    "slug": "budget",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
-    "scheme": "budgetcode",
+    "scheme": "budget",
     "userInterfaceStyle": "automatic",
     "ios": {
       "icon": "./assets/expo.icon"
@@ -20,7 +20,7 @@
       "predictiveBackGestureEnabled": false
     },
     "web": {
-      "output": "static",
+      "output": "single",
       "favicon": "./assets/images/favicon.png"
     },
     "plugins": [

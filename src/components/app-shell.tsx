@@ -1,0 +1,183 @@
+import { TabList, TabSlot, TabTrigger, Tabs, type TabListProps, type TabTriggerSlotProps } from 'expo-router/ui';
+import { forwardRef, useState, type ReactNode } from 'react';
+import { Pressable, ScrollView, StyleSheet, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+
+import { APP_NAME } from '@/constants/app';
+import { Radius, Spacing } from '@/constants/theme';
+import { useAuth } from '@/data/auth';
+import { useBreakpoint } from '@/hooks/use-breakpoint';
+import { useTheme } from '@/hooks/use-theme';
+
+import { Icon, type IconName } from './icon';
+import { ThemedText } from './themed-text';
+import { Badge, Button } from './ui';
+
+/**
+ * Responsive app frame: a sidebar on tablets/desktops, a bottom tab bar on
+ * phones. Expo Router reads the TabTriggers statically, so every route is
+ * declared here once and the nav item decides how to draw itself.
+ */
+export function AppShell() {
+  const { hasSidebar } = useBreakpoint();
+  const variant = hasSidebar ? 'sidebar' : 'bar';
+
+  return (
+    <Tabs style={[styles.flex, { flexDirection: hasSidebar ? 'row' : 'column-reverse' }]}>
+      <TabList asChild>
+        <NavContainer variant={variant}>
+          <TabTrigger name="index" href="/" asChild>
+            <NavItem variant={variant} icon="home" label="Overview" shortLabel="Home" />
+          </TabTrigger>
+          <TabTrigger name="transactions" href="/transactions" asChild>
+            <NavItem variant={variant} icon="transactions" label="Transactions" shortLabel="Activity" />
+          </TabTrigger>
+          <TabTrigger name="budget" href="/budget" asChild>
+            <NavItem variant={variant} icon="budget" label="Budget" shortLabel="Budget" />
+          </TabTrigger>
+          <TabTrigger name="accounts" href="/accounts" asChild>
+            <NavItem variant={variant} icon="accounts" label="Accounts" shortLabel="Accounts" />
+          </TabTrigger>
+          <TabTrigger name="import" href="/import" asChild>
+            {/* On phones, Import is reached from Transactions/Accounts to keep the bar at 5 items. */}
+            <NavItem variant={variant} icon="import" label="Import" shortLabel="Import" hiddenInBar />
+          </TabTrigger>
+          <TabTrigger name="settings" href="/settings" asChild>
+            <NavItem variant={variant} icon="settings" label="Settings" shortLabel="Settings" />
+          </TabTrigger>
+        </NavContainer>
+      </TabList>
+      <TabSlot style={styles.flex} />
+    </Tabs>
+  );
+}
+
+function NavContainer({ variant, children, style: _ignored, ...rest }: TabListProps & { variant: 'sidebar' | 'bar'; children: ReactNode }) {
+  const theme = useTheme();
+  const insets = useSafeAreaInsets();
+  const { user, mode, signOut } = useAuth();
+
+  if (variant === 'bar') {
+    return (
+      <View
+        {...rest}
+        accessibilityRole="tablist"
+        style={[
+          styles.bar,
+          { backgroundColor: theme.surface, borderTopColor: theme.border, paddingBottom: Math.max(insets.bottom, 6) },
+        ]}>
+        {children}
+      </View>
+    );
+  }
+
+  return (
+    <View {...rest} style={[styles.sidebar, { backgroundColor: theme.surface, borderRightColor: theme.border }]}>
+      <ScrollView contentContainerStyle={styles.sidebarScroll}>
+        <View style={styles.brand}>
+          <View style={[styles.logo, { backgroundColor: theme.primary }]}>
+            <Icon name="wallet" size={18} color={theme.onPrimary} />
+          </View>
+          <ThemedText type="subtitle">{APP_NAME}</ThemedText>
+        </View>
+        <View accessibilityRole="tablist" style={styles.sidebarItems}>
+          {children}
+        </View>
+        <View style={[styles.sidebarFooter, { borderTopColor: theme.border }]}>
+          {mode === 'demo' ? <Badge status="info" label="Demo mode · sample data" /> : null}
+          <ThemedText type="small" themeColor="textSecondary" numberOfLines={1}>
+            {user?.email ?? user?.displayName}
+          </ThemedText>
+          <Button
+            label={mode === 'demo' ? 'Exit demo' : 'Sign out'}
+            icon="logout"
+            size="sm"
+            variant="ghost"
+            onPress={signOut}
+            style={{ alignSelf: 'flex-start', paddingHorizontal: 8 }}
+          />
+        </View>
+      </ScrollView>
+    </View>
+  );
+}
+
+type NavItemProps = TabTriggerSlotProps & {
+  variant: 'sidebar' | 'bar';
+  icon: IconName;
+  label: string;
+  shortLabel: string;
+  hiddenInBar?: boolean;
+};
+
+const NavItem = forwardRef<View, NavItemProps>(function NavItem(
+  { variant, icon, label, shortLabel, hiddenInBar, isFocused, style: _style, ...props },
+  ref
+) {
+  const theme = useTheme();
+  const [hovered, setHovered] = useState(false);
+
+  if (variant === 'bar') {
+    if (hiddenInBar) return <View ref={ref} style={{ display: 'none' }} />;
+    return (
+      <Pressable
+        ref={ref}
+        {...props}
+        accessibilityRole="tab"
+        accessibilityState={{ selected: isFocused }}
+        accessibilityLabel={label}
+        style={styles.barItem}>
+        <View style={[styles.barIcon, isFocused && { backgroundColor: theme.backgroundSelected }]}>
+          <Icon name={icon} size={22} color={isFocused ? theme.text : theme.textSecondary} />
+        </View>
+        <ThemedText type="caption" themeColor={isFocused ? 'text' : 'textSecondary'} style={isFocused && { fontWeight: 700 }}>
+          {shortLabel}
+        </ThemedText>
+      </Pressable>
+    );
+  }
+
+  return (
+    <Pressable
+      ref={ref}
+      {...props}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      accessibilityRole="tab"
+      accessibilityState={{ selected: isFocused }}
+      style={[
+        styles.sideItem,
+        (isFocused || hovered) && { backgroundColor: isFocused ? theme.backgroundSelected : theme.backgroundElement },
+      ]}>
+      <Icon name={icon} size={20} color={isFocused ? theme.text : theme.textSecondary} />
+      <ThemedText type="default" themeColor={isFocused ? 'text' : 'textSecondary'} style={{ fontWeight: isFocused ? 600 : 500 }}>
+        {label}
+      </ThemedText>
+    </Pressable>
+  );
+});
+
+const styles = StyleSheet.create({
+  flex: { flex: 1 },
+  bar: {
+    flexDirection: 'row',
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingTop: 6,
+  },
+  barItem: { flex: 1, alignItems: 'center', gap: 2, minHeight: 52, justifyContent: 'center' },
+  barIcon: { width: 56, height: 30, borderRadius: Radius.pill, alignItems: 'center', justifyContent: 'center' },
+  sidebar: { width: 232, borderRightWidth: StyleSheet.hairlineWidth },
+  sidebarScroll: { flexGrow: 1, paddingVertical: Spacing.four, paddingHorizontal: Spacing.three, gap: Spacing.four },
+  brand: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: Spacing.two },
+  logo: { width: 32, height: 32, borderRadius: 9, alignItems: 'center', justifyContent: 'center' },
+  sidebarItems: { gap: 2, flexGrow: 1 },
+  sideItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    minHeight: 42,
+    paddingHorizontal: 12,
+    borderRadius: Radius.md,
+  },
+  sidebarFooter: { gap: Spacing.two, borderTopWidth: StyleSheet.hairlineWidth, paddingTop: Spacing.three },
+});

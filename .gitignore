@@ -41,3 +41,14 @@ example
 # generated native folders
 /ios
 /android
+
+# Firebase web config for this machine (copy from .env.example)
+.env
+
+# Firebase CLI cache and logs
+.firebase/
+firebase-debug*.log
+firestore-debug.log
+
+# local dev server log
+.expo-dev.log
