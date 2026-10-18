@@ -214,11 +214,13 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
     const cents = parseUserMoney(amount);
     const isoDate = parseDate(date, 'YMD');
     if (!description.trim()) return setError('Add a description.');
-    if (cents == null || cents === 0) return setError('Enter an amount, like 24.99.');
+    // $0.00 only on an edit: a CSV can import one, and it still needs a category.
+    if (cents == null || (cents === 0 && !transaction)) return setError('Enter an amount, like 24.99.');
     if (!isoDate) return setError('Use the date format YYYY-MM-DD.');
     if (!accountId) return setError('Pick an account (add one on the Accounts tab first).');
 
-    const amountCents = direction === 'out' ? -cents : cents;
+    // `|| 0`: -0 would be stored as a double, which the rules reject.
+    const amountCents = direction === 'out' ? -cents || 0 : cents;
     setSaving(true);
     setError(null);
     try {

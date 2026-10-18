@@ -1,7 +1,7 @@
 import * as DocumentPicker from 'expo-document-picker';
 import { router, useLocalSearchParams, useNavigation } from 'expo-router';
 import type { NavigationProp } from 'expo-router/react-navigation';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
 import { AccountEditor, groupColor } from '@/components/finance';
@@ -30,6 +30,8 @@ export default function ImportScreen() {
   const [mapping, setMapping] = useState<CsvMapping | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
+  // pickFile reads the file after awaiting the picker, so its `importing` can be stale by then.
+  const importingRef = useRef(false);
   const [result, setResult] = useState<{ added: number; skipped: number; remapped: number } | null>(null);
 
   // Tabs stay mounted, so the selection can outlive its account (deleted on the Accounts tab) or predate the accounts loading.
@@ -38,6 +40,8 @@ export default function ImportScreen() {
 
   // The chips, "New account" and the Accounts tab's "Import CSV" link all pick the account through here.
   function selectAccount(id: string, type = accountsById.get(id)?.type) {
+    // Not mid-import: its result would then land on an account it didn't import into.
+    if (importing) return;
     setAccountId(id);
     if (id === accountId) return;
     // An imported file is final: its IDs include the account, so importing it again elsewhere would duplicate it.
@@ -70,6 +74,7 @@ export default function ImportScreen() {
     if (asset.size && asset.size > MAX_BYTES) return setError('That file is over 5 MB. Export a shorter date range.');
     try {
       const text = asset.file ? await asset.file.text() : await (await fetch(asset.uri)).text();
+      if (importingRef.current) return; // Import was tapped mid-read: leave the file it's importing on screen.
       const p = parseCsvText(text);
       if (p.rows.length === 0) return setError('That file is empty.');
       if (p.columnCount < 2) return setError('That doesn’t look like a CSV with transactions. Check the export format (CSV, not PDF or QFX).');
@@ -109,12 +114,15 @@ export default function ImportScreen() {
   // gives every row a new ID. A new file (or "Import another file") starts over, and runImport then
   // skips rows that look imported before with other settings.
   const locked = !!result;
+  // Mid-import too: runImport has taken its rows, and its result locks whatever is on screen when it ends.
+  const frozen = locked || importing;
   const update = (patch: Partial<CsvMapping>) => {
-    if (!locked) setMapping((m) => (m ? { ...m, ...patch } : m));
+    if (!frozen) setMapping((m) => (m ? { ...m, ...patch } : m));
   };
 
   async function runImport() {
     if (!ready.length) return;
+    importingRef.current = true;
     setImporting(true);
     setError(null);
     try {
@@ -123,6 +131,7 @@ export default function ImportScreen() {
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Import failed.');
     } finally {
+      importingRef.current = false;
       setImporting(false);
     }
   }
@@ -143,11 +152,12 @@ export default function ImportScreen() {
             options={accounts.map((a) => ({ value: a.id, label: a.name }))}
             value={accountId}
             onChange={(id) => selectAccount(id)}
+            disabled={importing}
           />
         ) : (
           <ThemedText themeColor="textSecondary">You need an account first.</ThemedText>
         )}
-        <Button size="sm" variant="ghost" icon="add" label="New account" onPress={() => setCreatingAccount(true)} style={{ alignSelf: 'flex-start', paddingHorizontal: 8 }} />
+        <Button size="sm" variant="ghost" icon="add" label="New account" onPress={() => setCreatingAccount(true)} disabled={importing} style={{ alignSelf: 'flex-start', paddingHorizontal: 8 }} />
       </Card>
 
       <Card title="2. Choose the CSV file">
@@ -157,13 +167,13 @@ export default function ImportScreen() {
           preview before you import.
         </ThemedText>
         <View style={styles.fileRow}>
-          <Button label={fileName ? 'Choose a different file' : 'Choose CSV file'} icon="import" variant={fileName ? 'secondary' : 'primary'} onPress={pickFile} disabled={!accountId} />
+          <Button label={fileName ? 'Choose a different file' : 'Choose CSV file'} icon="import" variant={fileName ? 'secondary' : 'primary'} onPress={pickFile} disabled={!accountId || importing} />
           {fileName ? (
             <>
               <ThemedText type="smallBold" numberOfLines={1} style={{ flexShrink: 1 }}>
                 {fileName}
               </ThemedText>
-              <Button size="sm" variant="ghost" label="Clear" onPress={reset} />
+              <Button size="sm" variant="ghost" label="Clear" onPress={reset} disabled={importing} />
             </>
           ) : null}
         </View>
@@ -177,7 +187,7 @@ export default function ImportScreen() {
           </ThemedText>
           <ChipGroup
             multiple
-            disabled={locked}
+            disabled={frozen}
             options={[
               { value: 'header', label: 'First row is a header' },
               { value: 'invert', label: 'Flip signs (purchases show as positive)' },
@@ -185,11 +195,11 @@ export default function ImportScreen() {
             value={[mapping.hasHeader ? 'header' : null, mapping.invertAmounts ? 'invert' : null].filter(Boolean) as string[]}
             onChange={(v) => (v === 'header' ? update({ hasHeader: !mapping.hasHeader }) : update({ invertAmounts: !mapping.invertAmounts }))}
           />
-          <ChipGroup label="Date" options={columnOptions} value={mapping.dateColumn} onChange={(i) => update({ dateColumn: i })} disabled={locked} />
+          <ChipGroup label="Date" options={columnOptions} value={mapping.dateColumn} onChange={(i) => update({ dateColumn: i })} disabled={frozen} />
           <View style={{ gap: 6 }}>
             <ChipGroup<DateFormat>
               label="Date format"
-              disabled={locked}
+              disabled={frozen}
               options={[
                 { value: 'MDY', label: 'MM/DD/YYYY' },
                 { value: 'DMY', label: 'DD/MM/YYYY' },
@@ -203,7 +213,7 @@ export default function ImportScreen() {
           <ChipGroup
             multiple
             label="Description (pick one or more)"
-            disabled={locked}
+            disabled={frozen}
             options={columnOptions}
             value={mapping.descriptionColumns}
             onChange={(i) =>
@@ -216,7 +226,7 @@ export default function ImportScreen() {
           />
           <ChipGroup
             label="Amounts are in"
-            disabled={locked}
+            disabled={frozen}
             options={[
               { value: 'single', label: 'One column (+/−)' },
               { value: 'split', label: 'Separate debit & credit columns' },
@@ -231,11 +241,11 @@ export default function ImportScreen() {
             }
           />
           {mapping.amountMode === 'single' ? (
-            <ChipGroup label="Amount" options={columnOptions} value={mapping.amountColumn} onChange={(i) => update({ amountColumn: i })} disabled={locked} />
+            <ChipGroup label="Amount" options={columnOptions} value={mapping.amountColumn} onChange={(i) => update({ amountColumn: i })} disabled={frozen} />
           ) : (
             <>
-              <ChipGroup label="Debit (money out)" options={columnOptions} value={mapping.debitColumn} onChange={(i) => update({ debitColumn: i })} disabled={locked} />
-              <ChipGroup label="Credit (money in)" options={columnOptions} value={mapping.creditColumn} onChange={(i) => update({ creditColumn: i })} disabled={locked} />
+              <ChipGroup label="Debit (money out)" options={columnOptions} value={mapping.debitColumn} onChange={(i) => update({ debitColumn: i })} disabled={frozen} />
+              <ChipGroup label="Credit (money in)" options={columnOptions} value={mapping.creditColumn} onChange={(i) => update({ creditColumn: i })} disabled={frozen} />
             </>
           )}
         </Card>
