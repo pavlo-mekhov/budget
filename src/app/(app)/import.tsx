@@ -306,7 +306,7 @@ export default function ImportScreen() {
               {result.remapped ? (
                 <ThemedText type="small" themeColor="textSecondary">
                   {result.remapped === 1 ? '1 row looks' : `${result.remapped} rows look`} already imported with different column settings
-                  (signs, date format or description), so {result.remapped === 1 ? 'it was' : 'they were'} skipped, not added twice. If
+                  (signs or description), so {result.remapped === 1 ? 'it was' : 'they were'} skipped, not added twice. If
                   that earlier import was wrong, delete its transactions (or the account on the Accounts tab, which deletes all of its
                   transactions), then import this file again.
                 </ThemedText>

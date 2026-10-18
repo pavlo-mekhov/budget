@@ -56,6 +56,16 @@ async function getDocsOnline(q: Query) {
 }
 
 /**
+ * For a write that needs no server read. Firestore applies it to the local cache, and the listeners,
+ * at once, but settles its promise only when the server confirms it, which offline can be never, so
+ * an editor waiting on it would never close. A later rejection (e.g. a rules denial) rolls the
+ * local change back, so the screens show what's really stored; the error itself is only logged.
+ */
+function inBackground(write: Promise<unknown>) {
+  write.catch((e) => console.error('Write failed', e));
+}
+
+/**
  * All data lives under users/{uid}/… so security rules can simply require
  * request.auth.uid == uid. See firestore.rules.
  */
@@ -108,14 +118,13 @@ export function createFirestoreStore(db: Firestore, uid: string): FinanceStore {
     },
 
     async updateProfile(patch) {
-      await setDoc(userRef, clean(patch), { merge: true });
+      inBackground(setDoc(userRef, clean(patch), { merge: true }));
     },
 
     async saveAccount({ id, ...data }) {
       const accountId = id ?? randomId();
       const ref = doc(col('accounts'), accountId);
-      if (id) await updateDoc(ref, clean(data));
-      else await setDoc(ref, { ...data, createdAt: Date.now() });
+      inBackground(id ? updateDoc(ref, clean(data)) : setDoc(ref, { ...data, createdAt: Date.now() }));
       return accountId;
     },
     async deleteAccount(id) {
@@ -126,7 +135,7 @@ export function createFirestoreStore(db: Firestore, uid: string): FinanceStore {
 
     async saveCategory({ id, ...data }) {
       const categoryId = id ?? randomId();
-      await setDoc(doc(col('categories'), categoryId), clean(data), { merge: true });
+      inBackground(setDoc(doc(col('categories'), categoryId), clean(data), { merge: true }));
       return categoryId;
     },
     async deleteCategory(id) {
@@ -144,10 +153,10 @@ export function createFirestoreStore(db: Firestore, uid: string): FinanceStore {
     async saveRule(pattern, categoryId) {
       // One rule per pattern: the ID is derived from it, so re-saving overwrites.
       const id = pattern.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 120) || randomId();
-      await setDoc(doc(col('rules'), id), { pattern, categoryId, createdAt: Date.now() });
+      inBackground(setDoc(doc(col('rules'), id), { pattern, categoryId, createdAt: Date.now() }));
     },
     async deleteRule(id) {
-      await deleteDoc(doc(col('rules'), id));
+      inBackground(deleteDoc(doc(col('rules'), id)));
     },
 
     async addTransactions(transactions) {
@@ -160,22 +169,30 @@ export function createFirestoreStore(db: Firestore, uid: string): FinanceStore {
       const existingIds = new Set(existing.flatMap((s) => s.docs.map((d) => d.id)));
       const fresh = transactions.filter((t) => !existingIds.has(t.id));
       const now = Date.now();
-      await commitInChunks(
+      const commit = commitInChunks(
         fresh.map((t) => (b) => {
           const { id, ...data } = t;
           b.set(doc(col('transactions'), id), clean({ ...data, createdAt: now }));
         })
       );
+      // An import already needs the server, and waits for it so a rejected batch shows. A manual add is a pure write.
+      if (ids.length) await commit;
+      else inBackground(commit);
       return { added: fresh.length, skipped: transactions.length - fresh.length };
     },
     async updateTransaction(id, patch) {
-      await updateDoc(doc(col('transactions'), id), clean(patch));
+      inBackground(updateDoc(doc(col('transactions'), id), clean(patch)));
     },
     async recategorize(ids, categoryId) {
-      await commitInChunks(ids.map((id) => (b) => b.update(doc(col('transactions'), id), { categoryId })));
+      // Issue every batch at once: commitInChunks holds each back until the server confirms the one before.
+      for (const chunk of chunked(ids, BATCH_LIMIT)) {
+        const batch = writeBatch(db);
+        chunk.forEach((id) => batch.update(doc(col('transactions'), id), { categoryId }));
+        inBackground(batch.commit());
+      }
     },
     async deleteTransaction(id) {
-      await deleteDoc(doc(col('transactions'), id));
+      inBackground(deleteDoc(doc(col('transactions'), id)));
     },
   };
 }

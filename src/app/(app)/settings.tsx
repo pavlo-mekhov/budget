@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
 import { useSheetConfirm } from '@/components/confirm';
@@ -117,17 +117,26 @@ function CategoryForm({ category, visible, nextOrder, onClose, onDelete }: Categ
   const [name, setName] = useState(category?.name ?? '');
   const [group, setGroup] = useState<CategoryGroup>(category?.group ?? 'wants');
   const [error, setError] = useState<string | null>(null);
+  // Each save of a new category creates a document, so a double tap mustn't save twice.
+  const saving = useRef(false);
 
   async function save() {
+    if (saving.current) return;
     if (!name.trim()) return setError('Give the category a name.');
-    await store.saveCategory({
-      id: category?.id,
-      name: name.trim(),
-      group,
-      monthlyLimitCents: category?.monthlyLimitCents ?? null,
-      order: category?.order ?? nextOrder,
-    });
-    onClose();
+    saving.current = true;
+    try {
+      await store.saveCategory({
+        id: category?.id,
+        name: name.trim(),
+        group,
+        monthlyLimitCents: category?.monthlyLimitCents ?? null,
+        order: category?.order ?? nextOrder,
+      });
+      onClose();
+    } catch (e) {
+      saving.current = false;
+      setError(e instanceof Error ? e.message : 'Could not save.');
+    }
   }
 
   async function remove() {

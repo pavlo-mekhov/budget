@@ -9,7 +9,7 @@ import { matchesPattern, normalizePattern, rulePatternFor } from '@/lib/categori
 import { addMonths, formatDay, formatMonth, monthKey, parseDate, todayISO } from '@/lib/dates';
 import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { centsToInput, formatMoney, parseUserMoney } from '@/lib/money';
-import type { Account, Category, CategoryGroup, Transaction } from '@/lib/types';
+import { MAX_DESCRIPTION_LENGTH, type Account, type Category, type CategoryGroup, type Transaction } from '@/lib/types';
 
 import { useSheetConfirm } from './confirm';
 import { Icon } from './icon';
@@ -277,7 +277,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
           </>
         )
       }>
-      <TextField label="Description" value={description} onChangeText={setDescription} placeholder="e.g. Loblaws" />
+      <TextField label="Description" value={description} onChangeText={setDescription} placeholder="e.g. Loblaws" maxLength={MAX_DESCRIPTION_LENGTH} />
       <ChipGroup
         options={[
           { value: 'out', label: 'Money out' },

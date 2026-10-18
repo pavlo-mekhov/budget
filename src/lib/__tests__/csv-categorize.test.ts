@@ -1,5 +1,5 @@
 import { categorize, normalizeDescription, rulePatternFor } from '../categorize';
-import { applyMapping, buildTransactions, detectMapping, findRemappedRows, parseCsvText, remapLookupDates, swapDayMonth, type CsvMapping } from '../csv';
+import { applyMapping, buildTransactions, detectMapping, findRemappedRows, parseCsvText, remapLookupDates, type CsvMapping } from '../csv';
 import { monthRange } from '../dates';
 import { defaultCategories } from '../defaults';
 import type { NewTransaction, Rule, Transaction } from '../types';
@@ -137,6 +137,17 @@ describe('CSV import', () => {
     expect(rows.map((r) => r.error === null)).toEqual([true, false, false]);
   });
 
+  it('cuts descriptions to the 500 characters firestore.rules allows, without splitting an emoji', () => {
+    // A longer one fails its whole import batch, and every batch after it.
+    const csv = ['Date,Description,Details,Amount', `2026-10-02,TIM HORTONS,${'x'.repeat(600)},-2.10`, '2026-10-03,LOBLAWS,,-50.00'].join('\n');
+    const parsed = parseCsvText(csv);
+    const m = detectMapping(parsed);
+    expect(m.descriptionColumns).toEqual([1, 2]);
+    expect(applyMapping(parsed, m).map((r) => r.description)).toEqual([`TIM HORTONS ${'x'.repeat(488)}`, 'LOBLAWS']);
+    const emoji = parseCsvText(`2026-10-02,${'y'.repeat(499)}😀,-2.10`);
+    expect(applyMapping(emoji, { ...m, hasHeader: false, descriptionColumns: [1], amountColumn: 2 })[0].description).toBe('y'.repeat(499));
+  });
+
   it('builds stable, de-duplicated IDs', () => {
     const csv = ['Date,Description,Amount', '2026-10-02,TIM HORTONS,-2.10', '2026-10-02,TIM HORTONS,-2.10', '2026-10-03,LOBLAWS,-50.00'].join('\n');
     const parsed = parseCsvText(csv);
@@ -167,12 +178,12 @@ describe('findRemappedRows', () => {
     expect(findRemappedRows(flipped, stored(first))).toEqual(ids(flipped));
   });
 
-  it('skips a file re-imported with the other date order', () => {
+  it('doesn’t skip a file re-imported with the other date order', () => {
+    // Read the other way round, rows move to other months, where real purchases line up by chance.
     const file = ['03/04/2026,LOBLAWS,-86.12', '05/04/2026,TIM HORTONS,-2.10', '06/06/2026,NETFLIX.COM,-16.49', '07/04/2026,SHELL,-60.00'];
     const mdy = build(file, { dateFormat: 'MDY' });
     const dmy = build(file, { dateFormat: 'DMY' });
-    // 06/06 reads the same both ways, so it keeps its ID and the ID check already skips it.
-    expect(findRemappedRows(dmy, stored(mdy))).toEqual(ids(dmy.filter((t) => t.date !== '2026-06-06')));
+    expect(findRemappedRows(dmy, stored(mdy)).size).toBe(0);
   });
 
   it('skips a file re-imported with other description columns', () => {
@@ -260,13 +271,26 @@ describe('findRemappedRows', () => {
     expect(findRemappedRows(later, stored(earlier)).size).toBe(0);
   });
 
-  it('still skips a re-imported file of daily habits under the other date order or flipped signs', () => {
+  it('still skips a re-imported file of daily habits with flipped signs, but not under the other date order', () => {
     const file = habits('2026-10-01', '2026-10-09').map((l) => l.replace(/^(\d{4})-(\d\d)-(\d\d)/, '$2/$3/$1'));
     const mdy = build(file, { dateFormat: 'MDY' });
     const dmy = build(file, { dateFormat: 'DMY' });
-    expect(findRemappedRows(dmy, stored(mdy))).toEqual(ids(dmy));
+    expect(findRemappedRows(dmy, stored(mdy)).size).toBe(0);
     const flipped = build(file, { dateFormat: 'MDY', invertAmounts: true });
     expect(findRemappedRows(flipped, stored(mdy))).toEqual(ids(flipped));
+  });
+
+  it('imports a short new file whose rows also appear on its day/month-swapped dates', () => {
+    // Nov 2 and 3 read DD/MM are Feb 11 and Mar 11, which hold the same habits and one-off purchases.
+    const earlier = build([
+      ...['2026-02-11', '2026-03-11'].flatMap((d) => [`${d},PRESTO FARE,-3.30`, `${d},PRESTO FARE,-3.30`, `${d},TIM HORTONS,-2.10`]),
+      '2026-03-11,STARBUCKS,-5.25',
+      '2026-03-11,SUBWAY,-9.45',
+    ]);
+    const file = build(['2026-11-02,TIM HORTONS,-2.10', '2026-11-03,PRESTO FARE,-3.30', '2026-11-03,PRESTO FARE,-3.30', '2026-11-03,STARBUCKS,-5.25', '2026-11-03,SUBWAY,-9.45']);
+    expect(file).toHaveLength(5);
+    expect(findRemappedRows(file, stored(earlier)).size).toBe(0);
+    expect(importInOrder([earlier, file])).toEqual([0, 0]);
   });
 
   it('only pairs with CSV rows in the same account', () => {
@@ -276,10 +300,7 @@ describe('findRemappedRows', () => {
     expect(findRemappedRows(flipped, stored(build(file), { source: 'manual' })).size).toBe(0);
   });
 
-  it('looks up each date and its day/month swap', () => {
-    expect(swapDayMonth('2026-03-04')).toBe('2026-04-03');
-    expect(swapDayMonth('2026-03-03')).toBeNull();
-    expect(swapDayMonth('2026-03-14')).toBeNull();
-    expect(remapLookupDates(build(['2026-03-04,A,-1.00', '2026-03-14,B,-1.00', '2026-04-03,C,-1.00']))).toEqual(['2026-03-04', '2026-04-03', '2026-03-14']);
+  it('looks up each date in the file once, and no day/month swaps', () => {
+    expect(remapLookupDates(build(['2026-03-04,A,-1.00', '2026-03-14,B,-1.00', '2026-03-04,C,-1.00']))).toEqual(['2026-03-04', '2026-03-14']);
   });
 });

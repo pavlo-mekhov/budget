@@ -11,6 +11,10 @@ export type TransactionPatch = Partial<Omit<Transaction, 'id' | 'createdAt'>>;
  * use; the in-memory store powers demo mode. Keeping this seam also means a
  * bank-sync backend (Flinks/Plaid, later Canada's open banking APIs) only
  * has to produce `NewTransaction`s — the UI doesn't change.
+ *
+ * Writes resolve once applied locally, without waiting for the server (which offline may be never),
+ * so editors close at once. Those that read the server first (deleteAccount, deleteCategory,
+ * addTransactions of imported rows) resolve once the server has the writes, and fail offline.
  */
 export interface FinanceStore {
   /** Create the profile and starter categories on first sign-in. */

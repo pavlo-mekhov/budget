@@ -63,6 +63,9 @@ export interface Transaction {
 
 export type NewTransaction = Omit<Transaction, 'createdAt'>;
 
+/** firestore.rules rejects a longer transaction description. */
+export const MAX_DESCRIPTION_LENGTH = 500;
+
 /** A learned "merchant text → category" rule. */
 export interface Rule {
   id: string;

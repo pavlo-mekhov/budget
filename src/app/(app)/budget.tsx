@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
 import { CategorySpendRow, groupColor, MonthSwitcher } from '@/components/finance';
@@ -163,12 +163,20 @@ function LimitForm({ category, onClose }: { category: Category; onClose: () => v
   const { store } = useFinance();
   const [value, setValue] = useState(centsToInput(category.monthlyLimitCents));
   const [error, setError] = useState<string | null>(null);
+  const saving = useRef(false);
 
   async function save(clear = false) {
+    if (saving.current) return;
     const cents = clear || !value.trim() ? null : parseUserMoney(value);
     if (!clear && value.trim() && cents == null) return setError('Enter an amount, like 300.');
-    await store.saveCategory({ ...category, monthlyLimitCents: cents });
-    onClose();
+    saving.current = true;
+    try {
+      await store.saveCategory({ ...category, monthlyLimitCents: cents });
+      onClose();
+    } catch (e) {
+      saving.current = false;
+      setError(e instanceof Error ? e.message : 'Could not save.');
+    }
   }
 
   return (

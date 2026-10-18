@@ -1,10 +1,10 @@
 import Papa from 'papaparse';
 
 import { categorize } from './categorize';
-import { detectDateFormat, parseDate, toISODate, type DateFormat } from './dates';
+import { detectDateFormat, parseDate, type DateFormat } from './dates';
 import { stableHash } from './hash';
 import { parseAmountToCents } from './money';
-import type { NewTransaction, Rule, Transaction } from './types';
+import { MAX_DESCRIPTION_LENGTH, type NewTransaction, type Rule, type Transaction } from './types';
 
 /**
  * How the columns of a bank CSV map onto a transaction. Every Canadian bank
@@ -173,17 +173,27 @@ export interface MappedRow {
   error: string | null;
 }
 
+/**
+ * The rules reject a longer description, failing its row's whole import batch and stopping the ones
+ * after it. Cut here, before buildTransactions hashes it into the ID, and not inside an emoji.
+ */
+function capDescription(s: string): string {
+  return s.length <= MAX_DESCRIPTION_LENGTH ? s : s.slice(0, MAX_DESCRIPTION_LENGTH).replace(/[\uD800-\uDBFF]$/, '').trimEnd();
+}
+
 export function applyMapping(parsed: ParsedCsv, mapping: CsvMapping): MappedRow[] {
   const rows = dataRows(parsed, mapping.hasHeader);
   const offset = mapping.hasHeader ? 1 : 0;
   return rows.map((r, i) => {
     const date = parseDate(r[mapping.dateColumn] ?? '', mapping.dateFormat);
-    const description = mapping.descriptionColumns
-      .map((c) => r[c] ?? '')
-      .filter(Boolean)
-      .join(' ')
-      .replace(/\s+/g, ' ')
-      .trim();
+    const description = capDescription(
+      mapping.descriptionColumns
+        .map((c) => r[c] ?? '')
+        .filter(Boolean)
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+    );
 
     let amountCents: number | null;
     if (mapping.amountMode === 'single') {
@@ -239,46 +249,32 @@ export function buildTransactions(
 
 type Row = Pick<NewTransaction, 'accountId' | 'date' | 'amountCents' | 'description'>;
 
-/** The date read the other way round (MM/DD vs DD/MM), or null if that isn't a different valid date. */
-export function swapDayMonth(date: string): string | null {
-  const [y, m, d] = date.split('-').map(Number);
-  return d !== m && d <= 12 ? toISODate(y, d, m) : null;
-}
-
 const rowKey = (t: Row, withDescription = true) =>
   `${t.accountId}|${t.date}|${t.amountCents}${withDescription ? `|${t.description.toUpperCase()}` : ''}`;
 
-const withDate = (t: Row, date: string | null) => (date ? { ...t, date } : null);
-
 /**
- * Where a bank row lands under other column settings: "Flip signs", the other date order, other description columns.
- * `wholeFile`: counts only when the whole file lines up (see findRemappedRows).
+ * Where a bank row lands under other column settings: "Flip signs", other description columns.
+ * The other date order isn't checked: it moves rows into other months, where habits and repeat
+ * purchases line up by chance, and skipping a real row is worse than a rare duplicate.
  */
-const REMAPS: { shift: (t: Row) => Row | null; key: (t: Row) => string; wholeFile?: boolean }[] = [
+const REMAPS: { shift: (t: Row) => Row | null; key: (t: Row) => string }[] = [
   { shift: (t) => (t.amountCents ? { ...t, amountCents: -t.amountCents } : null), key: (t) => rowKey(t) },
-  { shift: (t) => withDate(t, swapDayMonth(t.date)), key: (t) => rowKey(t), wholeFile: true },
   { shift: (t) => t, key: (t) => rowKey(t, false) },
 ];
 
 /** The days to load stored transactions for before calling findRemappedRows. */
 export function remapLookupDates(incoming: Row[]): string[] {
-  const dates = new Set<string>();
-  for (const t of incoming) {
-    dates.add(t.date);
-    const swapped = swapDayMonth(t.date);
-    if (swapped) dates.add(swapped);
-  }
-  return [...dates];
+  return [...new Set(incoming.map((t) => t.date))];
 }
 
 /**
  * IDs of incoming rows that look already imported into the account with other column settings.
  * Their IDs hash the remapped values, so the ID check alone would add the same bank rows again.
  *
- * A twin is a stored CSV row in the same account matching one of REMAPS (opposite sign, or the
- * day/month-swapped date, with the same description and amount; or the same date and amount with
- * another description). Each stored row pairs once, and stored rows this file re-imports exactly
- * can't pair, so a same-day refund of a purchase that's also in the file still imports.
+ * A twin is a stored CSV row in the same account matching one of REMAPS (opposite sign with the
+ * same date and description; or the same date and amount with another description). Each stored
+ * row pairs once, and stored rows this file re-imports exactly can't pair, so a same-day refund of
+ * a purchase that's also in the file still imports.
  *
  * A settings change moves every row, while a refund or a habitual purchase (the same coffee every
  * weekday) lines up only by chance, and skipping a real row is worse than a rare duplicate. So a
@@ -288,20 +284,14 @@ export function remapLookupDates(incoming: Row[]): string[] {
  *   matching only habits, never counts; and
  * - on the days the file shares with stored rows in the account, they're more than half of the
  *   file's rows and more than half of the stored rows the file doesn't re-import exactly.
- * The other date order moves rows into other months, where the coffee bought every weekday on
- * 06-01..06-05 is also on 01-06..05-06. Read the wrong way round, a day over 12 doesn't parse, so
- * that kind is checked only when every date in the file reads both ways, and needs a twin for
- * every row it moves instead of half.
  */
 export function findRemappedRows(incoming: NewTransaction[], stored: Transaction[]): Set<string> {
   const imported = stored.filter((s) => s.source === 'csv');
   const storedIds = new Set(stored.map((s) => s.id));
   const incomingIds = new Set(incoming.map((t) => t.id));
   const storedDays = new Set(imported.map((s) => `${s.accountId}|${s.date}`));
-  const ambiguous = incoming.every((t) => Number(t.date.slice(8)) <= 12);
   const remapped = new Set<string>();
-  for (const { shift, key, wholeFile } of REMAPS) {
-    if (wholeFile && !ambiguous) continue;
+  for (const { shift, key } of REMAPS) {
     const pool = new Map<string, number>();
     for (const s of imported) if (!incomingIds.has(s.id)) pool.set(key(s), (pool.get(key(s)) ?? 0) + 1);
     const habit = (t: Row) => key({ ...t, date: '' });
@@ -312,7 +302,7 @@ export function findRemappedRows(incoming: NewTransaction[], stored: Transaction
     const twins: NewTransaction[] = [];
     for (const t of incoming) {
       const shifted = shift(t);
-      if (!shifted || (!wholeFile && !storedDays.has(`${t.accountId}|${shifted.date}`))) continue;
+      if (!shifted || !storedDays.has(`${t.accountId}|${shifted.date}`)) continue;
       compared++;
       days.add(`${t.accountId}|${shifted.date}`);
       const left = pool.get(key(shifted)) ?? 0;
@@ -322,8 +312,7 @@ export function findRemappedRows(incoming: NewTransaction[], stored: Transaction
     }
     const oneOffDays = new Set(twins.filter((t) => repeats.get(habit(t)) === 1).map((t) => t.date));
     const others = imported.filter((s) => !incomingIds.has(s.id) && days.has(`${s.accountId}|${s.date}`)).length;
-    const enough = wholeFile ? twins.length === compared : twins.length * 2 > Math.max(compared, others);
-    if (oneOffDays.size >= 2 && enough) twins.forEach((t) => remapped.add(t.id));
+    if (oneOffDays.size >= 2 && twins.length * 2 > Math.max(compared, others)) twins.forEach((t) => remapped.add(t.id));
   }
   return remapped;
 }
