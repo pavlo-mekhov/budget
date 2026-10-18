@@ -1,5 +1,6 @@
 import { categorize, normalizeDescription, rulePatternFor } from '../categorize';
 import { applyMapping, buildTransactions, detectMapping, findRemappedRows, parseCsvText, remapLookupDates, swapDayMonth, type CsvMapping } from '../csv';
+import { monthRange } from '../dates';
 import { defaultCategories } from '../defaults';
 import type { NewTransaction, Rule, Transaction } from '../types';
 
@@ -203,6 +204,69 @@ describe('findRemappedRows', () => {
       ['2026-05-01', '2026-05-02', '2026-05-03', '2026-05-04'].flatMap((d) => [`${d},TIM HORTONS,-2.10`, `${d},PRESTO,-3.30`, `${d},LOBLAWS,-${d.slice(-1)}0.00`])
     );
     expect(findRemappedRows(may, stored(earlier)).size).toBe(0);
+  });
+
+  // Each weekday two transit fares and a coffee, the same every time; with `varied`, a different purchase every day too.
+  const habits = (from: string, to: string, varied = true) => {
+    const lines: string[] = [];
+    for (const d = new Date(`${from}T00:00:00Z`); d <= new Date(`${to}T00:00:00Z`); d.setUTCDate(d.getUTCDate() + 1)) {
+      const date = d.toISOString().slice(0, 10);
+      if (d.getUTCDay() % 6) lines.push(`${date},PRESTO FARE TORONTO ON,-3.30`, `${date},PRESTO FARE TORONTO ON,-3.30`, `${date},TIM HORTONS #2491 TORONTO ON,-2.10`);
+      if (varied) lines.push(`${date},LOBLAWS,-${date.slice(5, 7)}.${date.slice(8)}`);
+    }
+    return lines;
+  };
+  // Import the files in order, as runImport does, and count the rows each one skips as remapped.
+  const importInOrder = (files: NewTransaction[][]) => {
+    let imported: Transaction[] = [];
+    return files.map((file) => {
+      const days = new Set(remapLookupDates(file));
+      const remapped = findRemappedRows(file, imported.filter((s) => days.has(s.date)));
+      imported = [...imported, ...stored(file.filter((t) => !imported.some((s) => s.id === t.id)))];
+      return remapped.size;
+    });
+  };
+
+  it('imports every row of monthly files with the same purchases every weekday', () => {
+    // June 1-5 read DD/MM are January-May 6th, which hold the same fares and coffee.
+    const months = Array.from({ length: 10 }, (_, i) => monthRange(`2026-${String(i + 1).padStart(2, '0')}`));
+    expect(importInOrder(months.map(({ from, to }) => build(habits(from, to))))).toEqual(months.map(() => 0));
+  });
+
+  it('imports every row of a short file holding only purchases that repeat', () => {
+    // Every row of June 1-5 has a twin on January-May 6th read DD/MM, but a habit lines up by chance.
+    const earlier = build(['2026-01-06', '2026-02-06', '2026-03-06', '2026-04-06', '2026-05-06'].flatMap((d) => habits(d, d, false)));
+    expect(findRemappedRows(build(habits('2026-06-01', '2026-06-05', false)), stored(earlier)).size).toBe(0);
+  });
+
+  it('imports every new row of exports that overlap the previous one by a day or a week', () => {
+    const ranges = [['2026-01-01', '2026-01-31'], ['2026-01-31', '2026-02-28'], ['2026-02-21', '2026-03-31'], ['2026-03-31', '2026-04-09'], ['2026-04-06', '2026-04-12']];
+    expect(importInOrder(ranges.map(([from, to]) => build(habits(from, to))))).toEqual(ranges.map(() => 0));
+    expect(importInOrder(ranges.map(([from, to]) => build(habits(from, to, false))))).toEqual(ranges.map(() => 0));
+  });
+
+  it('ignores refunds and same-price purchases on the one day a new file shares with the last import', () => {
+    // A statement lists rows by transaction date, so the next one can start with late-posting rows of the same day.
+    const earlier = build(['2026-06-20,LOBLAWS,-86.12', '2026-06-21,ESSO,-40.00', '2026-06-21,TIM HORTONS,-2.10']);
+    const refunds = build(['2026-06-21,ESSO,40.00', '2026-06-21,TIM HORTONS,2.10', '2026-06-22,LOBLAWS,-31.40', '2026-06-23,NETFLIX.COM,-16.49']);
+    expect(findRemappedRows(refunds, stored(earlier)).size).toBe(0);
+    const samePrice = build(['2026-06-21,PETRO-CANADA,-40.00', '2026-06-21,STARBUCKS,-2.10', '2026-06-22,LOBLAWS,-31.40']);
+    expect(findRemappedRows(samePrice, stored(earlier)).size).toBe(0);
+  });
+
+  it('ignores refunds among the other purchases of the days a new file shares with the last import', () => {
+    const earlier = build(['2026-06-20,ESSO,-40.00', '2026-06-20,TIM HORTONS,-2.10', '2026-06-20,LOBLAWS,-86.12', '2026-06-21,AMAZON.CA,-25.00', '2026-06-21,PRESTO,-3.30']);
+    const later = build(['2026-06-20,ESSO,40.00', '2026-06-21,AMAZON.CA,25.00', '2026-06-22,LOBLAWS,-31.40', '2026-06-23,NETFLIX.COM,-16.49']);
+    expect(findRemappedRows(later, stored(earlier)).size).toBe(0);
+  });
+
+  it('still skips a re-imported file of daily habits under the other date order or flipped signs', () => {
+    const file = habits('2026-10-01', '2026-10-09').map((l) => l.replace(/^(\d{4})-(\d\d)-(\d\d)/, '$2/$3/$1'));
+    const mdy = build(file, { dateFormat: 'MDY' });
+    const dmy = build(file, { dateFormat: 'DMY' });
+    expect(findRemappedRows(dmy, stored(mdy))).toEqual(ids(dmy));
+    const flipped = build(file, { dateFormat: 'MDY', invertAmounts: true });
+    expect(findRemappedRows(flipped, stored(mdy))).toEqual(ids(flipped));
   });
 
   it('only pairs with CSV rows in the same account', () => {

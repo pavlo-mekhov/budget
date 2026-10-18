@@ -6,7 +6,7 @@ import { useConfirm } from '@/components/confirm';
 import { ACCOUNT_TYPE_LABELS, AccountEditor, isLiability } from '@/components/finance';
 import { Icon } from '@/components/icon';
 import { ThemedText } from '@/components/themed-text';
-import { Button, Card, Divider, EmptyState, Grid, Screen } from '@/components/ui';
+import { Button, Card, Divider, EmptyState, Grid, InlineError, Screen } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
 import { useFinance } from '@/data/finance';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
@@ -21,6 +21,7 @@ export default function AccountsScreen() {
   const [editing, setEditing] = useState<Account | null>(null);
   const [creating, setCreating] = useState(false);
   const [confirmDialog, confirm] = useConfirm();
+  const [error, setError] = useState<string | null>(null);
 
   const totals = useMemo(() => {
     const byCurrency = new Map<Currency, { assets: number; debts: number }>();
@@ -40,7 +41,13 @@ export default function AccountsScreen() {
       confirmLabel: 'Delete account',
       destructive: true,
     });
-    if (ok) await store.deleteAccount(account.id);
+    if (!ok) return;
+    setError(null);
+    try {
+      await store.deleteAccount(account.id);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not delete.');
+    }
   }
 
   return (
@@ -75,6 +82,7 @@ export default function AccountsScreen() {
             ))}
           </Grid>
 
+          <InlineError message={error} />
           <Card padded={false}>
             {accounts.map((a, i) => (
               <View key={a.id}>

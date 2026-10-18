@@ -250,10 +250,13 @@ const rowKey = (t: Row, withDescription = true) =>
 
 const withDate = (t: Row, date: string | null) => (date ? { ...t, date } : null);
 
-/** Where a bank row lands under other column settings: "Flip signs", the other date order, other description columns. */
-const REMAPS: { shift: (t: Row) => Row | null; key: (t: Row) => string }[] = [
+/**
+ * Where a bank row lands under other column settings: "Flip signs", the other date order, other description columns.
+ * `wholeFile`: counts only when the whole file lines up (see findRemappedRows).
+ */
+const REMAPS: { shift: (t: Row) => Row | null; key: (t: Row) => string; wholeFile?: boolean }[] = [
   { shift: (t) => (t.amountCents ? { ...t, amountCents: -t.amountCents } : null), key: (t) => rowKey(t) },
-  { shift: (t) => withDate(t, swapDayMonth(t.date)), key: (t) => rowKey(t) },
+  { shift: (t) => withDate(t, swapDayMonth(t.date)), key: (t) => rowKey(t), wholeFile: true },
   { shift: (t) => t, key: (t) => rowKey(t, false) },
 ];
 
@@ -277,31 +280,50 @@ export function remapLookupDates(incoming: Row[]): string[] {
  * another description). Each stored row pairs once, and stored rows this file re-imports exactly
  * can't pair, so a same-day refund of a purchase that's also in the file still imports.
  *
- * A settings change moves every row, while a refund or a habitual purchase (same coffee on 03-05
- * and 05-03) lines up only by chance. So one kind of twin counts only when it's at least 2 rows
- * and more than half of the file's rows whose shifted date already has stored rows in the account.
+ * A settings change moves every row, while a refund or a habitual purchase (the same coffee every
+ * weekday) lines up only by chance, and skipping a real row is worse than a rare duplicate. So a
+ * kind of twin counts only when:
+ * - twins fall on 2+ days among rows that are one of a kind in the file (no other row shares what
+ *   the twin matched on, bar the date), so a file sharing one day with an earlier import, or
+ *   matching only habits, never counts; and
+ * - on the days the file shares with stored rows in the account, they're more than half of the
+ *   file's rows and more than half of the stored rows the file doesn't re-import exactly.
+ * The other date order moves rows into other months, where the coffee bought every weekday on
+ * 06-01..06-05 is also on 01-06..05-06. Read the wrong way round, a day over 12 doesn't parse, so
+ * that kind is checked only when every date in the file reads both ways, and needs a twin for
+ * every row it moves instead of half.
  */
 export function findRemappedRows(incoming: NewTransaction[], stored: Transaction[]): Set<string> {
   const imported = stored.filter((s) => s.source === 'csv');
   const storedIds = new Set(stored.map((s) => s.id));
   const incomingIds = new Set(incoming.map((t) => t.id));
   const storedDays = new Set(imported.map((s) => `${s.accountId}|${s.date}`));
+  const ambiguous = incoming.every((t) => Number(t.date.slice(8)) <= 12);
   const remapped = new Set<string>();
-  for (const { shift, key } of REMAPS) {
+  for (const { shift, key, wholeFile } of REMAPS) {
+    if (wholeFile && !ambiguous) continue;
     const pool = new Map<string, number>();
     for (const s of imported) if (!incomingIds.has(s.id)) pool.set(key(s), (pool.get(key(s)) ?? 0) + 1);
-    let overlapping = 0;
-    const twins: string[] = [];
+    const habit = (t: Row) => key({ ...t, date: '' });
+    const repeats = new Map<string, number>();
+    for (const t of incoming) repeats.set(habit(t), (repeats.get(habit(t)) ?? 0) + 1);
+    let compared = 0;
+    const days = new Set<string>();
+    const twins: NewTransaction[] = [];
     for (const t of incoming) {
       const shifted = shift(t);
-      if (!shifted || !storedDays.has(`${t.accountId}|${shifted.date}`)) continue;
-      overlapping++;
+      if (!shifted || (!wholeFile && !storedDays.has(`${t.accountId}|${shifted.date}`))) continue;
+      compared++;
+      days.add(`${t.accountId}|${shifted.date}`);
       const left = pool.get(key(shifted)) ?? 0;
       if (storedIds.has(t.id) || !left) continue;
       pool.set(key(shifted), left - 1);
-      twins.push(t.id);
+      twins.push(t);
     }
-    if (twins.length >= 2 && twins.length * 2 > overlapping) twins.forEach((id) => remapped.add(id));
+    const oneOffDays = new Set(twins.filter((t) => repeats.get(habit(t)) === 1).map((t) => t.date));
+    const others = imported.filter((s) => !incomingIds.has(s.id) && days.has(`${s.accountId}|${s.date}`)).length;
+    const enough = wholeFile ? twins.length === compared : twins.length * 2 > Math.max(compared, others);
+    if (oneOffDays.size >= 2 && enough) twins.forEach((t) => remapped.add(t.id));
   }
   return remapped;
 }

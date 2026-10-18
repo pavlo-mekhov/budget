@@ -4,7 +4,7 @@ import {
   doc,
   documentId,
   getDoc,
-  getDocs,
+  getDocsFromServer,
   onSnapshot,
   orderBy,
   query,
@@ -14,6 +14,7 @@ import {
   writeBatch,
   type DocumentData,
   type Firestore,
+  type Query,
   type QueryDocumentSnapshot,
 } from 'firebase/firestore';
 
@@ -39,6 +40,19 @@ function fromDoc<T>(d: QueryDocumentSnapshot<DocumentData>): T {
 /** Firestore rejects `undefined` fields. */
 function clean<T extends object>(obj: T): T {
   return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as T;
+}
+
+/**
+ * For reads that decide what gets written or deleted. Offline, getDocs answers from the local
+ * cache without an error, and that holds only what this device has loaded, so a stored doc would look missing.
+ */
+async function getDocsOnline(q: Query) {
+  try {
+    return await getDocsFromServer(q);
+  } catch (e) {
+    if ((e as { code?: string })?.code === 'unavailable') throw new Error('Can’t reach the server, so nothing was changed. Check your connection and try again.');
+    throw e;
+  }
 }
 
 /**
@@ -89,7 +103,7 @@ export function createFirestoreStore(db: Firestore, uid: string): FinanceStore {
     },
     async getTransactionsOn(dates) {
       // Only one field filtered, so the automatic single-field index serves it (no composite index).
-      const snaps = await Promise.all(chunked(dates, IN_LIMIT).map((chunk) => getDocs(query(col('transactions'), where('date', 'in', chunk)))));
+      const snaps = await Promise.all(chunked(dates, IN_LIMIT).map((chunk) => getDocsOnline(query(col('transactions'), where('date', 'in', chunk)))));
       return snaps.flatMap((s) => s.docs.map((d) => fromDoc<Transaction>(d)));
     },
 
@@ -105,7 +119,7 @@ export function createFirestoreStore(db: Firestore, uid: string): FinanceStore {
       return accountId;
     },
     async deleteAccount(id) {
-      const txs = await getDocs(query(col('transactions'), where('accountId', '==', id)));
+      const txs = await getDocsOnline(query(col('transactions'), where('accountId', '==', id)));
       await commitInChunks(txs.docs.map((d) => (b) => b.delete(d.ref)));
       await deleteDoc(doc(col('accounts'), id));
     },
@@ -117,8 +131,8 @@ export function createFirestoreStore(db: Firestore, uid: string): FinanceStore {
     },
     async deleteCategory(id) {
       const [txs, rules] = await Promise.all([
-        getDocs(query(col('transactions'), where('categoryId', '==', id))),
-        getDocs(query(col('rules'), where('categoryId', '==', id))),
+        getDocsOnline(query(col('transactions'), where('categoryId', '==', id))),
+        getDocsOnline(query(col('rules'), where('categoryId', '==', id))),
       ]);
       await commitInChunks([
         ...txs.docs.map((d) => (b: ReturnType<typeof writeBatch>) => b.update(d.ref, { categoryId: null })),
@@ -139,9 +153,10 @@ export function createFirestoreStore(db: Firestore, uid: string): FinanceStore {
     async addTransactions(transactions) {
       if (transactions.length === 0) return { added: 0, skipped: 0 };
       // Look the IDs up directly. A query on the file's date range would miss one whose date
-      // the user has since edited, and set() would then wipe its category and notes.
-      const ids = transactions.map((t) => t.id);
-      const existing = await Promise.all(chunked(ids, IN_LIMIT).map((chunk) => getDocs(query(col('transactions'), where(documentId(), 'in', chunk)))));
+      // the user has since edited, and set() would then wipe its category and notes. Manual IDs are
+      // random and need no lookup, so adding one by hand still works offline.
+      const ids = transactions.filter((t) => t.source !== 'manual').map((t) => t.id);
+      const existing = await Promise.all(chunked(ids, IN_LIMIT).map((chunk) => getDocsOnline(query(col('transactions'), where(documentId(), 'in', chunk)))));
       const existingIds = new Set(existing.flatMap((s) => s.docs.map((d) => d.id)));
       const fresh = transactions.filter((t) => !existingIds.has(t.id));
       const now = Date.now();

@@ -139,8 +139,12 @@ function CategoryForm({ category, visible, nextOrder, onClose, onDelete }: Categ
       destructive: true,
     });
     if (!ok) return;
-    await onDelete(category);
-    onClose();
+    try {
+      await onDelete(category);
+      onClose();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not delete.');
+    }
   }
 
   return (
