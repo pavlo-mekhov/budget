@@ -1,10 +1,12 @@
 import { initializeApp, type FirebaseApp } from 'firebase/app';
 import type { Auth } from 'firebase/auth';
 import {
+  clearIndexedDbPersistence,
   initializeFirestore,
   memoryLocalCache,
   persistentLocalCache,
   persistentMultipleTabManager,
+  terminate,
   type Firestore,
 } from 'firebase/firestore';
 import { Platform } from 'react-native';
@@ -41,4 +43,21 @@ export function getFirebase() {
     services = { app, auth, db };
   }
   return services;
+}
+
+/**
+ * Web only: the persistent cache keeps the user's data in IndexedDB, where it would outlive the session.
+ * Run once this tab sees the sign-out (its own or another tab's). Deletes the cache, then reloads, since
+ * a terminated Firestore can't be used again and the reload starts a fresh one. Native caches in memory.
+ */
+export async function clearCacheAndReload() {
+  if (Platform.OS !== 'web' || !services) return;
+  const { db } = services;
+  const cleared = terminate(db)
+    .then(() => clearIndexedDbPersistence(db))
+    .catch((e) => console.error('Couldn’t clear the offline cache', e));
+  // The delete waits until every other tab has closed the database, which Firestore does when asked.
+  // A tab that doesn't mustn't hold up the sign-out.
+  await Promise.race([cleared, new Promise((resolve) => setTimeout(resolve, 3000))]);
+  window.location.reload();
 }

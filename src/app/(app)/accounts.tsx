@@ -8,7 +8,7 @@ import { Icon } from '@/components/icon';
 import { ThemedText } from '@/components/themed-text';
 import { Button, Card, Divider, EmptyState, Grid, InlineError, Screen } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
-import { useFinance } from '@/data/finance';
+import { runningAccountJob, startAccountJob, useFinance } from '@/data/finance';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 import { formatMoney } from '@/lib/money';
@@ -42,11 +42,22 @@ export default function AccountsScreen() {
       destructive: true,
     });
     if (!ok) return;
+    const running = runningAccountJob(account.id);
+    if (running) {
+      return setError(
+        running === 'import'
+          ? `An import into ${account.name} is still running. Delete the account once it finishes.`
+          : `${account.name} is already being deleted.`
+      );
+    }
     setError(null);
+    const done = startAccountJob(account.id, 'delete');
     try {
       await store.deleteAccount(account.id);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not delete.');
+    } finally {
+      done();
     }
   }
 

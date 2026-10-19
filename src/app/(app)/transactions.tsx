@@ -37,7 +37,13 @@ export default function TransactionsScreen() {
   const [seenParams, setSeenParams] = useState(`${params.filter}|${params.month}`);
   if (seenParams !== `${params.filter}|${params.month}`) {
     setSeenParams(`${params.filter}|${params.month}`);
-    if (params.filter === 'uncategorized') setFilter('uncategorized');
+    if (params.filter === 'uncategorized') {
+      setFilter('uncategorized');
+      // The Overview counted these across every account, so an account filter or search left from an
+      // earlier visit could hide them all and leave "Everything is categorized" on screen.
+      setAccountFilter('all');
+      setSearch('');
+    }
     if (params.month && /^\d{4}-\d{2}$/.test(params.month)) setMonth(params.month);
   }
   // Clear them once read, so repeating the same link after changing the filter or month still counts as a change.

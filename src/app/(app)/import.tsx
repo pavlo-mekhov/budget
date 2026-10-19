@@ -8,7 +8,7 @@ import { AccountEditor, groupColor } from '@/components/finance';
 import { ThemedText } from '@/components/themed-text';
 import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
-import { useFinance } from '@/data/finance';
+import { runningAccountJob, startAccountJob, useFinance } from '@/data/finance';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 import { applyMapping, buildTransactions, columnLabels, detectMapping, findRemappedRows, parseCsvText, remapLookupDates, type CsvMapping, type ParsedCsv } from '@/lib/csv';
@@ -37,6 +37,13 @@ export default function ImportScreen() {
   // Tabs stay mounted, so the selection can outlive its account (deleted on the Accounts tab) or predate the accounts loading.
   const accountId = selectedAccountId && accountsById.has(selectedAccountId) ? selectedAccountId : (accounts[0]?.id ?? null);
   const account = accountId ? accountsById.get(accountId) : undefined;
+  // When the selected account is deleted, its file and result mustn't carry over to the account shown instead.
+  // A new account isn't listed yet when it's picked, so only one that was listed counts as deleted.
+  const [prevAccountsById, setPrevAccountsById] = useState(accountsById);
+  if (prevAccountsById !== accountsById) {
+    setPrevAccountsById(accountsById);
+    if (selectedAccountId && prevAccountsById.has(selectedAccountId) && !accountsById.has(selectedAccountId)) reset();
+  }
 
   // The chips, "New account" and the Accounts tab's "Import CSV" link all pick the account through here.
   function selectAccount(id: string, type = accountsById.get(id)?.type) {
@@ -121,7 +128,9 @@ export default function ImportScreen() {
   };
 
   async function runImport() {
-    if (!ready.length) return;
+    if (!ready.length || !accountId) return;
+    if (runningAccountJob(accountId)) return setError('This account is being deleted, so nothing was imported.');
+    const done = startAccountJob(accountId, 'import');
     importingRef.current = true;
     setImporting(true);
     setError(null);
@@ -131,6 +140,7 @@ export default function ImportScreen() {
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Import failed.');
     } finally {
+      done();
       importingRef.current = false;
       setImporting(false);
     }

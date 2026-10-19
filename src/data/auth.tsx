@@ -9,10 +9,14 @@ import {
   updateProfile,
   type User,
 } from 'firebase/auth';
+import { waitForPendingWrites } from 'firebase/firestore';
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type PropsWithChildren } from 'react';
+import { Platform } from 'react-native';
+
+import { useConfirm } from '@/components/confirm';
 
 import { buildDemoData } from './demo-data';
-import { getFirebase, isFirebaseConfigured } from './firebase';
+import { clearCacheAndReload, getFirebase, isFirebaseConfigured } from './firebase';
 import { createFirestoreStore } from './firestore-store';
 import { clearDemoData, createMemoryStore } from './memory-store';
 import type { FinanceStore } from './store';
@@ -21,6 +25,8 @@ export interface AppUser {
   uid: string;
   email: string | null;
   displayName: string;
+  /** Right after sign-up, in that tab: the name typed there, which first-time setup must keep. */
+  typedName?: string;
 }
 
 type AuthStatus = 'loading' | 'signedOut' | 'signedIn';
@@ -100,11 +106,16 @@ export function AuthProvider({ children }: PropsWithChildren) {
   // Sign-up creates the user before its name is saved. Holding the new user
   // back until then means first-time setup stores the real name, not the email.
   const signingUp = useRef(false);
+  const [confirmDialog, confirm] = useConfirm();
 
   useEffect(() => {
     if (!isFirebaseConfigured) return;
     const { auth } = getFirebase();
+    let signedIn = false;
     return onAuthStateChanged(auth, (u) => {
+      // Signed out, here or in another tab: on web the cache still holds the user's data.
+      if (!u && signedIn) clearCacheAndReload();
+      signedIn = !!u;
       if (u && signingUp.current) return;
       setFirebaseUser(u ? toAppUser(u) : null);
       setFirebaseLoading(false);
@@ -135,7 +146,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
     } finally {
       signingUp.current = false;
       // Sign in even if saving the name failed; the account exists either way.
-      if (created) setFirebaseUser(toAppUser(created));
+      if (created) setFirebaseUser({ ...toAppUser(created), typedName: name.trim() || undefined });
     }
   }, []);
 
@@ -159,8 +170,28 @@ export function AuthProvider({ children }: PropsWithChildren) {
       setDemo(false);
       return;
     }
-    await firebaseSignOut(getFirebase().auth);
-  }, [demo]);
+    const { auth, db } = getFirebase();
+    // Writes go out in the background, and on web signing out deletes the cache that queues them.
+    // Give any still on their way a moment to land; if they don't (offline they never will), ask first.
+    if (Platform.OS === 'web') {
+      let synced = false;
+      try {
+        synced = await Promise.race([waitForPendingWrites(db).then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 3000))]);
+      } catch {
+        // Can't tell, so ask.
+      }
+      const ok =
+        synced ||
+        (await confirm({
+          title: 'Sign out anyway?',
+          message: 'Some changes haven’t synced yet. Signing out now will discard them.',
+          confirmLabel: 'Sign out anyway',
+          destructive: true,
+        }));
+      if (!ok) return;
+    }
+    await firebaseSignOut(auth);
+  }, [demo, confirm]);
 
   const value = useMemo<AuthContextValue>(
     () => ({
@@ -179,7 +210,12 @@ export function AuthProvider({ children }: PropsWithChildren) {
     [status, user, mode, store, signInWithEmail, signUpWithEmail, signInWithGoogle, resetPassword, enterDemo, signOut]
   );
 
-  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+  return (
+    <AuthContext.Provider value={value}>
+      {children}
+      {confirmDialog}
+    </AuthContext.Provider>
+  );
 }
 
 export function useAuth() {
