@@ -155,14 +155,17 @@ export function detectMapping(parsed: ParsedCsv, accountType?: string): CsvMappi
     creditColumn,
     invertAmounts: false,
   };
-
-  // Credit card exports often list purchases as positive numbers.
-  if (accountType === 'credit' && amountMode === 'single') {
-    const signs = rows.map((r) => parseAmountToCents(r[mapping.amountColumn] ?? '') ?? 0).filter((c) => c !== 0);
-    const positive = signs.filter((c) => c > 0).length;
-    if (signs.length > 0 && positive / signs.length >= 0.6) mapping.invertAmounts = true;
-  }
+  mapping.invertAmounts = detectInvertAmounts(parsed, mapping, accountType);
   return mapping;
+}
+
+/** Credit card exports often list purchases as positive numbers. Reads the columns as `mapping` has them. */
+export function detectInvertAmounts(parsed: ParsedCsv, mapping: CsvMapping, accountType?: string): boolean {
+  if (accountType !== 'credit' || mapping.amountMode !== 'single') return false;
+  const rows = dataRows(parsed, mapping.hasHeader).slice(0, 200);
+  const signs = rows.map((r) => parseAmountToCents(r[mapping.amountColumn] ?? '') ?? 0).filter((c) => c !== 0);
+  const positive = signs.filter((c) => c > 0).length;
+  return signs.length > 0 && positive / signs.length >= 0.6;
 }
 
 export interface MappedRow {

@@ -11,7 +11,7 @@ import { Spacing } from '@/constants/theme';
 import { runningAccountJob, startAccountJob, useFinance } from '@/data/finance';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
-import { applyMapping, buildTransactions, columnLabels, detectMapping, findRemappedRows, parseCsvText, remapLookupDates, type CsvMapping, type ParsedCsv } from '@/lib/csv';
+import { applyMapping, buildTransactions, columnLabels, detectInvertAmounts, detectMapping, findRemappedRows, parseCsvText, remapLookupDates, type CsvMapping, type ParsedCsv } from '@/lib/csv';
 import { detectDateFormat, formatDay, type DateFormat } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
 
@@ -53,8 +53,9 @@ export default function ImportScreen() {
     if (id === accountId) return;
     // An imported file is final: its IDs include the account, so importing it again elsewhere would duplicate it.
     if (result) reset();
-    // Re-guess for the new account, so a credit card's positive purchases get flipped.
-    else if (parsed) setMapping(detectMapping(parsed, type));
+    // Re-guess "Flip signs" for the new account, so a credit card's positive purchases get flipped.
+    // The rest stays as the user set it (a date format they fixed, say).
+    else if (parsed && mapping) setMapping({ ...mapping, invertAmounts: detectInvertAmounts(parsed, mapping, type) });
   }
 
   // "Import CSV" on an account row deep-links here; follow it even if this tab is already open.

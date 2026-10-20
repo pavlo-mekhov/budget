@@ -1,5 +1,5 @@
 import { categorize, normalizeDescription, rulePatternFor } from '../categorize';
-import { applyMapping, buildTransactions, detectMapping, findRemappedRows, parseCsvText, remapLookupDates, type CsvMapping } from '../csv';
+import { applyMapping, buildTransactions, detectInvertAmounts, detectMapping, findRemappedRows, parseCsvText, remapLookupDates, type CsvMapping } from '../csv';
 import { monthRange } from '../dates';
 import { defaultCategories } from '../defaults';
 import type { NewTransaction, Rule, Transaction } from '../types';
@@ -118,6 +118,17 @@ describe('CSV import', () => {
     const m = detectMapping(parsed, 'credit');
     expect(m.invertAmounts).toBe(true);
     expect(applyMapping(parsed, m).map((r) => r.amountCents)).toEqual([-1649, -4210, 50000]);
+  });
+
+  it('re-guesses "Flip signs" for another account from the columns as the user set them', () => {
+    const csv = ['Date,Description,Amount', '03/04/2026,NETFLIX.COM,16.49', '05/04/2026,AMAZON.CA,42.10', '07/04/2026,PAYMENT THANK YOU,-500.00'].join('\n');
+    const parsed = parseCsvText(csv);
+    const fixed: CsvMapping = { ...detectMapping(parsed, 'chequing'), dateFormat: 'DMY' };
+    expect(fixed.invertAmounts).toBe(false);
+    expect(detectInvertAmounts(parsed, fixed, 'credit')).toBe(true);
+    expect(detectInvertAmounts(parsed, { ...fixed, invertAmounts: true }, 'chequing')).toBe(false);
+    // Separate debit and credit columns already carry the sign.
+    expect(detectInvertAmounts(parsed, { ...fixed, amountMode: 'split', debitColumn: 2, creditColumn: 1 }, 'credit')).toBe(false);
   });
 
   it('keeps a flipped $0.00 row as 0, not -0 (Firestore stores -0 as a double, which the rules reject)', () => {

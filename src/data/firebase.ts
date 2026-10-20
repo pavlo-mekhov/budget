@@ -61,3 +61,19 @@ export async function clearCacheAndReload() {
   await Promise.race([cleared, new Promise((resolve) => setTimeout(resolve, 3000))]);
   window.location.reload();
 }
+
+/**
+ * Web only: run when this tab starts with nobody signed in. A session that ended with no tab open (password
+ * reset, revoked tokens, disabled or deleted account) only shows as signed out at the next start, so
+ * clearCacheAndReload never ran for it. Firestore hasn't started yet, and when sign-in starts it, it queues
+ * behind this delete. A failure leaves the cache as it was rather than holding up the sign-in screen.
+ */
+export function clearCacheAtStart() {
+  if (Platform.OS !== 'web' || !services) return;
+  try {
+    clearIndexedDbPersistence(services.db).catch((e) => console.error('Couldn’t clear the offline cache', e));
+  } catch (e) {
+    // Throws if Firestore has started.
+    console.error('Couldn’t clear the offline cache', e);
+  }
+}

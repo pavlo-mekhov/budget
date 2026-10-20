@@ -16,7 +16,7 @@ import { Platform } from 'react-native';
 import { useConfirm } from '@/components/confirm';
 
 import { buildDemoData } from './demo-data';
-import { clearCacheAndReload, getFirebase, isFirebaseConfigured } from './firebase';
+import { clearCacheAndReload, clearCacheAtStart, getFirebase, isFirebaseConfigured } from './firebase';
 import { createFirestoreStore } from './firestore-store';
 import { clearDemoData, createMemoryStore } from './memory-store';
 import type { FinanceStore } from './store';
@@ -111,10 +111,12 @@ export function AuthProvider({ children }: PropsWithChildren) {
   useEffect(() => {
     if (!isFirebaseConfigured) return;
     const { auth } = getFirebase();
-    let signedIn = false;
+    let signedIn: boolean | null = null; // null until the first state
     return onAuthStateChanged(auth, (u) => {
       // Signed out, here or in another tab: on web the cache still holds the user's data.
       if (!u && signedIn) clearCacheAndReload();
+      // Signed out at start-up, maybe by Firebase dropping an invalid session: the cache may hold the last user's data.
+      if (!u && signedIn === null) clearCacheAtStart();
       signedIn = !!u;
       if (u && signingUp.current) return;
       setFirebaseUser(u ? toAppUser(u) : null);
