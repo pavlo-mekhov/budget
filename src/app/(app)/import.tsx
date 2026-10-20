@@ -37,12 +37,13 @@ export default function ImportScreen() {
   // Tabs stay mounted, so the selection can outlive its account (deleted on the Accounts tab) or predate the accounts loading.
   const accountId = selectedAccountId && accountsById.has(selectedAccountId) ? selectedAccountId : (accounts[0]?.id ?? null);
   const account = accountId ? accountsById.get(accountId) : undefined;
-  // When the selected account is deleted, its file and result mustn't carry over to the account shown instead.
-  // A new account isn't listed yet when it's picked, so only one that was listed counts as deleted.
-  const [prevAccountsById, setPrevAccountsById] = useState(accountsById);
-  if (prevAccountsById !== accountsById) {
-    setPrevAccountsById(accountsById);
-    if (selectedAccountId && prevAccountsById.has(selectedAccountId) && !accountsById.has(selectedAccountId)) reset();
+  // When the account shown is deleted, its file and result mustn't carry over to the account shown instead.
+  // Track the one shown, not the selection, which can be unset or stale while the first account shows.
+  // The account shown is always listed (a new account shows only once it is), so one that's no longer listed was deleted.
+  const [prevAccountId, setPrevAccountId] = useState(accountId);
+  if (prevAccountId !== accountId) {
+    setPrevAccountId(accountId);
+    if (prevAccountId && !accountsById.has(prevAccountId)) reset();
   }
 
   // The chips, "New account" and the Accounts tab's "Import CSV" link all pick the account through here.

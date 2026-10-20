@@ -55,23 +55,41 @@ async function getDocsOnline(q: Query) {
   }
 }
 
-/**
- * For a write that needs no server read. Firestore applies it to the local cache, and the listeners,
- * at once, but settles its promise only when the server confirms it, which offline can be never, so
- * an editor waiting on it would never close. A later rejection (e.g. a rules denial) rolls the
- * local change back, so the screens show what's really stored; the error itself is only logged.
- */
-function inBackground(write: Promise<unknown>) {
-  write.catch((e) => console.error('Write failed', e));
-}
+/** How long a background write may wait for the server before onUnsynced runs. */
+const UNSYNCED_AFTER_MS = 3000;
 
 /**
  * All data lives under users/{uid}/… so security rules can simply require
  * request.auth.uid == uid. See firestore.rules.
+ *
+ * onUnsynced runs when a write the screens already show is still waiting for the server after a few
+ * seconds, once until the server next confirms one (so once per offline spell, not per write).
  */
-export function createFirestoreStore(db: Firestore, uid: string): FinanceStore {
+export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: () => void): FinanceStore {
   const userRef = doc(db, 'users', uid);
   const col = (name: 'accounts' | 'categories' | 'rules' | 'transactions') => collection(db, 'users', uid, name);
+  let unsyncedNoticed = false;
+
+  /**
+   * For a write that needs no server read. Firestore applies it to the local cache, and the listeners,
+   * at once, but settles its promise only when the server confirms it, which offline can be never, so
+   * an editor waiting on it would never close. A later rejection (e.g. a rules denial) rolls the
+   * local change back, so the screens show what's really stored; the error itself is only logged.
+   */
+  function inBackground(write: Promise<unknown>) {
+    const timer = setTimeout(() => {
+      if (unsyncedNoticed || !onUnsynced) return;
+      unsyncedNoticed = true;
+      onUnsynced();
+    }, UNSYNCED_AFTER_MS);
+    write
+      .catch((e) => console.error('Write failed', e))
+      .finally(() => {
+        // The server answered, so it's reachable again.
+        clearTimeout(timer);
+        unsyncedNoticed = false;
+      });
+  }
 
   async function commitInChunks(ops: ((batch: ReturnType<typeof writeBatch>) => void)[]) {
     for (let i = 0; i < ops.length; i += BATCH_LIMIT) {

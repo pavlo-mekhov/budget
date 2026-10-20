@@ -11,7 +11,7 @@ import {
 } from 'firebase/auth';
 import { waitForPendingWrites } from 'firebase/firestore';
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type PropsWithChildren } from 'react';
-import { Platform } from 'react-native';
+import { Alert, Platform } from 'react-native';
 
 import { useConfirm } from '@/components/confirm';
 
@@ -132,7 +132,20 @@ export function AuthProvider({ children }: PropsWithChildren) {
   const store = useMemo<FinanceStore | null>(() => {
     if (!uid) return null;
     if (demo) return createMemoryStore(() => buildDemoData());
-    return createFirestoreStore(getFirebase().db, uid);
+    // On iOS and Android, Firestore queues writes in memory only (the web keeps them in IndexedDB), so closing
+    // the app before they sync loses them. Say so once they're held up. Alert, unlike useConfirm, shows over an open Sheet.
+    const onUnsynced =
+      Platform.OS === 'web'
+        ? undefined
+        : () => {
+            // Not once signed out: the writes then wait for this user to sign in again.
+            if (getFirebase().auth.currentUser?.uid !== uid) return;
+            Alert.alert(
+              'Not synced yet',
+              'Your changes are saved on this device but haven’t reached the server yet. They’ll sync when you’re back online. Keep the app open until then: closing it now will discard them.'
+            );
+          };
+    return createFirestoreStore(getFirebase().db, uid, onUnsynced);
   }, [uid, demo]);
 
   const signInWithEmail = useCallback(async (email: string, password: string) => {
@@ -173,25 +186,24 @@ export function AuthProvider({ children }: PropsWithChildren) {
       return;
     }
     const { auth, db } = getFirebase();
-    // Writes go out in the background, and on web signing out deletes the cache that queues them.
+    // Writes go out in the background, and signing out stops them: on web it deletes the cache that queues them,
+    // and on iOS and Android they wait in memory for this user to sign in again, so closing the app loses them.
     // Give any still on their way a moment to land; if they don't (offline they never will), ask first.
-    if (Platform.OS === 'web') {
-      let synced = false;
-      try {
-        synced = await Promise.race([waitForPendingWrites(db).then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 3000))]);
-      } catch {
-        // Can't tell, so ask.
-      }
-      const ok =
-        synced ||
-        (await confirm({
-          title: 'Sign out anyway?',
-          message: 'Some changes haven’t synced yet. Signing out now will discard them.',
-          confirmLabel: 'Sign out anyway',
-          destructive: true,
-        }));
-      if (!ok) return;
+    let synced = false;
+    try {
+      synced = await Promise.race([waitForPendingWrites(db).then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 3000))]);
+    } catch {
+      // Can't tell, so ask.
     }
+    const ok =
+      synced ||
+      (await confirm({
+        title: 'Sign out anyway?',
+        message: 'Some changes haven’t synced yet. Signing out now will discard them.',
+        confirmLabel: 'Sign out anyway',
+        destructive: true,
+      }));
+    if (!ok) return;
     await firebaseSignOut(auth);
   }, [demo, confirm]);
 
