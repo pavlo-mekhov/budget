@@ -1,0 +1,317 @@
+import { categorize, normalizeDescription, rulePatternFor } from '../categorize';
+import { applyMapping, buildTransactions, detectInvertAmounts, detectMapping, findRemappedRows, parseCsvText, remapLookupDates, type CsvMapping } from '../csv';
+import { monthRange } from '../dates';
+import { defaultCategories } from '../defaults';
+import type { NewTransaction, Rule, Transaction } from '../types';
+
+const validIds = new Set(defaultCategories().map((c) => c.id));
+
+describe('normalizeDescription', () => {
+  it('strips noise, store numbers and province codes', () => {
+    expect(normalizeDescription('TST* Tim Hortons #1234 Toronto ON')).toBe('TIM HORTONS TORONTO');
+    expect(normalizeDescription('POS PURCHASE   LOBLAWS 1029')).toBe('LOBLAWS');
+    expect(normalizeDescription('Café Olimpico Montréal QC')).toBe('CAFE OLIMPICO MONTREAL');
+  });
+});
+
+describe('categorize', () => {
+  const c = (d: string, amount = -1000, rules: Rule[] = []) => categorize(d, amount, rules, validIds).categoryId;
+
+  it('uses Canadian merchant keywords', () => {
+    expect(c('LOBLAWS #1029 TORONTO ON')).toBe('groceries');
+    expect(c('TIM HORTONS #2231')).toBe('coffee');
+    expect(c('PRESTO AUTOLOAD')).toBe('transit');
+    expect(c('ROGERS ******1234')).toBe('phone-internet');
+    expect(c('NETFLIX.COM')).toBe('subscriptions');
+  });
+
+  it('prefers the longest keyword', () => {
+    expect(c('PETRO-CANADA GAS BAR 123')).toBe('gas-auto');
+    expect(c('UBER EATS TORONTO')).toBe('dining');
+    expect(c('UBER TRIP HELP.UBER.COM')).toBe('transit');
+    expect(c('AMAZON PRIME*AB12C')).toBe('subscriptions');
+    expect(c('AMZN MKTP CA*2K3')).toBe('shopping');
+  });
+
+  it('matches whole words only', () => {
+    expect(c('PARENT TEACHER ASSOC')).toBeNull(); // not "RENT"
+    expect(c('CURRENT ACCOUNT')).toBeNull();
+  });
+
+  it('treats inflows differently from outflows', () => {
+    expect(c('PAYROLL DEPOSIT ACME CORP', 245000)).toBe('salary');
+    expect(c('PAYMENT - THANK YOU', 50000)).toBe('cc-payment');
+    expect(c('TD VISA PAYMENT', -50000)).toBe('cc-payment');
+    expect(c('INTEREST', 312)).toBe('other-income');
+    expect(c('INTEREST CHARGE', -1234)).toBe('fees');
+    expect(c('MYSTERY DEPOSIT', 1000)).toBeNull();
+  });
+
+  it('leaves e-transfers for the user to decide', () => {
+    expect(c('INTERAC E-TRANSFER TO JOHN SMITH')).toBeNull();
+  });
+
+  it('lets user rules win, longest first', () => {
+    const rules: Rule[] = [
+      { id: '1', pattern: 'COSTCO', categoryId: 'shopping', createdAt: 0 },
+      { id: '2', pattern: 'E TRANSFER JOHN SMITH', categoryId: 'housing', createdAt: 0 },
+    ];
+    expect(c('COSTCO WHOLESALE #540', -10000, rules)).toBe('shopping');
+    expect(c('E-TRANSFER JOHN SMITH', -185000, rules)).toBe('housing');
+  });
+
+  it('ignores rules pointing at deleted categories', () => {
+    const rules: Rule[] = [{ id: '1', pattern: 'LOBLAWS', categoryId: 'gone', createdAt: 0 }];
+    expect(c('LOBLAWS', -1000, rules)).toBe('groceries');
+  });
+});
+
+describe('rulePatternFor', () => {
+  it('suggests a short merchant pattern', () => {
+    expect(rulePatternFor('TIM HORTONS #2231 TORONTO ON')).toBe('TIM HORTONS');
+    expect(rulePatternFor('E-TRANSFER SENT JOHN SMITH 9f8a')).toBe('E TRANSFER SENT JOHN');
+  });
+});
+
+describe('CSV import', () => {
+  it('detects a headered single-amount file (RBC style, two description columns)', () => {
+    const csv = [
+      '"Account Type","Account Number","Transaction Date","Cheque Number","Description 1","Description 2","CAD$","USD$"',
+      'Chequing,01234-5678901,10/3/2026,,"TIM HORTONS #2231","TORONTO ON",-2.45,',
+      'Chequing,01234-5678901,10/14/2026,,"PAYROLL","ACME CORP",2450.00,',
+    ].join('\n');
+    const parsed = parseCsvText(csv);
+    const m = detectMapping(parsed);
+    expect(m.hasHeader).toBe(true);
+    expect(m.dateColumn).toBe(2);
+    expect(m.descriptionColumns).toEqual([4, 5]);
+    expect(m.amountMode).toBe('single');
+    expect(m.amountColumn).toBe(6);
+    expect(m.dateFormat).toBe('MDY');
+
+    const rows = applyMapping(parsed, m);
+    expect(rows.map((r) => [r.date, r.description, r.amountCents])).toEqual([
+      ['2026-10-03', 'TIM HORTONS #2231 TORONTO ON', -245],
+      ['2026-10-14', 'PAYROLL ACME CORP', 245000],
+    ]);
+  });
+
+  it('detects a header-less debit/credit file (TD style)', () => {
+    const csv = [
+      '10/01/2026,RENT E-TRANSFER,1850.00,,4210.55',
+      '10/02/2026,LOBLAWS #1029,86.12,,4124.43',
+      '10/14/2026,PAYROLL DEP ACME,,2450.00,6574.43',
+    ].join('\n');
+    const parsed = parseCsvText(csv);
+    const m = detectMapping(parsed);
+    expect(m.hasHeader).toBe(false);
+    expect(m.dateColumn).toBe(0);
+    expect(m.descriptionColumns).toEqual([1]);
+    expect(m.amountMode).toBe('split');
+    expect([m.debitColumn, m.creditColumn]).toEqual([2, 3]);
+    expect(applyMapping(parsed, m).map((r) => r.amountCents)).toEqual([-185000, -8612, 245000]);
+  });
+
+  it('flips credit card exports that list purchases as positive', () => {
+    const csv = ['Date,Description,Amount', '2026-10-02,NETFLIX.COM,16.49', '2026-10-03,AMAZON.CA,42.10', '2026-10-05,PAYMENT THANK YOU,-500.00'].join('\n');
+    const parsed = parseCsvText(csv);
+    const m = detectMapping(parsed, 'credit');
+    expect(m.invertAmounts).toBe(true);
+    expect(applyMapping(parsed, m).map((r) => r.amountCents)).toEqual([-1649, -4210, 50000]);
+  });
+
+  it('re-guesses "Flip signs" for another account from the columns as the user set them', () => {
+    const csv = ['Date,Description,Amount', '03/04/2026,NETFLIX.COM,16.49', '05/04/2026,AMAZON.CA,42.10', '07/04/2026,PAYMENT THANK YOU,-500.00'].join('\n');
+    const parsed = parseCsvText(csv);
+    const fixed: CsvMapping = { ...detectMapping(parsed, 'chequing'), dateFormat: 'DMY' };
+    expect(fixed.invertAmounts).toBe(false);
+    expect(detectInvertAmounts(parsed, fixed, 'credit')).toBe(true);
+    expect(detectInvertAmounts(parsed, { ...fixed, invertAmounts: true }, 'chequing')).toBe(false);
+    // Separate debit and credit columns already carry the sign.
+    expect(detectInvertAmounts(parsed, { ...fixed, amountMode: 'split', debitColumn: 2, creditColumn: 1 }, 'credit')).toBe(false);
+  });
+
+  it('keeps a flipped $0.00 row as 0, not -0 (Firestore stores -0 as a double, which the rules reject)', () => {
+    const csv = ['Date,Description,Amount', '2026-10-02,NETFLIX.COM,16.49', '2026-10-03,AMAZON.CA,42.10', '2026-10-04,ANNUAL FEE WAIVED,0.00'].join('\n');
+    const parsed = parseCsvText(csv);
+    const m = detectMapping(parsed, 'credit');
+    expect(m.invertAmounts).toBe(true);
+    const amounts = buildTransactions(applyMapping(parsed, m), 'visa', [], validIds).map((t) => t.amountCents);
+    expect(amounts).toHaveLength(3);
+    expect(amounts.some((a) => Object.is(a, -0))).toBe(false);
+  });
+
+  it('reports bad rows instead of guessing', () => {
+    const csv = ['Date,Description,Amount', '2026-10-02,NETFLIX.COM,-16.49', 'garbage,THING,-1.00', '2026-10-03,,-3.00'].join('\n');
+    const parsed = parseCsvText(csv);
+    const rows = applyMapping(parsed, detectMapping(parsed));
+    expect(rows.map((r) => r.error === null)).toEqual([true, false, false]);
+  });
+
+  it('cuts descriptions to the 500 characters firestore.rules allows, without splitting an emoji', () => {
+    // A longer one fails its whole import batch, and every batch after it.
+    const csv = ['Date,Description,Details,Amount', `2026-10-02,TIM HORTONS,${'x'.repeat(600)},-2.10`, '2026-10-03,LOBLAWS,,-50.00'].join('\n');
+    const parsed = parseCsvText(csv);
+    const m = detectMapping(parsed);
+    expect(m.descriptionColumns).toEqual([1, 2]);
+    expect(applyMapping(parsed, m).map((r) => r.description)).toEqual([`TIM HORTONS ${'x'.repeat(488)}`, 'LOBLAWS']);
+    const emoji = parseCsvText(`2026-10-02,${'y'.repeat(499)}😀,-2.10`);
+    expect(applyMapping(emoji, { ...m, hasHeader: false, descriptionColumns: [1], amountColumn: 2 })[0].description).toBe('y'.repeat(499));
+  });
+
+  it('builds stable, de-duplicated IDs', () => {
+    const csv = ['Date,Description,Amount', '2026-10-02,TIM HORTONS,-2.10', '2026-10-02,TIM HORTONS,-2.10', '2026-10-03,LOBLAWS,-50.00'].join('\n');
+    const parsed = parseCsvText(csv);
+    const rows = applyMapping(parsed, detectMapping(parsed));
+    const first = buildTransactions(rows, 'acct1', [], validIds);
+    const again = buildTransactions(rows, 'acct1', [], validIds);
+    expect(first).toHaveLength(3);
+    expect(new Set(first.map((t) => t.id)).size).toBe(3);
+    expect(again.map((t) => t.id)).toEqual(first.map((t) => t.id));
+    expect(buildTransactions(rows, 'acct2', [], validIds)[0].id).not.toBe(first[0].id);
+    expect(first.map((t) => t.categoryId)).toEqual(['coffee', 'coffee', 'groceries']);
+  });
+});
+
+describe('findRemappedRows', () => {
+  const build = (lines: string[], patch: Partial<CsvMapping> = {}, accountId = 'acct1') => {
+    const parsed = parseCsvText(['Date,Description,Amount', ...lines].join('\n'));
+    return buildTransactions(applyMapping(parsed, { ...detectMapping(parsed), ...patch }), accountId, [], validIds);
+  };
+  const stored = (txs: NewTransaction[], patch: Partial<Transaction> = {}): Transaction[] => txs.map((t) => ({ ...t, createdAt: 0, ...patch }));
+  const ids = (txs: NewTransaction[]) => new Set(txs.map((t) => t.id));
+
+  it('skips a whole file re-imported with "Flip signs" toggled', () => {
+    const file = ['2026-10-02,LOBLAWS #1029,86.12', '2026-10-03,TIM HORTONS,2.10', '2026-10-05,NETFLIX.COM,16.49', '2026-10-14,PAYROLL ACME,-2450.00'];
+    const first = build(file);
+    const flipped = build(file, { invertAmounts: true });
+    expect(flipped.filter((t) => ids(first).has(t.id))).toEqual([]); // the ID check alone would add every row again
+    expect(findRemappedRows(flipped, stored(first))).toEqual(ids(flipped));
+  });
+
+  it('doesn’t skip a file re-imported with the other date order', () => {
+    // Read the other way round, rows move to other months, where real purchases line up by chance.
+    const file = ['03/04/2026,LOBLAWS,-86.12', '05/04/2026,TIM HORTONS,-2.10', '06/06/2026,NETFLIX.COM,-16.49', '07/04/2026,SHELL,-60.00'];
+    const mdy = build(file, { dateFormat: 'MDY' });
+    const dmy = build(file, { dateFormat: 'DMY' });
+    expect(findRemappedRows(dmy, stored(mdy)).size).toBe(0);
+  });
+
+  it('skips a file re-imported with other description columns', () => {
+    const parsed = parseCsvText(['Transaction Date,Description 1,Description 2,CAD$', '10/3/2026,TIM HORTONS #2231,TORONTO ON,-2.45', '10/14/2026,PAYROLL,ACME CORP,2450.00'].join('\n'));
+    const mapping = detectMapping(parsed);
+    const both = buildTransactions(applyMapping(parsed, mapping), 'acct1', [], validIds);
+    const first = buildTransactions(applyMapping(parsed, { ...mapping, descriptionColumns: [1] }), 'acct1', [], validIds);
+    expect(findRemappedRows(both, stored(first))).toEqual(ids(both));
+  });
+
+  it('skips only the overlap of a later export imported without the earlier flip', () => {
+    const first = build(['2026-10-01,RENT,1850.00', '2026-10-05,LOBLAWS,86.12', '2026-10-12,SHELL,60.00', '2026-10-18,NETFLIX.COM,16.49'], { invertAmounts: true });
+    const later = build(['2026-10-12,SHELL,60.00', '2026-10-18,NETFLIX.COM,16.49', '2026-11-02,LOBLAWS,91.40', '2026-11-08,PRESTO,3.30']);
+    expect(findRemappedRows(later, stored(first))).toEqual(ids(later.slice(0, 2)));
+  });
+
+  it('still imports a same-day refund, or a lone one whose purchase isn’t in the file', () => {
+    const first = build(['2026-10-01,RENT,-1850.00', '2026-10-10,AMAZON.CA,-20.00']);
+    const overlapping = build(['2026-10-01,RENT,-1850.00', '2026-10-10,AMAZON.CA,-20.00', '2026-10-10,AMAZON.CA,20.00', '2026-10-12,LOBLAWS,-50.00']);
+    expect(findRemappedRows(overlapping, stored(first)).size).toBe(0);
+    const refundOnly = build(['2026-10-10,AMAZON.CA,20.00', '2026-10-20,LOBLAWS,-50.00']);
+    expect(findRemappedRows(refundOnly, stored(first)).size).toBe(0);
+  });
+
+  it('ignores habitual purchases that line up on day/month-swapped dates', () => {
+    // A new May file: the coffees on May 1-4 match January-April 5th coffees when read DD/MM.
+    const earlier = build(['2026-01-05,TIM HORTONS,-2.10', '2026-02-05,TIM HORTONS,-2.10', '2026-03-05,TIM HORTONS,-2.10', '2026-04-05,TIM HORTONS,-2.10']);
+    const may = build(
+      ['2026-05-01', '2026-05-02', '2026-05-03', '2026-05-04'].flatMap((d) => [`${d},TIM HORTONS,-2.10`, `${d},PRESTO,-3.30`, `${d},LOBLAWS,-${d.slice(-1)}0.00`])
+    );
+    expect(findRemappedRows(may, stored(earlier)).size).toBe(0);
+  });
+
+  // Each weekday two transit fares and a coffee, the same every time; with `varied`, a different purchase every day too.
+  const habits = (from: string, to: string, varied = true) => {
+    const lines: string[] = [];
+    for (const d = new Date(`${from}T00:00:00Z`); d <= new Date(`${to}T00:00:00Z`); d.setUTCDate(d.getUTCDate() + 1)) {
+      const date = d.toISOString().slice(0, 10);
+      if (d.getUTCDay() % 6) lines.push(`${date},PRESTO FARE TORONTO ON,-3.30`, `${date},PRESTO FARE TORONTO ON,-3.30`, `${date},TIM HORTONS #2491 TORONTO ON,-2.10`);
+      if (varied) lines.push(`${date},LOBLAWS,-${date.slice(5, 7)}.${date.slice(8)}`);
+    }
+    return lines;
+  };
+  // Import the files in order, as runImport does, and count the rows each one skips as remapped.
+  const importInOrder = (files: NewTransaction[][]) => {
+    let imported: Transaction[] = [];
+    return files.map((file) => {
+      const days = new Set(remapLookupDates(file));
+      const remapped = findRemappedRows(file, imported.filter((s) => days.has(s.date)));
+      imported = [...imported, ...stored(file.filter((t) => !imported.some((s) => s.id === t.id)))];
+      return remapped.size;
+    });
+  };
+
+  it('imports every row of monthly files with the same purchases every weekday', () => {
+    // June 1-5 read DD/MM are January-May 6th, which hold the same fares and coffee.
+    const months = Array.from({ length: 10 }, (_, i) => monthRange(`2026-${String(i + 1).padStart(2, '0')}`));
+    expect(importInOrder(months.map(({ from, to }) => build(habits(from, to))))).toEqual(months.map(() => 0));
+  });
+
+  it('imports every row of a short file holding only purchases that repeat', () => {
+    // Every row of June 1-5 has a twin on January-May 6th read DD/MM, but a habit lines up by chance.
+    const earlier = build(['2026-01-06', '2026-02-06', '2026-03-06', '2026-04-06', '2026-05-06'].flatMap((d) => habits(d, d, false)));
+    expect(findRemappedRows(build(habits('2026-06-01', '2026-06-05', false)), stored(earlier)).size).toBe(0);
+  });
+
+  it('imports every new row of exports that overlap the previous one by a day or a week', () => {
+    const ranges = [['2026-01-01', '2026-01-31'], ['2026-01-31', '2026-02-28'], ['2026-02-21', '2026-03-31'], ['2026-03-31', '2026-04-09'], ['2026-04-06', '2026-04-12']];
+    expect(importInOrder(ranges.map(([from, to]) => build(habits(from, to))))).toEqual(ranges.map(() => 0));
+    expect(importInOrder(ranges.map(([from, to]) => build(habits(from, to, false))))).toEqual(ranges.map(() => 0));
+  });
+
+  it('ignores refunds and same-price purchases on the one day a new file shares with the last import', () => {
+    // A statement lists rows by transaction date, so the next one can start with late-posting rows of the same day.
+    const earlier = build(['2026-06-20,LOBLAWS,-86.12', '2026-06-21,ESSO,-40.00', '2026-06-21,TIM HORTONS,-2.10']);
+    const refunds = build(['2026-06-21,ESSO,40.00', '2026-06-21,TIM HORTONS,2.10', '2026-06-22,LOBLAWS,-31.40', '2026-06-23,NETFLIX.COM,-16.49']);
+    expect(findRemappedRows(refunds, stored(earlier)).size).toBe(0);
+    const samePrice = build(['2026-06-21,PETRO-CANADA,-40.00', '2026-06-21,STARBUCKS,-2.10', '2026-06-22,LOBLAWS,-31.40']);
+    expect(findRemappedRows(samePrice, stored(earlier)).size).toBe(0);
+  });
+
+  it('ignores refunds among the other purchases of the days a new file shares with the last import', () => {
+    const earlier = build(['2026-06-20,ESSO,-40.00', '2026-06-20,TIM HORTONS,-2.10', '2026-06-20,LOBLAWS,-86.12', '2026-06-21,AMAZON.CA,-25.00', '2026-06-21,PRESTO,-3.30']);
+    const later = build(['2026-06-20,ESSO,40.00', '2026-06-21,AMAZON.CA,25.00', '2026-06-22,LOBLAWS,-31.40', '2026-06-23,NETFLIX.COM,-16.49']);
+    expect(findRemappedRows(later, stored(earlier)).size).toBe(0);
+  });
+
+  it('still skips a re-imported file of daily habits with flipped signs, but not under the other date order', () => {
+    const file = habits('2026-10-01', '2026-10-09').map((l) => l.replace(/^(\d{4})-(\d\d)-(\d\d)/, '$2/$3/$1'));
+    const mdy = build(file, { dateFormat: 'MDY' });
+    const dmy = build(file, { dateFormat: 'DMY' });
+    expect(findRemappedRows(dmy, stored(mdy)).size).toBe(0);
+    const flipped = build(file, { dateFormat: 'MDY', invertAmounts: true });
+    expect(findRemappedRows(flipped, stored(mdy))).toEqual(ids(flipped));
+  });
+
+  it('imports a short new file whose rows also appear on its day/month-swapped dates', () => {
+    // Nov 2 and 3 read DD/MM are Feb 11 and Mar 11, which hold the same habits and one-off purchases.
+    const earlier = build([
+      ...['2026-02-11', '2026-03-11'].flatMap((d) => [`${d},PRESTO FARE,-3.30`, `${d},PRESTO FARE,-3.30`, `${d},TIM HORTONS,-2.10`]),
+      '2026-03-11,STARBUCKS,-5.25',
+      '2026-03-11,SUBWAY,-9.45',
+    ]);
+    const file = build(['2026-11-02,TIM HORTONS,-2.10', '2026-11-03,PRESTO FARE,-3.30', '2026-11-03,PRESTO FARE,-3.30', '2026-11-03,STARBUCKS,-5.25', '2026-11-03,SUBWAY,-9.45']);
+    expect(file).toHaveLength(5);
+    expect(findRemappedRows(file, stored(earlier)).size).toBe(0);
+    expect(importInOrder([earlier, file])).toEqual([0, 0]);
+  });
+
+  it('only pairs with CSV rows in the same account', () => {
+    const file = ['2026-10-02,LOBLAWS,86.12', '2026-10-03,TIM HORTONS,2.10', '2026-10-05,NETFLIX.COM,16.49'];
+    const flipped = build(file, { invertAmounts: true });
+    expect(findRemappedRows(flipped, stored(build(file, {}, 'visa'))).size).toBe(0);
+    expect(findRemappedRows(flipped, stored(build(file), { source: 'manual' })).size).toBe(0);
+  });
+
+  it('looks up each date in the file once, and no day/month swaps', () => {
+    expect(remapLookupDates(build(['2026-03-04,A,-1.00', '2026-03-14,B,-1.00', '2026-03-04,C,-1.00']))).toEqual(['2026-03-04', '2026-03-14']);
+  });
+});

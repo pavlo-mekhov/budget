@@ -1,0 +1,159 @@
+import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
+import { randomId } from '@/lib/hash';
+import type { Account, Category, DateRange, Profile, Rule, Transaction } from '@/lib/types';
+
+import type { FinanceStore } from './store';
+
+interface State {
+  profile: Profile | null;
+  accounts: Account[];
+  categories: Category[];
+  rules: Rule[];
+  transactions: Transaction[];
+}
+
+const STORAGE_KEY = 'budget-demo-v1';
+
+function load(): State | null {
+  try {
+    const raw = globalThis.localStorage?.getItem(STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as State) : null;
+  } catch {
+    return null;
+  }
+}
+
+function persist(state: State) {
+  try {
+    globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Private mode / storage full: demo still works, it just won't survive a reload.
+  }
+}
+
+export function clearDemoData() {
+  try {
+    globalThis.localStorage?.removeItem(STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * In-browser store for demo mode. Same contract as the Firestore store, so
+ * every screen can be exercised without a Firebase project.
+ */
+export function createMemoryStore(seed: () => Omit<State, 'profile'>): FinanceStore {
+  let state: State = load() ?? { profile: null, accounts: [], categories: [], rules: [], transactions: [] };
+  const listeners = new Set<() => void>();
+
+  const commit = (next: State) => {
+    state = next;
+    persist(state);
+    // Notify async so callers behave like they would with Firestore snapshots.
+    queueMicrotask(() => listeners.forEach((l) => l()));
+  };
+
+  function watch<T>(select: () => T, cb: (value: T) => void) {
+    const listener = () => cb(select());
+    listeners.add(listener);
+    queueMicrotask(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  }
+
+  return {
+    async ensureSetup(displayName) {
+      if (state.profile) return;
+      const seeded = seed();
+      commit({
+        profile: { displayName, monthlyIncomeCents: null, targets: DEFAULT_TARGETS, createdAt: Date.now() },
+        ...seeded,
+        categories: seeded.categories.length ? seeded.categories : defaultCategories(),
+      });
+    },
+
+    watchProfile: (cb) => watch(() => state.profile, cb),
+    watchAccounts: (cb) => watch(() => [...state.accounts].sort((a, b) => a.createdAt - b.createdAt), cb),
+    watchCategories: (cb) => watch(() => [...state.categories].sort((a, b) => a.order - b.order), cb),
+    watchRules: (cb) => watch(() => state.rules, cb),
+    watchTransactions: (range: DateRange, cb) =>
+      watch(
+        () =>
+          state.transactions
+            .filter((t) => t.date >= range.from && t.date <= range.to)
+            .sort((a, b) => b.date.localeCompare(a.date)),
+        cb
+      ),
+    async getTransactionsOn(dates) {
+      const days = new Set(dates);
+      return state.transactions.filter((t) => days.has(t.date));
+    },
+
+    async updateProfile(patch) {
+      if (state.profile) commit({ ...state, profile: { ...state.profile, ...patch } });
+    },
+
+    async saveAccount({ id, ...data }) {
+      if (id) {
+        commit({ ...state, accounts: state.accounts.map((a) => (a.id === id ? { ...a, ...data } : a)) });
+        return id;
+      }
+      const account: Account = { ...data, id: randomId(), createdAt: Date.now() };
+      commit({ ...state, accounts: [...state.accounts, account] });
+      return account.id;
+    },
+    async deleteAccount(id) {
+      commit({
+        ...state,
+        accounts: state.accounts.filter((a) => a.id !== id),
+        transactions: state.transactions.filter((t) => t.accountId !== id),
+      });
+    },
+
+    async saveCategory({ id, ...data }) {
+      if (id && state.categories.some((c) => c.id === id)) {
+        commit({ ...state, categories: state.categories.map((c) => (c.id === id ? { ...c, ...data } : c)) });
+        return id;
+      }
+      const category: Category = { ...data, id: id ?? randomId() };
+      commit({ ...state, categories: [...state.categories, category] });
+      return category.id;
+    },
+    async deleteCategory(id) {
+      commit({
+        ...state,
+        categories: state.categories.filter((c) => c.id !== id),
+        rules: state.rules.filter((r) => r.categoryId !== id),
+        transactions: state.transactions.map((t) => (t.categoryId === id ? { ...t, categoryId: null } : t)),
+      });
+    },
+
+    async saveRule(pattern, categoryId) {
+      const rule: Rule = { id: pattern.toLowerCase().replace(/[^a-z0-9]+/g, '-'), pattern, categoryId, createdAt: Date.now() };
+      commit({ ...state, rules: [...state.rules.filter((r) => r.id !== rule.id), rule] });
+    },
+    async deleteRule(id) {
+      commit({ ...state, rules: state.rules.filter((r) => r.id !== id) });
+    },
+
+    async addTransactions(transactions) {
+      const existing = new Set(state.transactions.map((t) => t.id));
+      const fresh = transactions.filter((t) => !existing.has(t.id));
+      const now = Date.now();
+      commit({ ...state, transactions: [...state.transactions, ...fresh.map((t) => ({ ...t, createdAt: now }))] });
+      return { added: fresh.length, skipped: transactions.length - fresh.length };
+    },
+    async updateTransaction(id, patch) {
+      commit({ ...state, transactions: state.transactions.map((t) => (t.id === id ? { ...t, ...patch } : t)) });
+    },
+    async recategorize(ids, categoryId) {
+      const set = new Set(ids);
+      commit({ ...state, transactions: state.transactions.map((t) => (set.has(t.id) ? { ...t, categoryId } : t)) });
+    },
+    async deleteTransaction(id) {
+      commit({ ...state, transactions: state.transactions.filter((t) => t.id !== id) });
+    },
+  };
+}

@@ -1,0 +1,508 @@
+import { useMemo, useState } from 'react';
+import { Pressable, StyleSheet, View } from 'react-native';
+
+import { Spacing, type Theme } from '@/constants/theme';
+import { useFinance } from '@/data/finance';
+import { useBreakpoint } from '@/hooks/use-breakpoint';
+import { useTheme } from '@/hooks/use-theme';
+import { matchesPattern, normalizePattern, rulePatternFor } from '@/lib/categorize';
+import { addMonths, formatDay, formatMonth, monthKey, parseDate, todayISO } from '@/lib/dates';
+import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
+import { centsToInput, formatMoney, parseUserMoney } from '@/lib/money';
+import { MAX_DESCRIPTION_LENGTH, type Account, type Category, type CategoryGroup, type Transaction } from '@/lib/types';
+
+import { useSheetConfirm } from './confirm';
+import { Icon } from './icon';
+import { ThemedText } from './themed-text';
+import { Button, ChipGroup, InlineError, Sheet, TextField } from './ui';
+
+export function groupColor(theme: Theme, group: CategoryGroup | null | undefined): string {
+  switch (group) {
+    case 'needs':
+      return theme.needs;
+    case 'wants':
+      return theme.wants;
+    case 'savings':
+      return theme.savings;
+    case 'income':
+      return theme.positive;
+    default:
+      return theme.textMuted;
+  }
+}
+
+export const ACCOUNT_TYPE_LABELS: Record<Account['type'], string> = {
+  chequing: 'Chequing',
+  savings: 'Savings',
+  credit: 'Credit card',
+  cash: 'Cash',
+  tfsa: 'TFSA',
+  rrsp: 'RRSP',
+  fhsa: 'FHSA',
+  investment: 'Investment',
+  loan: 'Loan / line of credit',
+  other: 'Other',
+};
+
+export const isLiability = (a: Pick<Account, 'type'>) => a.type === 'credit' || a.type === 'loan';
+
+/* ------------------------------------------------------------ MonthSwitcher */
+
+export function MonthSwitcher({ month, onChange }: { month: string; onChange: (month: string) => void }) {
+  const current = monthKey(todayISO());
+  return (
+    <View style={styles.monthSwitcher}>
+      <Button icon="chevronLeft" size="sm" onPress={() => onChange(addMonths(month, -1))} accessibilityLabel="Previous month" />
+      <ThemedText type="heading" style={styles.monthLabel} accessibilityLiveRegion="polite">
+        {formatMonth(month)}
+      </ThemedText>
+      <Button
+        icon="chevronRight"
+        size="sm"
+        onPress={() => onChange(addMonths(month, 1))}
+        disabled={month >= current}
+        accessibilityLabel="Next month"
+      />
+      {month !== current ? <Button label="This month" size="sm" variant="ghost" onPress={() => onChange(current)} /> : null}
+    </View>
+  );
+}
+
+/* --------------------------------------------------------- CategoryPicker */
+
+export function CategoryPicker({
+  value,
+  onChange,
+  allowNone = true,
+  groups = GROUP_ORDER,
+}: {
+  value: string | null;
+  onChange: (id: string | null) => void;
+  allowNone?: boolean;
+  groups?: CategoryGroup[];
+}) {
+  const theme = useTheme();
+  const { categories } = useFinance();
+  return (
+    <View style={{ gap: Spacing.three }}>
+      {allowNone ? (
+        <ChipGroup options={[{ value: '__none', label: 'Uncategorized' }]} value={value ?? '__none'} onChange={() => onChange(null)} />
+      ) : null}
+      {groups.map((g) => {
+        const options = categories.filter((c) => c.group === g).map((c) => ({ value: c.id, label: c.name, color: groupColor(theme, g) }));
+        if (!options.length) return null;
+        return <ChipGroup key={g} label={GROUP_LABELS[g]} options={options} value={value} onChange={(id) => onChange(id)} />;
+      })}
+    </View>
+  );
+}
+
+/* --------------------------------------------------------- TransactionRow */
+
+export function TransactionRow({ transaction, onPress, showDate }: { transaction: Transaction; onPress: () => void; showDate?: boolean }) {
+  const theme = useTheme();
+  const { isWide } = useBreakpoint();
+  const { accountsById, categoriesById } = useFinance();
+  const [hovered, setHovered] = useState(false);
+  const account = accountsById.get(transaction.accountId);
+  const category = transaction.categoryId ? categoriesById.get(transaction.categoryId) : undefined;
+  const isIncome = transaction.amountCents > 0;
+
+  const categoryLabel = (
+    <View style={styles.categoryLabel}>
+      <View style={[styles.dot, { backgroundColor: category ? groupColor(theme, category.group) : 'transparent', borderColor: theme.borderStrong, borderWidth: category ? 0 : 1 }]} />
+      <ThemedText type="small" themeColor={category ? 'textSecondary' : 'text'} style={!category && { fontWeight: 600 }} numberOfLines={1}>
+        {category?.name ?? 'Needs a category'}
+      </ThemedText>
+    </View>
+  );
+
+  return (
+    <Pressable
+      onPress={onPress}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      accessibilityRole="button"
+      accessibilityLabel={`${transaction.description}, ${formatMoney(transaction.amountCents, { currency: account?.currency })}, ${formatDay(transaction.date)}. Edit`}
+      style={[styles.row, hovered && { backgroundColor: theme.backgroundElement }]}>
+      {isWide ? (
+        <>
+          {showDate ? (
+            <ThemedText type="small" themeColor="textSecondary" style={styles.colDate} tabular>
+              {formatDay(transaction.date)}
+            </ThemedText>
+          ) : null}
+          <ThemedText style={styles.colDesc} numberOfLines={1}>
+            {transaction.description}
+          </ThemedText>
+          <View style={styles.colCategory}>{categoryLabel}</View>
+          <ThemedText type="small" themeColor="textSecondary" style={styles.colAccount} numberOfLines={1}>
+            {account?.name ?? '—'}
+          </ThemedText>
+        </>
+      ) : (
+        <View style={styles.rowMain}>
+          <ThemedText numberOfLines={1}>{transaction.description}</ThemedText>
+          <View style={styles.rowMeta}>
+            {categoryLabel}
+            <ThemedText type="small" themeColor="textMuted" numberOfLines={1} style={{ flexShrink: 1 }}>
+              · {account?.name ?? '—'}
+              {showDate ? ` · ${formatDay(transaction.date)}` : ''}
+            </ThemedText>
+          </View>
+        </View>
+      )}
+      <ThemedText tabular style={[styles.colAmount, isIncome && { color: theme.positive }, { fontWeight: 600 }]}>
+        {formatMoney(transaction.amountCents, { currency: account?.currency, signed: isIncome })}
+      </ThemedText>
+    </Pressable>
+  );
+}
+
+/* ------------------------------------------------------ TransactionEditor */
+
+interface TransactionEditorProps {
+  visible: boolean;
+  /** null = create a new one */
+  transaction: Transaction | null;
+  onClose: () => void;
+  defaultAccountId?: string;
+  /** Transactions currently loaded, used to apply a newly learned rule. */
+  siblings?: Transaction[];
+}
+
+/**
+ * Add or edit a transaction. When the category changes, offers to remember
+ * the merchant as a rule and applies it to matching transactions in view.
+ * The form mounts fresh each time it opens, so it always starts from the
+ * transaction's current values.
+ */
+export function TransactionEditor(props: TransactionEditorProps) {
+  if (!props.visible) return null;
+  return <TransactionForm key={props.transaction?.id ?? 'new'} {...props} />;
+}
+
+function TransactionForm({ visible, transaction, onClose, defaultAccountId, siblings = [] }: TransactionEditorProps) {
+  const { store, accounts } = useFinance();
+  const [confirmFooter, confirm] = useSheetConfirm();
+  const [description, setDescription] = useState(transaction?.description ?? '');
+  const [amount, setAmount] = useState(transaction ? centsToInput(transaction.amountCents) : '');
+  const [direction, setDirection] = useState<'out' | 'in'>(transaction && transaction.amountCents > 0 ? 'in' : 'out');
+  const [date, setDate] = useState(transaction?.date ?? todayISO());
+  const [accountId, setAccountId] = useState<string | null>(transaction?.accountId ?? defaultAccountId ?? accounts[0]?.id ?? null);
+  const [categoryId, setCategoryId] = useState<string | null>(transaction?.categoryId ?? null);
+  const [notes, setNotes] = useState(transaction?.notes ?? '');
+  const [remember, setRemember] = useState(true);
+  const [pattern, setPattern] = useState(transaction ? rulePatternFor(transaction.description) : '');
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const categoryChanged = !!transaction && categoryId !== transaction.categoryId && categoryId !== null;
+  const cleanPattern = normalizePattern(pattern);
+  const matching = useMemo(() => {
+    if (!categoryChanged || !remember || cleanPattern.length < 3) return [];
+    // Only touch transactions that were uncategorized or auto-filed the same way as this one.
+    return siblings.filter(
+      (t) =>
+        t.id !== transaction?.id &&
+        (t.categoryId === null || t.categoryId === transaction?.categoryId) &&
+        matchesPattern(t.description, cleanPattern)
+    );
+  }, [categoryChanged, remember, cleanPattern, siblings, transaction]);
+
+  async function save() {
+    const cents = parseUserMoney(amount);
+    const isoDate = parseDate(date, 'YMD');
+    if (!description.trim()) return setError('Add a description.');
+    // $0.00 only on an edit: a CSV can import one, and it still needs a category.
+    if (cents == null || (cents === 0 && !transaction)) return setError('Enter an amount, like 24.99.');
+    if (!isoDate) return setError('Use the date format YYYY-MM-DD.');
+    if (!accountId) return setError('Pick an account (add one on the Accounts tab first).');
+
+    // `|| 0`: -0 would be stored as a double, which the rules reject.
+    const amountCents = direction === 'out' ? -cents || 0 : cents;
+    setSaving(true);
+    setError(null);
+    try {
+      if (transaction) {
+        await store.updateTransaction(transaction.id, { description: description.trim(), amountCents, date: isoDate, accountId, categoryId, notes });
+        if (categoryChanged && remember && cleanPattern.length >= 3) {
+          await store.saveRule(cleanPattern, categoryId!);
+          if (matching.length) await store.recategorize(matching.map((t) => t.id), categoryId);
+        }
+      } else {
+        await store.addTransactions([
+          {
+            id: `manual-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+            accountId,
+            date: isoDate,
+            amountCents,
+            description: description.trim(),
+            categoryId,
+            notes,
+            source: 'manual',
+          },
+        ]);
+      }
+      onClose();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not save.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function remove() {
+    if (!transaction) return;
+    const ok = await confirm({
+      title: 'Delete transaction?',
+      message: `“${transaction.description}” will be removed. If it came from a CSV, re-importing that file will bring it back.`,
+      confirmLabel: 'Delete',
+      destructive: true,
+    });
+    if (!ok) return;
+    await store.deleteTransaction(transaction.id);
+    onClose();
+  }
+
+  return (
+    <Sheet
+      visible={visible}
+      onClose={onClose}
+      title={transaction ? 'Edit transaction' : 'Add transaction'}
+      footer={
+        confirmFooter ?? (
+          <>
+            {transaction ? <Button label="Delete" icon="delete" variant="ghost" onPress={remove} style={{ marginRight: 'auto' }} /> : null}
+            <Button label="Cancel" onPress={onClose} />
+            <Button label="Save" variant="primary" onPress={save} loading={saving} />
+          </>
+        )
+      }>
+      <TextField label="Description" value={description} onChangeText={setDescription} placeholder="e.g. Loblaws" maxLength={MAX_DESCRIPTION_LENGTH} />
+      <ChipGroup
+        options={[
+          { value: 'out', label: 'Money out' },
+          { value: 'in', label: 'Money in' },
+        ]}
+        value={direction}
+        onChange={setDirection}
+      />
+      <View style={styles.twoCol}>
+        <TextField label="Amount" prefix="$" value={amount} onChangeText={setAmount} inputMode="decimal" placeholder="0.00" style={styles.twoColItem} />
+        <TextField label="Date" value={date} onChangeText={setDate} placeholder="YYYY-MM-DD" style={styles.twoColItem} />
+      </View>
+      {accounts.length > 1 || !transaction ? (
+        <ChipGroup label="Account" options={accounts.map((a) => ({ value: a.id, label: a.name }))} value={accountId} onChange={setAccountId} />
+      ) : null}
+      <View style={{ gap: 6 }}>
+        <ThemedText type="smallBold">Category</ThemedText>
+        <CategoryPicker value={categoryId} onChange={setCategoryId} />
+      </View>
+      {categoryChanged ? (
+        <View style={styles.rememberBox}>
+          <ChipGroup
+            multiple
+            options={[{ value: 'remember', label: 'Remember this for similar transactions' }]}
+            value={remember ? ['remember'] : []}
+            onChange={() => setRemember((r) => !r)}
+          />
+          {remember ? (
+            <TextField
+              label="When the description contains"
+              value={pattern}
+              onChangeText={setPattern}
+              autoCapitalize="characters"
+              hint={
+                matching.length
+                  ? `Also updates ${matching.length} matching transaction${matching.length === 1 ? '' : 's'} on screen.`
+                  : 'Future imports with this text get the same category.'
+              }
+              error={pattern.trim().length > 0 && cleanPattern.length < 3 ? 'Use at least 3 letters or numbers.' : null}
+            />
+          ) : null}
+        </View>
+      ) : null}
+      <TextField label="Notes" value={notes} onChangeText={setNotes} multiline placeholder="Optional" />
+      <InlineError message={error} />
+    </Sheet>
+  );
+}
+
+/* ---------------------------------------------------------- AccountEditor */
+
+interface AccountEditorProps {
+  visible: boolean;
+  account: Account | null;
+  onClose: () => void;
+  /** Gets the type too: a listener on accounts may not have seen the new one yet. */
+  onSaved?: (id: string, type: Account['type']) => void;
+}
+
+export function AccountEditor(props: AccountEditorProps) {
+  if (!props.visible) return null;
+  return <AccountForm key={props.account?.id ?? 'new'} {...props} />;
+}
+
+function AccountForm({ visible, account, onClose, onSaved }: AccountEditorProps) {
+  const { store } = useFinance();
+  const [name, setName] = useState(account?.name ?? '');
+  const [institution, setInstitution] = useState(account?.institution ?? '');
+  const [type, setType] = useState<Account['type']>(account?.type ?? 'chequing');
+  const [currency, setCurrency] = useState<Account['currency']>(account?.currency ?? 'CAD');
+  const [balance, setBalance] = useState(account ? centsToInput(account.balanceCents) : '');
+  const [balanceNegative, setBalanceNegative] = useState(!!account && account.balanceCents < 0);
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const liability = isLiability({ type });
+
+  async function save() {
+    if (!name.trim()) return setError('Give the account a name.');
+    const cents = balance.trim() ? parseUserMoney(balance) : 0;
+    if (cents == null) return setError('Balance should be a number, like 1250.00.');
+    setSaving(true);
+    try {
+      const id = await store.saveAccount({
+        id: account?.id,
+        name: name.trim(),
+        institution: institution.trim(),
+        type,
+        currency,
+        balanceCents: balanceNegative && !liability ? -cents || 0 : cents, // no -0 for a $0 balance
+        balanceUpdatedAt: Date.now(),
+      });
+      onSaved?.(id, type);
+      onClose();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not save.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Sheet
+      visible={visible}
+      onClose={onClose}
+      title={account ? 'Edit account' : 'Add account'}
+      footer={
+        <>
+          <Button label="Cancel" onPress={onClose} />
+          <Button label="Save" variant="primary" onPress={save} loading={saving} />
+        </>
+      }>
+      <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Everyday Chequing" />
+      <TextField label="Bank or institution" value={institution} onChangeText={setInstitution} placeholder="e.g. TD, RBC, Wealthsimple" />
+      <ChipGroup
+        label="Type"
+        options={(Object.keys(ACCOUNT_TYPE_LABELS) as Account['type'][]).map((t) => ({ value: t, label: ACCOUNT_TYPE_LABELS[t] }))}
+        value={type}
+        onChange={setType}
+      />
+      <ChipGroup
+        label="Currency"
+        options={[
+          { value: 'CAD', label: 'CAD' },
+          { value: 'USD', label: 'USD' },
+        ]}
+        value={currency}
+        onChange={setCurrency}
+      />
+      <TextField
+        label={liability ? 'Amount owed' : 'Current balance'}
+        prefix="$"
+        value={balance}
+        onChangeText={setBalance}
+        inputMode="decimal"
+        placeholder="0.00"
+        hint="Update this whenever you check your bank. Automatic balances come with bank linking."
+      />
+      {!liability ? (
+        <ChipGroup
+          multiple
+          options={[{ value: 'neg', label: 'Balance is overdrawn (negative)' }]}
+          value={balanceNegative ? ['neg'] : []}
+          onChange={() => setBalanceNegative((v) => !v)}
+        />
+      ) : null}
+      {currency === 'USD' ? (
+        <ThemedText type="small" themeColor="textSecondary">
+          USD accounts are tracked separately and don’t count toward your CAD budget (no currency conversion yet).
+        </ThemedText>
+      ) : null}
+      <InlineError message={error} />
+    </Sheet>
+  );
+}
+
+/* ----------------------------------------------------------- Category row */
+
+export function CategorySpendRow({ category, spentCents, onPress }: { category: Category; spentCents: number; onPress?: () => void }) {
+  const theme = useTheme();
+  const limit = category.monthlyLimitCents;
+  const over = limit != null && spentCents > limit;
+  const ratio = limit ? Math.min(spentCents / limit, 1) : 0;
+  return (
+    <Pressable onPress={onPress} disabled={!onPress} accessibilityRole={onPress ? 'button' : undefined} style={({ pressed }) => [styles.spendRow, pressed && { opacity: 0.7 }]}>
+      <View style={styles.spendTop}>
+        <View style={[styles.dot, { backgroundColor: groupColor(theme, category.group) }]} />
+        <ThemedText style={styles.flex} numberOfLines={1}>
+          {category.name}
+        </ThemedText>
+        <ThemedText tabular style={{ fontWeight: 600 }}>
+          {formatMoney(spentCents)}
+        </ThemedText>
+        {limit != null ? (
+          <ThemedText type="small" themeColor="textSecondary" tabular>
+            / {formatMoney(limit, { compact: true })}
+          </ThemedText>
+        ) : onPress ? (
+          <Icon name="edit" size={14} color={theme.textMuted} />
+        ) : null}
+      </View>
+      {limit != null ? (
+        <View style={styles.spendMeter}>
+          <View style={[styles.spendTrack, { backgroundColor: theme.track }]}>
+            <View style={{ width: `${ratio * 100}%`, height: '100%', borderRadius: 3, backgroundColor: over ? theme.critical : groupColor(theme, category.group) }} />
+          </View>
+          {over ? (
+            <ThemedText type="caption" style={{ color: theme.criticalText }}>
+              {formatMoney(spentCents - limit, { compact: true })} over
+            </ThemedText>
+          ) : null}
+        </View>
+      ) : null}
+    </Pressable>
+  );
+}
+
+const styles = StyleSheet.create({
+  flex: { flex: 1 },
+  monthSwitcher: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, flexWrap: 'wrap' },
+  monthLabel: { minWidth: 130, textAlign: 'center' },
+  row: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.three,
+    paddingHorizontal: Spacing.three,
+    paddingVertical: 12,
+    minHeight: 56,
+  },
+  rowMain: { flex: 1, minWidth: 0, gap: 2 },
+  rowMeta: { flexDirection: 'row', alignItems: 'center', gap: 6, minWidth: 0 },
+  categoryLabel: { flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 1, minWidth: 0 },
+  dot: { width: 8, height: 8, borderRadius: 4 },
+  colDate: { width: 64 },
+  colDesc: { flex: 3, minWidth: 0 },
+  colCategory: { flex: 2, minWidth: 0 },
+  colAccount: { flex: 1.5, minWidth: 0 },
+  colAmount: { minWidth: 96, textAlign: 'right' },
+  twoCol: { flexDirection: 'row', gap: Spacing.three, flexWrap: 'wrap' },
+  twoColItem: { flex: 1, minWidth: 140 },
+  rememberBox: { gap: Spacing.two },
+  spendRow: { gap: 6, paddingVertical: 6 },
+  spendTop: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two },
+  spendMeter: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, paddingLeft: 16 },
+  spendTrack: { flex: 1, height: 6, borderRadius: 3, overflow: 'hidden' },
+});

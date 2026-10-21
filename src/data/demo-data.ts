@@ -1,0 +1,104 @@
+import { categorize } from '@/lib/categorize';
+import { addMonths, daysInMonth, monthKey, toISODate, todayISO } from '@/lib/dates';
+import { defaultCategories } from '@/lib/defaults';
+import type { Account, Category, Rule, Transaction } from '@/lib/types';
+
+/** Deterministic pseudo-random numbers so the demo looks the same every time. */
+function rng(seed: number) {
+  let s = seed;
+  return () => {
+    s = (s * 1664525 + 1013904223) % 4294967296;
+    return s / 4294967296;
+  };
+}
+
+/** Four months of realistic Canadian spending, ending today. */
+export function buildDemoData(now: Date = new Date()) {
+  const rand = rng(42);
+  const between = (min: number, max: number) => Math.round((min + rand() * (max - min)) * 100);
+  const pick = <T,>(xs: T[]) => xs[Math.floor(rand() * xs.length)];
+  const today = todayISO(now);
+  const created = now.getTime();
+
+  const accounts: Account[] = [
+    { id: 'demo-chq', name: 'Everyday Chequing', institution: 'Demo Bank', type: 'chequing', currency: 'CAD', balanceCents: 421055, balanceUpdatedAt: created, createdAt: created },
+    { id: 'demo-visa', name: 'Cash Back Visa', institution: 'Demo Bank', type: 'credit', currency: 'CAD', balanceCents: 128430, balanceUpdatedAt: created, createdAt: created + 1 },
+    { id: 'demo-tfsa', name: 'TFSA', institution: 'Demo Brokerage', type: 'tfsa', currency: 'CAD', balanceCents: 1850000, balanceUpdatedAt: created, createdAt: created + 2 },
+  ];
+  const categories: Category[] = defaultCategories().map((c) => (c.id === 'dining' ? { ...c, monthlyLimitCents: 30000 } : c));
+  const rules: Rule[] = [{ id: 'e-transfer-sent-jordan-lee', pattern: 'E TRANSFER SENT JORDAN', categoryId: 'housing', createdAt: created }];
+  const validIds = new Set(categories.map((c) => c.id));
+
+  const transactions: Transaction[] = [];
+  let n = 0;
+  const add = (accountId: string, date: string | null, amountCents: number, description: string) => {
+    if (!date || date > today) return;
+    transactions.push({
+      id: `demo-${n++}`,
+      accountId,
+      date,
+      amountCents,
+      description,
+      categoryId: categorize(description, amountCents, rules, validIds).categoryId,
+      notes: '',
+      source: 'demo',
+      createdAt: created,
+    });
+  };
+
+  const current = monthKey(today);
+  for (let i = 3; i >= 0; i--) {
+    const month = addMonths(current, -i);
+    const [y, m] = month.split('-').map(Number);
+    const day = (d: number) => toISODate(y, m, Math.min(d, daysInMonth(month)));
+
+    add('demo-chq', day(1), -185000, 'E-TRANSFER SENT JORDAN LEE');
+    add('demo-chq', day(8), -between(85, 130), 'HYDRO ONE NETWORKS');
+    add('demo-chq', day(12), -between(60, 110), 'ENBRIDGE GAS');
+    add('demo-chq', day(16), -50000, 'TFSA CONTRIBUTION');
+    add('demo-chq', day(20), -9500, 'ROGERS ******4421');
+    add('demo-chq', day(22), -between(900, 1300), 'VISA PAYMENT');
+    add('demo-visa', day(23), between(900, 1300), 'PAYMENT - THANK YOU');
+    add('demo-chq', day(28), between(2, 5), 'INTEREST PAID');
+
+    add('demo-visa', day(3), -1649, 'NETFLIX.COM');
+    add('demo-visa', day(9), -1199, 'SPOTIFY P1A2B3');
+    add('demo-visa', day(15), -2999, 'GOODLIFE FITNESS CLUBS');
+    add('demo-visa', day(2), -5000, 'PRESTO AUTOLOAD');
+    add('demo-visa', day(17), -5000, 'PRESTO AUTOLOAD');
+
+    for (const d of [2, 9, 16, 23, 30]) add('demo-visa', day(d), -between(60, 160), pick(['LOBLAWS #1029', 'NO FRILLS #3321', 'METRO #155', 'FARM BOY #12']));
+    for (let k = 0; k < 10; k++) add('demo-visa', day(1 + Math.floor(rand() * 28)), -between(2.1, 8.5), 'TIM HORTONS #2231');
+    // Dining creeps up in the current month so the trend insight has something to say.
+    const diningCount = i === 0 ? 7 : 4;
+    for (let k = 0; k < diningCount; k++) {
+      add('demo-visa', day(1 + Math.floor(rand() * 27)), -between(18, 75), pick(['PIZZA PIZZA #45', 'SUSHI GO', 'UBER EATS TORONTO', 'OSMOWS SHAWARMA', 'THE ROYAL PUB']));
+    }
+    for (let k = 0; k < 2; k++) add('demo-visa', day(5 + k * 12), -between(45, 70), 'PETRO-CANADA GAS BAR');
+    add('demo-visa', day(11), -between(15, 90), 'AMZN MKTP CA*2K3');
+    add('demo-visa', day(19), -between(12, 40), 'SHOPPERS DRUG MART #0821');
+    if (i % 2 === 0) add('demo-visa', day(25), -between(25, 45), 'CINEPLEX ENTERTAINMENT');
+  }
+
+  // Payroll every second Friday.
+  const firstPay = new Date(Date.UTC(Number(addMonths(current, -3).slice(0, 4)), Number(addMonths(current, -3).slice(5, 7)) - 1, 1));
+  while (firstPay.getUTCDay() !== 5) firstPay.setUTCDate(firstPay.getUTCDate() + 1);
+  for (let d = new Date(firstPay); ; d.setUTCDate(d.getUTCDate() + 14)) {
+    const iso = d.toISOString().slice(0, 10);
+    if (iso > today) break;
+    add('demo-chq', iso, 245000, 'PAYROLL DEPOSIT ACME CORP');
+  }
+
+  // An accidental double charge this month.
+  const dupDay = Math.min(Number(today.slice(8, 10)), 6);
+  if (dupDay >= 2) {
+    const [y, m] = current.split('-').map(Number);
+    add('demo-visa', toISODate(y, m, dupDay - 1), -4999, 'BEST BUY #924');
+    add('demo-visa', toISODate(y, m, dupDay), -4999, 'BEST BUY #924');
+  }
+
+  // One the categorizer can't place, to show the "needs a category" flow.
+  add('demo-chq', toISODate(Number(current.slice(0, 4)), Number(current.slice(5, 7)), 1), -6000, 'E-TRANSFER SENT ALEX P');
+
+  return { accounts, categories, rules, transactions };
+}

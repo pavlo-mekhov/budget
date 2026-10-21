@@ -1,0 +1,136 @@
+import { INCOME_KEYWORDS, MERCHANT_KEYWORDS, OUTFLOW_TRANSFER_KEYWORDS } from './defaults';
+import type { Rule } from './types';
+
+const PROVINCES = new Set(['ON', 'QC', 'BC', 'AB', 'MB', 'SK', 'NS', 'NB', 'NL', 'PE', 'PEI', 'YT', 'NT', 'NU', 'CA', 'CAN']);
+
+/** Bank-added noise that says nothing about the merchant. */
+const NOISE_PREFIXES = [
+  'POS PURCHASE', 'POINT OF SALE', 'INTERAC PURCHASE', 'VISA DEBIT PURCHASE', 'VISA DEBIT', 'DEBIT PURCHASE',
+  'PURCHASE', 'PRE AUTHORIZED', 'PREAUTHORIZED', 'PRE AUTH', 'PAP', 'BILL PAYMENT', 'BILL PMT', 'ONLINE BANKING',
+  'CONTACTLESS', 'RECURRING', 'IDP PURCHASE', 'OPOS', 'APOS', 'FPOS', 'SQ', 'TST', 'SP', 'PAYPAL', 'PP',
+];
+
+/**
+ * Normalize a bank description for matching: uppercase, strip accents,
+ * punctuation, store numbers and trailing province codes.
+ * "TST* Tim Hortons #1234 Toronto ON" → "TIM HORTONS TORONTO"
+ */
+export function normalizeDescription(description: string): string {
+  let s = description
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, ' ')
+    .replace(/\b\d+\b/g, ' ') // standalone numbers (store #s, card digits)
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const p of NOISE_PREFIXES) {
+      if (s === p) break;
+      if (s.startsWith(p + ' ')) {
+        s = s.slice(p.length + 1);
+        changed = true;
+      }
+    }
+  }
+
+  const words = s.split(' ');
+  while (words.length > 1 && PROVINCES.has(words[words.length - 1])) words.pop();
+  return words.join(' ');
+}
+
+/**
+ * A short key that groups transactions from the same merchant
+ * (first three words of the normalized description).
+ */
+export function merchantKey(description: string): string {
+  return normalizeDescription(description).split(' ').slice(0, 3).join(' ');
+}
+
+function containsPhrase(haystack: string, phrase: string): boolean {
+  if (!phrase) return false;
+  const h = ` ${haystack} `;
+  return h.includes(` ${phrase} `) || h.includes(` ${phrase}S `);
+}
+
+function longestMatch(normalized: string, table: [string, string[]][]): { categoryId: string; length: number } | null {
+  let best: { categoryId: string; length: number } | null = null;
+  for (const [categoryId, keywords] of table) {
+    for (const kw of keywords) {
+      if (kw.length > (best?.length ?? 0) && containsPhrase(normalized, kw)) {
+        best = { categoryId, length: kw.length };
+      }
+    }
+  }
+  return best;
+}
+
+export interface CategorizeResult {
+  categoryId: string | null;
+  source: 'rule' | 'builtin' | 'none';
+}
+
+/**
+ * Pick a category for a transaction. User rules win (longest pattern first),
+ * then built-in keywords. Unknown inflows stay uncategorized on purpose:
+ * guessing "income" for an e-Transfer would inflate the budget.
+ */
+export function categorize(
+  description: string,
+  amountCents: number,
+  rules: Rule[],
+  validCategoryIds?: Set<string>
+): CategorizeResult {
+  const normalized = normalizeDescription(description);
+  const isValid = (id: string) => !validCategoryIds || validCategoryIds.has(id);
+
+  let bestRule: Rule | null = null;
+  for (const rule of rules) {
+    if (!isValid(rule.categoryId)) continue;
+    if (rule.pattern.length > (bestRule?.pattern.length ?? 0) && containsPhrase(normalized, rule.pattern)) {
+      bestRule = rule;
+    }
+  }
+  if (bestRule) return { categoryId: bestRule.categoryId, source: 'rule' };
+
+  // E-transfers are often rent, gifts or reimbursements; let the user decide once and learn a rule.
+  if (/\bE ?TRANSFER\b|\bETFR\b|\bINTERAC E\b/.test(normalized)) return { categoryId: null, source: 'none' };
+
+  const tables = amountCents > 0 ? [INCOME_KEYWORDS, MERCHANT_KEYWORDS] : [OUTFLOW_TRANSFER_KEYWORDS, MERCHANT_KEYWORDS];
+  for (const table of tables) {
+    const match = longestMatch(normalized, table);
+    if (match && isValid(match.categoryId)) return { categoryId: match.categoryId, source: 'builtin' };
+  }
+  return { categoryId: null, source: 'none' };
+}
+
+/** Clean up a user-typed rule pattern so it matches normalized descriptions. */
+export function normalizePattern(pattern: string): string {
+  return pattern
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** Does a rule pattern match this description? Same whole-word logic as categorize(). */
+export function matchesPattern(description: string, pattern: string): boolean {
+  return containsPhrase(normalizeDescription(description), normalizePattern(pattern));
+}
+
+/**
+ * Suggested pattern when the user re-categorizes a transaction. Usually the
+ * first two words ("TIM HORTONS TORONTO" → "TIM HORTONS"); e-transfers keep
+ * the recipient name so one rule doesn't swallow every e-transfer.
+ * The UI lets the user edit it before saving.
+ */
+export function rulePatternFor(description: string): string {
+  const words = normalizeDescription(description).split(' ').filter(Boolean);
+  const isTransfer = /^(E ?TRANSFER|ETFR|INTERAC|SEND E|E TFR)/.test(words.join(' '));
+  return words.slice(0, isTransfer ? 4 : 2).join(' ');
+}

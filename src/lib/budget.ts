@@ -1,0 +1,161 @@
+import { daysInMonth, monthKey } from './dates';
+import type { Category, CategoryGroup, Profile, SpendingGroup, Transaction } from './types';
+
+export interface GroupSummary {
+  group: SpendingGroup;
+  /** Money that went to this group (refunds reduce it). */
+  spentCents: number;
+  /** basis income × target %. */
+  targetCents: number;
+  targetPercent: number;
+}
+
+export interface CategorySpend {
+  category: Category;
+  spentCents: number;
+  count: number;
+}
+
+export interface MonthSummary {
+  month: string;
+  /** Actual income received this month. */
+  incomeCents: number;
+  /** What the 50/30/20 targets are computed from. */
+  basisIncomeCents: number;
+  /**
+   * planned: the user's monthly take-home setting.
+   * average: expected income from recent months (used mid-month, when only
+   *          some paycheques have landed and rent has already gone out).
+   * actual:  what came in this month.
+   */
+  incomeBasis: 'planned' | 'average' | 'actual';
+  groups: Record<SpendingGroup, GroupSummary>;
+  uncategorizedOutCents: number;
+  uncategorizedInCents: number;
+  uncategorizedCount: number;
+  /** Needs/wants/savings categories, biggest first. */
+  byCategory: CategorySpend[];
+  /** Income minus everything spent (excludes transfers). */
+  netCents: number;
+}
+
+export function groupOf(categoryId: string | null, categoriesById: Map<string, Category>): CategoryGroup | null {
+  if (!categoryId) return null;
+  return categoriesById.get(categoryId)?.group ?? null;
+}
+
+export function summarizeMonth(
+  transactions: Transaction[],
+  categories: Category[],
+  profile: Pick<Profile, 'monthlyIncomeCents' | 'targets'>,
+  month: string,
+  /** Typical monthly income from previous months; used if higher than what's arrived so far. */
+  expectedIncomeCents: number | null = null
+): MonthSummary {
+  const byId = new Map(categories.map((c) => [c.id, c]));
+  const spend = new Map<string, CategorySpend>();
+  let incomeCents = 0;
+  let uncategorizedOutCents = 0;
+  let uncategorizedInCents = 0;
+  let uncategorizedCount = 0;
+  const groupSpent: Record<SpendingGroup, number> = { needs: 0, wants: 0, savings: 0 };
+
+  for (const t of transactions) {
+    if (monthKey(t.date) !== month) continue;
+    const category = t.categoryId ? byId.get(t.categoryId) : undefined;
+    if (!category) {
+      uncategorizedCount++;
+      if (t.amountCents < 0) uncategorizedOutCents += -t.amountCents;
+      else uncategorizedInCents += t.amountCents;
+      continue;
+    }
+    if (category.group === 'transfer') continue;
+    if (category.group === 'income') {
+      incomeCents += t.amountCents;
+      continue;
+    }
+    groupSpent[category.group] += -t.amountCents;
+    const entry = spend.get(category.id) ?? { category, spentCents: 0, count: 0 };
+    entry.spentCents += -t.amountCents;
+    entry.count++;
+    spend.set(category.id, entry);
+  }
+
+  let incomeBasis: MonthSummary['incomeBasis'] = 'actual';
+  let basisIncomeCents = Math.max(incomeCents, 0);
+  if (profile.monthlyIncomeCents != null && profile.monthlyIncomeCents > 0) {
+    incomeBasis = 'planned';
+    basisIncomeCents = profile.monthlyIncomeCents;
+  } else if (expectedIncomeCents != null && expectedIncomeCents > basisIncomeCents) {
+    incomeBasis = 'average';
+    basisIncomeCents = expectedIncomeCents;
+  }
+  const group = (g: SpendingGroup): GroupSummary => ({
+    group: g,
+    spentCents: groupSpent[g],
+    targetPercent: profile.targets[g],
+    targetCents: Math.round((basisIncomeCents * profile.targets[g]) / 100),
+  });
+
+  const totalSpent = groupSpent.needs + groupSpent.wants + groupSpent.savings + uncategorizedOutCents;
+  return {
+    month,
+    incomeCents,
+    basisIncomeCents,
+    incomeBasis,
+    groups: { needs: group('needs'), wants: group('wants'), savings: group('savings') },
+    uncategorizedOutCents,
+    uncategorizedInCents,
+    uncategorizedCount,
+    byCategory: [...spend.values()].sort((a, b) => b.spentCents - a.spentCents),
+    netCents: incomeCents + uncategorizedInCents - totalSpent,
+  };
+}
+
+/**
+ * Average income over previous months that had any income, or null if none.
+ * Biweekly pay means some months get three cheques, so averaging beats
+ * guessing from a single month.
+ */
+export function averageMonthlyIncome(transactions: Transaction[], categories: Category[], months: string[]): number | null {
+  const noTargets = { monthlyIncomeCents: null, targets: { needs: 0, wants: 0, savings: 0 } };
+  const incomes = months.map((m) => summarizeMonth(transactions, categories, noTargets, m).incomeCents).filter((c) => c > 0);
+  if (!incomes.length) return null;
+  return Math.round(incomes.reduce((a, b) => a + b, 0) / incomes.length);
+}
+
+export interface SafeToSpend {
+  /** basis income × (needs% + wants%) — savings stay protected. */
+  spendableCents: number;
+  /** Needs + wants + uncategorized spending so far. */
+  spentCents: number;
+  /** Recurring bills expected later this month that haven't posted yet. */
+  upcomingBillsCents: number;
+  safeToSpendCents: number;
+  daysLeft: number;
+  perDayCents: number;
+}
+
+/**
+ * "How much can I still spend this month without touching bills or savings?"
+ * spendable − already spent − bills still coming. Uncategorized spending is
+ * counted as spent (conservative).
+ */
+export function computeSafeToSpend(summary: MonthSummary, upcomingBillsCents: number, todayISO: string): SafeToSpend {
+  const { needs, wants } = summary.groups;
+  const spendableCents = Math.round((summary.basisIncomeCents * (needs.targetPercent + wants.targetPercent)) / 100);
+  const spentCents = needs.spentCents + wants.spentCents + summary.uncategorizedOutCents;
+  const safeToSpendCents = spendableCents - spentCents - upcomingBillsCents;
+
+  const isCurrentMonth = monthKey(todayISO) === summary.month;
+  const dayOfMonth = Number(todayISO.slice(8, 10));
+  const daysLeft = isCurrentMonth ? daysInMonth(summary.month) - dayOfMonth + 1 : 0;
+  const perDayCents = daysLeft > 0 ? Math.floor(Math.max(safeToSpendCents, 0) / daysLeft) : 0;
+
+  return { spendableCents, spentCents, upcomingBillsCents, safeToSpendCents, daysLeft, perDayCents };
+}
+
+export function targetsAreValid(t: { needs: number; wants: number; savings: number }): boolean {
+  const parts = [t.needs, t.wants, t.savings];
+  return parts.every((p) => Number.isFinite(p) && p >= 0 && p <= 100) && parts.reduce((a, b) => a + b, 0) === 100;
+}
