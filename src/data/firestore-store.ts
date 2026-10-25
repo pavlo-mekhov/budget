@@ -19,14 +19,22 @@ import {
   type QueryDocumentSnapshot,
 } from 'firebase/firestore';
 
+import type { FirebaseApp } from 'firebase/app';
+import { getFunctions, httpsCallable } from 'firebase/functions';
+import { getDownloadURL, getStorage, ref, uploadBytes } from 'firebase/storage';
+
 import { ruleId } from '@/lib/business';
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import { accountRestore, importRecord } from '@/lib/imports';
+import { parseReceiptResult } from '@/lib/receipts';
 import { assertRowId } from '@/lib/splits';
 import type { Account, Category, DateRange, ImportBatch, Profile, Rule, Transaction } from '@/lib/types';
 
 import type { FinanceStore } from './store';
+
+/** Where the Cloud Functions run (functions/src/index.ts), next to the database. */
+const FUNCTIONS_REGION = 'northamerica-northeast2';
 
 const BATCH_LIMIT = 450; // Firestore allows 500 writes per batch
 const IN_LIMIT = 30; // Firestore allows 30 values in an 'in' filter
@@ -69,9 +77,9 @@ const UNSYNCED_AFTER_MS = 3000;
  * onUnsynced runs when a write the screens already show is still waiting for the server after a few
  * seconds, once until the server next confirms one (so once per offline spell, not per write).
  */
-export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: () => void): FinanceStore {
+export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: () => void, app?: FirebaseApp): FinanceStore {
   const userRef = doc(db, 'users', uid);
-  const col = (name: 'accounts' | 'categories' | 'rules' | 'transactions' | 'imports') => collection(db, 'users', uid, name);
+  const col = (name: 'accounts' | 'categories' | 'rules' | 'transactions' | 'imports' | 'receipts') => collection(db, 'users', uid, name);
   let unsyncedNoticed = false;
 
   /**
@@ -248,6 +256,35 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
         const batch = writeBatch(db);
         chunk.forEach((id) => batch.update(doc(col('transactions'), id), { categoryId }));
         inBackground(batch.commit());
+      }
+    },
+    async readReceipt(transactionId, file) {
+      if (!app) throw new Error('Reading receipts needs a signed-in account.');
+      assertRowId(transactionId);
+      const receiptId = randomId();
+      const path = `users/${uid}/receipts/${receiptId}`;
+      try {
+        await uploadBytes(ref(getStorage(app), path), file.blob, { contentType: file.contentType });
+        // Awaited: the function reads it from the server.
+        await setDoc(doc(col('receipts'), receiptId), { transactionId, path, contentType: file.contentType, status: 'pending', createdAt: Date.now() });
+        inBackground(updateDoc(doc(col('transactions'), transactionId), { receiptId }));
+        const { data } = await httpsCallable(getFunctions(app, FUNCTIONS_REGION), 'readReceipt')({ receiptId });
+        const result = parseReceiptResult((data as { result?: unknown } | null)?.result);
+        if (!result) throw new Error('The receipt couldn’t be read. Try a clearer photo.');
+        return { receiptId, result };
+      } catch (e) {
+        // The function's own messages (HttpsError) are written for people; the SDK's codes aren't.
+        if ((e as { code?: string })?.code === 'unavailable' || (e as { code?: string })?.code === 'storage/retry-limit-exceeded')
+          throw new Error('Can’t reach the server, so the receipt wasn’t read. Check your connection and try again.');
+        throw e;
+      }
+    },
+    async receiptUrl(receiptId) {
+      if (!app) return null;
+      try {
+        return await getDownloadURL(ref(getStorage(app), `users/${uid}/receipts/${receiptId}`));
+      } catch {
+        return null;
       }
     },
     async deleteTransaction(id) {

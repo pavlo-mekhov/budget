@@ -1,0 +1,91 @@
+import type { Split } from './types';
+
+/**
+ * A receipt as read by the readReceipt function (functions/src/receipt.ts asks for this shape), checked
+ * again here before anything uses it, and turned into the parts of a split.
+ */
+
+export interface ReceiptLine {
+  description: string;
+  amountCents: number;
+}
+
+export interface ReceiptResult {
+  merchant: string | null;
+  /** "YYYY-MM-DD" */
+  date: string | null;
+  currency: string | null;
+  totalCents: number | null;
+  subtotalCents: number | null;
+  taxCents: number | null;
+  lines: ReceiptLine[];
+}
+
+const text = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 200) : null);
+const cents = (v: unknown) => (typeof v === 'number' && Number.isSafeInteger(v) ? v : null);
+
+/** The result if it has the expected shape (extra or malformed fields dropped), else null. */
+export function parseReceiptResult(value: unknown): ReceiptResult | null {
+  if (!value || typeof value !== 'object') return null;
+  const r = value as Record<string, unknown>;
+  const lines = Array.isArray(r.lines)
+    ? r.lines.flatMap((l): ReceiptLine[] => {
+        const line = l as Record<string, unknown> | null;
+        const description = text(line?.description);
+        const amountCents = cents(line?.amountCents);
+        return description && amountCents != null ? [{ description, amountCents }] : [];
+      })
+    : [];
+  const date = text(r.date);
+  return {
+    merchant: text(r.merchant),
+    date: date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : null,
+    currency: text(r.currency)?.toUpperCase() ?? null,
+    totalCents: cents(r.totalCents),
+    subtotalCents: cents(r.subtotalCents),
+    taxCents: cents(r.taxCents),
+    lines,
+  };
+}
+
+/** A receipt total this close to the transaction's counts as the same purchase (rounding, a tip typed later). */
+const TOLERANCE_CENTS = 5;
+
+/**
+ * The parts for a transaction of `rowAmountCents` (signed) from the receipt's lines: each line's share of the
+ * whole amount, so tax and any difference are spread in proportion and the parts add up exactly. Lines that
+ * get the same category are one part. A string says why it can't be done.
+ */
+export function receiptParts(
+  receipt: ReceiptResult,
+  rowAmountCents: number,
+  categoryFor: (line: ReceiptLine) => string | null,
+  maxParts = 20
+): Split[] | string {
+  const total = Math.abs(rowAmountCents);
+  if (receipt.totalCents != null && Math.abs(receipt.totalCents - total) > TOLERANCE_CENTS) {
+    return `The receipt’s total is $${(receipt.totalCents / 100).toFixed(2)}, but this transaction is $${(total / 100).toFixed(2)}.`;
+  }
+  // By category first: refunds and discounts within one category net out before shares are taken.
+  const byCategory = new Map<string | null, number>();
+  for (const line of receipt.lines) {
+    const category = categoryFor(line);
+    byCategory.set(category, (byCategory.get(category) ?? 0) + line.amountCents);
+  }
+  const groups = [...byCategory.entries()].filter(([, c]) => c > 0);
+  const linesTotal = groups.reduce((s, [, c]) => s + c, 0);
+  if (groups.length < 2) return 'The receipt’s lines don’t divide this purchase into two or more categories.';
+  if (groups.length > maxParts) return `The receipt has more than ${maxParts} categories of items.`;
+  // Shares of the total by each group's weight; the cents left by rounding down go to the largest remainders.
+  const exact = groups.map(([, c]) => (c * total) / linesTotal);
+  const floors = exact.map(Math.floor);
+  let left = total - floors.reduce((s, c) => s + c, 0);
+  const order = exact.map((e, i) => ({ i, rem: e - floors[i] })).sort((a, b) => b.rem - a.rem || a.i - b.i);
+  for (const { i } of order) {
+    if (left <= 0) break;
+    floors[i]++;
+    left--;
+  }
+  const sign = rowAmountCents < 0 ? -1 : 1;
+  return groups.map(([categoryId], i) => ({ amountCents: sign * floors[i], categoryId }));
+}

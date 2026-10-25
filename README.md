@@ -36,6 +36,21 @@ firebase apps:sdkconfig WEB      # copy the values into .env using the names in 
 
 The `EXPO_PUBLIC_FIREBASE_*` values are bundled into the app by design. They identify the project and aren't secrets. Access control lives in [firestore.rules](firestore.rules).
 
+### Receipts (Cloud Functions + Storage)
+
+Reading receipts uses Firebase Storage for the files and a callable Cloud Function, `readReceipt` (`functions/`), that sends the receipt to Claude (`claude-opus-5-5`) and saves what it read. One-time setup, on the Blaze plan:
+
+```bash
+# 1. Turn on Storage: https://console.firebase.google.com/project/mekhov-budget/storage -> Get started
+# 2. Store the Claude API key as a secret the function reads (never in code or .env)
+firebase functions:secrets:set ANTHROPIC_API_KEY
+# 3. Deploy the function and the Storage rules (CI deploys hosting and Firestore only)
+npm ci --prefix functions
+firebase deploy --only functions,storage
+```
+
+The function runs in `northamerica-northeast2`, next to the database. In demo mode, receipts can't be read.
+
 ### Deploys
 
 Merging a PR into `main` deploys automatically ([.github/workflows/deploy.yml](.github/workflows/deploy.yml)). The workflow builds the web app, publishes it to <https://mekhov-budget.web.app>, and deploys the Firestore rules and indexes. Every PR runs lint, typecheck, tests and a web build first.
@@ -74,6 +89,7 @@ Design rules the code sticks to:
 - **The Business tab** (shown once you add a business) sums a business's year on a cash basis (`src/lib/business-summary.ts`): revenue, expenses by T2125 line (meals at 50%), net income, capital purchases kept apart for CCA, and the owner's contributions and draws. Transfers between the business's own accounts aren't counted. It lists what isn't counted yet, and re-files rows still on personal categories in one tap.
 - **Balances are worked out, and statements reconciled** (`src/lib/reconcile.ts`). An account's balance now is its last known one (entered, or a statement's) plus the transactions dated after that day; net worth sums these. Each OFX/PDF import keeps its statement balance, and consecutive statements are checked: a PDF's opening balance should be the closing balance of the PDF before it; otherwise the earlier balance plus the transactions dated between should be the later one. A PDF's balance is as of its period's end, or its latest transaction date if later; this assumes Neo puts rows on a statement by transaction date (the synthetic fixture does), so the rows after a statement are the ones dated after it. Check that against real statements. A gap shows on the Accounts tab as "Off by $X between …": a row is missing or doubled.
 - **A transaction can be split** into parts (`src/lib/splits.ts`), each with its own category and owner: a Costco run that's groceries and household, or a receipt that's partly supplies for the business. The parts add up to the row's amount; the budget and the Business tab count the parts (`expandSplits`). A linked transfer isn't split.
+- **Receipts** are read by Claude in a Cloud Function: merchant, date, totals, tax and lines. The app checks the answer again (`src/lib/receipts.ts`) and can split the transaction by the receipt: lines are grouped by category, and tax and rounding are spread in proportion so the parts add up exactly. Photos are converted to JPEG in the browser first (HEIC from phones included).
 - **Imports can be undone.** Each import is recorded under `users/{uid}/imports` and stamps the rows it added with its `importId`. Undo (Import history on the Import screen) deletes those rows, edited or not. An OFX import also keeps the account fields it changed (balance, statement balance, last 4 digits), and undo puts back the ones nobody has changed since.
 - **Column settings are remembered per account.** After an import, the account keeps the mapping with the file's layout signature (column count plus the header row, or what each column holds when there's no header, as in CIBC and TD exports). The next file with that signature starts from those settings; another account's are borrowed with "Flip signs" guessed again.
 

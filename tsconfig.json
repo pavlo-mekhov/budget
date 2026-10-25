@@ -15,6 +15,9 @@
       "node"
     ]
   },
+  "exclude": [
+    "functions"
+  ],
   "include": [
     "**/*.ts",
     "**/*.tsx",

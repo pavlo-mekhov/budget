@@ -181,6 +181,12 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
       const set = new Set(ids);
       commit({ ...state, transactions: state.transactions.map((t) => (set.has(t.id) ? { ...t, categoryId } : t)) });
     },
+    async readReceipt() {
+      throw new Error('Reading receipts needs a signed-in account. It isn’t available in the demo.');
+    },
+    async receiptUrl() {
+      return null;
+    },
     async deleteTransaction(id) {
       assertRowId(id);
       commit({ ...state, transactions: state.transactions.filter((t) => t.id !== id) });

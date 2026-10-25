@@ -16,6 +16,7 @@ import { isSplit, remainder, rowNeedsCategory, splitProblem } from '@/lib/splits
 import { MAX_DESCRIPTION_LENGTH, type Account, type Category, type CategoryGroup, type Split, type Transaction } from '@/lib/types';
 
 import { useSheetConfirm } from './confirm';
+import { ReceiptSection } from './receipt';
 import { Icon } from './icon';
 import { ThemedText } from './themed-text';
 import { Button, ChipGroup, InlineError, Sheet, TextField } from './ui';
@@ -414,6 +415,15 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
             />
           ) : null}
         </View>
+      ) : null}
+      {/* A linked transfer isn't split, so a receipt can't split it either. */}
+      {transaction && !transaction.transferId ? (
+        <ReceiptSection
+          transaction={transaction}
+          owner={owner}
+          amountCents={(direction === 'out' ? -1 : 1) * (parseUserMoney(amount) ?? 0)}
+          onSplit={(split) => setParts(split.map((p) => ({ amount: centsToInput(Math.abs(p.amountCents)), categoryId: p.categoryId, owner: null })))}
+        />
       ) : null}
       <TextField label="Notes" value={notes} onChangeText={setNotes} multiline placeholder="Optional" />
       {transaction?.transferId ? (

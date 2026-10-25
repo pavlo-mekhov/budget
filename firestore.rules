@@ -20,6 +20,7 @@ service cloud.firestore {
         && (data.get('importId', null) == null || data.importId is string)
         && (data.get('transferId', null) == null || data.transferId is string)
         && (data.get('businessId', null) == null || data.businessId is string)
+        && (data.get('receiptId', null) == null || data.receiptId is string)
         && (!('splits' in data) || (data.splits is list && data.splits.size() <= 20))
         && (data.get('categoryBeforeTransfer', null) == null || data.categoryBeforeTransfer is string)
         && (data.get('notTransfer', false) is bool)
@@ -77,6 +78,15 @@ service cloud.firestore {
 
       match /rules/{ruleId} {
         allow read, write: if isOwner(uid);
+      }
+
+      // A receipt's file and what was read off it. The readReceipt function writes the result.
+      match /receipts/{receiptId} {
+        allow read, delete: if isOwner(uid);
+        allow create: if isOwner(uid)
+          && request.resource.data.keys().hasOnly(['transactionId', 'path', 'contentType', 'status', 'createdAt'])
+          && request.resource.data.path == 'users/' + uid + '/receipts/' + receiptId
+          && request.resource.data.status == 'pending';
       }
 
       // Written once by an import, deleted by its undo (or the account's deletion).

@@ -1,3 +1,4 @@
+import type { ReceiptResult } from '@/lib/receipts';
 import type { Account, Category, DateRange, ImportBatch, NewImportBatch, NewTransaction, Profile, Rule, RuleSide, Transaction } from '@/lib/types';
 
 export type Unsubscribe = () => void;
@@ -61,4 +62,12 @@ export interface FinanceStore {
   /** Set a category on many transactions at once (used when a new rule is learned). */
   recategorize(ids: string[], categoryId: string | null): Promise<void>;
   deleteTransaction(id: string): Promise<void>;
+
+  /**
+   * Attach a receipt (a JPEG/PNG/WebP photo or a PDF) to the transaction and read it: merchant, date,
+   * totals, tax and lines. Needs a signed-in account and a connection; the demo can't.
+   */
+  readReceipt(transactionId: string, file: { blob: Blob; contentType: string }): Promise<{ receiptId: string; result: ReceiptResult }>;
+  /** A link to view an attached receipt's file, or null where there is none. */
+  receiptUrl(receiptId: string): Promise<string | null>;
 }

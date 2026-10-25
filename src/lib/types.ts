@@ -150,6 +150,8 @@ export interface Transaction {
   businessId?: string | null;
   /** The row in parts, each with its own category (and owner). Their amounts add up to amountCents. */
   splits?: Split[];
+  /** The receipt attached to it (users/{uid}/receipts/{id}). */
+  receiptId?: string;
   /** User said this isn't a transfer, so it's never suggested as one. */
   notTransfer?: boolean;
   /** Transactions the user said aren't this one's other side, so they're never suggested as a pair with it. */
