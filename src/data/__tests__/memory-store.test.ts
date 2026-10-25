@@ -113,3 +113,12 @@ describe('memory store imports', () => {
     expect(accounts[0]).toMatchObject({ name: 'Chequing', importProfile: { signature: 'sig', mapping } });
   });
 });
+
+describe('memory store writes to split parts', () => {
+  it('refuses a part’s ID (from expandSplits): it names no stored row', async () => {
+    const { store } = await setup();
+    await expect(store.updateTransaction('costco#0', { notDuplicate: true })).rejects.toThrow(/part of a split/);
+    await expect(store.recategorize(['a', 'costco#1'], 'groceries')).rejects.toThrow(/part of a split/);
+    await expect(store.deleteTransaction('costco#0')).rejects.toThrow(/part of a split/);
+  });
+});

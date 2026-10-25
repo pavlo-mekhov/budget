@@ -7,6 +7,7 @@ import { APP_NAME } from '@/constants/app';
 import { Radius, Spacing } from '@/constants/theme';
 import { useAuth } from '@/data/auth';
 import { useFinance } from '@/data/finance';
+import { useOpenSharedFiles } from '@/data/pwa';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 
@@ -23,6 +24,8 @@ export function AppShell() {
   const { hasSidebar } = useBreakpoint();
   const variant = hasSidebar ? 'sidebar' : 'bar';
   const hasBusiness = !!useFinance().profile?.businesses?.length;
+  // Web: files shared to the app while signed out wait until now.
+  useOpenSharedFiles();
 
   return (
     <Tabs style={[styles.flex, { flexDirection: hasSidebar ? 'row' : 'column-reverse' }]}>
@@ -37,9 +40,17 @@ export function AppShell() {
           <TabTrigger name="budget" href="/budget" asChild>
             <NavItem variant={variant} icon="budget" label="Budget" shortLabel="Budget" />
           </TabTrigger>
+          <TabTrigger name="plan" href="/plan" asChild>
+            {/* On phones, Plan is reached from the Overview, to keep the bar to six items. */}
+            <NavItem variant={variant} icon="plan" label="Plan" shortLabel="Plan" hiddenInBar />
+          </TabTrigger>
           <TabTrigger name="business" href="/business" asChild>
             {/* Only for someone who runs a business: six items still fit a phone's bar. */}
             <NavItem variant={variant} icon="business" label="Business" shortLabel="Business" hidden={!hasBusiness} />
+          </TabTrigger>
+          <TabTrigger name="invoices" href="/invoices" asChild>
+            {/* Reached from the Business tab. */}
+            <NavItem variant={variant} icon="transactions" label="Invoices" shortLabel="Invoices" hidden />
           </TabTrigger>
           <TabTrigger name="accounts" href="/accounts" asChild>
             <NavItem variant={variant} icon="accounts" label="Accounts" shortLabel="Accounts" />

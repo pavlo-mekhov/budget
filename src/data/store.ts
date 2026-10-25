@@ -1,4 +1,6 @@
-import type { Account, Category, DateRange, ImportBatch, NewImportBatch, NewTransaction, Profile, Rule, RuleSide, Transaction } from '@/lib/types';
+import type { ReceiptTaxes } from '@/lib/hst';
+import type { ReceiptResult, SavedReceipt } from '@/lib/receipts';
+import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, NewImportBatch, NewTransaction, Profile, Rule, RuleSide, Transaction } from '@/lib/types';
 
 export type Unsubscribe = () => void;
 
@@ -61,4 +63,37 @@ export interface FinanceStore {
   /** Set a category on many transactions at once (used when a new rule is learned). */
   recategorize(ids: string[], categoryId: string | null): Promise<void>;
   deleteTransaction(id: string): Promise<void>;
+
+  /** Whether this account may read receipts: the owner turns it on per user (receiptReaders/{uid}). */
+  canReadReceipts(): Promise<boolean>;
+  /**
+   * Attach a receipt (a JPEG/PNG/WebP photo or a PDF) to the transaction and read it: merchant, date,
+   * totals, tax and lines. Needs a signed-in account and a connection; the demo can't.
+   */
+  readReceipt(transactionId: string, file: { blob: Blob; contentType: string }): Promise<{ receiptId: string; result: ReceiptResult }>;
+  /**
+   * What's saved for an attached receipt: its status ('pending' and 'reading' until the function is done,
+   * then 'read' or 'failed'), the result once read, and the reason it failed. Null where there is none.
+   */
+  getReceipt(receiptId: string): Promise<SavedReceipt | null>;
+  /** The tax on every receipt that was read, by receipt ID (the others are left out); empty if watching fails. */
+  watchReceiptTaxes(cb: (taxes: ReceiptTaxes) => void): Unsubscribe;
+  /** A link to view an attached receipt's file, or null where there is none. */
+  receiptUrl(receiptId: string): Promise<string | null>;
+
+  /**
+   * Every business's invoices and the payments recorded on them, as the invoicing platform sent them (only the
+   * invoiceWebhook function writes them; the app reads). Empty if watching fails (onError then runs), and in the demo.
+   */
+  watchInvoices(cb: (invoices: Invoice[]) => void, onError?: () => void): Unsubscribe;
+  watchInvoicePayments(cb: (payments: InvoicePayment[]) => void, onError?: () => void): Unsubscribe;
+  /** Where the invoicing platform posts a business's invoices and payments; null where sync isn't available (the demo). */
+  invoiceWebhookUrl(businessId: string): string | null;
+  /**
+   * Replace the business's invoice sync secret (users/{uid}/webhookSecrets/{businessId}, which the app can write
+   * but never read). Resolves once the server has it, so the secret shown is the one stored; fails offline.
+   */
+  setWebhookSecret(businessId: string, secret: string): Promise<void>;
+  /** Delete it, so nothing more comes in for the business. */
+  deleteWebhookSecret(businessId: string): Promise<void>;
 }

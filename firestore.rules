@@ -20,10 +20,84 @@ service cloud.firestore {
         && (data.get('importId', null) == null || data.importId is string)
         && (data.get('transferId', null) == null || data.transferId is string)
         && (data.get('businessId', null) == null || data.businessId is string)
+        && (data.get('receiptId', null) == null || data.receiptId is string)
+        && (!('splits' in data) || (data.splits is list && data.splits.size() <= 20))
         && (data.get('categoryBeforeTransfer', null) == null || data.categoryBeforeTransfer is string)
         && (data.get('notTransfer', false) is bool)
         && (data.get('notTransferWith', []) is list && data.get('notTransferWith', []).size() <= 100)
-        && (data.get('noOtherSide', false) is bool);
+        && (data.get('noOtherSide', false) is bool)
+        && (data.get('invoicePaymentIds', []) is list && data.get('invoicePaymentIds', []).size() <= 20)
+        && (data.get('invoiceIds', []) is list && data.get('invoiceIds', []).size() <= 20)
+        && (data.get('notInvoicePayment', false) is bool)
+        && (data.get('notInvoiceMatch', []) is list && data.get('notInvoiceMatch', []).size() <= 100);
+    }
+
+    // A category's other fields aren't checked (they never were); its GST/HST treatment is one of three.
+    function isValidCategory(data) {
+      return data.get('hst', null) == null || data.hst in ['taxable', 'zero-rated', 'exempt'];
+    }
+
+    // The user's GST/HST registration (the profile's hst): unset fields are null or left out.
+    function isValidHst(m) {
+      return m is map
+        && m.keys().hasOnly(['registered', 'method', 'quickRate', 'period', 'registeredFrom'])
+        && m.registered is bool
+        && (m.get('method', null) == null || m.method in ['regular', 'quick'])
+        && (m.get('quickRate', null) == null || m.quickRate in ['services', 'goods'])
+        && (m.get('period', null) == null || m.period in ['annual', 'quarterly'])
+        && (m.get('registeredFrom', null) == null
+          || (m.registeredFrom is string && m.registeredFrom.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')));
+    }
+
+    // The profile's tax set-aside: a rate from 0 to 100, and the account it's kept in (null: unset).
+    function isValidTaxSetAside(data) {
+      return (data.get('taxSetAsidePercent', null) == null
+          || (data.taxSetAsidePercent is number && data.taxSetAsidePercent >= 0 && data.taxSetAsidePercent <= 100))
+        && (data.get('taxSavingsAccountId', null) == null
+          || (data.taxSavingsAccountId is string && data.taxSavingsAccountId.size() <= 100));
+    }
+
+    // The merchants the user said aren't recurring (the Plan tab), by merchant key: a list of at most 200
+    // (MAX_DISMISSED_RECURRING). Rules can't look inside a list, so its items aren't checked to be strings.
+    function isValidDismissedRecurring(data) {
+      return data.get('dismissedRecurring', null) == null
+        || (data.dismissedRecurring is list && data.dismissedRecurring.size() <= 200);
+    }
+
+    // Invoice payments the user said need no deposit found (the Invoices screen), as `<businessId>:<id>`: at
+    // most 500 (MAX_DISMISSED_PAYMENT_CHECKS). As above, the items aren't checked to be strings.
+    function isValidDismissedPaymentChecks(data) {
+      return data.get('dismissedPaymentChecks', null) == null
+        || (data.dismissedPaymentChecks is list && data.dismissedPaymentChecks.size() <= 500);
+    }
+
+    // The user's businesses (the profile's businesses): a list of at most 20 (MAX_BUSINESSES), each a map
+    // whose revenue basis, when set, is 'cash' or 'invoices', and the first year on it, when set, a fiscal
+    // year's first day ("YYYY-01-01"). Its other fields aren't checked (they never were). Rules can't loop
+    // over a list, so each place is checked by its index; past the end, there's none.
+    function isValidBusiness(b) {
+      return b is map && (b.get('revenueBasis', null) == null || b.revenueBasis in ['cash', 'invoices'])
+        && (b.get('revenueBasisFrom', null) == null
+          || (b.revenueBasisFrom is string && b.revenueBasisFrom.matches('^[0-9]{4}-01-01$')));
+    }
+
+    function isValidBusinessAt(list, i) {
+      return list.size() <= i || isValidBusiness(list[i]);
+    }
+
+    function isValidBusinesses(data) {
+      return data.get('businesses', null) == null
+        || (data.businesses is list && data.businesses.size() <= 20
+          && isValidBusinessAt(data.businesses, 0) && isValidBusinessAt(data.businesses, 1)
+          && isValidBusinessAt(data.businesses, 2) && isValidBusinessAt(data.businesses, 3)
+          && isValidBusinessAt(data.businesses, 4) && isValidBusinessAt(data.businesses, 5)
+          && isValidBusinessAt(data.businesses, 6) && isValidBusinessAt(data.businesses, 7)
+          && isValidBusinessAt(data.businesses, 8) && isValidBusinessAt(data.businesses, 9)
+          && isValidBusinessAt(data.businesses, 10) && isValidBusinessAt(data.businesses, 11)
+          && isValidBusinessAt(data.businesses, 12) && isValidBusinessAt(data.businesses, 13)
+          && isValidBusinessAt(data.businesses, 14) && isValidBusinessAt(data.businesses, 15)
+          && isValidBusinessAt(data.businesses, 16) && isValidBusinessAt(data.businesses, 17)
+          && isValidBusinessAt(data.businesses, 18) && isValidBusinessAt(data.businesses, 19));
     }
 
     // The account fields an import changed, as they were or as it wrote them (null: unset).
@@ -37,7 +111,7 @@ service cloud.firestore {
     }
 
     function isValidImport(data) {
-      return data.keys().hasOnly(['accountId', 'format', 'fileName', 'count', 'from', 'to', 'createdAt', 'accountChange'])
+      return data.keys().hasOnly(['accountId', 'format', 'fileName', 'count', 'from', 'to', 'createdAt', 'accountChange', 'statementBalance'])
         && data.accountId is string
         && data.format in ['csv', 'ofx', 'pdf']
         && data.fileName is string
@@ -50,11 +124,31 @@ service cloud.firestore {
           && data.accountChange.keys().hasOnly(['before', 'after'])
           && data.accountChange.keys().hasAll(['before', 'after'])
           && isValidAccountFields(data.accountChange.before)
-          && isValidAccountFields(data.accountChange.after)));
+          && isValidAccountFields(data.accountChange.after)))
+        && (!('statementBalance' in data) || (data.statementBalance is map
+          && data.statementBalance.keys().hasOnly(['cents', 'date', 'openingCents'])
+          && data.statementBalance.cents is int
+          && data.statementBalance.date is string
+          && (!('openingCents' in data.statementBalance) || data.statementBalance.openingCents is int)));
+    }
+
+    // Who may read receipts (each read is a paid call on the owner's key): a document per user, added by the
+    // owner in the Firebase console. A user can only see whether theirs exists; the app can't write any.
+    // storage.rules and the readReceipt function check it too.
+    match /receiptReaders/{uid} {
+      allow get: if isOwner(uid);
     }
 
     match /users/{uid} {
-      allow read, write: if isOwner(uid);
+      // The profile's other fields aren't checked (they never were); its GST/HST registration, tax set-aside,
+      // dismissed recurring merchants, dismissed payment checks and businesses' revenue basis are.
+      allow read, delete: if isOwner(uid);
+      allow create, update: if isOwner(uid)
+        && (request.resource.data.get('hst', null) == null || isValidHst(request.resource.data.hst))
+        && isValidTaxSetAside(request.resource.data)
+        && isValidDismissedRecurring(request.resource.data)
+        && isValidDismissedPaymentChecks(request.resource.data)
+        && isValidBusinesses(request.resource.data);
 
       match /transactions/{transactionId} {
         allow read, delete: if isOwner(uid);
@@ -66,11 +160,48 @@ service cloud.firestore {
       }
 
       match /categories/{categoryId} {
-        allow read, write: if isOwner(uid);
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid) && isValidCategory(request.resource.data);
       }
 
       match /rules/{ruleId} {
         allow read, write: if isOwner(uid);
+      }
+
+      // users/{uid}/meta/* (the readReceipt function's daily count) has no rule on purpose: only the
+      // function, with admin access, reads or writes it. The rule above covers the users/{uid} document only.
+
+      // A receipt's file and what was read off it. The readReceipt function writes the status and result:
+      // the app can't update a receipt, so it can't set one back to 'pending' to have it read again.
+      match /receipts/{receiptId} {
+        allow read, delete: if isOwner(uid);
+        allow create: if isOwner(uid)
+          && request.resource.data.keys().hasOnly(['transactionId', 'path', 'contentType', 'status', 'createdAt'])
+          && request.resource.data.path == 'users/' + uid + '/receipts/' + receiptId
+          && request.resource.data.status == 'pending';
+      }
+
+      // Invoice sync (Phase 8a). Invoices and the payments recorded on them come only from the invoiceWebhook
+      // function, with admin access: the app reads them and can't write or delete any. Keyed
+      // `<businessId>:<platform's ID>`, so a deleted business's left behind never block another's.
+      match /invoices/{storedId} {
+        allow read: if isOwner(uid);
+      }
+
+      match /invoicePayments/{storedId} {
+        allow read: if isOwner(uid);
+      }
+
+      // A business's webhook secret, made in the browser and written once by Settings. Write-only: the app
+      // can replace or delete it but never read it back (only the function does), so it's shown once.
+      match /webhookSecrets/{businessId} {
+        allow create, update: if isOwner(uid)
+          && request.resource.data.keys().hasOnly(['secret', 'createdAt'])
+          && request.resource.data.keys().hasAll(['secret', 'createdAt'])
+          && request.resource.data.secret is string
+          && request.resource.data.secret.matches('^[0-9a-f]{64}$')
+          && request.resource.data.createdAt is int;
+        allow delete: if isOwner(uid);
       }
 
       // Written once by an import, deleted by its undo (or the account's deletion).

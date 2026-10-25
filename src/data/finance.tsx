@@ -1,11 +1,19 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type PropsWithChildren } from 'react';
 
 import { averageMonthlyIncome, computeSafeToSpend, summarizeMonth } from '@/lib/budget';
-import { businessOf } from '@/lib/business';
-import { addMonths, monthKey, monthsRange, todayISO } from '@/lib/dates';
+import { expandSplits, householdTransactions, rowsAsSpent } from '@/lib/splits';
+import { balancesFrom, computedBalance, reconcileStatements, type AccountBalanceInfo } from '@/lib/reconcile';
+import { addDays, addMonths, monthKey, monthsRange, todayISO } from '@/lib/dates';
+import { everydaySpending, forecast, forecastAccounts, recurringKeysToSkip, startingBalance, transferAccountIds } from '@/lib/forecast';
+import type { ReceiptTaxes } from '@/lib/hst';
 import { generateInsights } from '@/lib/insights';
+import { CHEQUE_DAYS_BEFORE, ETRANSFER_DAYS, reviewInvoices } from '@/lib/invoice-match';
 import { detectRecurring, upcomingCharges } from '@/lib/recurring';
-import type { Account, Category, DateRange, ImportBatch, Profile, Rule, Transaction } from '@/lib/types';
+import { revenueBasisOf } from '@/lib/revenue-basis';
+import { findRecurring, recurringTotals } from '@/lib/subscriptions';
+import { taxReserve, taxReserveYears, taxYears } from '@/lib/tax-reserve';
+import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
+import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
 
 import { useAuth } from './auth';
 import type { FinanceStore } from './store';
@@ -125,6 +133,24 @@ export function useImports() {
   return imports;
 }
 
+/**
+ * Each account's balance now (its last known balance plus the transactions since) and how its imported
+ * statements reconcile. Loads transactions from the earliest balance or statement day it needs.
+ */
+export function useAccountBalances() {
+  const { accounts } = useFinance();
+  const imports = useImports();
+  const from = useMemo(() => (imports ? balancesFrom(accounts, imports) : null), [accounts, imports]);
+  // Nothing to start from yet: an empty range far in the future rather than a hook called conditionally.
+  const transactions = useTransactions(from ? { from, to: '9999-12-31' } : { from: '9999-12-31', to: '9999-12-31' });
+  return useMemo(() => {
+    if (!imports || !transactions) return null;
+    return new Map<string, AccountBalanceInfo>(
+      accounts.map((a) => [a.id, { now: computedBalance(a, transactions, imports), statements: reconcileStatements(a, imports, transactions) }])
+    );
+  }, [accounts, imports, transactions]);
+}
+
 export function useTransactions(range: DateRange) {
   const { store } = useFinance();
   const { from, to } = range;
@@ -136,19 +162,36 @@ export function useTransactions(range: DateRange) {
   return result?.key === key ? result.data : null;
 }
 
+const NO_RECEIPTS: ReceiptTaxes = new Map();
+const NO_INVOICES: InvoiceData = { invoices: [], payments: [], failed: false };
+
+/**
+ * The tax on the read receipts these rows have attached, for the GST/HST return. Watched, so a receipt
+ * still being read counts once its result is in. Null while loading; none when watching fails (the
+ * return then estimates), and in the demo.
+ */
+export function useReceiptTaxes(transactions: Transaction[] | null): ReceiptTaxes | null {
+  const { store } = useFinance();
+  const [all, setAll] = useState<ReceiptTaxes | null>(null);
+  useEffect(() => store.watchReceiptTaxes(setAll), [store]);
+  return useMemo(() => {
+    if (!transactions) return null;
+    const ids = new Set(transactions.flatMap((t) => (t.receiptId ? [t.receiptId] : [])));
+    if (ids.size === 0) return NO_RECEIPTS;
+    if (!all) return null;
+    return new Map([...all].filter(([id]) => ids.has(id)));
+  }, [transactions, all]);
+}
+
 /**
  * The household budget's transactions: personal ones only (a business's money is on the Business tab),
- * and only in CAD accounts, as there's no FX conversion yet.
+ * and only in CAD accounts, as there's no FX conversion yet. `parts` has split rows as their parts, for
+ * category totals; `rows` has them whole, for double charges and monthly bills (householdTransactions).
  */
 export function useBudgetTransactions(transactions: Transaction[] | null) {
   const { accountsById, profile } = useFinance();
   const businesses = profile?.businesses;
-  return useMemo(
-    () =>
-      transactions?.filter((t) => (accountsById.get(t.accountId)?.currency ?? 'CAD') === 'CAD' && businessOf(t, accountsById, businesses ?? []) === null) ??
-      null,
-    [transactions, accountsById, businesses]
-  );
+  return useMemo(() => (transactions ? householdTransactions(transactions, accountsById, businesses ?? []) : null), [transactions, accountsById, businesses]);
 }
 
 /**
@@ -159,17 +202,21 @@ export function useMonthOverview(month: string) {
   const { profile, categories } = useFinance();
   const range = useMemo(() => monthsRange(month, 4), [month]);
   const raw = useTransactions(range);
-  const transactions = useBudgetTransactions(raw);
+  const budget = useBudgetTransactions(raw);
 
   return useMemo(() => {
-    if (!transactions || !profile) return null;
+    if (!budget || !profile) return null;
+    const { parts: transactions, rows } = budget;
     const today = todayISO();
     const spendingGroupIds = new Set(categories.filter((c) => c.group === 'needs' || c.group === 'wants').map((c) => c.id));
     // Mid-month, only some paycheques have landed; budget from typical income instead.
     const isCurrent = month === monthKey(today);
     const expected = isCurrent ? averageMonthlyIncome(transactions, categories, [1, 2, 3].map((n) => addMonths(month, -n))) : null;
     const summary = summarizeMonth(transactions, categories, profile, month, expected);
-    const recurring = detectRecurring(transactions.filter((t) => t.categoryId && spendingGroupIds.has(t.categoryId)));
+    // By row: a bill split in parts is still one charge a month. Not the merchants the user said aren't
+    // recurring on the Plan tab (by the same merchant key).
+    const dismissed = new Set(profile.dismissedRecurring ?? []);
+    const recurring = detectRecurring(rowsAsSpent(transactions, rows, (id) => spendingGroupIds.has(id))).filter((r) => !dismissed.has(r.key));
     const upcoming = upcomingCharges(recurring, month, today);
     const upcomingTotal = upcoming.reduce((s, u) => s + u.amountCents, 0);
     return {
@@ -178,7 +225,171 @@ export function useMonthOverview(month: string) {
       recurring,
       upcoming,
       safe: computeSafeToSpend(summary, upcomingTotal, today),
-      insights: generateInsights({ transactions, categories, profile, month, recurring, expectedIncomeCents: expected }),
+      insights: generateInsights({ transactions, rows, categories, profile, month, recurring, expectedIncomeCents: expected }),
     };
-  }, [transactions, profile, categories, month]);
+  }, [budget, profile, categories, month]);
+}
+
+/** Months of history the Plan tab looks for monthly charges in: enough to tell a steady price, and one that stopped. */
+const PLAN_HISTORY_MONTHS = 6;
+
+/**
+ * Everything the Plan tab shows: the monthly charges and deposits (findRecurring, personal and business),
+ * their totals, and the cash-flow forecast for `horizonDays` from today's balances, with everyday spending
+ * or without. With a business, the tax set-aside's amounts due within it count too: it loads from the first
+ * of taxYears (as the Business tab does), else PLAN_HISTORY_MONTHS. Null while loading.
+ */
+export function usePlan(horizonDays: number, withEveryday: boolean) {
+  const { accounts, accountsById, categories, profile } = useFinance();
+  const businesses = useMemo(() => profile?.businesses ?? [], [profile]);
+  const registration = profile?.hst;
+  const today = todayISO();
+  const range = useMemo(() => {
+    const history = monthsRange(monthKey(today), PLAN_HISTORY_MONTHS).from;
+    const taxFrom = businesses.length ? addDays(`${taxYears(today)[0]}-01-01`, -MAX_TRANSFER_DAYS) : history;
+    return { from: taxFrom < history ? taxFrom : history, to: addDays(`${today.slice(0, 4)}-12-31`, MAX_TRANSFER_DAYS) };
+  }, [today, businesses.length]);
+  const transactions = useTransactions(range);
+  const household = useBudgetTransactions(transactions);
+  const receipts = useReceiptTaxes(transactions);
+  const balances = useAccountBalances();
+  // A business counting revenue from invoices needs them for the tax set-aside; the rest don't wait for them.
+  const invoiceData = useInvoiceData();
+  const invoices = businesses.some((b) => revenueBasisOf(b) === 'invoices') ? invoiceData : NO_INVOICES;
+
+  // The tax savings account counts while it's an asset in CAD, as on the Business tab; its money is kept
+  // for tax, so it's out of the forecast's total and pays the tax first.
+  const savingsAccount = profile?.taxSavingsAccountId ? accountsById.get(profile.taxSavingsAccountId) : undefined;
+  const savings = savingsAccount && savingsAccount.currency === 'CAD' && savingsAccount.type !== 'credit' && savingsAccount.type !== 'loan' ? savingsAccount : undefined;
+  const dismissed = profile?.dismissedRecurring;
+
+  const found = useMemo(() => {
+    if (!transactions || !household || !balances || !invoices || (businesses.length && registration?.registered && !receipts)) return null;
+    const cashAccountIds = transferAccountIds(accounts, savings?.id);
+    const common = { transactions, categories, accountsById, businesses, cashAccountIds, dismissed, today };
+    const charges = findRecurring({ ...common, direction: 'out' });
+    const income = findRecurring({ ...common, direction: 'in' });
+    const now = new Map([...balances].flatMap(([id, b]) => (b.now ? [[id, b.now.cents] as const] : [])));
+    const savingsCents = savings ? (now.get(savings.id) ?? savings.balanceCents) : null;
+    const reserve = businesses.length
+      ? taxReserve({
+          years: taxReserveYears({
+            years: taxYears(today),
+            parts: expandSplits(transactions),
+            categories,
+            accountsById,
+            businesses,
+            registration,
+            receipts: receipts ?? new Map(),
+            invoices: invoices.invoices,
+            payments: invoices.payments,
+          }),
+          registration,
+          businesses,
+          today,
+          percent: profile?.taxSetAsidePercent,
+          savingsCents,
+        })
+      : null;
+    const included = forecastAccounts(accounts, savings?.id);
+    const accountIds = new Set(included.map((a) => a.id));
+    const everyday = everydaySpending({ parts: household.parts, loaded: transactions, categories, accountIds, recurringKeys: recurringKeysToSkip(charges), today });
+    return {
+      charges,
+      income,
+      totals: recurringTotals(charges),
+      start: startingBalance(included, now),
+      accountIds,
+      reserve,
+      savingsCents,
+      everyday,
+    };
+  }, [transactions, household, balances, receipts, invoices, accounts, accountsById, categories, businesses, registration, dismissed, savings, profile?.taxSetAsidePercent, today]);
+
+  return useMemo(() => {
+    if (!found) return null;
+    const result = forecast({
+      today,
+      horizonDays,
+      startCents: found.start.cents,
+      accountIds: found.accountIds,
+      recurring: [...found.charges, ...found.income],
+      tax: found.reserve ? { items: found.reserve.items, savingsCents: found.savingsCents } : null,
+      everydayPerDayCents: withEveryday ? (found.everyday?.perDayCents ?? null) : null,
+    });
+    return { ...found, savingsAccount: savings ?? null, forecast: result };
+  }, [found, today, horizonDays, withEveryday, savings]);
+}
+
+export interface InvoiceData {
+  invoices: Invoice[];
+  payments: InvoicePayment[];
+  /** Watching either failed, so they show as none: revenue from invoices may be missing. */
+  failed: boolean;
+}
+
+/**
+ * Every business's synced invoices and their payments; null while loading.
+ * Only the profile's businesses': a deleted business's stay stored (the app can't delete them) but aren't shown.
+ */
+export function useInvoiceData(): InvoiceData | null {
+  const { store, profile } = useFinance();
+  const [invoices, setInvoices] = useState<Invoice[] | null>(null);
+  const [payments, setPayments] = useState<InvoicePayment[] | null>(null);
+  // The store whose watch failed: a new one (signing in again) starts afresh.
+  const [failedStore, setFailedStore] = useState<FinanceStore | null>(null);
+  useEffect(() => {
+    const failed = () => setFailedStore(store);
+    const subs = [store.watchInvoices(setInvoices, failed), store.watchInvoicePayments(setPayments, failed)];
+    return () => subs.forEach((unsub) => unsub());
+  }, [store]);
+  const businesses = profile?.businesses;
+  const failed = failedStore === store;
+  return useMemo(() => {
+    if (!invoices || !payments) return null;
+    const ids = new Set((businesses ?? []).map((b) => b.id));
+    const own = <T extends { businessId: string }>(rows: T[]) => rows.filter((r) => ids.has(r.businessId));
+    return { invoices: own(invoices), payments: own(payments), failed };
+  }, [invoices, payments, businesses, failed]);
+}
+
+/** How far back the Invoices screen loads deposits when there's nothing synced to start from. */
+const INVOICE_DEFAULT_DAYS = 90;
+
+/**
+ * A business's invoices checked against its deposits (reviewInvoices). Loads transactions from the earliest
+ * day a deposit for its invoices could be on: the first invoice's issue date or the first payment's window.
+ * Null while loading.
+ */
+export function useInvoiceReview(businessId: string | undefined) {
+  const { accountsById, categories, profile } = useFinance();
+  const data = useInvoiceData();
+  const today = todayISO();
+  const from = useMemo(() => {
+    if (!data || !businessId) return null;
+    const days = [
+      ...data.invoices.filter((i) => i.businessId === businessId).map((i) => i.issueDate),
+      ...data.payments.filter((p) => p.businessId === businessId).map((p) => addDays(p.date, -Math.max(ETRANSFER_DAYS, CHEQUE_DAYS_BEFORE))),
+    ].sort();
+    return days[0] ?? addDays(today, -INVOICE_DEFAULT_DAYS);
+  }, [data, businessId, today]);
+  // Nothing to start from yet: an empty range far in the future rather than a hook called conditionally.
+  const transactions = useTransactions(from ? { from, to: '9999-12-31' } : { from: '9999-12-31', to: '9999-12-31' });
+  const businesses = profile?.businesses;
+  const dismissed = profile?.dismissedPaymentChecks;
+  const review = useMemo(() => {
+    if (!data || !transactions || !businessId) return null;
+    return reviewInvoices({
+      businessId,
+      invoices: data.invoices,
+      payments: data.payments,
+      transactions,
+      accountsById,
+      businesses: businesses ?? [],
+      categories,
+      dismissedPayments: dismissed,
+      today,
+    });
+  }, [data, transactions, businessId, accountsById, businesses, categories, dismissed, today]);
+  return review && data ? { review, data } : null;
 }

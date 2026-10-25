@@ -49,8 +49,10 @@ export function findDuplicateCharges(transactions: Transaction[], transferIds: S
 }
 
 interface InsightInput {
-  /** Transactions for the selected month and a few months before it. */
+  /** Transactions for the selected month and a few months before it, split rows as their parts (expandSplits). */
   transactions: Transaction[];
+  /** The same rows whole, as the bank charged them, for double charges. Defaults to `transactions` (nothing split). */
+  rows?: Transaction[];
   categories: Category[];
   profile: Profile;
   month: string;
@@ -65,6 +67,7 @@ interface InsightInput {
  */
 export function generateInsights({
   transactions,
+  rows = transactions,
   categories,
   profile,
   month,
@@ -76,8 +79,8 @@ export function generateInsights({
   const transferIds = new Set(categories.filter((c) => c.group === 'transfer').map((c) => c.id));
   const current = summarizeMonth(transactions, categories, profile, month, expectedIncomeCents);
 
-  // Duplicate charges in this month.
-  const thisMonth = transactions.filter((t) => monthKey(t.date) === month);
+  // Duplicate charges in this month: two parts of one split row aren't two charges.
+  const thisMonth = rows.filter((t) => monthKey(t.date) === month);
   for (const { a, b } of findDuplicateCharges(thisMonth, transferIds)) {
     insights.push({
       id: `dup-${a.id}-${b.id}`,

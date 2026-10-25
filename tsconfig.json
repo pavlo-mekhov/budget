@@ -15,6 +15,12 @@
       "node"
     ]
   },
+  "exclude": [
+    "functions"
+  ],
+  "files": [
+    "functions/src/__tests__/invoice-webhook.test.ts"
+  ],
   "include": [
     "**/*.ts",
     "**/*.tsx",

@@ -36,6 +36,16 @@ describe('findTransferPairs', () => {
     expect(findTransferPairs([tx('a', 'chq', '2026-10-01', -500), tx('b', 'sav', '2026-10-01', 500, 'x', { notTransfer: true })])).toEqual([]);
   });
 
+  it('skips a row split in parts: its parts are spending, not one movement of money', () => {
+    const splits = [
+      { amountCents: -300, categoryId: 'groceries' },
+      { amountCents: -200, categoryId: 'shopping' },
+    ];
+    expect(findTransferPairs([tx('a', 'chq', '2026-10-01', -500, 'x', { splits }), tx('b', 'sav', '2026-10-01', 500)])).toEqual([]);
+    // An emptied split is a plain row again.
+    expect(findTransferPairs([tx('a', 'chq', '2026-10-01', -500, 'x', { splits: [] }), tx('b', 'sav', '2026-10-01', 500)])).toHaveLength(1);
+  });
+
   it('uses each transaction once: the closest dates first, then the ones that say transfer', () => {
     const out1 = tx('o1', 'chq', '2026-10-01', -10000, 'TRANSFER TO SAVINGS');
     const out2 = tx('o2', 'chq', '2026-10-03', -10000, 'LOBLAWS');
@@ -108,14 +118,20 @@ describe('own names', () => {
 });
 
 describe('findOneSidedTransfers', () => {
-  it('lists own-account transfers with no other side, unless filed, linked, paired or dismissed', () => {
+  it('lists own-account transfers with no other side, unless filed, linked, split, paired or dismissed', () => {
     const toSavings = tx('s', 'neo', '2026-10-20', -25000, 'Transfer to Savings', { categoryId: 'emergency-fund' });
     const filed = tx('f', 'neo', '2026-10-09', 50000, 'Transfer from Savings', { categoryId: 'transfer' });
     const dismissed = tx('d', 'neo', '2026-10-21', -100, 'Transfer to Savings', { notTransfer: true });
     const linked = tx('l', 'neo', '2026-10-22', -100, 'Transfer to Savings', { transferId: 'x' });
     const coffee = tx('c', 'neo', '2026-10-22', -210, 'TIM HORTONS');
     const marked = tx('m', 'neo', '2026-10-23', -100, 'Transfer to Savings', { categoryId: 'emergency-fund', noOtherSide: true });
-    expect(findOneSidedTransfers([toSavings, filed, dismissed, linked, coffee, marked], [], categories, []).map((t) => t.id)).toEqual(['s']);
+    const split = tx('p', 'neo', '2026-10-24', -100, 'Transfer to Savings', {
+      splits: [
+        { amountCents: -60, categoryId: 'emergency-fund' },
+        { amountCents: -40, categoryId: 'groceries' },
+      ],
+    });
+    expect(findOneSidedTransfers([toSavings, filed, dismissed, linked, coffee, marked, split], [], categories, []).map((t) => t.id)).toEqual(['s']);
     const pair = { out: toSavings, in: tx('i', 'sav', '2026-10-20', 25000), days: 0 };
     expect(findOneSidedTransfers([toSavings], [pair], categories, [])).toEqual([]);
   });
