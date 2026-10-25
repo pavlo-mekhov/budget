@@ -1,8 +1,20 @@
 import { summarizeMonth } from '../budget';
-import { businessOf, categoryFitsOwner, missingBusinessCategories, needsCategory, ownerPatch, toBusinessCategories, toPersonalCategories } from '../business';
-import { isOwnName } from '../categorize';
+import {
+  businessOf,
+  categoryFitsOwner,
+  missingBusinessCategories,
+  needsCategory,
+  ownerPatch,
+  rowsToRefile,
+  ruleId,
+  rulesFor,
+  ruleSide,
+  toBusinessCategories,
+  toPersonalCategories,
+} from '../business';
+import { categorize, isOwnName } from '../categorize';
 import { BUSINESS_CATEGORIES, DEFAULT_TARGETS, defaultCategories, OWNER_CATEGORIES } from '../defaults';
-import type { Category, Transaction } from '../types';
+import type { Category, Rule, RuleSide, Transaction } from '../types';
 
 const personal = defaultCategories();
 const withBusiness: Category[] = [...personal, ...missingBusinessCategories(personal)];
@@ -119,5 +131,89 @@ describe('own name with a middle initial', () => {
     expect(isOwnName(['PAVLO', 'A', 'MEKHOV'], ['Pavlo Mekhov'])).toBe(true);
     expect(isOwnName(['PAVLO', 'M'], ['Pavlo Mekhov'])).toBe(true);
     expect(isOwnName(['PAVLO', 'A', 'SMITH'], ['Pavlo Mekhov'])).toBe(false);
+  });
+});
+
+describe('rules for each side', () => {
+  const byId = new Map(withBusiness.map((c) => [c.id, c]));
+  const valid = new Set(byId.keys());
+  // A rule as the editor saves it: on the side of its category, under that side's ID.
+  const rule = (pattern: string, categoryId: string, createdAt = 1): Rule => ({ id: ruleId(pattern, ruleSide(categoryId, byId)), pattern, categoryId, createdAt });
+  // Save into a rules collection keyed by ID, as both stores do: a second save with the same ID replaces.
+  const save = (rules: Rule[], r: Rule) => [...rules.filter((x) => x.id !== r.id), r];
+  // What an import for that side's account files the row as.
+  const filed = (side: RuleSide, description: string, rules: Rule[]) => {
+    const row = { categoryId: categorize(description, -1500, rulesFor(side, rules, byId), valid).categoryId };
+    return (side === 'business' ? toBusinessCategories : toPersonalCategories)([row], withBusiness)[0].categoryId;
+  };
+
+  it('keeps the personal rule when one Tim Hortons is filed for the business', () => {
+    let rules = [rule('TIM HORTONS', 'coffee')];
+    rules = save(rules, rule('TIM HORTONS', 'biz-meals', 2));
+    expect(rules.map((r) => [r.id, r.categoryId]).sort()).toEqual([
+      ['business--tim-hortons', 'biz-meals'],
+      ['tim-hortons', 'coffee'],
+    ]);
+    expect(filed('personal', 'TIM HORTONS #1234 TORONTO', rules)).toBe('coffee');
+    expect(filed('business', 'TIM HORTONS #1234 TORONTO', rules)).toBe('biz-meals');
+  });
+
+  it('falls back to the built-in keywords when only the business has a rule for the merchant', () => {
+    const rules = [rule('TIM HORTONS', 'biz-meals')];
+    expect(filed('personal', 'TIM HORTONS #1234 TORONTO', rules)).toBe('coffee');
+  });
+
+  it('files Staples both ways without either side flipping the other', () => {
+    let rules: Rule[] = [];
+    rules = save(rules, rule('STAPLES', 'biz-supplies', 1));
+    rules = save(rules, rule('STAPLES', 'gifts', 2));
+    rules = save(rules, rule('STAPLES', 'biz-supplies', 3));
+    expect(rules).toHaveLength(2);
+    expect(filed('personal', 'STAPLES STORE 123', rules)).toBe('gifts');
+    expect(filed('business', 'STAPLES STORE 123', rules)).toBe('biz-supplies');
+  });
+
+  it('shares a transfer rule between both sides, the latest word winning where a side has two', () => {
+    expect(ruleSide('cc-payment', byId)).toBe('personal');
+    let rules = [rule('PAYMENT THANK YOU', 'cc-payment')];
+    expect(filed('personal', 'PAYMENT THANK YOU', rules)).toBe('cc-payment');
+    expect(filed('business', 'PAYMENT THANK YOU', rules)).toBe('cc-payment');
+    // The business filed it as a bank charge, later (from either side) as a transfer: the transfer stands.
+    rules = [rule('PAYMENT THANK YOU', 'biz-interest', 1), rule('PAYMENT THANK YOU', 'transfer', 2)];
+    expect(filed('business', 'PAYMENT THANK YOU', rules)).toBe('transfer');
+    rules = [rule('PAYMENT THANK YOU', 'transfer', 1), rule('PAYMENT THANK YOU', 'biz-interest', 2)];
+    expect(filed('business', 'PAYMENT THANK YOU', rules)).toBe('biz-interest');
+    expect(filed('personal', 'PAYMENT THANK YOU', rules)).toBe('transfer');
+  });
+
+  it('keeps the IDs of rules saved before, and a business one never meets a personal slug', () => {
+    expect(ruleId('TIM HORTONS', 'personal')).toBe('tim-hortons');
+    expect(ruleId('BUSINESS TIM HORTONS', 'personal')).not.toBe(ruleId('TIM HORTONS', 'business'));
+  });
+});
+
+describe('re-filing with a rule just learned', () => {
+  const row = (id: string, patch: Partial<Transaction> = {}) => ({
+    id,
+    accountId: 'chq',
+    description: 'E TRANSFER FROM PAVLO MEKHOV',
+    categoryId: 'transfer' as string | null,
+    ...patch,
+  });
+  const edited = row('edited');
+
+  it('skips linked transfer sides, other owners, and rows filed some other way', () => {
+    const siblings = [
+      edited,
+      row('loose'),
+      row('blank', { categoryId: null }),
+      row('linked', { transferId: 'tr1' }),
+      row('biz', { accountId: 'biz' }),
+      row('other', { categoryId: 'gifts' }),
+      row('elsewhere', { description: 'TIM HORTONS' }),
+    ];
+    const ids = rowsToRefile(siblings, edited, 'E TRANSFER FROM PAVLO MEKHOV', null, accountsById, businesses).map((t) => t.id);
+    expect(ids).toEqual(['loose', 'blank']);
+    expect(rowsToRefile(siblings, edited, 'E TRANSFER FROM PAVLO MEKHOV', 'acme', accountsById, businesses).map((t) => t.id)).toEqual(['biz']);
   });
 });

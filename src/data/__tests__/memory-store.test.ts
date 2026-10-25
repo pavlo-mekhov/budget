@@ -1,4 +1,4 @@
-import type { Account, ImportBatch, NewTransaction, Transaction } from '@/lib/types';
+import type { Account, ImportBatch, NewTransaction, Rule, Transaction } from '@/lib/types';
 
 import { createMemoryStore } from '../memory-store';
 
@@ -32,6 +32,20 @@ async function setup() {
   const imports = () => latest<ImportBatch[]>(store.watchImports);
   return { store, transactions, imports };
 }
+
+describe('memory store rules', () => {
+  it('keeps a business’s rule for a merchant next to the personal one, and overwrites within a side', async () => {
+    const { store } = await setup();
+    const rules = () => latest<Rule[]>(store.watchRules);
+    await store.saveRule('TIM HORTONS', 'coffee', 'personal');
+    await store.saveRule('TIM HORTONS', 'biz-meals', 'business');
+    await store.saveRule('TIM HORTONS', 'dining', 'personal');
+    expect((await rules()).map((r) => [r.id, r.categoryId]).sort()).toEqual([
+      ['business--tim-hortons', 'biz-meals'],
+      ['tim-hortons', 'dining'],
+    ]);
+  });
+});
 
 describe('memory store imports', () => {
   it('records an import of the rows it added, and stamps them with its ID', async () => {

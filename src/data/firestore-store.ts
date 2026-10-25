@@ -19,6 +19,7 @@ import {
   type QueryDocumentSnapshot,
 } from 'firebase/firestore';
 
+import { ruleId } from '@/lib/business';
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import { accountRestore, importRecord } from '@/lib/imports';
@@ -180,9 +181,9 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
       await deleteDoc(doc(col('categories'), id));
     },
 
-    async saveRule(pattern, categoryId) {
-      // One rule per pattern: the ID is derived from it, so re-saving overwrites.
-      const id = pattern.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 120) || randomId();
+    async saveRule(pattern, categoryId, side) {
+      // One rule per pattern and side: the ID is derived from them, so re-saving overwrites.
+      const id = ruleId(pattern, side) || randomId();
       inBackground(setDoc(doc(col('rules'), id), { pattern, categoryId, createdAt: Date.now() }));
     },
     async deleteRule(id) {

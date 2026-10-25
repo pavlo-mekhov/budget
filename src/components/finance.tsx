@@ -7,11 +7,11 @@ import { isCreatedSide, unlink } from '@/data/transfer-actions';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 import { editedBalanceCents, editedBalanceUpdatedAt } from '@/lib/balances';
-import { matchesPattern, normalizePattern, rulePatternFor } from '@/lib/categorize';
+import { normalizePattern, rulePatternFor } from '@/lib/categorize';
 import { addMonths, formatDay, formatMonth, monthKey, parseDate, todayISO } from '@/lib/dates';
 import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { centsToInput, formatMoney, parseUserMoney } from '@/lib/money';
-import { businessOf, categoryFitsOwner, categoryGroupsFor, needsCategory, ownerPatch } from '@/lib/business';
+import { businessOf, categoryFitsOwner, categoryGroupsFor, needsCategory, ownerPatch, rowsToRefile, ruleSide } from '@/lib/business';
 import { MAX_DESCRIPTION_LENGTH, type Account, type Category, type CategoryGroup, type Transaction } from '@/lib/types';
 
 import { useSheetConfirm } from './confirm';
@@ -224,16 +224,8 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
     keepCategoryFor(pickedOwner ?? shownOwnerIn(id));
   };
   const matching = useMemo(() => {
-    if (!categoryChanged || !remember || cleanPattern.length < 3) return [];
-    // Only touch transactions that were uncategorized or auto-filed the same way as this one, and whose
-    // money has the same owner: a business's category on a personal row would count nowhere.
-    return siblings.filter(
-      (t) =>
-        t.id !== transaction?.id &&
-        (t.categoryId === null || t.categoryId === transaction?.categoryId) &&
-        (businessOf(t, accountsById, profile?.businesses ?? []) ?? '') === owner &&
-        matchesPattern(t.description, cleanPattern)
-    );
+    if (!transaction || !categoryChanged || !remember || cleanPattern.length < 3) return [];
+    return rowsToRefile(siblings, transaction, cleanPattern, owner || null, accountsById, profile?.businesses ?? []);
   }, [categoryChanged, remember, cleanPattern, siblings, transaction, accountsById, profile?.businesses, owner]);
 
   async function save() {
@@ -261,7 +253,8 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
           ...ownerPatch(transaction, accountId, owner || null, accountsById, businesses),
         });
         if (categoryChanged && remember && cleanPattern.length >= 3) {
-          await store.saveRule(cleanPattern, categoryId!);
+          // Saved for the side its category is on, next to the other side's rule for this merchant.
+          await store.saveRule(cleanPattern, categoryId!, ruleSide(categoryId!, categoriesById));
           if (matching.length) await store.recategorize(matching.map((t) => t.id), categoryId);
         }
       } else {

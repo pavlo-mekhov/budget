@@ -166,6 +166,9 @@ export interface Rule {
   createdAt: number;
 }
 
+/** Whose money a rule files: a business's (it has a business category) or personal (any other). */
+export type RuleSide = 'business' | 'personal';
+
 export interface BudgetTargets {
   needs: number;
   wants: number;
