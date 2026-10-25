@@ -1,0 +1,154 @@
+import { useMemo, useState } from 'react';
+import { StyleSheet, View } from 'react-native';
+
+import { ThemedText } from '@/components/themed-text';
+import { Button, Card, ChipGroup, Divider, InlineError } from '@/components/ui';
+import { Spacing } from '@/constants/theme';
+import { useFinance, useTransactions } from '@/data/finance';
+import { addOtherSide, linkPair, markNotTransfer } from '@/data/transfer-actions';
+import { formatDay } from '@/lib/dates';
+import { formatMoney } from '@/lib/money';
+import { findOneSidedTransfers, findTransferPairs, MAX_TRANSFER_DAYS, type TransferPair } from '@/lib/transfers';
+import { ownNamesOf, type DateRange, type Transaction } from '@/lib/types';
+
+const shown = 5;
+
+/** The days either side of `range`, so a transfer whose other side posted next month still pairs. */
+function widen({ from, to }: DateRange): DateRange {
+  const shift = (date: string, days: number) => new Date(Date.parse(`${date}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
+  return { from: shift(from, -MAX_TRANSFER_DAYS), to: shift(to, MAX_TRANSFER_DAYS) };
+}
+
+/**
+ * Suggested transfers between the user's own accounts in this month, to link or dismiss. Linked ones
+ * leave the budget: a card payment isn't spending, and money from savings isn't income.
+ */
+export function TransfersReview({ range }: { range: DateRange }) {
+  const { accounts, accountsById, categories, profile, store } = useFinance();
+  const wide = useMemo(() => widen(range), [range]);
+  const transactions = useTransactions(wide);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [showAll, setShowAll] = useState(false);
+  const [sideFor, setSideFor] = useState<string | null>(null);
+
+  const { pairs, oneSided } = useMemo(() => {
+    const all = transactions ?? [];
+    const inMonth = (t: Transaction) => t.date >= range.from && t.date <= range.to;
+    const found = findTransferPairs(all);
+    return {
+      pairs: found.filter((p) => inMonth(p.out) || inMonth(p.in)),
+      oneSided: findOneSidedTransfers(all, found, categories, ownNamesOf(profile)).filter(inMonth),
+    };
+  }, [transactions, categories, profile, range]);
+
+  const total = pairs.length + oneSided.length;
+  if (!total) return null;
+
+  async function run(key: string, action: () => Promise<void>) {
+    setBusy(key);
+    setError(null);
+    try {
+      await action();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Couldn’t save that.');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const items: ({ kind: 'pair'; pair: TransferPair } | { kind: 'one'; t: Transaction })[] = [
+    ...pairs.map((pair) => ({ kind: 'pair' as const, pair })),
+    ...oneSided.map((t) => ({ kind: 'one' as const, t })),
+  ];
+
+  return (
+    <Card title={`Transfers to review (${total})`}>
+      <ThemedText type="small" themeColor="textSecondary">
+        Money moving between your own accounts isn’t spending or income. Link both sides, or say it isn’t a transfer.
+      </ThemedText>
+      <InlineError message={error} />
+      {(showAll ? items : items.slice(0, shown)).map((item, i) => {
+        const key = item.kind === 'pair' ? `${item.pair.out.id}|${item.pair.in.id}` : item.t.id;
+        return (
+          <View key={key} style={{ gap: Spacing.two }}>
+            {i > 0 ? <Divider /> : null}
+            {item.kind === 'pair' ? (
+              <>
+                <Side t={item.pair.out} />
+                <Side t={item.pair.in} />
+                <View style={styles.actions}>
+                  <Button size="sm" variant="primary" icon="check" label="Link as a transfer" loading={busy === key} disabled={!!busy} onPress={() => run(key, () => linkPair(store, item.pair, accountsById, categories))} />
+                  <Button size="sm" variant="ghost" label="Not a transfer" disabled={!!busy} onPress={() => run(key, () => markNotTransfer(store, [item.pair.out, item.pair.in]))} />
+                </View>
+              </>
+            ) : (
+              <>
+                <Side t={item.t} />
+                <ThemedText type="small" themeColor="textSecondary">
+                  This looks like money {item.t.amountCents < 0 ? 'to' : 'from'} another of your accounts. If you track that account here,
+                  add the other side to it.
+                </ThemedText>
+                {sideFor === item.t.id ? (
+                  <ChipGroup
+                    label="Other side in"
+                    options={accounts.filter((a) => a.id !== item.t.accountId).map((a) => ({ value: a.id, label: a.name }))}
+                    value={null}
+                    disabled={!!busy}
+                    onChange={(id) => {
+                      const target = accountsById.get(id);
+                      if (target) void run(key, () => addOtherSide(store, item.t, target, accountsById, categories)).then(() => setSideFor(null));
+                    }}
+                  />
+                ) : null}
+                <View style={styles.actions}>
+                  {accounts.length > 1 && sideFor !== item.t.id ? (
+                    <Button size="sm" label="Add the other side" disabled={!!busy} onPress={() => setSideFor(item.t.id)} />
+                  ) : null}
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    icon="check"
+                    label="Mark as a transfer"
+                    loading={busy === key}
+                    disabled={!!busy}
+                    onPress={() => run(key, () => store.updateTransaction(item.t.id, { categoryId: categories.some((c) => c.id === 'transfer') ? 'transfer' : (categories.find((c) => c.group === 'transfer')?.id ?? null) }))}
+                  />
+                  <Button size="sm" variant="ghost" label="Not a transfer" disabled={!!busy} onPress={() => run(key, () => markNotTransfer(store, [item.t]))} />
+                </View>
+              </>
+            )}
+          </View>
+        );
+      })}
+      {items.length > shown ? (
+        <Button size="sm" variant="ghost" label={showAll ? 'Show fewer' : `Show all ${items.length}`} onPress={() => setShowAll((v) => !v)} style={{ alignSelf: 'flex-start', paddingHorizontal: 8 }} />
+      ) : null}
+    </Card>
+  );
+}
+
+function Side({ t }: { t: Transaction }) {
+  const { accountsById } = useFinance();
+  const account = accountsById.get(t.accountId);
+  return (
+    <View style={styles.side}>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <ThemedText type="small" numberOfLines={1}>
+          {t.description}
+        </ThemedText>
+        <ThemedText type="caption" numberOfLines={1}>
+          {account?.name ?? 'Deleted account'} · {formatDay(t.date)}
+        </ThemedText>
+      </View>
+      <ThemedText type="small" tabular style={{ fontWeight: 600 }}>
+        {formatMoney(t.amountCents, { currency: account?.currency, signed: t.amountCents > 0 })}
+      </ThemedText>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  side: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two },
+  actions: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two },
+});

@@ -3,6 +3,7 @@ import { Pressable, StyleSheet, View } from 'react-native';
 
 import { Spacing, type Theme } from '@/constants/theme';
 import { useFinance } from '@/data/finance';
+import { isCreatedSide, unlink } from '@/data/transfer-actions';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 import { editedBalanceCents, editedBalanceUpdatedAt } from '@/lib/balances';
@@ -262,7 +263,15 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
       destructive: true,
     });
     if (!ok) return;
-    await store.deleteTransaction(transaction.id);
+    // Free the other side of a transfer, or delete it if this app created it.
+    await unlink(store, transaction);
+    if (!isCreatedSide(transaction.id)) await store.deleteTransaction(transaction.id);
+    onClose();
+  }
+
+  async function unlinkTransfer() {
+    if (!transaction) return;
+    await unlink(store, transaction);
     onClose();
   }
 
@@ -325,6 +334,18 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
         </View>
       ) : null}
       <TextField label="Notes" value={notes} onChangeText={setNotes} multiline placeholder="Optional" />
+      {transaction?.transferId ? (
+        <View style={styles.rememberBox}>
+          <ThemedText type="small" themeColor="textSecondary">
+            {isCreatedSide(transaction.id)
+              ? 'Added as the other side of a transfer. Unlinking removes it.'
+              : isCreatedSide(transaction.transferId)
+                ? 'A transfer: its other side was added to the other account by hand. Unlinking removes that side.'
+                : 'A transfer between two of your accounts, linked to its other side.'}
+          </ThemedText>
+          <Button size="sm" label="Unlink" onPress={unlinkTransfer} style={{ alignSelf: 'flex-start' }} />
+        </View>
+      ) : null}
       <InlineError message={error} />
     </Sheet>
   );

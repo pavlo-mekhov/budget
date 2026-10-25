@@ -232,14 +232,20 @@ function capDescription(s: string): string {
  * identical rows on one day (two $3.30 fares) stay apart, and a later statement overlapping this one
  * gives the shared rows the same IDs.
  */
-export function buildPdfTransactions(statement: NeoStatement, accountId: string, rules: Rule[], validCategoryIds: Set<string>): NewTransaction[] {
+export function buildPdfTransactions(
+  statement: NeoStatement,
+  accountId: string,
+  rules: Rule[],
+  validCategoryIds: Set<string>,
+  ownNames: string[] = []
+): NewTransaction[] {
   return statement.rows.map((r) => ({
     id: `pdf-${stableHash(`${accountId}|${r.date}|${r.amountCents}|${r.description.toUpperCase()}|${r.balanceCents}`)}`,
     accountId,
     date: r.date,
     amountCents: r.amountCents,
     description: r.description || 'Neo transaction',
-    categoryId: categorize(r.description, r.amountCents, rules, validCategoryIds).categoryId,
+    categoryId: categorize(r.description, r.amountCents, rules, validCategoryIds, ownNames).categoryId,
     notes: '',
     source: 'pdf',
   }));

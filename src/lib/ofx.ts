@@ -234,7 +234,8 @@ export function buildOfxTransactions(
   accountId: string,
   rules: Rule[],
   validCategoryIds: Set<string>,
-  invertAmounts: boolean
+  invertAmounts: boolean,
+  ownNames: string[] = []
 ): { transactions: NewTransaction[]; errors: OfxRowError[] } {
   const seen = new Map<string, number>();
   const fitIdCount = new Map<string, number>();
@@ -261,7 +262,7 @@ export function buildOfxTransactions(
       date: t.date,
       amountCents,
       description,
-      categoryId: categorize(description, amountCents, rules, validCategoryIds).categoryId,
+      categoryId: categorize(description, amountCents, rules, validCategoryIds, ownNames).categoryId,
       notes: '',
       source: 'ofx',
     });
