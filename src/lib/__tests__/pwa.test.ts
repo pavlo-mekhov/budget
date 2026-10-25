@@ -1,7 +1,19 @@
 import { readFileSync } from 'fs';
 import { join } from 'path';
 
-import { classifySharedFile, entryScriptOf, extensionOf, IMAGE_EXTENSIONS, isNewDeploy, pickSharedFile, SHARE_CACHE, SHARE_INBOX, STATEMENT_EXTENSIONS } from '../pwa';
+import {
+  classifySharedFile,
+  entryScriptOf,
+  extensionOf,
+  IMAGE_EXTENSIONS,
+  isNewDeploy,
+  pickSharedFile,
+  SHARE_CACHE,
+  SHARE_INBOX,
+  SHELL_FILE,
+  shellFilesOf,
+  STATEMENT_EXTENSIONS,
+} from '../pwa';
 
 const publicDir = join(__dirname, '..', '..', '..', 'public');
 
@@ -90,6 +102,35 @@ describe('deploy check', () => {
   });
 });
 
+describe('shellFilesOf', () => {
+  const origin = 'https://budget.web.app';
+  // As `expo export --platform web` writes it.
+  const exported =
+    '<link rel="icon" href="/favicon.ico"/><link rel="manifest" href="/manifest.webmanifest" />' +
+    '<link rel="preload" href="/_expo/static/css/global-f946.css" as="style">\n<link rel="stylesheet" href="/_expo/static/css/global-f946.css"></head>' +
+    '<body><div id="root"></div><script src="/_expo/static/js/web/__expo-metro-runtime-9f1a.js" defer></script>' +
+    '<script src="/_expo/static/js/web/__common-0e60.js" defer></script><script src="/_expo/static/js/web/entry-9261.js" defer></script></body>';
+
+  it('lists every build file the page loads, once each', () => {
+    expect(shellFilesOf(exported, origin)).toEqual([
+      '/_expo/static/css/global-f946.css',
+      '/_expo/static/js/web/__expo-metro-runtime-9f1a.js',
+      '/_expo/static/js/web/__common-0e60.js',
+      '/_expo/static/js/web/entry-9261.js',
+    ]);
+  });
+
+  it('keeps same-origin files only', () => {
+    expect(shellFilesOf('<script src="https://budget.web.app/_expo/static/js/web/entry-00ff.js"></script>', origin)).toEqual(['/_expo/static/js/web/entry-00ff.js']);
+    expect(shellFilesOf('<script src="https://cdn.example.com/_expo/static/js/web/entry-00ff.js"></script>', origin)).toEqual([]);
+    expect(shellFilesOf('<script src="/vendor/_expo/static/x.js"></script>', origin)).toEqual([]);
+  });
+
+  it('finds nothing in a page that is not the app', () => {
+    expect(shellFilesOf('<html>Sign in to Wi-Fi</html>', origin)).toEqual([]);
+  });
+});
+
 describe('public/ files', () => {
   const manifest = JSON.parse(readFileSync(join(publicDir, 'manifest.webmanifest'), 'utf8'));
   const sw = readFileSync(join(publicDir, 'sw.js'), 'utf8');
@@ -99,6 +140,10 @@ describe('public/ files', () => {
     expect(sw).toContain(`const SHARE_INBOX = '${SHARE_INBOX}';`);
     expect(manifest.share_target.action).toBe('/share');
     expect(sw).toContain("url.pathname === '/share'");
+  });
+
+  it('the service worker finds the build files a page loads the way the app does', () => {
+    expect(sw).toContain(`const SHELL_FILE = /${SHELL_FILE.source}/g;`);
   });
 
   it('the share target accepts every kind of file the app can use', () => {

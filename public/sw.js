@@ -1,7 +1,8 @@
 /* Budget's service worker: a minimal, safe one.
  *
  * - Pages (navigations): network first, so a deploy reaches the user on the next load. Offline, the last
- *   index.html seen is shown instead (the app is a single-page app: every route is the same index.html).
+ *   index.html whose build files were all cached is shown instead (the app is a single-page app: every
+ *   route is the same index.html).
  * - Hashed build files (/_expo/static/, /assets/): cache first. Their names change whenever their
  *   content does, so a cached copy is never stale.
  * - Everything else, and anything on another origin (Firestore, Firebase Auth, Google sign-in, Storage),
@@ -28,13 +29,15 @@ const SHARE_INBOX = '/share-inbox/';
 const SHELL_URL = '/';
 // Each deploy adds a few hashed files; keep the newest ones so the cache doesn't grow forever.
 const MAX_STATIC_ENTRIES = 60;
+// Every build file a page loads: its src= and href= under /_expo/static/. Keep in step with src/lib/pwa.ts.
+const SHELL_FILE = /\b(?:src|href)="([^"]*\/_expo\/static\/[^"]+)"/g;
 
 self.addEventListener('install', (event) => {
-  // Only the tiny HTML shell is fetched up front; the app's files are cached as the page loads them.
+  // Only the HTML shell and the build files it loads are fetched up front. The page registering this
+  // worker has just loaded those files, so they come from the browser's HTTP cache.
   event.waitUntil(
-    caches
-      .open(SHELL_CACHE)
-      .then((cache) => cache.add(new Request(SHELL_URL, { cache: 'no-cache' })))
+    fetch(SHELL_URL, { cache: 'no-cache', credentials: 'same-origin' })
+      .then((response) => (response.ok && isHtml(response) ? keepShell(response) : undefined))
       .catch(() => undefined)
       .then(() => self.skipWaiting())
   );
@@ -72,7 +75,7 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   if (request.mode === 'navigate' && isAppRoute(url)) {
-    event.respondWith(networkFirstPage());
+    event.respondWith(networkFirstPage(event));
     return;
   }
   if (isHashedAsset(url)) {
@@ -95,15 +98,13 @@ function isHashedAsset(url) {
  * Every route is the same index.html, so fetch that (revalidated, never a stale HTTP-cached copy) and
  * keep it for offline. The address bar keeps the route; the app's router reads it from there.
  */
-async function networkFirstPage() {
+async function networkFirstPage(event) {
   try {
     let response = await fetch(SHELL_URL, { cache: 'no-cache', credentials: 'same-origin' });
     // A page can't be answered with a redirected response (a host that redirects '/', say): copy it.
     if (response.redirected) response = new Response(response.body, { status: response.status, statusText: response.statusText, headers: response.headers });
-    if (response.ok && isHtml(response)) {
-      const copy = response.clone();
-      caches.open(SHELL_CACHE).then((cache) => cache.put(SHELL_URL, copy)).catch(() => undefined);
-    }
+    // Kept for offline once its build files are too; the page doesn't wait for that.
+    if (response.ok && isHtml(response)) event.waitUntil(keepShell(response.clone()));
     return response;
   } catch (error) {
     const cached = await caches.match(SHELL_URL, { cacheName: SHELL_CACHE });
@@ -112,17 +113,72 @@ async function networkFirstPage() {
   }
 }
 
+/**
+ * Keeps a page as the offline copy, but only once every build file it loads is in the static cache,
+ * fetching any that aren't. A page kept before its files (a load cut off on a weak signal) would open
+ * blank offline, while the previous page and its files still work: so if any file can't be had, or
+ * the page names none (not the app: a captive portal's page, say), the previous page stays.
+ */
+async function keepShell(response) {
+  try {
+    const files = shellFilesOf(await response.clone().text());
+    if (!files.length) return;
+    const kept = await Promise.all(files.map(ensureCached));
+    if (!kept.every(Boolean)) return;
+    await (await caches.open(SHELL_CACHE)).put(SHELL_URL, response);
+  } catch {
+    // Keep the previous page.
+  }
+}
+
+/** The same-origin build files (absolute URLs) a page loads. Keep in step with shellFilesOf in src/lib/pwa.ts. */
+function shellFilesOf(html) {
+  const urls = new Set();
+  for (const m of html.matchAll(SHELL_FILE)) {
+    const url = new URL(m[1], self.location.origin);
+    if (url.origin === self.location.origin && url.pathname.startsWith('/_expo/static/')) urls.add(url.href);
+  }
+  return [...urls];
+}
+
 async function cacheFirst(request) {
   const cache = await caches.open(STATIC_CACHE);
-  const cached = await cache.match(request);
+  const cached = (await cache.match(request)) || ((await fetching.get(request.url)) && (await cache.match(request)));
   if (cached) return cached;
-  const response = await fetch(request);
-  // Firebase Hosting answers a file that's gone (an old build's) with index.html: never keep that as a script.
-  if (response.status === 200 && response.type === 'basic' && !isHtml(response)) {
-    await cache.put(request, response.clone());
-    trimStatic();
-  }
+  const response = fetch(request);
+  await intoCache(request.url, response.then((r) => r.clone()));
   return response;
+}
+
+/** Whether a build file is in the static cache, fetching it if it isn't. */
+async function ensureCached(url) {
+  const cache = await caches.open(STATIC_CACHE);
+  // Waits for a fetch already under way (the page's own). If that one fails (the page was closed, say),
+  // this one isn't tied to the page, so it tries again.
+  if ((await cache.match(url)) || (await fetching.get(url))) return true;
+  return intoCache(url, fetch(url, { credentials: 'same-origin' }));
+}
+
+// Build files on their way into the static cache, by URL: a promise of whether each got there. The page
+// and keepShell often want the same files at once (a 2.7 MB entry script), so one waits for the other.
+const fetching = new Map();
+
+/** Puts a fetched build file into the static cache. Resolves to whether it was kept; never rejects. */
+function intoCache(url, responsePromise) {
+  const done = responsePromise
+    .then(async (response) => {
+      // Firebase Hosting answers a file that's gone (an old build's) with index.html: never keep that as a script.
+      if (response.status !== 200 || response.type !== 'basic' || isHtml(response)) return false;
+      await (await caches.open(STATIC_CACHE)).put(url, response);
+      trimStatic();
+      return true;
+    })
+    .catch(() => false);
+  fetching.set(url, done);
+  done.then(() => {
+    if (fetching.get(url) === done) fetching.delete(url);
+  });
+  return done;
 }
 
 function isHtml(response) {
@@ -137,8 +193,13 @@ function trimStatic() {
       try {
         const cache = await caches.open(STATIC_CACHE);
         const keys = await cache.keys();
+        // The offline page's own files stay, however old: it can't start without them. A newer build's
+        // files, waiting for its page to replace that one (keepShell), are the newest, so they stay too.
+        const shell = await caches.match(SHELL_URL, { cacheName: SHELL_CACHE });
+        const needed = new Set(shell ? shellFilesOf(await shell.text()) : []);
         // keys() lists entries oldest first.
-        await Promise.all(keys.slice(0, Math.max(0, keys.length - MAX_STATIC_ENTRIES)).map((k) => cache.delete(k)));
+        const old = keys.filter((k) => !needed.has(k.url));
+        await Promise.all(old.slice(0, Math.max(0, keys.length - MAX_STATIC_ENTRIES)).map((k) => cache.delete(k)));
       } finally {
         trimming = null;
       }

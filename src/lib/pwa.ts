@@ -83,6 +83,23 @@ export function entryScriptOf(html: string): string | null {
   return m[1].replace(/^https?:\/\/[^/]+/, '');
 }
 
+/**
+ * Every build file (/_expo/static/: scripts and stylesheets) an exported index.html loads, as paths
+ * on `origin`. The page can't start without all of them, so the service worker keeps a new index.html
+ * for offline only once they're all cached. Files on other origins aren't the worker's to cache.
+ * public/sw.js has its own copy (it can't import this): keep the two in step.
+ */
+export const SHELL_FILE = /\b(?:src|href)="([^"]*\/_expo\/static\/[^"]+)"/g;
+
+export function shellFilesOf(html: string, origin: string): string[] {
+  const paths = new Set<string>();
+  for (const m of html.matchAll(SHELL_FILE)) {
+    const url = new URL(m[1], origin);
+    if (url.origin === origin && url.pathname.startsWith('/_expo/static/')) paths.add(url.pathname + url.search);
+  }
+  return [...paths];
+}
+
 /** Whether the deployed index.html runs a different build from the one on screen. Unknown counts as no. */
 export function isNewDeploy(currentEntry: string | null, deployedHtml: string): boolean {
   const deployed = entryScriptOf(deployedHtml);
