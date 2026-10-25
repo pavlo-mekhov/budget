@@ -44,6 +44,15 @@ describe('findTransferPairs', () => {
     const out3 = tx('o3', 'chq', '2026-10-03', -10000, 'INTERNET TRANSFER');
     expect(findTransferPairs([out2, out3, in1]).map((p) => [p.out.id, p.in.id])).toEqual([['o3', 'i1']]);
   });
+
+  it('skips a pair the user dismissed, leaving both sides free to pair with others', () => {
+    const payment = tx('pay', 'chq', '2026-10-01', -100000, 'CIBC VISA PAYMENT');
+    const rent = tx('rent', 'chq', '2026-10-02', -100000, 'E-TRANSFER SENT JOHN LANDLORD', { notTransferWith: ['rcv'] });
+    const received = tx('rcv', 'visa', '2026-10-02', 100000, 'PAYMENT THANK YOU', { notTransferWith: ['rent'] });
+    expect(findTransferPairs([payment, rent, received]).map((p) => [p.out.id, p.in.id])).toEqual([['pay', 'rcv']]);
+    // Either side remembering it is enough.
+    expect(findTransferPairs([{ ...rent, notTransferWith: undefined }, received])).toEqual([]);
+  });
 });
 
 describe('own names', () => {
@@ -92,7 +101,8 @@ describe('findOneSidedTransfers', () => {
     const dismissed = tx('d', 'neo', '2026-10-21', -100, 'Transfer to Savings', { notTransfer: true });
     const linked = tx('l', 'neo', '2026-10-22', -100, 'Transfer to Savings', { transferId: 'x' });
     const coffee = tx('c', 'neo', '2026-10-22', -210, 'TIM HORTONS');
-    expect(findOneSidedTransfers([toSavings, filed, dismissed, linked, coffee], [], categories, []).map((t) => t.id)).toEqual(['s']);
+    const marked = tx('m', 'neo', '2026-10-23', -100, 'Transfer to Savings', { categoryId: 'emergency-fund', noOtherSide: true });
+    expect(findOneSidedTransfers([toSavings, filed, dismissed, linked, coffee, marked], [], categories, []).map((t) => t.id)).toEqual(['s']);
     const pair = { out: toSavings, in: tx('i', 'sav', '2026-10-20', 25000), days: 0 };
     expect(findOneSidedTransfers([toSavings], [pair], categories, [])).toEqual([]);
   });

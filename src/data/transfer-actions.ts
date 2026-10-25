@@ -21,6 +21,22 @@ export async function markNotTransfer(store: FinanceStore, transactions: Transac
   await Promise.all(transactions.map((t) => store.updateTransaction(t.id, { notTransfer: true })));
 }
 
+/** Never suggest these two as a pair again. Each can still pair with another transaction. */
+export async function markNotPair(store: FinanceStore, pair: TransferPair) {
+  await Promise.all([
+    store.updateTransaction(pair.out.id, { notTransferWith: [...(pair.out.notTransferWith ?? []), pair.in.id] }),
+    store.updateTransaction(pair.in.id, { notTransferWith: [...(pair.in.notTransferWith ?? []), pair.out.id] }),
+  ]);
+}
+
+/**
+ * File a transfer whose other side isn't tracked here the way linking would (money going out to savings
+ * keeps its savings category), and stop listing it for review.
+ */
+export async function markOneSided(store: FinanceStore, t: Transaction, accountsById: Map<string, Account>, categories: Category[]) {
+  await store.updateTransaction(t.id, { categoryId: linkCategory(t, accountsById.get(t.accountId), undefined, categories), noOtherSide: true });
+}
+
 /**
  * Add the other side of a one-sided transfer to `target` (an account with no statement of its own, like
  * Neo Savings) and link the two. Adding needs the server, as imports do.

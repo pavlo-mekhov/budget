@@ -275,6 +275,12 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
     onClose();
   }
 
+  async function suggestTransferAgain() {
+    if (!transaction) return;
+    await store.updateTransaction(transaction.id, { notTransfer: false });
+    onClose();
+  }
+
   return (
     <Sheet
       visible={visible}
@@ -344,6 +350,14 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
                 : 'A transfer between two of your accounts, linked to its other side.'}
           </ThemedText>
           <Button size="sm" label="Unlink" onPress={unlinkTransfer} style={{ alignSelf: 'flex-start' }} />
+        </View>
+      ) : null}
+      {transaction?.notTransfer ? (
+        <View style={styles.rememberBox}>
+          <ThemedText type="small" themeColor="textSecondary">
+            You said this isn’t a transfer, so it’s never suggested as one.
+          </ThemedText>
+          <Button size="sm" label="Suggest it as a transfer again" onPress={suggestTransferAgain} style={{ alignSelf: 'flex-start' }} />
         </View>
       ) : null}
       <InlineError message={error} />

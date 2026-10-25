@@ -5,7 +5,7 @@ import { ThemedText } from '@/components/themed-text';
 import { Button, Card, ChipGroup, Divider, InlineError } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
 import { useFinance, useTransactions } from '@/data/finance';
-import { addOtherSide, linkPair, markNotTransfer } from '@/data/transfer-actions';
+import { addOtherSide, linkPair, markNotPair, markNotTransfer, markOneSided } from '@/data/transfer-actions';
 import { formatDay } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
 import { findOneSidedTransfers, findTransferPairs, MAX_TRANSFER_DAYS, type TransferPair } from '@/lib/transfers';
@@ -79,7 +79,7 @@ export function TransfersReview({ range }: { range: DateRange }) {
                 <Side t={item.pair.in} />
                 <View style={styles.actions}>
                   <Button size="sm" variant="primary" icon="check" label="Link as a transfer" loading={busy === key} disabled={!!busy} onPress={() => run(key, () => linkPair(store, item.pair, accountsById, categories))} />
-                  <Button size="sm" variant="ghost" label="Not a transfer" disabled={!!busy} onPress={() => run(key, () => markNotTransfer(store, [item.pair.out, item.pair.in]))} />
+                  <Button size="sm" variant="ghost" label="Not a transfer" disabled={!!busy} onPress={() => run(key, () => markNotPair(store, item.pair))} />
                 </View>
               </>
             ) : (
@@ -112,7 +112,7 @@ export function TransfersReview({ range }: { range: DateRange }) {
                     label="Mark as a transfer"
                     loading={busy === key}
                     disabled={!!busy}
-                    onPress={() => run(key, () => store.updateTransaction(item.t.id, { categoryId: categories.some((c) => c.id === 'transfer') ? 'transfer' : (categories.find((c) => c.group === 'transfer')?.id ?? null) }))}
+                    onPress={() => run(key, () => markOneSided(store, item.t, accountsById, categories))}
                   />
                   <Button size="sm" variant="ghost" label="Not a transfer" disabled={!!busy} onPress={() => run(key, () => markNotTransfer(store, [item.t]))} />
                 </View>

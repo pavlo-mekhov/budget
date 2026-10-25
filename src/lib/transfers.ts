@@ -27,8 +27,9 @@ const TRANSFER_HINT = /\b(TRANSFER|TFR|XFER|PAYMENT|PAIEMENT|VIREMENT)\b/;
 
 /**
  * Suggested pairs among these transactions: equal and opposite amounts in two different accounts, at most
- * MAX_TRANSFER_DAYS apart, neither linked already nor marked "not a transfer". Each transaction is in one
- * pair at most: the closest dates win, then descriptions that mention a transfer.
+ * MAX_TRANSFER_DAYS apart, neither linked already nor marked "not a transfer", and not a pair the user
+ * dismissed. Each transaction is in one pair at most: the closest dates win, then descriptions that mention
+ * a transfer.
  */
 export function findTransferPairs(transactions: Transaction[]): TransferPair[] {
   const open = transactions.filter((t) => t.amountCents !== 0 && !t.transferId && !t.notTransfer);
@@ -38,7 +39,7 @@ export function findTransferPairs(transactions: Transaction[]): TransferPair[] {
   for (const out of open) {
     if (out.amountCents > 0) continue;
     for (const inn of ins.get(-out.amountCents) ?? []) {
-      if (inn.accountId === out.accountId) continue;
+      if (inn.accountId === out.accountId || out.notTransferWith?.includes(inn.id) || inn.notTransferWith?.includes(out.id)) continue;
       const days = Math.abs(dayNumber(inn.date) - dayNumber(out.date));
       if (days > MAX_TRANSFER_DAYS) continue;
       const hints = [out, inn].filter((t) => TRANSFER_HINT.test(normalizeDescription(t.description))).length;
@@ -69,7 +70,7 @@ export function looksLikeOwnTransfer(description: string, ownNames: string[]): b
 /**
  * Transactions that say they're transfers to or from the user's own accounts but have no other side here
  * (it's in an account with no statement, like Neo Savings). Leaves out ones in a transfer category already,
- * linked, in a suggested pair, or marked "not a transfer".
+ * linked, in a suggested pair, marked as a transfer with no other side here, or marked "not a transfer".
  */
 export function findOneSidedTransfers(transactions: Transaction[], pairs: TransferPair[], categories: Category[], ownNames: string[]): Transaction[] {
   const transferIds = new Set(categories.filter((c) => c.group === 'transfer').map((c) => c.id));
@@ -79,6 +80,7 @@ export function findOneSidedTransfers(transactions: Transaction[], pairs: Transf
       t.amountCents !== 0 &&
       !t.transferId &&
       !t.notTransfer &&
+      !t.noOtherSide &&
       !paired.has(t.id) &&
       !(t.categoryId && transferIds.has(t.categoryId)) &&
       looksLikeOwnTransfer(t.description, ownNames)

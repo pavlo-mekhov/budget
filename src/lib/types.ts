@@ -117,6 +117,10 @@ export interface Transaction {
   transferId?: string | null;
   /** User said this isn't a transfer, so it's never suggested as one. */
   notTransfer?: boolean;
+  /** Transactions the user said aren't this one's other side, so they're never suggested as a pair with it. */
+  notTransferWith?: string[];
+  /** User marked this a transfer whose other side isn't tracked here, so it isn't listed for review again. */
+  noOtherSide?: boolean;
   createdAt: number;
 }
 
