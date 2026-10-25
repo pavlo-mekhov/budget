@@ -37,6 +37,7 @@ type MediaType = NonNullable<ReturnType<typeof mediaTypeOf>>;
  * that document and returned. Each receipt is read once: it's claimed ('pending' to 'reading') before Claude is
  * called. A transaction's first receipt is linked to it at the claim (so reopening it shows the read going on, or
  * why it failed); a replacement only once it's read, so a refused or failed one leaves the earlier receipt linked.
+ * Of overlapping reads, the receipt claimed last stays linked, whichever finishes last.
  */
 export const readReceipt = onCall({ region: REGION, secrets: [anthropicKey], memory: '512MiB', timeoutSeconds: 300, maxInstances: 3 }, async (request) => {
   const uid = request.auth?.uid;
@@ -132,10 +133,16 @@ async function readClaimed(doc: DocumentReference, transaction: DocumentReferenc
   } catch {
     throw new HttpsError('internal', await failed('The receipt couldn’t be read. Try a clearer photo.'));
   }
-  // One write: a read receipt is always the one linked (a replacement is linked only now).
-  const batch = doc.firestore.batch();
-  batch.update(doc, { status: 'read', result, readAt: Date.now() });
-  batch.update(transaction, { receiptId: doc.id });
-  await batch.commit();
+  // One write: saved as read, and linked (a replacement only now) unless the linked receipt was claimed later. Reads
+  // on one transaction can overlap and finish in any order, so the last claimed wins, not the last to finish.
+  await doc.firestore.runTransaction(async (tx) => {
+    const [own, row] = await tx.getAll(doc, transaction);
+    const linked: unknown = row.get('receiptId');
+    const other = typeof linked === 'string' && linked !== doc.id && ID.test(linked) ? await tx.get(doc.parent.doc(linked)) : null;
+    // A missing or unreadable linked receipt counts as older.
+    const otherAt: unknown = other?.get('readingAt');
+    tx.update(doc, { status: 'read', result, readAt: Date.now() });
+    if (!(typeof otherAt === 'number' && otherAt > Number(own.get('readingAt')))) tx.update(transaction, { receiptId: doc.id });
+  });
   return { result };
 }
