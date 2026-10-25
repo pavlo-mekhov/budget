@@ -3,7 +3,7 @@ import { initializeApp } from 'firebase-admin/app';
 import { getFirestore, type DocumentReference } from 'firebase-admin/firestore';
 import { getStorage } from 'firebase-admin/storage';
 import { HttpsError, onCall } from 'firebase-functions/https';
-import { defineSecret, defineString } from 'firebase-functions/params';
+import { defineSecret } from 'firebase-functions/params';
 
 import { mediaTypeOf, RECEIPT_PROMPT, RECEIPT_SCHEMA } from './receipt';
 
@@ -15,15 +15,6 @@ const anthropicKey = defineSecret('ANTHROPIC_API_KEY');
 /** Next to the Firestore database (Toronto). */
 const REGION = 'northamerica-northeast2';
 const MAX_BYTES = 10 * 1024 * 1024;
-
-/**
- * Who may read receipts: user IDs separated by commas. Sign-up is open and each read is a paid call on the
- * owner's key, so nobody else can. Asked for on deploy and kept in functions/.env.<projectId>.
- */
-const readerUids = defineString('RECEIPT_READER_UIDS', {
-  label: 'Receipt readers',
-  description: 'Firebase Auth user IDs allowed to read receipts with Claude, separated by commas (each read is a paid API call).',
-});
 
 /** Reads per user per UTC day, counted in users/{uid}/meta/receiptReads (which only this function writes). */
 const DAILY_READS = 30;
@@ -49,20 +40,18 @@ type MediaType = NonNullable<ReturnType<typeof mediaTypeOf>>;
 export const readReceipt = onCall({ region: REGION, secrets: [anthropicKey], memory: '512MiB', timeoutSeconds: 300, maxInstances: 3 }, async (request) => {
   const uid = request.auth?.uid;
   if (!uid) throw new HttpsError('unauthenticated', 'Sign in to read receipts.');
-  const readers = readerUids
-    .value()
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  if (!readers.includes(uid)) throw new HttpsError('permission-denied', 'Reading receipts isn’t turned on for this account.');
   const receiptId: unknown = request.data?.receiptId;
   if (typeof receiptId !== 'string' || !ID.test(receiptId)) throw new HttpsError('invalid-argument', 'No receipt given.');
 
   const db = getFirestore();
   const doc = db.doc(`users/${uid}/receipts/${receiptId}`);
   const counter = db.doc(`users/${uid}/meta/receiptReads`);
+  // Sign-up is open and each read is a paid call on the owner's key, so only users the owner listed (a
+  // receiptReaders/{uid} document, added in the console; storage.rules checks it for uploads too) can read.
+  const reader = db.doc(`receiptReaders/${uid}`);
   const { path, mediaType } = await db.runTransaction(async (tx) => {
-    const [snap, reads] = await tx.getAll(doc, counter);
+    const [allowed, snap, reads] = await tx.getAll(reader, doc, counter);
+    if (!allowed.exists) throw new HttpsError('permission-denied', 'Reading receipts isn’t turned on for this account.');
     const path: unknown = snap.get('path');
     const transactionId: unknown = snap.get('transactionId');
     const mediaType = mediaTypeOf(String(snap.get('contentType') ?? ''));

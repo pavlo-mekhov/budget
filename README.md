@@ -44,17 +44,18 @@ Reading receipts uses Firebase Storage for the files and a callable Cloud Functi
 # 1. Turn on Storage: https://console.firebase.google.com/project/mekhov-budget/storage -> Get started
 # 2. Store the Claude API key as a secret the function reads (never in code or .env)
 firebase functions:secrets:set ANTHROPIC_API_KEY
-# 3. Say who may read receipts: your user ID (Firebase console -> Authentication -> Users -> User UID),
-#    comma-separated for more than one. The first deploy asks for RECEIPT_READER_UIDS and saves the answer in
-#    functions/.env.mekhov-budget; or write that file yourself first:  RECEIPT_READER_UIDS=yourUid
-# 4. Deploy the function and the Storage rules (CI deploys hosting and Firestore only)
+# 3. Say who may read receipts: in the Firebase console (Firestore -> Data), add a document
+#    receiptReaders/<your uid> (any fields, or none). Your uid is under Authentication -> Users -> User UID.
+#    One document per user; delete it to turn reading off again.
+# 4. Deploy the function and the Storage rules (CI deploys hosting and Firestore only). The first deploy of
+#    storage.rules asks to let Storage rules read Firestore (they check receiptReaders): say yes.
 npm ci --prefix functions
 firebase deploy --only functions,storage
 ```
 
 The function runs in `northamerica-northeast2`, next to the database. In demo mode, receipts can't be read.
 
-Sign-up is open and every read is a paid call on your API key, so the function only reads for the user IDs in `RECEIPT_READER_UIDS` (anyone else gets "Reading receipts isn't turned on for this account"). To change the list, edit `functions/.env.mekhov-budget` and deploy the function again. On top of that, each receipt is read once (the function claims it, `pending` to `reading`, and links it to its transaction before calling Claude, so a refused read leaves the earlier receipt linked), each user gets at most 30 reads per UTC day (counted in `users/{uid}/meta/receiptReads`, which the app can't write), and at most 3 instances run at once.
+Sign-up is open and every read is a paid call on your API key, so only users with a `receiptReaders/{uid}` document can read receipts: the app shows "Read a receipt" only to them, Storage rules let only them upload, and the function reads only for them (anyone else gets "Reading receipts isn't turned on for this account"). The app can't write those documents; changing the list needs no deploy. On top of that, each receipt is read once (the function claims it, `pending` to `reading`, and links it to its transaction before calling Claude, so a refused read leaves the earlier receipt linked), each user gets at most 30 reads per UTC day (counted in `users/{uid}/meta/receiptReads`, which the app can't write), and at most 3 instances run at once.
 
 ### Deploys
 

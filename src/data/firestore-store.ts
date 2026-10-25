@@ -258,6 +258,14 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
         inBackground(batch.commit());
       }
     },
+    async canReadReceipts() {
+      if (!app) return false;
+      try {
+        return (await getDoc(doc(db, 'receiptReaders', uid))).exists();
+      } catch {
+        return false;
+      }
+    },
     async readReceipt(transactionId, file) {
       if (!app) throw new Error('Reading receipts needs a signed-in account.');
       assertRowId(transactionId);

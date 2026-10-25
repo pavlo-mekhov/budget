@@ -95,6 +95,8 @@ export function receiptErrorMessage(e: unknown): string {
   const status = /\[(\d+)\]$/.exec(message)?.[1];
   const raw = message.replace(/\s*\[\d+\]$/, '');
   if (code === 'storage/retry-limit-exceeded' || code === 'unavailable') return 'Can’t reach the server, so the receipt wasn’t read. Check your connection and try again.';
+  // storage.rules refused the upload: reading receipts isn't on for this account, or the file isn't one it takes.
+  if (code === 'storage/unauthorized') return 'That receipt wasn’t accepted. Reading receipts may not be turned on for this account, or the file isn’t a JPEG, PNG, WebP or PDF under 10 MB.';
   if (typeof code !== 'string' || !code.startsWith('functions/')) return raw || 'The receipt couldn’t be read.';
   const own = raw && raw.toLowerCase() !== code.slice('functions/'.length) && !raw.startsWith('Backend error status') ? raw : null;
   if (code === 'functions/deadline-exceeded') return STILL_READING;

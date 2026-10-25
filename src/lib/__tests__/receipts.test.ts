@@ -73,6 +73,7 @@ describe('receiptErrorMessage', () => {
     expect(receiptErrorMessage(fnError('internal', 'INTERNAL [500]'))).toBe('The receipt couldn’t be read.');
     expect(receiptErrorMessage(fnError('resource-exhausted', 'resource-exhausted [429]'))).toBe('Too many receipts at once. Try again in a minute.');
     expect(receiptErrorMessage(Object.assign(new Error('x'), { code: 'storage/retry-limit-exceeded' }))).toMatch(/^Can’t reach the server/);
+    expect(receiptErrorMessage(Object.assign(new Error('x'), { code: 'storage/unauthorized' }))).toMatch(/^That receipt wasn’t accepted/);
     expect(receiptErrorMessage(new Error('That file is over 10 MB.'))).toBe('That file is over 10 MB.');
   });
 });

@@ -60,6 +60,19 @@ export function ReceiptSection({ transaction, owner, amountCents, onSplit }: { t
   /** About the receipt saved earlier: still being read, or why it couldn't be. */
   const [note, setNote] = useState<string | null>(null);
   const picked = useRef(false);
+  /** Only accounts the owner turned it on for can read (and upload) receipts; others can still view a linked one. */
+  const [canRead, setCanRead] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    store.canReadReceipts().then(
+      (can) => live && setCanRead(can),
+      () => undefined
+    );
+    return () => {
+      live = false;
+    };
+  }, [store]);
 
   // A receipt read earlier, or one still reading when the app stopped waiting (the function saves its result).
   const savedId = transaction.receiptId;
@@ -115,12 +128,13 @@ export function ReceiptSection({ transaction, owner, amountCents, onSplit }: { t
     return owner ? toBusinessCategories([{ categoryId: id }], categories)[0].categoryId : id;
   };
   const parts = result ? receiptParts(result, amountCents, categoryFor) : null;
+  if (!canRead && !receiptId) return null;
 
   return (
     <View style={{ gap: Spacing.two }}>
       <ThemedText type="smallBold">Receipt</ThemedText>
       <View style={{ flexDirection: 'row', gap: Spacing.two, flexWrap: 'wrap' }}>
-        <Button size="sm" icon="import" label={receiptId ? 'Replace receipt' : 'Read a receipt'} onPress={pick} loading={reading} />
+        {canRead ? <Button size="sm" icon="import" label={receiptId ? 'Replace receipt' : 'Read a receipt'} onPress={pick} loading={reading} /> : null}
         {receiptId ? <Button size="sm" variant="ghost" label="View receipt" onPress={view} /> : null}
       </View>
       {result ? (

@@ -1,12 +1,15 @@
 rules_version = '2';
 
-// Receipts live under users/{uid}/receipts/{receiptId}: only that user can read or write them.
-// The readReceipt function reads them with admin rights. Everything else is denied.
+// Receipts live under users/{uid}/receipts/{receiptId}: only that user can read or write them, and only
+// a user with a receiptReaders/{uid} document in Firestore (the readReceipt function's list) can upload:
+// sign-up is open, so anyone else could otherwise store files here. The function reads them with admin
+// rights. Everything else is denied.
 service firebase.storage {
   match /b/{bucket}/o {
     match /users/{uid}/receipts/{receiptId} {
       allow read, delete: if request.auth != null && request.auth.uid == uid;
       allow create: if request.auth != null && request.auth.uid == uid
+        && firestore.exists(/databases/(default)/documents/receiptReaders/$(request.auth.uid))
         && request.resource.size < 10 * 1024 * 1024
         && request.resource.contentType.matches('image/(jpeg|png|webp)|application/pdf');
     }

@@ -60,6 +60,13 @@ service cloud.firestore {
           && (!('openingCents' in data.statementBalance) || data.statementBalance.openingCents is int)));
     }
 
+    // Who may read receipts (each read is a paid call on the owner's key): a document per user, added by the
+    // owner in the Firebase console. A user can only see whether theirs exists; the app can't write any.
+    // storage.rules and the readReceipt function check it too.
+    match /receiptReaders/{uid} {
+      allow get: if isOwner(uid);
+    }
+
     match /users/{uid} {
       allow read, write: if isOwner(uid);
 

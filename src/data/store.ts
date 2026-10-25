@@ -63,6 +63,8 @@ export interface FinanceStore {
   recategorize(ids: string[], categoryId: string | null): Promise<void>;
   deleteTransaction(id: string): Promise<void>;
 
+  /** Whether this account may read receipts: the owner turns it on per user (receiptReaders/{uid}). */
+  canReadReceipts(): Promise<boolean>;
   /**
    * Attach a receipt (a JPEG/PNG/WebP photo or a PDF) to the transaction and read it: merchant, date,
    * totals, tax and lines. Needs a signed-in account and a connection; the demo can't.
