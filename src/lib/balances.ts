@@ -14,6 +14,20 @@ export function storedBalanceCents(bankCents: number, type: Account['type'], inv
 }
 
 /**
+ * balanceUpdatedAt for a save from the account editor: `now` when the balance changed, or was typed for a
+ * new account; otherwise what it was. A rename isn't entering a balance, and anchorPatch reads it as one.
+ */
+export function editedBalanceUpdatedAt(
+  account: Pick<Account, 'balanceCents' | 'balanceUpdatedAt'> | null,
+  balanceCents: number,
+  typed: boolean,
+  now: number
+): number | null {
+  if (!account) return typed ? now : null;
+  return balanceCents === account.balanceCents ? account.balanceUpdatedAt : now;
+}
+
+/**
  * The account fields to save for a statement's balance: always the anchor, unless a later one is stored;
  * and the balance itself only when the statement is from a later day than the balance last entered.
  * Null when there's nothing to change.

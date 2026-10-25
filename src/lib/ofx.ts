@@ -50,6 +50,46 @@ export function looksLikeOfx(text: string): boolean {
   return /OFXHEADER\s*[:=]|<OFX>/i.test(text.slice(0, 4096));
 }
 
+// Windows-1252's 0x80–0x9F; the other bytes are the same code points as in Latin-1.
+const CP1252_80 = '€\x81‚ƒ„…†‡ˆ‰Š‹Œ\x8DŽ\x8F\x90‘’“”•–—˜™š›œ\x9DžŸ';
+
+/** By hand: Expo's TextDecoder outside a browser (native, jest) knows only UTF-8. */
+function decodeCp1252(data: Uint8Array): string {
+  let s = '';
+  for (const b of data) s += b >= 0x80 && b <= 0x9f ? CP1252_80[b - 0x80] : String.fromCharCode(b);
+  return s;
+}
+
+/**
+ * The text of a downloaded file (OFX or CSV). OFX 1.x names its encoding in the header ("CHARSET:1252"),
+ * 2.x in the XML declaration. Anything else is read as UTF-8, falling back to Windows-1252 (what
+ * exports made on Windows often are) when it isn't valid UTF-8. A UTF-8 BOM is dropped.
+ */
+export function decodeBankFile(bytes: ArrayBuffer | Uint8Array): string {
+  const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (data[0] === 0xef && data[1] === 0xbb && data[2] === 0xbf) return new TextDecoder('utf-8').decode(data);
+  const head = decodeCp1252(data.subarray(0, 1024));
+  if (looksLikeOfx(head)) {
+    const xml = /<\?xml[^>]*\bencoding\s*=\s*["']([^"']+)/i.exec(head)?.[1];
+    const charset = /^\s*ENCODING\s*:\s*UTF-?8\s*$/im.test(head) ? null : /^\s*CHARSET\s*:\s*(\S+)/im.exec(head)?.[1];
+    const label = (xml ?? (charset && charset.toUpperCase() !== 'NONE' ? charset : '')).trim();
+    // Latin-1 is decoded as 1252 too, as browsers do: banks label 1252 files that way.
+    if (/^(?:windows-?1252|x?-?cp-?1252|1252|iso[-_]?8859-1|8859-1|latin-?1|l1)$/i.test(label)) return decodeCp1252(data);
+    if (label && !/^utf-?8$/i.test(label)) {
+      try {
+        return new TextDecoder(label).decode(data);
+      } catch {
+        // A label TextDecoder doesn't know: read it as UTF-8 below.
+      }
+    }
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(data);
+  } catch {
+    return decodeCp1252(data);
+  }
+}
+
 /**
  * Build a tree from either version. A tag followed by text is a value; a tag followed by another tag
  * opens an aggregate. A closing tag pops back to its aggregate, or is a value's own close (XML), which
@@ -171,7 +211,8 @@ export interface OfxRowError {
 
 /**
  * Transactions with IDs from the bank's own FITID, so re-downloading an overlapping range adds only the
- * new ones. A FITID repeated in one file (some banks reuse them) gets an occurrence counter.
+ * new ones. A FITID repeated in one file (some banks reuse them) adds the date and amount to all its
+ * rows, so an ID doesn't depend on where the download starts; a counter tells exact repeats apart.
  */
 export function buildOfxTransactions(
   statement: OfxStatement,
@@ -181,6 +222,8 @@ export function buildOfxTransactions(
   invertAmounts: boolean
 ): { transactions: NewTransaction[]; errors: OfxRowError[] } {
   const seen = new Map<string, number>();
+  const fitIdCount = new Map<string, number>();
+  for (const t of statement.transactions) if (t.fitId) fitIdCount.set(t.fitId, (fitIdCount.get(t.fitId) ?? 0) + 1);
   const transactions: NewTransaction[] = [];
   const errors: OfxRowError[] = [];
   statement.transactions.forEach((t, index) => {
@@ -190,7 +233,11 @@ export function buildOfxTransactions(
     if (!description) return errors.push({ index, error: 'Missing description' });
     // `|| 0`: flipping $0.00 gives -0, which Firestore stores as a double and the rules reject.
     const amountCents = invertAmounts ? -t.amountCents || 0 : t.amountCents;
-    const key = t.fitId ? `${accountId}|${t.fitId}` : `${accountId}|${t.date}|${t.amountCents}|${description.toUpperCase()}`;
+    const key = !t.fitId
+      ? `${accountId}|${t.date}|${t.amountCents}|${description.toUpperCase()}`
+      : fitIdCount.get(t.fitId)! > 1
+        ? `${accountId}|${t.fitId}|${t.date}|${t.amountCents}`
+        : `${accountId}|${t.fitId}`;
     const occurrence = seen.get(key) ?? 0;
     seen.set(key, occurrence + 1);
     transactions.push({

@@ -5,6 +5,7 @@ import { Spacing, type Theme } from '@/constants/theme';
 import { useFinance } from '@/data/finance';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
+import { editedBalanceUpdatedAt } from '@/lib/balances';
 import { matchesPattern, normalizePattern, rulePatternFor } from '@/lib/categorize';
 import { addMonths, formatDay, formatMonth, monthKey, parseDate, todayISO } from '@/lib/dates';
 import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
@@ -361,6 +362,7 @@ function AccountForm({ visible, account, onClose, onSaved }: AccountEditorProps)
     if (!name.trim()) return setError('Give the account a name.');
     const cents = balance.trim() ? parseUserMoney(balance) : 0;
     if (cents == null) return setError('Balance should be a number, like 1250.00.');
+    const balanceCents = balanceNegative && !liability ? -cents || 0 : cents; // no -0 for a $0 balance
     setSaving(true);
     try {
       const id = await store.saveAccount({
@@ -369,8 +371,8 @@ function AccountForm({ visible, account, onClose, onSaved }: AccountEditorProps)
         institution: institution.trim(),
         type,
         currency,
-        balanceCents: balanceNegative && !liability ? -cents || 0 : cents, // no -0 for a $0 balance
-        balanceUpdatedAt: Date.now(),
+        balanceCents,
+        balanceUpdatedAt: editedBalanceUpdatedAt(account, balanceCents, !!balance.trim(), Date.now()),
       });
       onSaved?.(id, type);
       onClose();

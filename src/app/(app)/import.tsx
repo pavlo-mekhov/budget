@@ -17,7 +17,7 @@ import { anchorPatch, storedBalanceCents } from '@/lib/balances';
 import { detectDateFormat, formatDay, type DateFormat } from '@/lib/dates';
 import { accountChange, findCrossFormatRows } from '@/lib/imports';
 import { formatMoney } from '@/lib/money';
-import { accountFor, accountLast4, buildOfxTransactions, looksLikeOfx, parseOfx, type OfxStatement } from '@/lib/ofx';
+import { accountFor, accountLast4, buildOfxTransactions, decodeBankFile, looksLikeOfx, parseOfx, type OfxStatement } from '@/lib/ofx';
 import type { ImportBatch } from '@/lib/types';
 
 const MAX_BYTES = 5 * 1024 * 1024;
@@ -122,16 +122,17 @@ export default function ImportScreen() {
     });
     if (res.canceled) return;
     const asset = res.assets[0];
-    await loadFile(asset.name, asset.size, () => (asset.file ? asset.file.text() : fetch(asset.uri).then((r) => r.text())));
+    await loadFile(asset.name, asset.size, () => (asset.file ? asset.file.arrayBuffer() : fetch(asset.uri).then((r) => r.arrayBuffer())));
   }
 
   // The picker and a file dropped on the screen (web) both land here.
-  async function loadFile(name: string, size: number | undefined, read: () => Promise<string>) {
+  async function loadFile(name: string, size: number | undefined, read: () => Promise<ArrayBuffer>) {
     if (!account || importingRef.current) return;
     setError(null);
     if (size && size > MAX_BYTES) return setError('That file is over 5 MB. Export a shorter date range.');
     try {
-      const text = await read();
+      // Bytes, not .text(): that's always UTF-8, and many bank files are Windows-1252.
+      const text = decodeBankFile(await read());
       if (importingRef.current) return; // Import was tapped mid-read: leave the file it's importing on screen.
       if (looksLikeOfx(text)) {
         const statements = parseOfx(text);
@@ -175,7 +176,7 @@ export default function ImportScreen() {
     onDrop.current = (file) => {
       if (!account) return setError('Add an account first.');
       if (importing) return;
-      void loadFile(file.name, file.size, () => file.text());
+      void loadFile(file.name, file.size, () => file.arrayBuffer());
     };
   });
   useFocusEffect(

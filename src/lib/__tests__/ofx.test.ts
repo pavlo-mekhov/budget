@@ -1,10 +1,11 @@
 import { readFileSync } from 'fs';
 import { join } from 'path';
 
-import { anchorPatch, storedBalanceCents } from '../balances';
+import { anchorPatch, editedBalanceUpdatedAt, storedBalanceCents } from '../balances';
 import { defaultCategories } from '../defaults';
+import { stableHash } from '../hash';
 import { findCrossFormatRows } from '../imports';
-import { accountFor, accountLast4, buildOfxTransactions, looksLikeOfx, parseOfx, parseOfxDate } from '../ofx';
+import { accountFor, accountLast4, buildOfxTransactions, decodeBankFile, looksLikeOfx, parseOfx, parseOfxDate, type OfxStatement } from '../ofx';
 import type { NewTransaction, Transaction } from '../types';
 
 const fixture = (name: string) => readFileSync(join(__dirname, 'fixtures', name), 'utf8');
@@ -76,6 +77,40 @@ describe('parseOfx', () => {
   });
 });
 
+describe('decodeBankFile', () => {
+  const ofx1 = (charset: string, name: string) => `OFXHEADER:100\r\nDATA:OFXSGML\r\nVERSION:102\r\nENCODING:USASCII\r\nCHARSET:${charset}\r\n\r\n<OFX><STMTRS><BANKACCTFROM><ACCTID>1234</BANKACCTFROM><STMTTRN><DTPOSTED>20261001<TRNAMT>-5.00<FITID>1<NAME>${name}</STMTTRN></STMTRS></OFX>`;
+  const name = (bytes: Buffer) => parseOfx(decodeBankFile(bytes))[0].transactions[0].name;
+
+  it('reads an OFX 1.x file in the CHARSET its header names', () => {
+    expect(name(Buffer.from(ofx1('1252', 'CAFÉ DÉPÔT'), 'latin1'))).toBe('CAFÉ DÉPÔT');
+    // 0x80 is € in Windows-1252 (a control character in Latin-1).
+    const [before, after] = ofx1('1252', 'PAYPAL @').split('@');
+    expect(name(Buffer.concat([Buffer.from(before, 'latin1'), Buffer.from([0x80]), Buffer.from(after, 'latin1')]))).toBe('PAYPAL €');
+    expect(name(Buffer.from(ofx1('NONE', 'CAFÉ'), 'utf8'))).toBe('CAFÉ');
+  });
+
+  it('reads an OFX 2.x file in the encoding its XML declaration names', () => {
+    const xml = (enc: string) => `<?xml version="1.0" encoding="${enc}"?><?OFX OFXHEADER="200" VERSION="211"?><OFX><STMTRS><BANKACCTFROM><ACCTID>1234</ACCTID></BANKACCTFROM><STMTTRN><DTPOSTED>20261001</DTPOSTED><TRNAMT>-5.00</TRNAMT><FITID>1</FITID><NAME>CAFÉ</NAME></STMTTRN></STMTRS></OFX>`;
+    expect(name(Buffer.from(xml('UTF-8'), 'utf8'))).toBe('CAFÉ');
+    expect(name(Buffer.from(xml('windows-1252'), 'latin1'))).toBe('CAFÉ');
+  });
+
+  it('reads a CSV as UTF-8, or Windows-1252 when it isn’t valid UTF-8, and drops a BOM', () => {
+    expect(decodeBankFile(Buffer.from('Date,Description\n2026-10-01,CAFÉ\n', 'utf8'))).toBe('Date,Description\n2026-10-01,CAFÉ\n');
+    expect(decodeBankFile(Buffer.from('Date,Description\n2026-10-01,CAFÉ\n', 'latin1'))).toBe('Date,Description\n2026-10-01,CAFÉ\n');
+    expect(decodeBankFile(Buffer.from('﻿Date,Amount\n', 'utf8'))).toBe('Date,Amount\n');
+    expect(decodeBankFile(new Uint8Array([0x41, 0x42]).buffer)).toBe('AB');
+  });
+
+  it('decodes Windows-1252’s own bytes, not Latin-1’s control characters', () => {
+    // Expo's TextDecoder in jest knows only UTF-8, and Node's 'windows-1252' decodes as Latin-1, so neither can check this.
+    const all = decodeBankFile(Uint8Array.from({ length: 256 }, (_, i) => i));
+    expect(all).toHaveLength(256);
+    expect([0x80, 0x81, 0x85, 0x8a, 0x91, 0x92, 0x93, 0x96, 0x97, 0x99, 0x9f].map((b) => all[b]).join('')).toBe('€\x81…Š‘’“–—™Ÿ');
+    expect(all.slice(0xa0)).toBe(Array.from({ length: 96 }, (_, i) => String.fromCharCode(0xa0 + i)).join(''));
+  });
+});
+
 describe('buildOfxTransactions', () => {
   it('uses the bank’s FITID for the ID, and keeps a repeated FITID apart', () => {
     const [s] = parseOfx(fixture('visa-v2.qfx'));
@@ -88,6 +123,20 @@ describe('buildOfxTransactions', () => {
     const again = buildOfxTransactions(parseOfx(fixture('visa-v2.qfx'))[0], 'visa', [], validIds, false).transactions;
     expect(again.map((t) => t.id)).toEqual(transactions.map((t) => t.id));
     expect(buildOfxTransactions(s, 'other', [], validIds, false).transactions[0].id).not.toBe(transactions[0].id);
+  });
+
+  it('gives a FITID the bank reuses on different days the same IDs whatever day the download starts', () => {
+    const file = (...rows: [string, string, string][]) =>
+      parseOfx(`<OFX><STMTRS><BANKACCTFROM><ACCTID>1234</BANKACCTFROM>${rows.map(([d, amt, name]) => `<STMTTRN><DTPOSTED>${d}<TRNAMT>${amt}<FITID>X<NAME>${name}</STMTTRN>`).join('')}</STMTRS></OFX>`)[0];
+    const ids = (s: OfxStatement) => buildOfxTransactions(s, 'chq', [], validIds, false).transactions.map((t) => t.id);
+    const [a, b] = ids(file(['20260905', '-10.00', 'A'], ['20260920', '-20.00', 'B']));
+    const [b2, c] = ids(file(['20260920', '-20.00', 'B'], ['20261002', '-30.00', 'C']));
+    expect(b2).toBe(b);
+    expect(new Set([a, b, c]).size).toBe(3);
+    // Exact repeats are still told apart.
+    expect(new Set(ids(file(['20260905', '-10.00', 'A'], ['20260905', '-10.00', 'A']))).size).toBe(2);
+    // A FITID that appears once keeps the plain key.
+    expect(ids(file(['20260905', '-10.00', 'A']))).toEqual([`ofx-${stableHash('chq|X')}`]);
   });
 
   it('joins NAME and MEMO without repeating, and categorizes', () => {
@@ -146,6 +195,21 @@ describe('statement balances', () => {
     expect(anchorPatch({ balanceUpdatedAt: enteredOn(2026, 10, 3) }, anchor)).toEqual({ balanceAnchor: anchor });
     // An older statement imported late changes nothing.
     expect(anchorPatch({ balanceUpdatedAt: null, balanceAnchor: { ...anchor, date: '2026-10-31' } }, anchor)).toBeNull();
+  });
+
+  it('counts only a changed balance as entered, so a rename doesn’t keep a statement’s balance out', () => {
+    const now = new Date(2026, 9, 20, 18).getTime();
+    // A new account with the balance left blank has none entered: the first statement sets it.
+    const blank = editedBalanceUpdatedAt(null, 0, false, now);
+    expect(blank).toBeNull();
+    expect(anchorPatch({ balanceUpdatedAt: blank }, { cents: 5000, date: '2026-09-30', source: 'ofx' })?.balanceCents).toBe(5000);
+    expect(editedBalanceUpdatedAt(null, 0, true, now)).toBe(now);
+    // Imported as of Sep 30, renamed Oct 20, then a statement ending Oct 15 still updates it.
+    const imported = { balanceCents: 128430, balanceUpdatedAt: anchorPatch({ balanceUpdatedAt: null }, { cents: 128430, date: '2026-09-30', source: 'ofx' })!.balanceUpdatedAt! };
+    const renamed = { ...imported, balanceUpdatedAt: editedBalanceUpdatedAt(imported, 128430, true, now) };
+    expect(renamed.balanceUpdatedAt).toBe(imported.balanceUpdatedAt);
+    expect(anchorPatch(renamed, { cents: 99000, date: '2026-10-15', source: 'ofx' })?.balanceCents).toBe(99000);
+    expect(editedBalanceUpdatedAt(imported, 100000, true, now)).toBe(now);
   });
 });
 
