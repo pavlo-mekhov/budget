@@ -96,6 +96,50 @@ describe('reconcileStatements', () => {
     });
   });
 
+  describe('rows on a statement’s own day', () => {
+    // OFX downloads: Oct 10 at 1pm says $1,000.00; a $250 e-Transfer posts at 3pm Oct 10, so it comes in
+    // with the Oct 25 download (which says $1,250.00), dated Oct 10.
+    const chq = { id: 'chq', type: 'chequing' as const };
+    const at = (date: string, hour: number) => noon(date) + (hour - 12) * 3600000;
+    const download = (date: string, cents: number, createdAt: number) =>
+      importRecord({ accountId: 'chq', format: 'ofx', fileName: `${date}.ofx`, statementBalance: { cents, date } }, [{ date }], date, createdAt)!;
+    const oct10 = download('2026-10-10', 100000, at('2026-10-10', 13));
+    const oct25 = download('2026-10-25', 125000, at('2026-10-25', 9));
+    const row = (date: string, amountCents: number, createdAt?: number) => ({ ...tx('chq', date, amountCents), ...(createdAt != null && { createdAt }) });
+    // In the Oct 10 file: already in its balance.
+    const inFirst = row('2026-10-10', -4000, oct10.createdAt);
+    const postedLater = row('2026-10-10', 25000, oct25.createdAt);
+
+    it('counts a row added after the earlier statement was imported, and not one that was in it', () => {
+      // Leaving out the e-Transfer would be $250 short; counting the row in the Oct 10 file again, $40.
+      expect(reconcileStatements(chq, [oct10, oct25], [inFirst, postedLater])).toEqual({ checked: 1, mismatches: [] });
+    });
+
+    it('counts a row on the later statement’s day only if it was there when that statement was imported', () => {
+      const inSecond = row('2026-10-25', -2000, oct25.createdAt);
+      const afterSecond = row('2026-10-25', -700, at('2026-10-25', 18));
+      const later = download('2026-10-25', 123000, oct25.createdAt);
+      expect(reconcileStatements(chq, [oct10, later], [inFirst, postedLater, inSecond, afterSecond])).toEqual({ checked: 1, mismatches: [] });
+    });
+
+    it('takes a row without createdAt as in its day’s statement', () => {
+      const legacy = [row('2026-10-10', 25000), row('2026-10-25', 25000)];
+      expect(reconcileStatements(chq, [oct10, oct25], legacy)).toEqual({ checked: 1, mismatches: [] });
+    });
+
+    it('adds the rows on a statement balance’s day added after it was imported to the balance now', () => {
+      const account = { id: 'chq', type: 'chequing' as const, balanceCents: 0, balanceUpdatedAt: null };
+      const patch = anchorPatch(account, { cents: 100000, date: '2026-10-10', source: 'ofx' });
+      const rows = [inFirst, postedLater, row('2026-10-12', -1000, oct25.createdAt)];
+      expect(computedBalance({ ...account, ...patch }, rows, [oct10])).toEqual({ cents: 124000, from: '2026-10-10', since: 2, basis: 'statement' });
+      // Another account's import, or one stating a different balance, isn't the one it came from.
+      expect(computedBalance({ ...account, ...patch }, rows, [{ ...oct10, accountId: 'visa' }, download('2026-10-10', 99000, 0)])).toMatchObject({ cents: 99000, since: 1 });
+      // A typed balance includes its day's rows, whenever they were added.
+      const typed = { ...account, balanceCents: 100000, balanceUpdatedAt: at('2026-10-10', 14) };
+      expect(computedBalance(typed, rows, [oct10])).toMatchObject({ cents: 99000, since: 1, basis: 'entered' });
+    });
+  });
+
   it('keeps the most recent import of a day’s statement, whatever order they come in', () => {
     const neo = { id: 'neo', type: 'chequing' as const };
     const rows = [tx('neo', '2026-11-10', -1000)];

@@ -139,7 +139,7 @@ export function useAccountBalances() {
   return useMemo(() => {
     if (!imports || !transactions) return null;
     return new Map<string, AccountBalanceInfo>(
-      accounts.map((a) => [a.id, { now: computedBalance(a, transactions), statements: reconcileStatements(a, imports, transactions) }])
+      accounts.map((a) => [a.id, { now: computedBalance(a, transactions, imports), statements: reconcileStatements(a, imports, transactions) }])
     );
   }, [accounts, imports, transactions]);
 }

@@ -98,21 +98,24 @@ export default function AccountsScreen() {
               <View key={a.id}>
                 {i > 0 ? <Divider /> : null}
                 <View style={[styles.accountRow, isCompact && styles.accountRowCompact]}>
-                  <View style={styles.accountInfo}>
-                    <View style={[styles.accountIcon, { backgroundColor: theme.backgroundElement }]}>
-                      <Icon name={isLiability(a) ? 'card' : a.type === 'tfsa' || a.type === 'rrsp' || a.type === 'fhsa' || a.type === 'investment' ? 'savings' : 'accounts'} size={18} color={theme.textSecondary} />
+                  <View style={styles.accountMain}>
+                    <View style={styles.accountInfo}>
+                      <View style={[styles.accountIcon, { backgroundColor: theme.backgroundElement }]}>
+                        <Icon name={isLiability(a) ? 'card' : a.type === 'tfsa' || a.type === 'rrsp' || a.type === 'fhsa' || a.type === 'investment' ? 'savings' : 'accounts'} size={18} color={theme.textSecondary} />
+                      </View>
+                      <View style={{ flex: 1, minWidth: 0 }}>
+                        <ThemedText type="heading" numberOfLines={1}>
+                          {a.name}
+                        </ThemedText>
+                        <ThemedText type="small" themeColor="textSecondary" numberOfLines={1}>
+                          {[a.institution, ACCOUNT_TYPE_LABELS[a.type], a.currency !== 'CAD' ? a.currency : null].filter(Boolean).join(' · ')}
+                        </ThemedText>
+                      </View>
+                      <View style={{ alignItems: 'flex-end' }}>
+                        <AccountBalance account={a} balance={balances?.get(a.id)} />
+                      </View>
                     </View>
-                    <View style={{ flex: 1, minWidth: 0 }}>
-                      <ThemedText type="heading" numberOfLines={1}>
-                        {a.name}
-                      </ThemedText>
-                      <ThemedText type="small" themeColor="textSecondary" numberOfLines={1}>
-                        {[a.institution, ACCOUNT_TYPE_LABELS[a.type], a.currency !== 'CAD' ? a.currency : null].filter(Boolean).join(' · ')}
-                      </ThemedText>
-                    </View>
-                    <View style={{ alignItems: 'flex-end' }}>
-                      <AccountBalance account={a} balance={balances?.get(a.id)} />
-                    </View>
+                    <StatementCheck account={a} balance={balances?.get(a.id)} />
                   </View>
                   <View style={styles.accountActions}>
                     <Button size="sm" label="Import" icon="import" onPress={() => router.navigate({ pathname: '/import', params: { account: a.id } })} />
@@ -150,15 +153,10 @@ export default function AccountsScreen() {
   );
 }
 
-/**
- * The account's balance now, what it's worked out from, and whether its statements add up. A liability
- * shows what's owed as negative.
- */
+/** The account's balance now and what it's worked out from. A liability shows what's owed as negative. */
 function AccountBalance({ account: a, balance }: { account: Account; balance: AccountBalanceInfo | undefined }) {
-  const theme = useTheme();
   const now = balance?.now;
   const cents = now?.cents ?? a.balanceCents;
-  const mismatch = balance?.statements.mismatches[0];
   return (
     <>
       <ThemedText tabular style={{ fontWeight: 600 }}>
@@ -170,25 +168,40 @@ function AccountBalance({ account: a, balance }: { account: Account; balance: Ac
           {now.since ? ` + ${now.since} since` : ''}
         </ThemedText>
       ) : null}
-      {mismatch ? (
-        <ThemedText type="caption" style={{ color: theme.criticalText, textAlign: 'right' }}>
-          Off by {formatMoney(Math.abs(mismatch.statedCents - mismatch.expectedCents), { currency: a.currency })} between {formatDay(mismatch.from)} and{' '}
-          {formatDay(mismatch.to)}
-        </ThemedText>
-      ) : balance?.statements.checked ? (
-        <ThemedText type="caption" style={{ textAlign: 'right' }}>
-          {balance.statements.checked + 1} statements add up
-        </ThemedText>
-      ) : null}
     </>
   );
+}
+
+/**
+ * Whether the account's statements add up, on its own line under the name: in the balance column, a
+ * mismatch's caption would squeeze the name out at phone width.
+ */
+function StatementCheck({ account: a, balance }: { account: Account; balance: AccountBalanceInfo | undefined }) {
+  const theme = useTheme();
+  const mismatch = balance?.statements.mismatches[0];
+  if (mismatch) {
+    return (
+      <ThemedText type="caption" style={[styles.statementCheck, { color: theme.criticalText }]}>
+        Off by {formatMoney(Math.abs(mismatch.statedCents - mismatch.expectedCents), { currency: a.currency })} between {formatDay(mismatch.from)} and{' '}
+        {formatDay(mismatch.to)}
+      </ThemedText>
+    );
+  }
+  return balance?.statements.checked ? (
+    <ThemedText type="caption" style={styles.statementCheck}>
+      {balance.statements.checked + 1} statements add up
+    </ThemedText>
+  ) : null;
 }
 
 const styles = StyleSheet.create({
   netRow: { flexDirection: 'row', gap: Spacing.three, flexWrap: 'wrap' },
   accountRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.three, padding: Spacing.three },
   accountRowCompact: { flexDirection: 'column', alignItems: 'stretch', gap: Spacing.two },
-  accountInfo: { flexDirection: 'row', alignItems: 'center', gap: 12, flex: 1, minWidth: 0 },
+  accountMain: { flex: 1, minWidth: 0, gap: Spacing.one },
+  accountInfo: { flexDirection: 'row', alignItems: 'center', gap: 12 },
   accountIcon: { width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center' },
+  // Lined up with the name, past the icon and its gap.
+  statementCheck: { marginLeft: 36 + 12 },
   accountActions: { flexDirection: 'row', gap: Spacing.one, flexWrap: 'wrap' },
 });
