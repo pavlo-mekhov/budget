@@ -28,6 +28,23 @@ service cloud.firestore {
         && (data.get('noOtherSide', false) is bool);
     }
 
+    // A category's other fields aren't checked (they never were); its GST/HST treatment is one of three.
+    function isValidCategory(data) {
+      return data.get('hst', null) == null || data.hst in ['taxable', 'zero-rated', 'exempt'];
+    }
+
+    // The user's GST/HST registration (the profile's hst): unset fields are null or left out.
+    function isValidHst(m) {
+      return m is map
+        && m.keys().hasOnly(['registered', 'method', 'quickRate', 'period', 'registeredFrom'])
+        && m.registered is bool
+        && (m.get('method', null) == null || m.method in ['regular', 'quick'])
+        && (m.get('quickRate', null) == null || m.quickRate in ['services', 'goods'])
+        && (m.get('period', null) == null || m.period in ['annual', 'quarterly'])
+        && (m.get('registeredFrom', null) == null
+          || (m.registeredFrom is string && m.registeredFrom.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')));
+    }
+
     // The account fields an import changed, as they were or as it wrote them (null: unset).
     function isValidAccountFields(m) {
       return m is map
@@ -68,7 +85,9 @@ service cloud.firestore {
     }
 
     match /users/{uid} {
-      allow read, write: if isOwner(uid);
+      // The profile's other fields aren't checked (they never were); its GST/HST registration is.
+      allow read, delete: if isOwner(uid);
+      allow create, update: if isOwner(uid) && (request.resource.data.get('hst', null) == null || isValidHst(request.resource.data.hst));
 
       match /transactions/{transactionId} {
         allow read, delete: if isOwner(uid);
@@ -80,7 +99,8 @@ service cloud.firestore {
       }
 
       match /categories/{categoryId} {
-        allow read, write: if isOwner(uid);
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid) && isValidCategory(request.resource.data);
       }
 
       match /rules/{ruleId} {

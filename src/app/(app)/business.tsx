@@ -2,15 +2,17 @@ import { router } from 'expo-router';
 import { useMemo, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
+import { HstReturnCard, SmallSupplierCard } from '@/components/hst';
 import { ThemedText } from '@/components/themed-text';
 import { Button, Card, ChipGroup, Divider, EmptyState, Grid, InlineError, Money, Screen } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
-import { useFinance, useTransactions } from '@/data/finance';
+import { useFinance, useReceiptTaxes, useTransactions } from '@/data/finance';
 import { useTheme } from '@/hooks/use-theme';
 import { toBusinessCategories } from '@/lib/business';
 import { summarizeBusiness } from '@/lib/business-summary';
+import { hstRows, smallSupplier } from '@/lib/hst';
 import { categoryWrites, expandSplits } from '@/lib/splits';
-import { formatMonth, todayISO } from '@/lib/dates';
+import { formatDay, formatMonth, todayISO } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
 import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
 
@@ -22,22 +24,42 @@ export default function BusinessScreen() {
   const theme = useTheme();
   const { accountsById, categories, profile, store } = useFinance();
   const businesses = useMemo(() => profile?.businesses ?? [], [profile]);
+  // GST/HST registration is the user's, covering every business.
+  const registration = profile?.hst;
+  const registered = !!registration?.registered;
   const [selected, setSelected] = useState<string | null>(null);
   const business = businesses.find((b) => b.id === selected) ?? businesses[0];
   const thisYear = todayISO().slice(0, 4);
   const [year, setYear] = useState(thisYear);
-  // The year and MAX_TRANSFER_DAYS either side, so a transfer linked across Jan 1 finds its other side.
+  // From April 1 of the year before, for the small-supplier test's four quarters ending in Q1 (which also
+  // covers MAX_TRANSFER_DAYS before Jan 1), to MAX_TRANSFER_DAYS after the year, so a transfer linked
+  // across Jan 1 finds its other side.
   const range = useMemo(() => {
     const day = (month: number, d: number) => new Date(Date.UTC(Number(year), month, d)).toISOString().slice(0, 10);
-    return { from: day(0, 1 - MAX_TRANSFER_DAYS), to: day(11, 31 + MAX_TRANSFER_DAYS) };
+    return { from: `${Number(year) - 1}-04-01`, to: day(11, 31 + MAX_TRANSFER_DAYS) };
   }, [year]);
   const transactions = useTransactions(range);
+  const parts = useMemo(() => (transactions ? expandSplits(transactions) : null), [transactions]);
+  const receipts = useReceiptTaxes(transactions);
   const [refiling, setRefiling] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // While registered, every business's GST/HST from the day registration took effect: one return, and
+  // taken out of each business's T2125 amounts.
+  const hst = useMemo(
+    () => (registered && parts && receipts ? hstRows(parts, categories, accountsById, businesses, registration, year, receipts) : null),
+    [registered, registration, parts, receipts, categories, accountsById, businesses, year]
+  );
   const summary = useMemo(
-    () => (business && transactions ? summarizeBusiness(expandSplits(transactions), categories, accountsById, businesses, business.id, year) : null),
-    [business, transactions, categories, accountsById, businesses, year]
+    () =>
+      business && parts && (!registered || hst)
+        ? summarizeBusiness(parts, categories, accountsById, businesses, business.id, year, { hst: hst ?? undefined })
+        : null,
+    [business, registered, parts, hst, categories, accountsById, businesses, year]
+  );
+  const supplier = useMemo(
+    () => (!registered && parts ? smallSupplier(parts, categories, accountsById, businesses, registration, year, todayISO()) : null),
+    [registered, registration, parts, categories, accountsById, businesses, year]
   );
 
   if (!business) {
@@ -73,7 +95,7 @@ export default function BusinessScreen() {
   const money = (cents: number) => formatMoney(cents);
 
   return (
-    <Screen title="Business" subtitle={`${business.name}${business.gstRegistered ? ' · GST/HST registered' : ''}`}>
+    <Screen title="Business" subtitle={`${business.name}${registered ? ' · GST/HST registered' : ''}`}>
       {businesses.length > 1 ? (
         <ChipGroup options={businesses.map((b) => ({ value: b.id, label: b.name }))} value={business.id} onChange={setSelected} />
       ) : null}
@@ -89,7 +111,8 @@ export default function BusinessScreen() {
         <ThemedText themeColor="textSecondary">Loading…</ThemedText>
       ) : (
         <>
-          <Grid columns={3} minItemWidth={160}>
+          {/* Wide enough for "$123,456.78" at hero size, so a number never wraps mid-way: one column on a phone. */}
+          <Grid columns={3} minItemWidth={260}>
             <Card>
               <ThemedText type="label">Revenue</ThemedText>
               <Money cents={summary.revenueCents} type="hero" />
@@ -109,8 +132,11 @@ export default function BusinessScreen() {
             </Card>
           </Grid>
           <ThemedText type="small" themeColor="textSecondary">
-            Cash basis: money counted on the day it moved. Amounts include any GST/HST collected or paid. Check the T2125 lines with your
-            accountant before you file.
+            Cash basis: money counted on the day it moved.{' '}
+            {registered
+              ? `Amounts leave out the GST/HST collected and the ITCs claimed${registration?.registeredFrom ? ` from ${formatDay(registration.registeredFrom)}, ${registration.registeredFrom.slice(0, 4)}` : ''}${registration?.method === 'quick' ? ' (Quick Method: sales count with their HST, less what’s remitted)' : ''}.`
+              : 'Amounts include any GST/HST paid.'}{' '}
+            Check the T2125 lines with your accountant before you file.
           </ThemedText>
 
           {summary.uncategorized.count || summary.noLine.count || summary.onPersonalCategories.length || summary.otherCurrencies.length ? (
@@ -190,6 +216,19 @@ export default function BusinessScreen() {
               ))
             )}
           </Card>
+
+          {hst && registration ? (
+            <HstReturnCard
+              key={`${year}|${registration.period ?? 'annual'}`}
+              registration={registration}
+              businesses={businesses}
+              selectedId={business.id}
+              year={year}
+              hst={hst}
+              today={todayISO()}
+            />
+          ) : null}
+          {supplier ? <SmallSupplierCard test={supplier} /> : null}
 
           <Grid columns={2} minItemWidth={160}>
             <Card>

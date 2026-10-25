@@ -104,7 +104,16 @@ export interface Category {
   order: number;
   /** For a business category: where it goes on the CRA's T2125 (Statement of Business or Professional Activities). */
   t2125?: T2125Line;
+  /** For a business category: whether GST/HST is charged or paid on its money. Unset: its line's default (see hstTreatment). */
+  hst?: HstTreatment;
 }
+
+/**
+ * GST/HST on a business category's money. Taxable: 13% HST charged or paid (Ontario). Zero-rated: a taxable
+ * supply at 0% (exports, basic groceries): no HST, but sales count toward the $30,000 small-supplier
+ * threshold. Exempt: no HST and no ITC, and sales don't count (interest, insurance, wages).
+ */
+export type HstTreatment = 'taxable' | 'zero-rated' | 'exempt';
 
 export interface T2125Line {
   /** The form's line number, e.g. "8810". */
@@ -119,8 +128,22 @@ export interface T2125Line {
 export interface Business {
   id: string;
   name: string;
-  /** Registered for GST/HST. */
-  gstRegistered: boolean;
+}
+
+/**
+ * The user's GST/HST registration. It's the person's, not a business's: a sole proprietor's businesses share
+ * one registration (one business number) and file one return covering all of them.
+ */
+export interface HstRegistration {
+  registered: boolean;
+  /** How net tax is worked out: from HST collected less ITCs, or the Quick Method's flat rate. Unset: regular. */
+  method?: 'regular' | 'quick';
+  /** The Quick Method's rate: services, or goods bought for resale. One for all the businesses. Unset: services. */
+  quickRate?: 'services' | 'goods';
+  /** How often a return is filed. Unset: annual. */
+  period?: 'annual' | 'quarterly';
+  /** The day registration took effect, "YYYY-MM-DD": HST is charged on sales from then. Unset or null: all along. */
+  registeredFrom?: string | null;
 }
 
 export interface Transaction {
@@ -200,6 +223,8 @@ export interface Profile {
   ownNames?: string[];
   /** The businesses the user runs. */
   businesses?: Business[];
+  /** The user's GST/HST registration, which covers all of their businesses. Unset: not registered. */
+  hst?: HstRegistration;
   createdAt: number;
 }
 

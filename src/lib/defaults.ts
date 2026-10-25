@@ -71,31 +71,37 @@ export const OWNER_CATEGORIES: Omit<Category, 'order' | 'monthlyLimitCents'>[] =
  * A sole proprietor's categories, each on its line of the CRA's T2125. Line numbers are from the form's
  * Part 3 (income) and Part 4 (expenses); check them against the current year's form with an accountant.
  * Added when the user adds their first business, with OWNER_CATEGORIES.
+ *
+ * `hst` is the usual GST/HST treatment of the line's money, editable per category. Exempt: interest and bank
+ * charges and insurance (financial services and insurance are exempt supplies), wages (no HST on pay),
+ * property taxes, bad debts (written-off sales, not a purchase), and other income (mostly interest and
+ * rewards here: see PERSONAL_TO_BUSINESS). The rest is taxable, though some of it may not be: a government
+ * licence fee, residential rent, or a foreign vendor who charges no HST. A receipt's tax beats the estimate.
  */
 export const BUSINESS_CATEGORIES: Omit<Category, 'order' | 'monthlyLimitCents'>[] = [
-  { id: 'biz-sales', name: 'Sales, fees & commissions', group: 'business', t2125: { line: '8000', kind: 'income' } },
-  { id: 'biz-other-income', name: 'Other business income', group: 'business', t2125: { line: '8230', kind: 'income' } },
-  { id: 'biz-advertising', name: 'Advertising', group: 'business', t2125: { line: '8521', kind: 'expense' } },
-  { id: 'biz-meals', name: 'Meals & entertainment', group: 'business', t2125: { line: '8523', kind: 'expense', deductiblePercent: 50 } },
-  { id: 'biz-bad-debts', name: 'Bad debts', group: 'business', t2125: { line: '8590', kind: 'expense' } },
-  { id: 'biz-insurance', name: 'Insurance', group: 'business', t2125: { line: '8690', kind: 'expense' } },
-  { id: 'biz-interest', name: 'Interest & bank charges', group: 'business', t2125: { line: '8710', kind: 'expense' } },
-  { id: 'biz-licences', name: 'Licences, memberships & subscriptions', group: 'business', t2125: { line: '8760', kind: 'expense' } },
-  { id: 'biz-office', name: 'Office expenses', group: 'business', t2125: { line: '8810', kind: 'expense' } },
-  { id: 'biz-supplies', name: 'Supplies', group: 'business', t2125: { line: '8811', kind: 'expense' } },
-  { id: 'biz-professional', name: 'Legal, accounting & professional fees', group: 'business', t2125: { line: '8860', kind: 'expense' } },
-  { id: 'biz-management', name: 'Management & admin fees', group: 'business', t2125: { line: '8871', kind: 'expense' } },
-  { id: 'biz-rent', name: 'Rent', group: 'business', t2125: { line: '8910', kind: 'expense' } },
-  { id: 'biz-repairs', name: 'Repairs & maintenance', group: 'business', t2125: { line: '8960', kind: 'expense' } },
-  { id: 'biz-wages', name: 'Salaries, wages & benefits', group: 'business', t2125: { line: '9060', kind: 'expense' } },
-  { id: 'biz-property-tax', name: 'Property taxes', group: 'business', t2125: { line: '9180', kind: 'expense' } },
-  { id: 'biz-travel', name: 'Travel', group: 'business', t2125: { line: '9200', kind: 'expense' } },
-  { id: 'biz-phone', name: 'Telephone & utilities', group: 'business', t2125: { line: '9220', kind: 'expense' } },
-  { id: 'biz-fuel', name: 'Fuel (not for vehicles)', group: 'business', t2125: { line: '9224', kind: 'expense' } },
-  { id: 'biz-delivery', name: 'Delivery, freight & courier', group: 'business', t2125: { line: '9275', kind: 'expense' } },
-  { id: 'biz-vehicle', name: 'Motor vehicle expenses', group: 'business', t2125: { line: '9281', kind: 'expense' } },
-  { id: 'biz-other', name: 'Other business expenses', group: 'business', t2125: { line: '9270', kind: 'expense' } },
-  { id: 'biz-equipment', name: 'Equipment & vehicle purchases (CCA)', group: 'business', t2125: { line: '9936', kind: 'capital' } },
+  { id: 'biz-sales', name: 'Sales, fees & commissions', group: 'business', t2125: { line: '8000', kind: 'income' }, hst: 'taxable' },
+  { id: 'biz-other-income', name: 'Other business income', group: 'business', t2125: { line: '8230', kind: 'income' }, hst: 'exempt' },
+  { id: 'biz-advertising', name: 'Advertising', group: 'business', t2125: { line: '8521', kind: 'expense' }, hst: 'taxable' },
+  { id: 'biz-meals', name: 'Meals & entertainment', group: 'business', t2125: { line: '8523', kind: 'expense', deductiblePercent: 50 }, hst: 'taxable' },
+  { id: 'biz-bad-debts', name: 'Bad debts', group: 'business', t2125: { line: '8590', kind: 'expense' }, hst: 'exempt' },
+  { id: 'biz-insurance', name: 'Insurance', group: 'business', t2125: { line: '8690', kind: 'expense' }, hst: 'exempt' },
+  { id: 'biz-interest', name: 'Interest & bank charges', group: 'business', t2125: { line: '8710', kind: 'expense' }, hst: 'exempt' },
+  { id: 'biz-licences', name: 'Licences, memberships & subscriptions', group: 'business', t2125: { line: '8760', kind: 'expense' }, hst: 'taxable' },
+  { id: 'biz-office', name: 'Office expenses', group: 'business', t2125: { line: '8810', kind: 'expense' }, hst: 'taxable' },
+  { id: 'biz-supplies', name: 'Supplies', group: 'business', t2125: { line: '8811', kind: 'expense' }, hst: 'taxable' },
+  { id: 'biz-professional', name: 'Legal, accounting & professional fees', group: 'business', t2125: { line: '8860', kind: 'expense' }, hst: 'taxable' },
+  { id: 'biz-management', name: 'Management & admin fees', group: 'business', t2125: { line: '8871', kind: 'expense' }, hst: 'taxable' },
+  { id: 'biz-rent', name: 'Rent', group: 'business', t2125: { line: '8910', kind: 'expense' }, hst: 'taxable' },
+  { id: 'biz-repairs', name: 'Repairs & maintenance', group: 'business', t2125: { line: '8960', kind: 'expense' }, hst: 'taxable' },
+  { id: 'biz-wages', name: 'Salaries, wages & benefits', group: 'business', t2125: { line: '9060', kind: 'expense' }, hst: 'exempt' },
+  { id: 'biz-property-tax', name: 'Property taxes', group: 'business', t2125: { line: '9180', kind: 'expense' }, hst: 'exempt' },
+  { id: 'biz-travel', name: 'Travel', group: 'business', t2125: { line: '9200', kind: 'expense' }, hst: 'taxable' },
+  { id: 'biz-phone', name: 'Telephone & utilities', group: 'business', t2125: { line: '9220', kind: 'expense' }, hst: 'taxable' },
+  { id: 'biz-fuel', name: 'Fuel (not for vehicles)', group: 'business', t2125: { line: '9224', kind: 'expense' }, hst: 'taxable' },
+  { id: 'biz-delivery', name: 'Delivery, freight & courier', group: 'business', t2125: { line: '9275', kind: 'expense' }, hst: 'taxable' },
+  { id: 'biz-vehicle', name: 'Motor vehicle expenses', group: 'business', t2125: { line: '9281', kind: 'expense' }, hst: 'taxable' },
+  { id: 'biz-other', name: 'Other business expenses', group: 'business', t2125: { line: '9270', kind: 'expense' }, hst: 'taxable' },
+  { id: 'biz-equipment', name: 'Equipment & vehicle purchases (CCA)', group: 'business', t2125: { line: '9936', kind: 'capital' }, hst: 'taxable' },
 ];
 
 /**

@@ -5,6 +5,7 @@ import {
   doc,
   documentId,
   getDoc,
+  getDocs,
   getDocsFromServer,
   onSnapshot,
   orderBy,
@@ -26,6 +27,7 @@ import { getDownloadURL, getStorage, ref, uploadBytes } from 'firebase/storage';
 import { ruleId } from '@/lib/business';
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
+import type { ReceiptTaxes } from '@/lib/hst';
 import { accountRestore, importRecord } from '@/lib/imports';
 import { parseReceiptResult, parseSavedReceipt, receiptErrorMessage } from '@/lib/receipts';
 import { assertRowId } from '@/lib/splits';
@@ -290,6 +292,17 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
       if (!/^[A-Za-z0-9_-]{1,64}$/.test(receiptId)) return null;
       const snap = await getDoc(doc(col('receipts'), receiptId));
       return snap.exists() ? parseSavedReceipt(snap.data()) : null;
+    },
+    async getReceiptTaxes(receiptIds) {
+      // Only shown, never written back, so the local cache will do offline (getDocs falls back to it).
+      const ids = [...new Set(receiptIds)].filter((id) => /^[A-Za-z0-9_-]{1,64}$/.test(id));
+      const snaps = await Promise.all(chunked(ids, IN_LIMIT).map((chunk) => getDocs(query(col('receipts'), where(documentId(), 'in', chunk)))));
+      const taxes: ReceiptTaxes = new Map();
+      for (const d of snaps.flatMap((s) => s.docs)) {
+        const saved = parseSavedReceipt(d.data());
+        if (saved?.result) taxes.set(d.id, { taxCents: saved.result.taxCents, currency: saved.result.currency });
+      }
+      return taxes;
     },
     async receiptUrl(receiptId) {
       if (!app) return null;

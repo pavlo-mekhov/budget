@@ -1,9 +1,11 @@
 import { businessOf } from './business';
+import type { HstRows } from './hst';
 import type { Account, Business, Category, Currency, T2125Line, Transaction } from './types';
 
 /**
  * A business's year, cash basis: money counted on the day it moved, as a sole proprietor reports it until
- * invoices are synced. Amounts include any GST/HST collected or paid; separating it comes later.
+ * invoices are synced. Amounts include any GST/HST collected or paid, unless the HST is passed (hstRows,
+ * while the user is registered): then each row from the day registration took effect is counted without it.
  */
 
 export interface LineTotal {
@@ -43,6 +45,9 @@ export interface BusinessSummary {
   onPersonalCategories: Transaction[];
   /** Revenue and deductible expenses by month, "YYYY-MM". */
   months: { month: string; revenueCents: number; deductibleCents: number }[];
+  /** With `hst`: what came off revenue (the HST collected, or the Quick Method's remittance) and off costs (the ITCs). */
+  hstOffRevenueCents: number;
+  hstOffCostsCents: number;
 }
 
 /**
@@ -51,6 +56,13 @@ export interface BusinessSummary {
  * business's own accounts (paying its card) is neither. A linked row is a transfer whatever its category (a
  * side outside a savings account keeps its savings one). `transactions` should cover the year and
  * MAX_TRANSFER_DAYS either side of it: the other side of a linked transfer is looked up among them.
+ *
+ * With `hst` (hstRows for the year: every business's rows while the user is registered), the business's
+ * amounts leave out the GST/HST: regular method, a sale less the HST in it and a purchase less the ITC claimed (meals: the half of their
+ * tax that isn't claimed stays in their cost, and half of that is deducted). Quick Method, as best we read
+ * the CRA's T4002 guide (check with an accountant): sales are reported with their HST, less what's remitted
+ * on them, which leaves the 1% credit and the flat rate's margin in income; expenses keep their HST, as no
+ * ITC is claimed on them, and a capital purchase is counted less its ITC (its capital cost for CCA).
  */
 export function summarizeBusiness(
   transactions: Transaction[],
@@ -58,7 +70,8 @@ export function summarizeBusiness(
   accountsById: Map<string, Pick<Account, 'businessId' | 'currency'>>,
   businesses: Pick<Business, 'id'>[],
   businessId: string,
-  year: string
+  year: string,
+  options: { hst?: HstRows } = {}
 ): BusinessSummary {
   const categoriesById = new Map(categories.map((c) => [c.id, c]));
   const byId = new Map(transactions.map((t) => [t.id, t]));
@@ -80,6 +93,8 @@ export function summarizeBusiness(
     otherCurrencies: [],
     onPersonalCategories: [],
     months: [],
+    hstOffRevenueCents: 0,
+    hstOffCostsCents: 0,
   };
 
   for (const t of transactions) {
@@ -127,7 +142,10 @@ export function summarizeBusiness(
       else s.noLine.outCents -= t.amountCents;
       continue;
     }
-    const amount = line.kind === 'income' ? t.amountCents : -t.amountCents;
+    const off = options.hst?.byId.get(t.id)?.offT2125Cents ?? 0;
+    if (line.kind === 'income') s.hstOffRevenueCents += off;
+    else s.hstOffCostsCents += off;
+    const amount = (line.kind === 'income' ? t.amountCents : -t.amountCents) - off;
     const deductible = line.kind === 'expense' ? Math.round((amount * (line.deductiblePercent ?? 100)) / 100) : amount;
     const total = lines.get(line.line) ?? { line: line.line, kind: line.kind, names: [], amountCents: 0, deductibleCents: 0, count: 0 };
     if (!total.names.includes(category.name)) total.names.push(category.name);

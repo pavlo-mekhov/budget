@@ -11,9 +11,11 @@ import { useAuth } from '@/data/auth';
 import { useFinance } from '@/data/finance';
 import { useTheme } from '@/hooks/use-theme';
 import { missingBusinessCategories } from '@/lib/business';
+import { toISODate } from '@/lib/dates';
 import { BUSINESS_CATEGORIES, GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
-import type { Business, Category, CategoryGroup } from '@/lib/types';
+import { defaultHstFor, QUICK_RATE_PERMILLE } from '@/lib/hst';
+import type { Business, Category, CategoryGroup, HstRegistration, HstTreatment } from '@/lib/types';
 
 export default function SettingsScreen() {
   const { mode, signOut } = useAuth();
@@ -24,6 +26,7 @@ export default function SettingsScreen() {
       <ProfileCard key={`${profile?.displayName ?? ''}|${(profile?.ownNames ?? []).join('|')}`} />
 
       <BusinessesCard />
+      {profile?.businesses?.length ? <HstCard key={JSON.stringify(profile.hst ?? null)} /> : null}
       <CategoriesCard />
       <RulesCard />
 
@@ -94,7 +97,7 @@ function BusinessesCard() {
             <View style={{ flex: 1, minWidth: 0 }}>
               <ThemedText numberOfLines={1}>{b.name}</ThemedText>
               <ThemedText type="small" themeColor="textSecondary">
-                {b.gstRegistered ? 'GST/HST registered' : 'Not registered for GST/HST'} · {accounts.filter((a) => a.businessId === b.id).length} account
+                {accounts.filter((a) => a.businessId === b.id).length} account
                 {accounts.filter((a) => a.businessId === b.id).length === 1 ? '' : 's'}
               </ThemedText>
             </View>
@@ -121,6 +124,101 @@ function BusinessesCard() {
   );
 }
 
+/** A real calendar date typed as "YYYY-MM-DD". */
+const isISODate = (s: string) => /^\d{4}-\d{2}-\d{2}$/.test(s) && toISODate(Number(s.slice(0, 4)), Number(s.slice(5, 7)), Number(s.slice(8, 10))) === s;
+
+/**
+ * The user's GST/HST registration. It's the person's, not a business's, so one registration and one return
+ * cover all of their businesses.
+ */
+function HstCard() {
+  const { profile, store } = useFinance();
+  const stored = profile?.hst;
+  const [registered, setRegistered] = useState(stored?.registered ?? false);
+  const [method, setMethod] = useState<NonNullable<HstRegistration['method']>>(stored?.method ?? 'regular');
+  const [quickRate, setQuickRate] = useState<NonNullable<HstRegistration['quickRate']>>(stored?.quickRate ?? 'services');
+  const [period, setPeriod] = useState<NonNullable<HstRegistration['period']>>(stored?.period ?? 'annual');
+  const [registeredFrom, setRegisteredFrom] = useState(stored?.registeredFrom ?? '');
+  const [error, setError] = useState<string | null>(null);
+  const several = (profile?.businesses?.length ?? 0) > 1;
+
+  function save() {
+    const from = registeredFrom.trim();
+    if (from && !isISODate(from)) return setError('Enter the registration date as YYYY-MM-DD, or leave it blank.');
+    setError(null);
+    // The settings stay while unregistered, so registering again brings them back. Null clears the date:
+    // Firestore merges a map field by field, so leaving it out would keep the old one.
+    const hst: HstRegistration = { registered, method, quickRate, period, registeredFrom: from || null };
+    return store.updateProfile({ hst }).catch((e) => setError(e instanceof Error ? e.message : 'Could not save.'));
+  }
+
+  const unchanged =
+    registered === (stored?.registered ?? false) &&
+    method === (stored?.method ?? 'regular') &&
+    quickRate === (stored?.quickRate ?? 'services') &&
+    period === (stored?.period ?? 'annual') &&
+    registeredFrom.trim() === (stored?.registeredFrom ?? '');
+
+  return (
+    <Card title="GST/HST">
+      <ThemedText type="small" themeColor="textSecondary">
+        Registration is yours, not a business’s: {several ? 'one registration and one return cover all your businesses' : 'it covers any business you add'}.
+        The Business tab works out the return from your businesses’ money.
+      </ThemedText>
+      <ChipGroup multiple options={[{ value: 'gst', label: 'Registered for GST/HST' }]} value={registered ? ['gst'] : []} onChange={() => setRegistered((v) => !v)} />
+      {registered ? (
+        <>
+          <ChipGroup
+            label="Method"
+            options={[
+              { value: 'regular', label: 'Regular: HST collected less ITCs' },
+              { value: 'quick', label: 'Quick Method' },
+            ]}
+            value={method}
+            onChange={setMethod}
+          />
+          {method === 'quick' ? (
+            <>
+              <ChipGroup
+                label="Quick Method rate"
+                options={[
+                  { value: 'services', label: `Services · ${QUICK_RATE_PERMILLE.services / 10}%` },
+                  { value: 'goods', label: `Goods for resale · ${QUICK_RATE_PERMILLE.goods / 10}%` },
+                ]}
+                value={quickRate}
+                onChange={setQuickRate}
+              />
+              <ThemedText type="caption">
+                The rates are Ontario’s, from the CRA’s tables, and are estimates here: check them each year.
+                {several ? ' One rate is used for all your businesses; if they sell different kinds of things, check which applies with your accountant.' : ''}
+              </ThemedText>
+            </>
+          ) : null}
+          <ChipGroup
+            label="Files a return"
+            options={[
+              { value: 'annual', label: 'Yearly' },
+              { value: 'quarterly', label: 'Quarterly' },
+            ]}
+            value={period}
+            onChange={setPeriod}
+          />
+          <TextField
+            label="Registered from"
+            value={registeredFrom}
+            onChangeText={setRegisteredFrom}
+            placeholder="YYYY-MM-DD"
+            autoCapitalize="none"
+            hint="The day registration took effect: HST is worked out on money from then. Leave it blank if you’ve been registered all along."
+          />
+        </>
+      ) : null}
+      <InlineError message={error} />
+      <Button label="Save" variant="primary" disabled={unchanged} onPress={save} style={{ alignSelf: 'flex-start' }} />
+    </Card>
+  );
+}
+
 function BusinessEditor(props: { business: Business | null; visible: boolean; onClose: () => void; onSave: (b: Business) => Promise<void>; onDelete: (b: Business) => Promise<void> }) {
   if (!props.visible) return null;
   return <BusinessForm key={props.business?.id ?? 'new'} {...props} />;
@@ -128,7 +226,6 @@ function BusinessEditor(props: { business: Business | null; visible: boolean; on
 
 function BusinessForm({ business, visible, onClose, onSave, onDelete }: { business: Business | null; visible: boolean; onClose: () => void; onSave: (b: Business) => Promise<void>; onDelete: (b: Business) => Promise<void> }) {
   const [name, setName] = useState(business?.name ?? '');
-  const [gst, setGst] = useState(business?.gstRegistered ?? false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [confirmFooter, confirm] = useSheetConfirm();
@@ -144,6 +241,11 @@ function BusinessForm({ business, visible, onClose, onSave, onDelete }: { busine
     } finally {
       setSaving(false);
     }
+  }
+
+  function save() {
+    if (!name.trim()) return setError('Give the business a name.');
+    return run(() => onSave({ id: business?.id ?? randomId(), name: name.trim() }));
   }
 
   async function remove() {
@@ -171,13 +273,12 @@ function BusinessForm({ business, visible, onClose, onSave, onDelete }: { busine
               label="Save"
               variant="primary"
               loading={saving}
-              onPress={() => (name.trim() ? run(() => onSave({ id: business?.id ?? randomId(), name: name.trim(), gstRegistered: gst })) : setError('Give the business a name.'))}
+              onPress={save}
             />
           </>
         )
       }>
       <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Mekhov Consulting" />
-      <ChipGroup multiple options={[{ value: 'gst', label: 'Registered for GST/HST' }]} value={gst ? ['gst'] : []} onChange={() => setGst((v) => !v)} />
       <InlineError message={error} />
     </Sheet>
   );
@@ -246,12 +347,22 @@ function CategoryEditor(props: CategoryEditorProps) {
  */
 const T2125_LINES = BUSINESS_CATEGORIES.flatMap((c) => (c.t2125 ? [{ t2125: { deductiblePercent: 100, ...c.t2125 }, name: c.name }] : []));
 
+/** A business category's GST/HST treatment, picked next to its line (see hstTreatment). */
+const HST_TREATMENTS: { value: HstTreatment; label: string; hint: string }[] = [
+  { value: 'taxable', label: 'Taxable', hint: '13% HST is in its money: collected on sales, claimed back as an ITC on costs.' },
+  { value: 'zero-rated', label: 'Zero-rated', hint: 'Taxable at 0%, like most exports: no HST, but its sales count toward the $30,000 small-supplier limit.' },
+  { value: 'exempt', label: 'Exempt or no HST', hint: 'No HST and no ITC: interest and bank charges, insurance, wages, property taxes.' },
+];
+
 function CategoryForm({ category, visible, nextOrder, onClose, onDelete }: CategoryEditorProps) {
   const { store } = useFinance();
   const [confirmFooter, confirm] = useSheetConfirm();
   const [name, setName] = useState(category?.name ?? '');
   const [group, setGroup] = useState<CategoryGroup>(category?.group ?? 'wants');
   const [line, setLine] = useState<string | null>(category?.t2125?.line ?? null);
+  // Unset until picked (or saved): it then follows the line's usual treatment.
+  const [hst, setHst] = useState<HstTreatment | null>(category?.hst ?? null);
+  const shownHst = hst ?? (line ? defaultHstFor(line) : null);
   const [error, setError] = useState<string | null>(null);
   // Each save of a new category creates a document, so a double tap mustn't save twice.
   const saving = useRef(false);
@@ -268,7 +379,7 @@ function CategoryForm({ category, visible, nextOrder, onClose, onDelete }: Categ
         id: category?.id,
         name: name.trim(),
         group,
-        ...(t2125 ? { t2125 } : {}),
+        ...(t2125 ? { t2125, hst: hst ?? defaultHstFor(t2125.line) } : {}),
         monthlyLimitCents: category?.monthlyLimitCents ?? null,
         order: category?.order ?? nextOrder,
       });
@@ -313,7 +424,23 @@ function CategoryForm({ category, visible, nextOrder, onClose, onDelete }: Categ
       <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Pet care" autoFocus />
       <ChipGroup label="Group" options={GROUP_ORDER.map((g) => ({ value: g, label: GROUP_LABELS[g] }))} value={group} onChange={setGroup} />
       {group === 'business' ? (
-        <ChipGroup label="T2125 line" options={T2125_LINES.map((l) => ({ value: l.t2125.line, label: `${l.t2125.line} · ${l.name}` }))} value={line} onChange={setLine} />
+        <>
+          <ChipGroup
+            label="T2125 line"
+            options={T2125_LINES.map((l) => ({ value: l.t2125.line, label: `${l.t2125.line} · ${l.name}` }))}
+            value={line}
+            onChange={(l) => {
+              // A new line brings its usual treatment, which can then be changed.
+              setLine(l);
+              setHst(null);
+            }}
+          />
+          <ChipGroup label="GST/HST" options={HST_TREATMENTS.map((t) => ({ value: t.value, label: t.label }))} value={shownHst} onChange={setHst} />
+          <ThemedText type="caption">
+            {shownHst ? HST_TREATMENTS.find((t) => t.value === shownHst)?.hint : 'Pick the line first: it sets the usual treatment.'} Check it with
+            your accountant.
+          </ThemedText>
+        </>
       ) : null}
       <InlineError message={error} />
     </Sheet>

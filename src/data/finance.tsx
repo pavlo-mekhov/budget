@@ -4,6 +4,7 @@ import { averageMonthlyIncome, computeSafeToSpend, summarizeMonth } from '@/lib/
 import { householdTransactions, rowsAsSpent } from '@/lib/splits';
 import { balancesFrom, computedBalance, reconcileStatements, type AccountBalanceInfo } from '@/lib/reconcile';
 import { addMonths, monthKey, monthsRange, todayISO } from '@/lib/dates';
+import type { ReceiptTaxes } from '@/lib/hst';
 import { generateInsights } from '@/lib/insights';
 import { detectRecurring, upcomingCharges } from '@/lib/recurring';
 import type { Account, Category, DateRange, ImportBatch, Profile, Rule, Transaction } from '@/lib/types';
@@ -153,6 +154,41 @@ export function useTransactions(range: DateRange) {
   const [result, setResult] = useState<{ key: string; data: Transaction[] } | null>(null);
   useEffect(() => store.watchTransactions({ from, to }, (data) => setResult({ key: `${from}|${to}`, data })), [store, from, to]);
   return result?.key === key ? result.data : null;
+}
+
+const NO_RECEIPTS: ReceiptTaxes = new Map();
+
+/**
+ * The tax on the read receipts these rows have attached, for the GST/HST return: read once each time the
+ * set of receipts changes, not watched, as a receipt's result is written once. Null while loading; none
+ * when reading fails (the return then estimates), and in the demo.
+ */
+export function useReceiptTaxes(transactions: Transaction[] | null): ReceiptTaxes | null {
+  const { store } = useFinance();
+  const key = useMemo(
+    () => (transactions ? [...new Set(transactions.flatMap((t) => (t.receiptId ? [t.receiptId] : [])))].sort().join(',') : null),
+    [transactions]
+  );
+  const [result, setResult] = useState<{ key: string; taxes: ReceiptTaxes } | null>(null);
+  useEffect(() => {
+    if (!key) return;
+    let live = true;
+    store
+      .getReceiptTaxes(key.split(','))
+      .catch((e) => {
+        console.error('Reading receipts’ tax failed', e);
+        return NO_RECEIPTS;
+      })
+      .then((taxes) => {
+        if (live) setResult({ key, taxes });
+      });
+    return () => {
+      live = false;
+    };
+  }, [store, key]);
+  if (key === null) return null;
+  if (key === '') return NO_RECEIPTS;
+  return result?.key === key ? result.taxes : null;
 }
 
 /**

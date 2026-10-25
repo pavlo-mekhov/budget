@@ -190,6 +190,9 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
     async getReceipt() {
       return null;
     },
+    async getReceiptTaxes() {
+      return new Map();
+    },
     async receiptUrl() {
       return null;
     },

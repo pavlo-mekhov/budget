@@ -1,3 +1,4 @@
+import type { ReceiptTaxes } from '@/lib/hst';
 import type { ReceiptResult, SavedReceipt } from '@/lib/receipts';
 import type { Account, Category, DateRange, ImportBatch, NewImportBatch, NewTransaction, Profile, Rule, RuleSide, Transaction } from '@/lib/types';
 
@@ -75,6 +76,8 @@ export interface FinanceStore {
    * then 'read' or 'failed'), the result once read, and the reason it failed. Null where there is none.
    */
   getReceipt(receiptId: string): Promise<SavedReceipt | null>;
+  /** One-off read of the tax on these receipts, for the ones that were read (the others are left out). */
+  getReceiptTaxes(receiptIds: string[]): Promise<ReceiptTaxes>;
   /** A link to view an attached receipt's file, or null where there is none. */
   receiptUrl(receiptId: string): Promise<string | null>;
 }
