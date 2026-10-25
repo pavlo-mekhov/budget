@@ -17,9 +17,14 @@ const businesses: Business[] = [{ id: 'acme', name: 'Acme' }];
 const accountsById = new Map<string, Pick<Account, 'businessId' | 'currency'>>([
   ['chq', { businessId: null, currency: 'CAD' }],
   ['visa', { businessId: null, currency: 'CAD' }],
+  ['sav', { businessId: null, currency: 'CAD' }],
   ['usd', { businessId: null, currency: 'USD' }],
+  ['mortgage', { businessId: null, currency: 'CAD' }],
+  ['tfsa', { businessId: null, currency: 'CAD' }],
   ['acme-chq', { businessId: 'acme', currency: 'CAD' }],
 ]);
+/** The accounts the forecast counts. */
+const cashAccountIds = new Set(['chq', 'visa', 'sav', 'acme-chq']);
 const today = '2026-10-25';
 
 let n = 0;
@@ -41,10 +46,21 @@ function monthly(accountId: string, day: string, months: string[], amounts: numb
   return months.map((m, i) => tx(accountId, `${m}-${day}`, amounts[Math.min(i, amounts.length - 1)], description, categoryId, extra));
 }
 
+/** A linked transfer each month on `day` from `from` to `to`, `categoryId` on the side out and a transfer one on the side in. */
+function linkedMonthly(from: string, to: string, day: string, months: string[], cents: number, description: string, categoryId: string) {
+  return months.flatMap((m) => {
+    const id = `${from}-${to}-${m}`;
+    return [
+      tx(from, `${m}-${day}`, -cents, description, categoryId, { id: `${id}-out`, transferId: `${id}-in` }),
+      tx(to, `${m}-${day}`, cents, description, 'transfer', { id: `${id}-in`, transferId: `${id}-out` }),
+    ];
+  });
+}
+
 const MONTHS = ['2026-06', '2026-07', '2026-08', '2026-09', '2026-10'];
 
 const find = (transactions: Transaction[], direction: 'out' | 'in' = 'out', dismissed?: string[]) =>
-  findRecurring({ transactions, categories, accountsById, businesses, direction, dismissed, today });
+  findRecurring({ transactions, categories, accountsById, businesses, cashAccountIds, direction, dismissed, today });
 
 /** Each item as [id, a month of it, a year of it, last charged, next expected]. */
 const summary = (items: RecurringItem[]) => items.map((r) => [r.id, r.monthlyCents, r.yearlyCents, r.lastDate, r.nextDate]);
@@ -121,15 +137,44 @@ describe('findRecurring', () => {
     ]);
   });
 
-  it('leaves out transfers, linked or filed as one, USD accounts and uncategorized rows', () => {
-    expect(
-      find([
-        ...monthly('chq', '22', MONTHS, [-120000], 'VISA PAYMENT', 'cc-payment'),
-        ...monthly('chq', '16', MONTHS, [-50000], 'TFSA CONTRIBUTION', 'tfsa', { transferId: 'x' }),
-        ...monthly('usd', '05', MONTHS, [-2000], 'GITHUB', 'subscriptions'),
-        ...monthly('chq', '09', MONTHS, [-3000], 'MYSTERY CHARGE', null),
-      ]).map((r) => r.id)
-    ).toEqual([]);
+  it('leaves out transfers between accounts the forecast counts, rows filed as a transfer, USD accounts and uncategorized rows', () => {
+    const rows = [
+      ...monthly('chq', '22', MONTHS, [-120000], 'VISA PAYMENT', 'cc-payment'),
+      ...linkedMonthly('chq', 'visa', '23', MONTHS, 90000, 'VISA PAYMENT', 'cc-payment'),
+      ...linkedMonthly('chq', 'sav', '16', MONTHS, 50000, 'TFR TO SAVINGS', 'emergency-fund'),
+      ...monthly('usd', '05', MONTHS, [-2000], 'GITHUB', 'subscriptions'),
+      ...monthly('chq', '09', MONTHS, [-3000], 'MYSTERY CHARGE', null),
+    ];
+    expect(find(rows).map((r) => r.id)).toEqual([]);
+    expect(find(rows, 'in').map((r) => r.id)).toEqual([]);
+  });
+
+  it('keeps a monthly transfer to an account the forecast doesn’t count as a charge, named for its category', () => {
+    const rows = [
+      ...linkedMonthly('chq', 'mortgage', '01', MONTHS, 180000, 'MORTGAGE PAYMENT', 'transfer'),
+      ...linkedMonthly('chq', 'tfsa', '16', MONTHS, 50000, 'INTERNET TRANSFER 000123', 'tfsa'),
+      // Its other side isn't loaded: the money still left chequing.
+      ...monthly('chq', '09', MONTHS, [-20000], 'INTERNET TRANSFER 000456', 'debt-payoff', { transferId: 'gone' }),
+    ];
+    const items = find(rows);
+    expect(summary(items)).toEqual([
+      ['personal|MORTGAGE PAYMENT', 180000, 2160000, '2026-10-01', '2026-11-01'],
+      ['personal|TFSA', 50000, 600000, '2026-10-16', '2026-11-16'],
+      ['personal|EXTRA DEBT PAYMENTS', 20000, 240000, '2026-10-09', '2026-11-09'],
+    ]);
+    expect(items.map((r) => [r.description, r.accountId])).toEqual([
+      ['MORTGAGE PAYMENT', 'chq'],
+      ['TFSA', 'chq'],
+      ['Extra debt payments', 'chq'],
+    ]);
+    // The other sides are in accounts the forecast doesn't count: not money in.
+    expect(find(rows, 'in')).toEqual([]);
+  });
+
+  it('keeps a monthly transfer in from an account the forecast doesn’t count as a deposit', () => {
+    const items = find(linkedMonthly('usd', 'chq', '15', MONTHS, 100000, 'TRANSFER FROM USD', 'transfer'), 'in');
+    expect(summary(items)).toEqual([['personal|TRANSFER FROM USD', 100000, 1200000, '2026-10-15', '2026-11-15']]);
+    expect(items[0].accountId).toBe('chq');
   });
 
   it('marks one with no charge 45 days past when it was expected, going by how far its account is imported', () => {

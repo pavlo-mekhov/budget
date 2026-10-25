@@ -13,7 +13,9 @@ import type { Account, AccountType, Category, Transaction } from './types';
  *   the day it's made and what's owed on the card already counts from today, so paying the card off is a
  *   transfer between the user's own accounts and changes nothing: it's never counted. Loans, investment
  *   and registered accounts (TFSA, RRSP, FHSA) and USD accounts are left out, and so is the tax savings
- *   account, as its money is kept for tax.
+ *   account, as its money is kept for tax. A monthly transfer into a loan, investment, registered or
+ *   USD account (a mortgage payment, a TFSA contribution) is a charge, and one out of them a deposit
+ *   (findRecurring); one into the tax savings account isn't, as the tax counts on its due date.
  * - What's expected: the monthly charges and deposits findRecurring found, not dismissed and not looking
  *   cancelled, on the forecast's accounts. A charge that's late (expected on or before today, not seen) is
  *   counted tomorrow, once; a late deposit isn't counted until it shows up, so the forecast errs low.
@@ -21,7 +23,7 @@ import type { Account, AccountType, Category, Transaction } from './types';
  *   the tax savings account covers (it pays the earliest first). One still under way counts what it is so
  *   far, so it's low: it grows until its period ends.
  * - Everyday spending: optionally, the household's average a day of needs and wants that aren't recurring,
- *   over the last 90 days of imports (everydaySpending), taken off every day.
+ *   over each account's last 90 days of imports (everydaySpending), taken off every day.
  *
  * Left out: spending that isn't monthly or everyday (a trip, a repair, a yearly renewal), anything paid
  * every two weeks or yearly (detectRecurring only finds a monthly rhythm, so pay every two weeks isn't
@@ -169,49 +171,74 @@ export function forecast(input: {
 }
 
 export interface EverydaySpending {
+  /** The accounts' averages added up. */
   perDayCents: number;
-  /** The days it's averaged over, inclusive. */
-  from: string;
-  to: string;
+  /** The most days any account's average is over. */
   days: number;
+  /** Each account averaged, and the days (inclusive) its average is over. */
+  accounts: { accountId: string; perDayCents: number; from: string; to: string; days: number }[];
 }
 
-/** Fewer days of history than this, and there's no average to go by. */
+/** Fewer days of history than this in an account, and there's no average to go by. */
 export const MIN_EVERYDAY_DAYS = 28;
 
 /**
- * The household's everyday spending a day: needs and wants, refunds taken off, over the 90 days up to the
- * latest day imported (not today, so imports a few weeks behind don't read as weeks of no spending), and
- * from `historyFrom` (the earliest row loaded) when there's less. `parts` are householdTransactions' parts:
- * personal, in CAD, split rows as their parts. Rows of the merchants in `recurringKeys` (the personal
- * charges the forecast counts already, and the ones that look cancelled) and linked transfers are left
- * out, and so are accounts outside `accountIds`. Null with under MIN_EVERYDAY_DAYS of history.
+ * The household's everyday spending a day: needs and wants, refunds taken off, each account's averaged over
+ * its own imports, and the averages added up. An account's are the 90 days up to the latest day it has rows
+ * for (not today, so imports a few weeks behind, like a monthly statement, don't read as weeks of no
+ * spending), or from its first row loaded when there's less. An account with under MIN_EVERYDAY_DAYS of
+ * that, or nothing in the 90 days up to the latest day any account has (a card closed months ago), is
+ * left out. `loaded` is every row loaded, of every category and owner, for how far each account's imports
+ * go; `parts` are householdTransactions' parts: personal, in CAD, split rows as their parts. Rows of the
+ * merchants in `recurringKeys` (the personal charges the forecast counts already, and the ones that look
+ * cancelled) and linked transfers are left out, and so are accounts outside `accountIds`. Null when no
+ * account is averaged.
  */
 export function everydaySpending(input: {
   parts: Transaction[];
+  loaded: Pick<Transaction, 'accountId' | 'date'>[];
   categories: Pick<Category, 'id' | 'group'>[];
   accountIds: Set<string>;
   recurringKeys: Set<string>;
   today: string;
-  historyFrom: string | null;
 }): EverydaySpending | null {
+  const spans = new Map<string, { from: string; to: string }>();
+  for (const t of input.loaded) {
+    if (!input.accountIds.has(t.accountId) || t.date > input.today) continue;
+    const span = spans.get(t.accountId);
+    if (!span) spans.set(t.accountId, { from: t.date, to: t.date });
+    else if (t.date < span.from) span.from = t.date;
+    else if (t.date > span.to) span.to = t.date;
+  }
+  const latest = [...spans.values()].reduce<string | null>((l, s) => (l === null || s.to > l ? s.to : l), null);
+  if (latest === null) return null;
+  const windows = new Map<string, { from: string; to: string; days: number }>();
+  for (const [accountId, span] of spans) {
+    if (span.to < addDays(latest, -89)) continue;
+    const earliest = addDays(span.to, -89);
+    const from = span.from > earliest ? span.from : earliest;
+    const days = daysBetween(from, span.to) + 1;
+    if (days >= MIN_EVERYDAY_DAYS) windows.set(accountId, { from, to: span.to, days });
+  }
+  if (!windows.size) return null;
+
   const groups = new Map(input.categories.map((c) => [c.id, c.group]));
-  const rows = input.parts.filter((t) => input.accountIds.has(t.accountId) && t.date <= input.today);
-  if (!rows.length || !input.historyFrom) return null;
-  const to = rows.reduce((latest, t) => (t.date > latest ? t.date : latest), rows[0].date);
-  const earliest = addDays(to, -89);
-  const from = input.historyFrom > earliest ? input.historyFrom : earliest;
-  const days = daysBetween(from, to) + 1;
-  if (days < MIN_EVERYDAY_DAYS) return null;
-  let spent = 0;
-  for (const t of rows) {
-    if (t.date < from || t.transferId) continue;
+  const spent = new Map<string, number>();
+  for (const t of input.parts) {
+    const window = windows.get(t.accountId);
+    if (!window || t.date < window.from || t.date > window.to || t.transferId) continue;
     const group = t.categoryId ? groups.get(t.categoryId) : undefined;
     if (group !== 'needs' && group !== 'wants') continue;
     if (input.recurringKeys.has(merchantKey(t.description))) continue;
-    spent -= t.amountCents;
+    spent.set(t.accountId, (spent.get(t.accountId) ?? 0) - t.amountCents);
   }
-  return { perDayCents: Math.max(Math.round(spent / days), 0), from, to, days };
+  // A refund can land on another card than the purchase: only the total is kept from going below zero.
+  const accounts = [...windows].map(([accountId, w]) => ({ accountId, perDayCents: Math.round((spent.get(accountId) ?? 0) / w.days), ...w }));
+  return {
+    perDayCents: Math.max(accounts.reduce((s, a) => s + a.perDayCents, 0), 0),
+    days: Math.max(...accounts.map((a) => a.days)),
+    accounts,
+  };
 }
 
 /** The merchants everydaySpending leaves out: personal charges counted already, or looking cancelled (they've stopped). */

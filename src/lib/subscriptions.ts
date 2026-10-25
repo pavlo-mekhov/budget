@@ -106,19 +106,35 @@ export const isIncomeCategory = (c: Pick<Category, 'id' | 'group' | 't2125'>) =>
 /**
  * Each row in a CAD account as each owner's share of it on categories `accept` takes: a bill split with
  * the business is a personal charge and a business one, each on the row's ID, with businessId set to its
- * owner. Linked transfers (money between the user's own accounts) and rows with no such category, or none
- * at all, are left out.
+ * owner. Rows with no such category, or none at all, are left out.
+ *
+ * A linked transfer is money between the user's own accounts: it's left out when both sides are in
+ * `cashAccountIds` (a card payment, a move to savings), as it changes nothing there, and when this side
+ * isn't. One from there to an account outside it (a mortgage or loan payment, a TFSA contribution), or in
+ * from one (from a USD or investment account), or whose other side isn't loaded, is kept whatever its
+ * category, as money out or in, named for its category unless that's a transfer one: "Transfer" says
+ * nothing, and the bank's words for it can be the same for different accounts.
  */
 export function ownedRows<T extends Transaction>(
   transactions: T[],
   categoriesById: Map<string, Category>,
   accountsById: Map<string, Pick<Account, 'businessId' | 'currency'>>,
   businesses: Pick<Business, 'id'>[],
-  accept: (category: Category) => boolean
+  accept: (category: Category) => boolean,
+  cashAccountIds: Set<string>
 ): T[] {
+  const byId = new Map(transactions.map((t) => [t.id, t]));
   const result: T[] = [];
   for (const t of transactions) {
-    if (t.transferId || (accountsById.get(t.accountId)?.currency ?? 'CAD') !== 'CAD') continue;
+    if ((accountsById.get(t.accountId)?.currency ?? 'CAD') !== 'CAD') continue;
+    if (t.transferId) {
+      const other = byId.get(t.transferId);
+      if (!cashAccountIds.has(t.accountId) || (other && cashAccountIds.has(other.accountId))) continue;
+      const category = t.categoryId ? categoriesById.get(t.categoryId) : undefined;
+      const description = category && category.group !== 'transfer' ? category.name : t.description;
+      result.push({ ...t, description, businessId: businessOf(t, accountsById, businesses), splits: undefined });
+      continue;
+    }
     const byOwner = new Map<string | null, T[]>();
     for (const p of expandSplits([t])) {
       const category = p.categoryId ? categoriesById.get(p.categoryId) : undefined;
@@ -151,20 +167,24 @@ export function importedThrough(transactions: Pick<Transaction, 'accountId' | 'd
 /**
  * The monthly charges (direction 'out') or deposits ('in') in these transactions, each owner's apart, biggest
  * first. `transactions` should be every row loaded, of every category: the ones that aren't charges or
- * deposits still show how far each account's imports go (importedThrough), which decides looksCancelled.
+ * deposits still show how far each account's imports go (importedThrough), which decides looksCancelled,
+ * and where a linked transfer's other side is. `cashAccountIds` are the accounts whose money the forecast
+ * counts: a regular transfer out of them is a charge, and one into them a deposit (ownedRows).
  */
 export function findRecurring(input: {
   transactions: Transaction[];
   categories: Category[];
   accountsById: Map<string, Pick<Account, 'businessId' | 'currency'>>;
   businesses: Pick<Business, 'id'>[];
+  cashAccountIds: Set<string>;
   direction: 'out' | 'in';
   dismissed?: string[];
   today: string;
 }): RecurringItem[] {
   const { direction, today } = input;
   const categoriesById = new Map(input.categories.map((c) => [c.id, c]));
-  const rows = ownedRows(input.transactions, categoriesById, input.accountsById, input.businesses, direction === 'out' ? isChargeCategory : isIncomeCategory);
+  const accept = direction === 'out' ? isChargeCategory : isIncomeCategory;
+  const rows = ownedRows(input.transactions, categoriesById, input.accountsById, input.businesses, accept, input.cashAccountIds);
   const through = importedThrough(input.transactions, today);
   const dismissed = new Set(input.dismissed ?? []);
   const byOwner = new Map<string | null, Transaction[]>();

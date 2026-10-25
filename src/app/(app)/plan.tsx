@@ -111,7 +111,7 @@ export default function PlanScreen() {
         several={several}
         ownerName={ownerName}
         onDismiss={dismiss}
-        note={`Found from charges that repeat monthly, on about the same day, for two months or more. Yearly and weekly ones aren’t found yet. Amounts are what was charged, not quoted prices. “Looks cancelled”: nothing charged for over ${LOOKS_CANCELLED_DAYS} days after it was expected, in the transactions imported so far. “Not recurring” leaves a merchant out of the totals and the forecast.`}
+        note={`Found from charges that repeat monthly, on about the same day, for two months or more, and monthly transfers to a loan, TFSA, RRSP or other account the forecast doesn’t count. Yearly and weekly ones aren’t found yet. Amounts are what was charged, not quoted prices. “Looks cancelled”: nothing charged for over ${LOOKS_CANCELLED_DAYS} days after it was expected, in the transactions imported so far. “Not recurring” leaves a merchant out of the totals and the forecast.`}
       />
       <RecurringCard
         title="Money in monthly"
@@ -204,7 +204,7 @@ function ForecastCard({
         {everyday ? (
           <Line
             label="Everyday spending"
-            caption={`About ${money(everyday.perDayCents)} a day: your average over the last ${everyday.days} days of needs and wants that aren’t monthly bills`}
+            caption={`About ${money(everyday.perDayCents)} a day: your average of needs and wants that aren’t monthly bills, over up to the last ${everyday.days} days each account has imported`}
             cents={-forecast.everydayTotalCents}
           />
         ) : null}
@@ -212,7 +212,7 @@ function ForecastCard({
       </View>
       {everyday === null ? (
         <ThemedText type="caption">
-          Everyday spending isn’t taken off: there are fewer than {MIN_EVERYDAY_DAYS} days of transactions to average it from.
+          Everyday spending isn’t taken off: no account has {MIN_EVERYDAY_DAYS} days of recent transactions to average it from.
         </ThemedText>
       ) : null}
       <Divider />
@@ -239,7 +239,7 @@ function ForecastCard({
         Your CAD chequing, savings and cash accounts, less what’s owed on credit cards, as the app works out each balance now: import recent
         statements first. A card charge counts on the day it’s made, so paying the card off changes nothing here.
         {savingsName ? ` ${savingsName} is left out: it’s kept for tax, and pays the tax first.` : ''} Loan, investment, registered (TFSA, RRSP)
-        and USD accounts aren’t counted.
+        and USD accounts aren’t counted, but a monthly payment into one is, as a bill.
       </ThemedText>
       <ThemedText type="caption">
         Not in it: spending that isn’t monthly or everyday (a trip, a repair, a yearly renewal), pay every two weeks, income that comes irregularly,

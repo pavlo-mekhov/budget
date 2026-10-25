@@ -76,14 +76,18 @@ export default function OverviewScreen() {
       {!overview ? (
         <ThemedText themeColor="textSecondary">Loading…</ThemedText>
       ) : noData ? (
-        <Card>
-          <EmptyState
-            icon="import"
-            title={`No transactions in ${formatMonth(month)}`}
-            body="Import a CSV from your bank or add transactions by hand."
-            action={<Button variant="primary" icon="import" label="Import transactions" onPress={() => router.navigate('/import')} />}
-          />
-        </Card>
+        // Plan is still worth a look: it goes by every month imported, not this one.
+        <View style={styles.column}>
+          <Card>
+            <EmptyState
+              icon="import"
+              title={`No transactions in ${formatMonth(month)}`}
+              body="Import a CSV from your bank or add transactions by hand."
+              action={<Button variant="primary" icon="import" label="Import transactions" onPress={() => router.navigate('/import')} />}
+            />
+          </Card>
+          <PlanCard />
+        </View>
       ) : isWide ? (
         <View style={styles.wideRow}>
           <View style={{ flex: 3, minWidth: 0 }}>{left}</View>

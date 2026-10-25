@@ -210,8 +210,10 @@ export function useMonthOverview(month: string) {
     const isCurrent = month === monthKey(today);
     const expected = isCurrent ? averageMonthlyIncome(transactions, categories, [1, 2, 3].map((n) => addMonths(month, -n))) : null;
     const summary = summarizeMonth(transactions, categories, profile, month, expected);
-    // By row: a bill split in parts is still one charge a month.
-    const recurring = detectRecurring(rowsAsSpent(transactions, rows, (id) => spendingGroupIds.has(id)));
+    // By row: a bill split in parts is still one charge a month. Not the merchants the user said aren't
+    // recurring on the Plan tab (by the same merchant key).
+    const dismissed = new Set(profile.dismissedRecurring ?? []);
+    const recurring = detectRecurring(rowsAsSpent(transactions, rows, (id) => spendingGroupIds.has(id))).filter((r) => !dismissed.has(r.key));
     const upcoming = upcomingCharges(recurring, month, today);
     const upcomingTotal = upcoming.reduce((s, u) => s + u.amountCents, 0);
     return {
@@ -257,7 +259,9 @@ export function usePlan(horizonDays: number, withEveryday: boolean) {
 
   const found = useMemo(() => {
     if (!transactions || !household || !balances || (businesses.length && registration?.registered && !receipts)) return null;
-    const common = { transactions, categories, accountsById, businesses, dismissed, today };
+    // A transfer into the tax savings account isn't a charge: that money pays tax, which counts on its due date.
+    const cashAccountIds = new Set(forecastAccounts(accounts).map((a) => a.id));
+    const common = { transactions, categories, accountsById, businesses, cashAccountIds, dismissed, today };
     const charges = findRecurring({ ...common, direction: 'out' });
     const income = findRecurring({ ...common, direction: 'in' });
     const now = new Map([...balances].flatMap(([id, b]) => (b.now ? [[id, b.now.cents] as const] : [])));
@@ -274,8 +278,7 @@ export function usePlan(horizonDays: number, withEveryday: boolean) {
       : null;
     const included = forecastAccounts(accounts, savings?.id);
     const accountIds = new Set(included.map((a) => a.id));
-    const historyFrom = transactions.reduce<string | null>((first, t) => (first === null || t.date < first ? t.date : first), null);
-    const everyday = everydaySpending({ parts: household.parts, categories, accountIds, recurringKeys: recurringKeysToSkip(charges), today, historyFrom });
+    const everyday = everydaySpending({ parts: household.parts, loaded: transactions, categories, accountIds, recurringKeys: recurringKeysToSkip(charges), today });
     return {
       charges,
       income,
