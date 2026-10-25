@@ -5,7 +5,6 @@ import {
   doc,
   documentId,
   getDoc,
-  getDocs,
   getDocsFromServer,
   onSnapshot,
   orderBy,
@@ -293,16 +292,25 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
       const snap = await getDoc(doc(col('receipts'), receiptId));
       return snap.exists() ? parseSavedReceipt(snap.data()) : null;
     },
-    async getReceiptTaxes(receiptIds) {
-      // Only shown, never written back, so the local cache will do offline (getDocs falls back to it).
-      const ids = [...new Set(receiptIds)].filter((id) => /^[A-Za-z0-9_-]{1,64}$/.test(id));
-      const snaps = await Promise.all(chunked(ids, IN_LIMIT).map((chunk) => getDocs(query(col('receipts'), where(documentId(), 'in', chunk)))));
-      const taxes: ReceiptTaxes = new Map();
-      for (const d of snaps.flatMap((s) => s.docs)) {
-        const saved = parseSavedReceipt(d.data());
-        if (saved?.result) taxes.set(d.id, { taxCents: saved.result.taxCents, currency: saved.result.currency });
-      }
-      return taxes;
+    watchReceiptTaxes(cb) {
+      // Watched, not read once: a row's first receipt is linked when its read starts, and its result comes later.
+      // One field filtered, so the automatic single-field index serves it.
+      return onSnapshot(
+        query(col('receipts'), where('status', '==', 'read')),
+        (s) => {
+          const taxes: ReceiptTaxes = new Map();
+          for (const d of s.docs) {
+            const saved = parseSavedReceipt(d.data());
+            if (saved?.result) taxes.set(d.id, { taxCents: saved.result.taxCents, currency: saved.result.currency });
+          }
+          cb(taxes);
+        },
+        // The return then estimates, as with no receipts.
+        (e) => {
+          console.error('Watching receipts’ tax failed', e);
+          cb(new Map());
+        }
+      );
     },
     async receiptUrl(receiptId) {
       if (!app) return null;

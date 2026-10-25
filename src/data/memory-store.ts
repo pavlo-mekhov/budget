@@ -1,6 +1,7 @@
 import { ruleId } from '@/lib/business';
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
+import type { ReceiptTaxes } from '@/lib/hst';
 import { accountRestore, importRecord } from '@/lib/imports';
 import { assertRowId } from '@/lib/splits';
 import type { Account, Category, DateRange, ImportBatch, Profile, Rule, Transaction } from '@/lib/types';
@@ -17,6 +18,8 @@ interface State {
 }
 
 const STORAGE_KEY = 'budget-demo-v1';
+
+const NO_RECEIPT_TAXES: ReceiptTaxes = new Map();
 
 function load(): State | null {
   try {
@@ -190,9 +193,8 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
     async getReceipt() {
       return null;
     },
-    async getReceiptTaxes() {
-      return new Map();
-    },
+    // The demo can't read receipts, so there are none.
+    watchReceiptTaxes: (cb) => watch(() => NO_RECEIPT_TAXES, cb),
     async receiptUrl() {
       return null;
     },

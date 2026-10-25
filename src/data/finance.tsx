@@ -159,36 +159,21 @@ export function useTransactions(range: DateRange) {
 const NO_RECEIPTS: ReceiptTaxes = new Map();
 
 /**
- * The tax on the read receipts these rows have attached, for the GST/HST return: read once each time the
- * set of receipts changes, not watched, as a receipt's result is written once. Null while loading; none
- * when reading fails (the return then estimates), and in the demo.
+ * The tax on the read receipts these rows have attached, for the GST/HST return. Watched, so a receipt
+ * still being read counts once its result is in. Null while loading; none when watching fails (the
+ * return then estimates), and in the demo.
  */
 export function useReceiptTaxes(transactions: Transaction[] | null): ReceiptTaxes | null {
   const { store } = useFinance();
-  const key = useMemo(
-    () => (transactions ? [...new Set(transactions.flatMap((t) => (t.receiptId ? [t.receiptId] : [])))].sort().join(',') : null),
-    [transactions]
-  );
-  const [result, setResult] = useState<{ key: string; taxes: ReceiptTaxes } | null>(null);
-  useEffect(() => {
-    if (!key) return;
-    let live = true;
-    store
-      .getReceiptTaxes(key.split(','))
-      .catch((e) => {
-        console.error('Reading receipts’ tax failed', e);
-        return NO_RECEIPTS;
-      })
-      .then((taxes) => {
-        if (live) setResult({ key, taxes });
-      });
-    return () => {
-      live = false;
-    };
-  }, [store, key]);
-  if (key === null) return null;
-  if (key === '') return NO_RECEIPTS;
-  return result?.key === key ? result.taxes : null;
+  const [all, setAll] = useState<ReceiptTaxes | null>(null);
+  useEffect(() => store.watchReceiptTaxes(setAll), [store]);
+  return useMemo(() => {
+    if (!transactions) return null;
+    const ids = new Set(transactions.flatMap((t) => (t.receiptId ? [t.receiptId] : [])));
+    if (ids.size === 0) return NO_RECEIPTS;
+    if (!all) return null;
+    return new Map([...all].filter(([id]) => ids.has(id)));
+  }, [transactions, all]);
 }
 
 /**

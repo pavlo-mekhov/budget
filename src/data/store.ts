@@ -76,8 +76,8 @@ export interface FinanceStore {
    * then 'read' or 'failed'), the result once read, and the reason it failed. Null where there is none.
    */
   getReceipt(receiptId: string): Promise<SavedReceipt | null>;
-  /** One-off read of the tax on these receipts, for the ones that were read (the others are left out). */
-  getReceiptTaxes(receiptIds: string[]): Promise<ReceiptTaxes>;
+  /** The tax on every receipt that was read, by receipt ID (the others are left out); empty if watching fails. */
+  watchReceiptTaxes(cb: (taxes: ReceiptTaxes) => void): Unsubscribe;
   /** A link to view an attached receipt's file, or null where there is none. */
   receiptUrl(receiptId: string): Promise<string | null>;
 }
