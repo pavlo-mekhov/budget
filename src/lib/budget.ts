@@ -69,7 +69,8 @@ export function summarizeMonth(
       else uncategorizedInCents += t.amountCents;
       continue;
     }
-    if (category.group === 'transfer') continue;
+    // A business's own categories aren't the household's (rows belonging to a business are filtered out before this too).
+    if (category.group === 'transfer' || category.group === 'business') continue;
     if (category.group === 'income') {
       incomeCents += t.amountCents;
       continue;

@@ -52,9 +52,63 @@ export const GROUP_LABELS: Record<CategoryGroup, string> = {
   wants: 'Wants',
   savings: 'Savings & debt',
   transfer: 'Transfers',
+  business: 'Business (T2125)',
 };
 
-export const GROUP_ORDER: CategoryGroup[] = ['income', 'needs', 'wants', 'savings', 'transfer'];
+export const GROUP_ORDER: CategoryGroup[] = ['income', 'needs', 'wants', 'savings', 'transfer', 'business'];
+
+/**
+ * A sole proprietor's categories, each on its line of the CRA's T2125. Line numbers are from the form's
+ * Part 3 (income) and Part 4 (expenses); check them against the current year's form with an accountant.
+ * Added when the user adds their first business.
+ */
+export const BUSINESS_CATEGORIES: Omit<Category, 'order' | 'monthlyLimitCents'>[] = [
+  { id: 'biz-sales', name: 'Sales, fees & commissions', group: 'business', t2125: { line: '8000', kind: 'income' } },
+  { id: 'biz-other-income', name: 'Other business income', group: 'business', t2125: { line: '8230', kind: 'income' } },
+  { id: 'biz-advertising', name: 'Advertising', group: 'business', t2125: { line: '8521', kind: 'expense' } },
+  { id: 'biz-meals', name: 'Meals & entertainment', group: 'business', t2125: { line: '8523', kind: 'expense', deductiblePercent: 50 } },
+  { id: 'biz-bad-debts', name: 'Bad debts', group: 'business', t2125: { line: '8590', kind: 'expense' } },
+  { id: 'biz-insurance', name: 'Insurance', group: 'business', t2125: { line: '8690', kind: 'expense' } },
+  { id: 'biz-interest', name: 'Interest & bank charges', group: 'business', t2125: { line: '8710', kind: 'expense' } },
+  { id: 'biz-licences', name: 'Licences, memberships & subscriptions', group: 'business', t2125: { line: '8760', kind: 'expense' } },
+  { id: 'biz-office', name: 'Office expenses', group: 'business', t2125: { line: '8810', kind: 'expense' } },
+  { id: 'biz-supplies', name: 'Supplies', group: 'business', t2125: { line: '8811', kind: 'expense' } },
+  { id: 'biz-professional', name: 'Legal, accounting & professional fees', group: 'business', t2125: { line: '8860', kind: 'expense' } },
+  { id: 'biz-management', name: 'Management & admin fees', group: 'business', t2125: { line: '8871', kind: 'expense' } },
+  { id: 'biz-rent', name: 'Rent', group: 'business', t2125: { line: '8910', kind: 'expense' } },
+  { id: 'biz-repairs', name: 'Repairs & maintenance', group: 'business', t2125: { line: '8960', kind: 'expense' } },
+  { id: 'biz-wages', name: 'Salaries, wages & benefits', group: 'business', t2125: { line: '9060', kind: 'expense' } },
+  { id: 'biz-property-tax', name: 'Property taxes', group: 'business', t2125: { line: '9180', kind: 'expense' } },
+  { id: 'biz-travel', name: 'Travel', group: 'business', t2125: { line: '9200', kind: 'expense' } },
+  { id: 'biz-phone', name: 'Telephone & utilities', group: 'business', t2125: { line: '9220', kind: 'expense' } },
+  { id: 'biz-fuel', name: 'Fuel (not for vehicles)', group: 'business', t2125: { line: '9224', kind: 'expense' } },
+  { id: 'biz-delivery', name: 'Delivery, freight & courier', group: 'business', t2125: { line: '9275', kind: 'expense' } },
+  { id: 'biz-vehicle', name: 'Motor vehicle expenses', group: 'business', t2125: { line: '9281', kind: 'expense' } },
+  { id: 'biz-other', name: 'Other business expenses', group: 'business', t2125: { line: '9270', kind: 'expense' } },
+  { id: 'biz-equipment', name: 'Equipment & vehicle purchases (CCA)', group: 'business', t2125: { line: '9936', kind: 'capital' } },
+];
+
+/**
+ * The business category for a personal one, so a business account's imports land on T2125 lines: a
+ * coffee with a client is a meal, a phone bill is line 9220. Personal categories with no business meaning
+ * (groceries, health) map to nothing, leaving the row for the user.
+ */
+export const PERSONAL_TO_BUSINESS: Record<string, string> = {
+  dining: 'biz-meals',
+  coffee: 'biz-meals',
+  entertainment: 'biz-meals',
+  'phone-internet': 'biz-phone',
+  utilities: 'biz-phone',
+  subscriptions: 'biz-licences',
+  fees: 'biz-interest',
+  'gas-auto': 'biz-vehicle',
+  transit: 'biz-travel',
+  travel: 'biz-travel',
+  shopping: 'biz-office',
+  insurance: 'biz-insurance',
+  housing: 'biz-rent',
+  'other-income': 'biz-other-income',
+};
 
 /**
  * Built-in merchant keywords (Canadian-focused). Matched as whole words against

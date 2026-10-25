@@ -14,6 +14,7 @@ import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 import { applyMapping, buildTransactions, chooseMapping, columnLabels, detectInvertAmounts, findRemappedRows, importSignature, parseCsvText, remapLookupDates, type CsvMapping, type ParsedCsv } from '@/lib/csv';
 import { anchorPatch, storedBalanceCents } from '@/lib/balances';
+import { businessOf, toBusinessCategories } from '@/lib/business';
 import { detectDateFormat, formatDay, type DateFormat } from '@/lib/dates';
 import { accountChange, findCrossFormatRows } from '@/lib/imports';
 import { formatMoney } from '@/lib/money';
@@ -32,7 +33,7 @@ export default function ImportScreen() {
   const navigation = useNavigation<NavigationProp<{ import: { account?: string } }>>();
   const theme = useTheme();
   const { isCompact } = useBreakpoint();
-  const { accounts, accountsById, categoriesById, profile, rules, store } = useFinance();
+  const { accounts, accountsById, categories, categoriesById, profile, rules, store } = useFinance();
   const ownNames = useMemo(() => ownNamesOf(profile), [profile]);
   const imports = useImports();
   const [confirmDialog, confirm] = useConfirm();
@@ -269,7 +270,10 @@ export default function ImportScreen() {
     () => (accountId && !fromOfx && !fromPdf ? buildTransactions(mapped, accountId, rules, validCategoryIds, lossyMapped, ownNames) : []),
     [mapped, accountId, rules, validCategoryIds, fromOfx, fromPdf, lossyMapped, ownNames]
   );
-  const ready = fromOfx ? fromOfx.transactions : (fromPdf ?? fromCsv);
+  const built = fromOfx ? fromOfx.transactions : (fromPdf ?? fromCsv);
+  // A business account's rows go on its T2125 lines: dining becomes meals, groceries is left to decide.
+  const forBusiness = !!account && businessOf({ accountId: account.id }, accountsById, profile?.businesses ?? []) !== null;
+  const ready = useMemo(() => (forBusiness ? toBusinessCategories(built, categories) : built), [forBusiness, built, categories]);
   const errors = fromOfx ? fromOfx.errors.map((e) => ({ rowIndex: e.index, error: e.error })) : fromPdf ? [] : mapped.filter((r) => r.error);
   const loaded = !!(fromOfx || fromPdf || (parsed && mapping));
   // The statement's balance as the account stores it, and what saving it would change.

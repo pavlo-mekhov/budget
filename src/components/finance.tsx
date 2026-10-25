@@ -11,6 +11,7 @@ import { matchesPattern, normalizePattern, rulePatternFor } from '@/lib/categori
 import { addMonths, formatDay, formatMonth, monthKey, parseDate, todayISO } from '@/lib/dates';
 import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { centsToInput, formatMoney, parseUserMoney } from '@/lib/money';
+import { businessOf } from '@/lib/business';
 import { MAX_DESCRIPTION_LENGTH, type Account, type Category, type CategoryGroup, type Transaction } from '@/lib/types';
 
 import { useSheetConfirm } from './confirm';
@@ -47,6 +48,10 @@ export const ACCOUNT_TYPE_LABELS: Record<Account['type'], string> = {
 };
 
 export const isLiability = (a: Pick<Account, 'type'>) => a.type === 'credit' || a.type === 'loan';
+
+/** The categories offered for a business's money, and for personal money. */
+const BUSINESS_GROUPS: CategoryGroup[] = ['business', 'transfer'];
+const PERSONAL_GROUPS: CategoryGroup[] = GROUP_ORDER.filter((g) => g !== 'business');
 
 /* ------------------------------------------------------------ MonthSwitcher */
 
@@ -185,7 +190,8 @@ export function TransactionEditor(props: TransactionEditorProps) {
 }
 
 function TransactionForm({ visible, transaction, onClose, defaultAccountId, siblings = [] }: TransactionEditorProps) {
-  const { store, accounts, categories } = useFinance();
+  const { store, accounts, accountsById, categories, profile } = useFinance();
+  const businesses = profile?.businesses ?? [];
   const [confirmFooter, confirm] = useSheetConfirm();
   const [description, setDescription] = useState(transaction?.description ?? '');
   const [amount, setAmount] = useState(transaction ? centsToInput(transaction.amountCents) : '');
@@ -194,6 +200,8 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   const [accountId, setAccountId] = useState<string | null>(transaction?.accountId ?? defaultAccountId ?? accounts[0]?.id ?? null);
   const [categoryId, setCategoryId] = useState<string | null>(transaction?.categoryId ?? null);
   const [notes, setNotes] = useState(transaction?.notes ?? '');
+  // Who the money belongs to, when the user picks it: '' personal, or a business. Null follows the account.
+  const [pickedOwner, setPickedOwner] = useState<string | null>(null);
   const [remember, setRemember] = useState(true);
   const [pattern, setPattern] = useState(transaction ? rulePatternFor(transaction.description) : '');
   const [error, setError] = useState<string | null>(null);
@@ -201,6 +209,11 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
 
   const categoryChanged = !!transaction && categoryId !== transaction.categoryId && categoryId !== null;
   const cleanPattern = normalizePattern(pattern);
+  // Whose money it is: what the user picked, else the transaction's own setting, else its account's.
+  const ownerOf = (t: Pick<Transaction, 'accountId' | 'businessId'>) => businessOf(t, accountsById, businesses) ?? '';
+  const current = accountId ? ownerOf({ accountId, businessId: transaction?.accountId === accountId ? transaction?.businessId : undefined }) : '';
+  const owner = pickedOwner ?? current;
+  const ownerChanged = owner !== current;
   const matching = useMemo(() => {
     if (!categoryChanged || !remember || cleanPattern.length < 3) return [];
     // Only touch transactions that were uncategorized or auto-filed the same way as this one.
@@ -227,7 +240,15 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
     setError(null);
     try {
       if (transaction) {
-        await store.updateTransaction(transaction.id, { description: description.trim(), amountCents, date: isoDate, accountId, categoryId, notes });
+        await store.updateTransaction(transaction.id, {
+          description: description.trim(),
+          amountCents,
+          date: isoDate,
+          accountId,
+          categoryId,
+          notes,
+          ...(ownerChanged && { businessId: owner || null }),
+        });
         if (categoryChanged && remember && cleanPattern.length >= 3) {
           await store.saveRule(cleanPattern, categoryId!);
           if (matching.length) await store.recategorize(matching.map((t) => t.id), categoryId);
@@ -243,6 +264,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
             categoryId,
             notes,
             source: 'manual',
+            ...(accountId && owner !== ownerOf({ accountId }) && { businessId: owner || null }),
           },
         ]);
       }
@@ -320,9 +342,17 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
       {accounts.length > 1 || !transaction ? (
         <ChipGroup label="Account" options={accounts.map((a) => ({ value: a.id, label: a.name }))} value={accountId} onChange={setAccountId} />
       ) : null}
+      {businesses.length ? (
+        <ChipGroup
+          label="Belongs to"
+          options={[{ value: '', label: 'Personal' }, ...businesses.map((b) => ({ value: b.id, label: b.name }))]}
+          value={owner}
+          onChange={setPickedOwner}
+        />
+      ) : null}
       <View style={{ gap: 6 }}>
         <ThemedText type="smallBold">Category</ThemedText>
-        <CategoryPicker value={categoryId} onChange={setCategoryId} />
+        <CategoryPicker value={categoryId} onChange={setCategoryId} groups={owner ? BUSINESS_GROUPS : PERSONAL_GROUPS} />
       </View>
       {categoryChanged ? (
         <View style={styles.rememberBox}>
@@ -390,9 +420,12 @@ export function AccountEditor(props: AccountEditorProps) {
 }
 
 function AccountForm({ visible, account, onClose, onSaved }: AccountEditorProps) {
-  const { store } = useFinance();
+  const { store, profile } = useFinance();
+  const businesses = profile?.businesses ?? [];
   const [name, setName] = useState(account?.name ?? '');
   const [institution, setInstitution] = useState(account?.institution ?? '');
+  // '' = personal. A business deleted since shows as personal.
+  const [businessId, setBusinessId] = useState(account?.businessId && businesses.some((b) => b.id === account.businessId) ? account.businessId : '');
   const [type, setType] = useState<Account['type']>(account?.type ?? 'chequing');
   const [currency, setCurrency] = useState<Account['currency']>(account?.currency ?? 'CAD');
   const [balance, setBalance] = useState(account ? centsToInput(account.balanceCents) : '');
@@ -417,6 +450,7 @@ function AccountForm({ visible, account, onClose, onSaved }: AccountEditorProps)
         currency,
         balanceCents,
         balanceUpdatedAt: editedBalanceUpdatedAt(account, balanceCents, !!balance.trim(), Date.now()),
+        businessId: businessId || null,
       });
       onSaved?.(id, type);
       onClose();
@@ -455,6 +489,14 @@ function AccountForm({ visible, account, onClose, onSaved }: AccountEditorProps)
         value={currency}
         onChange={setCurrency}
       />
+      {businesses.length ? (
+        <ChipGroup
+          label="Belongs to"
+          options={[{ value: '', label: 'Personal' }, ...businesses.map((b) => ({ value: b.id, label: b.name }))]}
+          value={businessId}
+          onChange={setBusinessId}
+        />
+      ) : null}
       <TextField
         label={liability ? (balanceNegative ? 'Amount in credit' : 'Amount owed') : 'Current balance'}
         prefix="$"

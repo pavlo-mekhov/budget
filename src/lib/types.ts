@@ -8,8 +8,8 @@ import type { CsvMapping } from './csv';
 
 export type Currency = 'CAD' | 'USD';
 
-/** The 50/30/20 buckets, plus income and transfers which sit outside them. */
-export type CategoryGroup = 'income' | 'needs' | 'wants' | 'savings' | 'transfer';
+/** The 50/30/20 buckets, plus income and transfers which sit outside them, and a business's own categories. */
+export type CategoryGroup = 'income' | 'needs' | 'wants' | 'savings' | 'transfer' | 'business';
 
 export const SPENDING_GROUPS = ['needs', 'wants', 'savings'] as const;
 export type SpendingGroup = (typeof SPENDING_GROUPS)[number];
@@ -39,6 +39,8 @@ export interface Account {
   importProfile?: ImportProfile;
   /** Last 4 digits of the account or card number, from a bank file, to pick the account for the next one. */
   accountNumberLast4?: string;
+  /** The business this account belongs to; unset or null for a personal account. */
+  businessId?: string | null;
   /** The latest balance a statement file stated, stored like balanceCents. */
   balanceAnchor?: BalanceAnchor;
   createdAt: number;
@@ -95,6 +97,25 @@ export interface Category {
   /** Optional per-category monthly spending limit. */
   monthlyLimitCents: number | null;
   order: number;
+  /** For a business category: where it goes on the CRA's T2125 (Statement of Business or Professional Activities). */
+  t2125?: T2125Line;
+}
+
+export interface T2125Line {
+  /** The form's line number, e.g. "8810". */
+  line: string;
+  /** Income, an expense deducted that year, or a capital purchase (claimed over years as CCA, not deducted). */
+  kind: 'income' | 'expense' | 'capital';
+  /** Share that's deductible, if not all of it: meals and entertainment are 50. */
+  deductiblePercent?: number;
+}
+
+/** A business the user runs, as a sole proprietor. Its accounts and transactions stay out of the personal budget. */
+export interface Business {
+  id: string;
+  name: string;
+  /** Registered for GST/HST. */
+  gstRegistered: boolean;
 }
 
 export interface Transaction {
@@ -120,6 +141,8 @@ export interface Transaction {
    * Written by every link; unset on links made before it existed.
    */
   categoryBeforeTransfer?: string | null;
+  /** Whose money this is, when not the account's: a business's ID, or null for personal. Unset: the account's. */
+  businessId?: string | null;
   /** User said this isn't a transfer, so it's never suggested as one. */
   notTransfer?: boolean;
   /** Transactions the user said aren't this one's other side, so they're never suggested as a pair with it. */
@@ -156,6 +179,8 @@ export interface Profile {
   targets: BudgetTargets;
   /** Other names the user's bank shows for them (legal name, business name), beside displayName. */
   ownNames?: string[];
+  /** The businesses the user runs. */
+  businesses?: Business[];
   createdAt: number;
 }
 
