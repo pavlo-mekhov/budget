@@ -66,7 +66,9 @@ Design rules the code sticks to:
 - **Numbers are computed in code.** A future AI layer explains them; it doesn't do the arithmetic.
 - **Storage is behind `FinanceStore`.** Bank sync (an aggregator now, Canada's open-banking APIs once live) only has to produce transactions; the screens don't change.
 - **Imports don't duplicate.** Each CSV row gets a deterministic ID, so re-importing an overlapping date range skips what's already there. The ID hashes the mapped values, so rows that look already imported with other column settings (flipped signs, other description columns) are skipped too, with a message. A re-import read in the other date order isn't caught: skipping a real transaction would be worse than a rare duplicate. Re-importing never corrects rows already imported.
-- **Imports can be undone.** Each import is recorded under `users/{uid}/imports` and stamps the rows it added with its `importId`. Undo (Import history on the Import screen) deletes those rows, edited or not.
+- **OFX/QFX/QBO files need no column mapping** (`src/lib/ofx.ts` reads both the SGML 1.x and XML 2.x versions). Row IDs hash the bank's FITID. The file's account number picks the account (only its last 4 digits are stored), and the statement's LEDGERBAL is saved as `account.balanceAnchor`. It also becomes the account's balance when it's from a later day than the balance last entered.
+- **Switching an account between CSV and OFX doesn't duplicate the overlap.** Each format hashes different things into its IDs, so an incoming row that pairs one-for-one with a stored row of another format (same account, date and amount) is skipped and reported.
+- **Imports can be undone.** Each import is recorded under `users/{uid}/imports` and stamps the rows it added with its `importId`. Undo (Import history on the Import screen) deletes those rows, edited or not. An OFX import also keeps the account fields it changed (balance, statement balance, last 4 digits), and undo puts back the ones nobody has changed since.
 - **Column settings are remembered per account.** After an import, the account keeps the mapping with the file's layout signature (column count plus the header row, or what each column holds when there's no header, as in CIBC and TD exports). The next file with that signature starts from those settings; another account's are borrowed with "Flip signs" guessed again.
 
 ### Safe to spend
@@ -77,7 +79,7 @@ Expected income is your planned take-home pay if you set it on the Budget tab. O
 
 ## Known limits
 
-- No live bank connection yet: transactions come from CSV, balances are typed in.
+- No live bank connection yet: transactions come from CSV or OFX files. Balances are typed in or taken from an OFX statement.
 - USD accounts are tracked but excluded from the CAD budget (no FX conversion).
 - Insights are rule-based (duplicates, limits, trends, subscriptions, savings streaks). No AI yet.
 - CSV layouts are auto-detected from headers and contents. Formats vary by bank, so check the preview the first time you import from a new bank.

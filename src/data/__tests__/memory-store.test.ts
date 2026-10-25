@@ -62,6 +62,25 @@ describe('memory store imports', () => {
     expect((await imports()).map((b) => b.fileName)).toEqual(['second.csv']);
   });
 
+  it('puts back the account fields an import changed when it is undone, unless they changed since', async () => {
+    const { store } = await setup();
+    const anchor = { cents: 50000, date: '2026-09-30', source: 'ofx' as const };
+    const patch = { accountNumberLast4: '9876', balanceAnchor: anchor, balanceCents: 50000, balanceUpdatedAt: 7 };
+    const accountChange = { before: { accountNumberLast4: null, balanceAnchor: null, balanceCents: 0, balanceUpdatedAt: null }, after: patch };
+    const first = await store.addTransactions([tx('a')], { ...batch('sep.ofx'), format: 'ofx', accountChange });
+    await store.updateAccount('chq', patch);
+    const second = await store.addTransactions([tx('v', '2026-09-02', 'visa')], { ...batch('visa.ofx', 'visa'), format: 'ofx', accountChange });
+    await store.updateAccount('visa', patch);
+    await store.updateAccount('visa', { balanceCents: 1, balanceUpdatedAt: 8 });
+    await store.undoImport(first.importId!);
+    await store.undoImport(second.importId!);
+    const [chq, visa] = await latest<Account[]>(store.watchAccounts);
+    expect(chq).toEqual(account);
+    expect(Object.keys(chq)).not.toContain('balanceAnchor');
+    expect(Object.keys(chq)).not.toContain('accountNumberLast4');
+    expect(visa).toEqual({ ...account, id: 'visa', createdAt: 1, balanceCents: 1, balanceUpdatedAt: 8 });
+  });
+
   it('deletes an account’s import history with it', async () => {
     const { store, imports } = await setup();
     await store.addTransactions([tx('a')], batch('chq.csv'));

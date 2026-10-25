@@ -123,7 +123,7 @@ export default function AccountsScreen() {
                     </View>
                   </View>
                   <View style={styles.accountActions}>
-                    <Button size="sm" label="Import CSV" icon="import" onPress={() => router.navigate({ pathname: '/import', params: { account: a.id } })} />
+                    <Button size="sm" label="Import" icon="import" onPress={() => router.navigate({ pathname: '/import', params: { account: a.id } })} />
                     <Button size="sm" label="Edit" icon="edit" variant="ghost" onPress={() => setEditing(a)} />
                     <Button size="sm" icon="delete" variant="ghost" accessibilityLabel={`Delete ${a.name}`} onPress={() => remove(a)} />
                   </View>

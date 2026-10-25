@@ -37,7 +37,18 @@ export interface Account {
   balanceUpdatedAt: number | null;
   /** Column settings of the last CSV imported into this account. */
   importProfile?: ImportProfile;
+  /** Last 4 digits of the account or card number, from a bank file, to pick the account for the next one. */
+  accountNumberLast4?: string;
+  /** The latest balance a statement file stated, stored like balanceCents. */
+  balanceAnchor?: BalanceAnchor;
   createdAt: number;
+}
+
+export interface BalanceAnchor {
+  cents: number;
+  /** The day the balance is as of, "YYYY-MM-DD". */
+  date: string;
+  source: Exclude<ImportFormat, 'csv'>;
 }
 
 export interface ImportProfile {
@@ -60,9 +71,19 @@ export interface ImportBatch {
   from: string;
   to: string;
   createdAt: number;
+  /** The account fields this import changed, so undoing it can put them back. Absent when it changed none, and on older records. */
+  accountChange?: AccountChange;
 }
 
-export type NewImportBatch = Pick<ImportBatch, 'accountId' | 'format' | 'fileName'>;
+export type ImportedAccountField = 'balanceCents' | 'balanceUpdatedAt' | 'balanceAnchor' | 'accountNumberLast4';
+
+/** Only the fields the import changed; null where one was unset (Firestore can't store undefined). */
+export interface AccountChange {
+  before: { [K in ImportedAccountField]?: Account[K] | null };
+  after: { [K in ImportedAccountField]?: Account[K] | null };
+}
+
+export type NewImportBatch = Pick<ImportBatch, 'accountId' | 'format' | 'fileName' | 'accountChange'>;
 
 /** firestore.rules rejects a longer file name. */
 export const MAX_FILE_NAME_LENGTH = 120;
@@ -86,7 +107,7 @@ export interface Transaction {
   description: string;
   categoryId: string | null;
   notes: string;
-  source: 'manual' | 'csv' | 'demo';
+  source: 'manual' | 'demo' | ImportFormat;
   /** User confirmed this is not a duplicate charge. */
   notDuplicate?: boolean;
   /** The ImportBatch that added it. Unset for rows added by hand, or imported before batches existed. */
