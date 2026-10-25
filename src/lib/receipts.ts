@@ -83,6 +83,9 @@ export function parseSavedReceipt(data: unknown, now = Date.now()): SavedReceipt
 /** Shown when the read may still be going on the server: the result is saved there when it's done. */
 export const STILL_READING = 'The receipt is still being read. Reopen this transaction in a minute to see it.';
 
+/** STILL_READING for a replacement: the function links it only once it's read, so the earlier one shows till then. */
+export const STILL_READING_REPLACEMENT = 'The new receipt may still be being read. If it is, this transaction will show it once it’s done; until then it keeps the earlier one.';
+
 /**
  * What to tell the person when reading a receipt fails. Callable errors come as `functions/<code>` with the
  * function's own message (written for people) plus " [<HTTP status>]"; without one, the message is just the

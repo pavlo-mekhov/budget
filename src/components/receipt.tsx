@@ -8,7 +8,7 @@ import { rulesFor, toBusinessCategories } from '@/lib/business';
 import { categorize } from '@/lib/categorize';
 import { formatDay } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
-import { receiptParts, STILL_READING, type ReceiptResult } from '@/lib/receipts';
+import { receiptParts, STILL_READING, STILL_READING_REPLACEMENT, type ReceiptResult } from '@/lib/receipts';
 import { ownNamesOf, type Split, type Transaction } from '@/lib/types';
 
 import { ThemedText } from './themed-text';
@@ -99,7 +99,6 @@ export function ReceiptSection({ transaction, owner, amountCents, onSplit }: { t
     if (res.canceled) return;
     picked.current = true;
     setNote(null);
-    setResult(null);
     setReading(true);
     try {
       const file = await prepare(res.assets[0]);
@@ -108,7 +107,9 @@ export function ReceiptSection({ transaction, owner, amountCents, onSplit }: { t
       setReceiptId(read.receiptId);
       setResult(read.result);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'The receipt couldn’t be read.');
+      // The function links a replacement only once it's read, so the earlier receipt (and its result) stays shown.
+      const message = e instanceof Error ? e.message : 'The receipt couldn’t be read.';
+      setError(receiptId && message === STILL_READING ? STILL_READING_REPLACEMENT : message);
     } finally {
       setReading(false);
     }

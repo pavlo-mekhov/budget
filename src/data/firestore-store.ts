@@ -274,7 +274,8 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
       try {
         await uploadBytes(ref(getStorage(app), path), file.blob, { contentType: file.contentType });
         // Awaited: the function reads it from the server. The function, not the app, links the transaction to
-        // it once claimed, so a read it refuses (not allowed, or too many today) leaves any earlier receipt linked.
+        // it (a first receipt once claimed, a replacement once read), so a refused or failed read leaves any
+        // earlier receipt linked.
         await setDoc(doc(col('receipts'), receiptId), { transactionId, path, contentType: file.contentType, status: 'pending', createdAt: Date.now() });
         // Longer than the function's own 300 s limit, so the app doesn't give up on a read that's still going.
         const { data } = await httpsCallable(getFunctions(app, FUNCTIONS_REGION), 'readReceipt', { timeout: 310_000 })({ receiptId });

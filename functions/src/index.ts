@@ -35,7 +35,8 @@ type MediaType = NonNullable<ReturnType<typeof mediaTypeOf>>;
  * Read a receipt the signed-in user uploaded: users/{uid}/receipts/{receiptId} names the file in Storage and
  * the transaction it's for. Claude reads it into JSON (merchant, date, totals, tax, lines), which is saved on
  * that document and returned. Each receipt is read once: it's claimed ('pending' to 'reading') before Claude is
- * called, and only then linked to its transaction, so a read refused here leaves the transaction's earlier receipt.
+ * called. A transaction's first receipt is linked to it at the claim (so reopening it shows the read going on, or
+ * why it failed); a replacement only once it's read, so a refused or failed one leaves the earlier receipt linked.
  */
 export const readReceipt = onCall({ region: REGION, secrets: [anthropicKey], memory: '512MiB', timeoutSeconds: 300, maxInstances: 3 }, async (request) => {
   const uid = request.auth?.uid;
@@ -49,7 +50,7 @@ export const readReceipt = onCall({ region: REGION, secrets: [anthropicKey], mem
   // Sign-up is open and each read is a paid call on the owner's key, so only users the owner listed (a
   // receiptReaders/{uid} document, added in the console; storage.rules checks it for uploads too) can read.
   const reader = db.doc(`receiptReaders/${uid}`);
-  const { path, mediaType } = await db.runTransaction(async (tx) => {
+  const { path, mediaType, transaction } = await db.runTransaction(async (tx) => {
     const [allowed, snap, reads] = await tx.getAll(reader, doc, counter);
     if (!allowed.exists) throw new HttpsError('permission-denied', 'Reading receipts isn’t turned on for this account.');
     const path: unknown = snap.get('path');
@@ -59,7 +60,8 @@ export const readReceipt = onCall({ region: REGION, secrets: [anthropicKey], mem
     if (!snap.exists || typeof path !== 'string' || !path.startsWith(`users/${uid}/receipts/`)) throw new HttpsError('not-found', 'That receipt isn’t there.');
     if (typeof transactionId !== 'string' || !ID.test(transactionId)) throw new HttpsError('not-found', 'That transaction isn’t there.');
     const transaction = db.doc(`users/${uid}/transactions/${transactionId}`);
-    if (!(await tx.get(transaction)).exists) throw new HttpsError('not-found', 'That transaction isn’t there.');
+    const row = await tx.get(transaction);
+    if (!row.exists) throw new HttpsError('not-found', 'That transaction isn’t there.');
     if (!mediaType) throw new HttpsError('invalid-argument', 'Receipts can be JPEG, PNG or WebP photos, or PDFs.');
     if (snap.get('status') !== 'pending') throw new HttpsError('failed-precondition', 'That receipt has already been read.');
     const day = new Date().toISOString().slice(0, 10);
@@ -67,12 +69,12 @@ export const readReceipt = onCall({ region: REGION, secrets: [anthropicKey], mem
     if (count >= DAILY_READS) throw new HttpsError('resource-exhausted', `That’s ${DAILY_READS} receipts read today, the most for a day. Try again tomorrow.`);
     tx.set(counter, { day, count: count + 1 });
     tx.update(doc, { status: 'reading', readingAt: Date.now() });
-    tx.update(transaction, { receiptId });
-    return { path, mediaType };
+    if (!row.get('receiptId')) tx.update(transaction, { receiptId });
+    return { path, mediaType, transaction };
   });
 
   try {
-    return await readClaimed(doc, path, mediaType);
+    return await readClaimed(doc, transaction, path, mediaType);
   } catch (e) {
     // The known failures are marked already; anything else is too, so the receipt doesn't stay 'reading'.
     if (!(e instanceof HttpsError)) await doc.update({ status: 'failed', error: 'The receipt couldn’t be read.' }).catch(() => undefined);
@@ -80,8 +82,8 @@ export const readReceipt = onCall({ region: REGION, secrets: [anthropicKey], mem
   }
 });
 
-/** Read a claimed receipt's file with Claude and save the result on its document. */
-async function readClaimed(doc: DocumentReference, path: string, mediaType: MediaType): Promise<{ result: unknown }> {
+/** Read a claimed receipt's file with Claude, and save the result on its document and link it to its transaction. */
+async function readClaimed(doc: DocumentReference, transaction: DocumentReference, path: string, mediaType: MediaType): Promise<{ result: unknown }> {
   const failed = async (message: string) => {
     await doc.update({ status: 'failed', error: message });
     return message;
@@ -130,6 +132,10 @@ async function readClaimed(doc: DocumentReference, path: string, mediaType: Medi
   } catch {
     throw new HttpsError('internal', await failed('The receipt couldn’t be read. Try a clearer photo.'));
   }
-  await doc.update({ status: 'read', result, readAt: Date.now() });
+  // One write: a read receipt is always the one linked (a replacement is linked only now).
+  const batch = doc.firestore.batch();
+  batch.update(doc, { status: 'read', result, readAt: Date.now() });
+  batch.update(transaction, { receiptId: doc.id });
+  await batch.commit();
   return { result };
 }
