@@ -185,7 +185,7 @@ export function TransactionEditor(props: TransactionEditorProps) {
 }
 
 function TransactionForm({ visible, transaction, onClose, defaultAccountId, siblings = [] }: TransactionEditorProps) {
-  const { store, accounts } = useFinance();
+  const { store, accounts, categories } = useFinance();
   const [confirmFooter, confirm] = useSheetConfirm();
   const [description, setDescription] = useState(transaction?.description ?? '');
   const [amount, setAmount] = useState(transaction ? centsToInput(transaction.amountCents) : '');
@@ -263,16 +263,24 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
       destructive: true,
     });
     if (!ok) return;
-    // Free the other side of a transfer, or delete it if this app created it.
-    await unlink(store, transaction);
-    if (!isCreatedSide(transaction.id)) await store.deleteTransaction(transaction.id);
-    onClose();
+    try {
+      // Free the other side of a transfer, or delete it if this app created it.
+      await unlink(store, transaction, categories);
+      if (!isCreatedSide(transaction.id)) await store.deleteTransaction(transaction.id);
+      onClose();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not delete.');
+    }
   }
 
   async function unlinkTransfer() {
     if (!transaction) return;
-    await unlink(store, transaction);
-    onClose();
+    try {
+      await unlink(store, transaction, categories);
+      onClose();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not unlink.');
+    }
   }
 
   async function suggestTransferAgain() {

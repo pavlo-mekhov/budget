@@ -115,6 +115,11 @@ export interface Transaction {
   importId?: string;
   /** The other side of this transfer between the user's own accounts. */
   transferId?: string | null;
+  /**
+   * Its category before linking filed it as a transfer (null: uncategorized), put back on unlinking.
+   * Written by every link; unset on links made before it existed.
+   */
+  categoryBeforeTransfer?: string | null;
   /** User said this isn't a transfer, so it's never suggested as one. */
   notTransfer?: boolean;
   /** Transactions the user said aren't this one's other side, so they're never suggested as a pair with it. */
