@@ -1,5 +1,6 @@
+import { summarizeMonth } from '../budget';
 import { categorize, eTransferName, isOwnName } from '../categorize';
-import { defaultCategories } from '../defaults';
+import { DEFAULT_TARGETS, defaultCategories } from '../defaults';
 import { findCrossFormatRows } from '../imports';
 import { findOneSidedTransfers, findTransferPairs, linkCategory, looksLikeOwnTransfer, otherSide } from '../transfers';
 import type { Transaction } from '../types';
@@ -80,9 +81,20 @@ describe('own names', () => {
     expect(categorize('e-Transfer to Pavlo Mekhov', -50000, [{ id: 'r', pattern: 'PAVLO MEKHOV', categoryId: 'tfsa', createdAt: 0 }], validIds, own).categoryId).toBe('tfsa');
   });
 
-  it('files money back from the user’s savings as a transfer, and leaves money going to savings to the user', () => {
-    expect(categorize('Transfer from Savings', 50000, [], validIds).categoryId).toBe('transfer');
+  it('leaves money to and from savings to the keywords or the user, so taking savings back un-saves them', () => {
+    expect(categorize('Transfer from Savings', 50000, [], validIds).categoryId).toBeNull();
     expect(categorize('Transfer to Savings', -25000, [], validIds).categoryId).toBeNull();
+    expect(categorize('TRANSFER TO TFSA', -50000, [], validIds).categoryId).toBe('tfsa');
+    expect(categorize('TRANSFER FROM TFSA', 50000, [], validIds).categoryId).toBe('tfsa');
+  });
+
+  it('nets a TFSA round trip to nothing saved', () => {
+    const rows = [
+      tx('pay', 'chq', '2026-10-03', 250000, 'PAYROLL'),
+      tx('in', 'chq', '2026-10-05', -50000, 'TRANSFER TO TFSA'),
+      tx('back', 'chq', '2026-10-20', 50000, 'TRANSFER FROM TFSA'),
+    ].map((t) => ({ ...t, categoryId: categorize(t.description, t.amountCents, [], validIds).categoryId }));
+    expect(summarizeMonth(rows, categories, { monthlyIncomeCents: null, targets: DEFAULT_TARGETS }, '2026-10').groups.savings.spentCents).toBe(0);
   });
 
   it('spots transfers to the user’s own accounts', () => {
@@ -117,10 +129,19 @@ describe('linkCategory', () => {
     expect(linkCategory(tx('c', 'chq', '2026-10-01', -500, 'x', { categoryId: 'groceries' }), chq, chq, categories)).toBe('transfer');
   });
 
-  it('keeps money saved as saved, and a transfer category already chosen', () => {
-    expect(linkCategory(tx('a', 'chq', '2026-10-01', -500, 'x', { categoryId: 'tfsa' }), chq, chq, categories)).toBe('tfsa');
-    expect(linkCategory(tx('b', 'tfsa', '2026-10-01', 500, 'x', { categoryId: 'tfsa' }), chq, chq, categories)).toBe('transfer');
+  it('keeps a savings category outside a savings account either way, and a transfer category already chosen', () => {
+    const tfsa = { type: 'tfsa' as const };
+    // Out of chequing: saved. Back into chequing: un-saved.
+    expect(linkCategory(tx('a', 'chq', '2026-10-01', -500, 'x', { categoryId: 'tfsa' }), chq, tfsa, categories)).toBe('tfsa');
+    expect(linkCategory(tx('b', 'chq', '2026-10-01', 500, 'x', { categoryId: 'tfsa' }), chq, tfsa, categories)).toBe('tfsa');
     expect(linkCategory(tx('c', 'chq', '2026-10-01', -500, 'x', { categoryId: 'cc-payment' }), chq, chq, categories)).toBe('cc-payment');
+  });
+
+  it('files the side in a savings account as a transfer, whatever its category', () => {
+    for (const type of ['savings', 'tfsa', 'rrsp', 'fhsa', 'investment'] as const) {
+      expect(linkCategory(tx('a', 'sav', '2026-10-01', 500, 'x', { categoryId: 'tfsa' }), { type }, chq, categories)).toBe('transfer');
+      expect(linkCategory(tx('b', 'sav', '2026-10-01', -500, 'x', { categoryId: 'emergency-fund' }), { type }, chq, categories)).toBe('transfer');
+    }
   });
 });
 

@@ -1,4 +1,6 @@
-import { defaultCategories } from '@/lib/defaults';
+import { summarizeMonth } from '@/lib/budget';
+import { categorize } from '@/lib/categorize';
+import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { findOneSidedTransfers, findTransferPairs } from '@/lib/transfers';
 import type { Account, NewTransaction, Transaction } from '@/lib/types';
 
@@ -6,7 +8,7 @@ import { createMemoryStore } from '../memory-store';
 import { addOtherSide, linkPair, markNotPair, markNotTransfer, markOneSided, unlink } from '../transfer-actions';
 
 const account = (id: string, type: Account['type']): Account => ({ id, name: id, institution: '', type, currency: 'CAD', balanceCents: 0, balanceUpdatedAt: null, createdAt: 0 });
-const accounts = [account('chq', 'chequing'), account('visa', 'credit'), account('sav', 'savings')];
+const accounts = [account('chq', 'chequing'), account('visa', 'credit'), account('sav', 'savings'), account('tfsa', 'tfsa')];
 const accountsById = new Map(accounts.map((a) => [a.id, a]));
 const categories = defaultCategories();
 const tx = (id: string, accountId: string, amountCents: number, description = id): NewTransaction => ({
@@ -140,5 +142,55 @@ describe('transfer actions', () => {
     rows = await byId();
     expect([rows.get('save')?.categoryId, rows.get('back')?.categoryId]).toEqual(['emergency-fund', 'transfer']);
     expect(findOneSidedTransfers([...rows.values()], [], categories, [])).toEqual([]);
+  });
+
+  describe('a TFSA round trip nets to nothing saved', () => {
+    const saved = (rows: Map<string, Transaction>) => summarizeMonth([...rows.values()], categories, { monthlyIncomeCents: null, targets: DEFAULT_TARGETS }, '2026-10').groups.savings.spentCents;
+    const chequingSide = (id: string, amountCents: number, description: string, date: string): NewTransaction => ({
+      ...tx(id, 'chq', amountCents, description),
+      date,
+      categoryId: categorize(description, amountCents, [], new Set(categories.map((c) => c.id))).categoryId,
+    });
+
+    it('with the TFSA account tracked and both pairs linked', async () => {
+      const { store, byId } = await setup([
+        chequingSide('to', -50000, 'TRANSFER TO TFSA', '2026-10-05'),
+        { ...tx('dep', 'tfsa', 50000, 'CONTRIBUTION'), date: '2026-10-05', categoryId: 'tfsa' },
+        { ...tx('wd', 'tfsa', -50000, 'WITHDRAWAL'), date: '2026-10-20', categoryId: 'tfsa' },
+        chequingSide('from', 50000, 'TRANSFER FROM TFSA', '2026-10-20'),
+      ]);
+      for (const pair of findTransferPairs([...(await byId()).values()])) await linkPair(store, pair, accountsById, categories);
+      const rows = await byId();
+      expect(['to', 'dep', 'wd', 'from'].map((id) => [rows.get(id)?.transferId != null, rows.get(id)?.categoryId])).toEqual([
+        [true, 'tfsa'],
+        [true, 'transfer'],
+        [true, 'transfer'],
+        [true, 'tfsa'],
+      ]);
+      expect(saved(rows)).toBe(0);
+    });
+
+    it('with no TFSA statement, the sides marked or added', async () => {
+      const { store, byId } = await setup([chequingSide('to', -50000, 'TRANSFER TO TFSA', '2026-10-05'), chequingSide('from', 50000, 'TRANSFER FROM TFSA', '2026-10-20')]);
+      let rows = await byId();
+      expect(saved(rows)).toBe(0);
+      await markOneSided(store, rows.get('to')!, accountsById, categories);
+      await addOtherSide(store, rows.get('from')!, accountsById.get('tfsa')!, accountsById, categories);
+      rows = await byId();
+      expect([rows.get('to')?.categoryId, rows.get('from')?.categoryId]).toEqual(['tfsa', 'tfsa']);
+      expect([...rows.values()].find((t) => t.source === 'transfer')?.categoryId).toBe('transfer');
+      expect(saved(rows)).toBe(0);
+    });
+
+    it('adding a chequing side to a TFSA deposit counts it as saved', async () => {
+      const { store, byId } = await setup([{ ...tx('dep', 'tfsa', 50000, 'CONTRIBUTION'), categoryId: 'tfsa' }]);
+      await addOtherSide(store, (await byId()).get('dep')!, accountsById.get('chq')!, accountsById, categories);
+      const rows = await byId();
+      expect([...rows.values()].map((t) => [t.accountId, t.categoryId])).toEqual(expect.arrayContaining([
+        ['tfsa', 'transfer'],
+        ['chq', 'tfsa'],
+      ]));
+      expect(saved(rows)).toBe(50000);
+    });
   });
 });

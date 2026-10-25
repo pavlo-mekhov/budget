@@ -30,8 +30,8 @@ export async function markNotPair(store: FinanceStore, pair: TransferPair) {
 }
 
 /**
- * File a transfer whose other side isn't tracked here the way linking would (money going out to savings
- * keeps its savings category), and stop listing it for review.
+ * File a transfer whose other side isn't tracked here the way linking would (outside a savings account,
+ * a savings category stays), and stop listing it for review.
  */
 export async function markOneSided(store: FinanceStore, t: Transaction, accountsById: Map<string, Account>, categories: Category[]) {
   await store.updateTransaction(t.id, { categoryId: linkCategory(t, accountsById.get(t.accountId), undefined, categories), noOtherSide: true });
@@ -43,8 +43,10 @@ export async function markOneSided(store: FinanceStore, t: Transaction, accounts
  */
 export async function addOtherSide(store: FinanceStore, t: Transaction, target: Account, accountsById: Map<string, Account>, categories: Category[]) {
   const own = accountsById.get(t.accountId);
+  // The new side starts from the original's category, so a savings one carries over when the new side is
+  // the one outside the savings account (a TFSA statement's deposit gets a chequing side counted as saved).
   const side = otherSide(t, target, own?.name ?? 'another account', 'transfer');
-  side.categoryId = linkCategory({ ...side, createdAt: 0 }, target, own, categories);
+  side.categoryId = linkCategory({ ...side, categoryId: t.categoryId, createdAt: 0 }, target, own, categories);
   await store.addTransactions([side]);
   await store.updateTransaction(t.id, { transferId: side.id, categoryId: linkCategory(t, own, target, categories), categoryBeforeTransfer: t.categoryId });
 }

@@ -98,11 +98,10 @@ export function categorize(
   }
   if (bestRule) return { categoryId: bestRule.categoryId, source: 'rule' };
 
-  // Money between the user's own accounts isn't income or spending. Money going to savings isn't
-  // guessed: whether it counts as saved is the user's call, made once as a rule.
+  // An e-Transfer to or from the user isn't income or spending. Money to or from savings isn't guessed:
+  // whether it counts as saved (or un-saved, coming back) is the user's call, made once as a rule.
   const transferTo = parseETransfer(normalized);
-  const own = transferTo ? isOwnName(transferTo.name, ownNames) : amountCents > 0 && FROM_OWN_ACCOUNT.test(normalized);
-  if (own && isValid('transfer')) return { categoryId: 'transfer', source: 'builtin' };
+  if (transferTo && isOwnName(transferTo.name, ownNames) && isValid('transfer')) return { categoryId: 'transfer', source: 'builtin' };
 
   // E-transfers are often rent, gifts or reimbursements; let the user decide once and learn a rule.
   if (/\bE ?TRANSFER\b|\bETFR\b|\bINTERAC E\b/.test(normalized)) return { categoryId: null, source: 'none' };
@@ -174,9 +173,6 @@ export function isOwnName(printed: string[], ownNames: string[]): boolean {
     });
   });
 }
-
-/** Money coming back from one of the user's own accounts at the same bank (Neo's "Transfer from Savings"). */
-const FROM_OWN_ACCOUNT = /^(?:INTERNET |ONLINE )?(?:TRANSFER|TFR) (?:FROM|FR) (?:SAVINGS|CHEQUING|CHECKING|TFSA|RRSP|FHSA)\b/;
 
 /**
  * Suggested pattern when the user re-categorizes a transaction. Usually the

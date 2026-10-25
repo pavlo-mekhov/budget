@@ -1,12 +1,13 @@
 import { eTransferName, isOwnName, normalizeDescription } from './categorize';
 import { stableHash } from './hash';
-import { MAX_DESCRIPTION_LENGTH, type Account, type Category, type NewTransaction, type Transaction } from './types';
+import { MAX_DESCRIPTION_LENGTH, type Account, type AccountType, type Category, type NewTransaction, type Transaction } from './types';
 
 /**
  * Money moving between the user's own accounts: a card payment from chequing, a transfer to savings, an
  * e-Transfer to themselves. Linked transfers sit in the "transfer" group, which the budget leaves out, so
- * they count as neither spending nor income. Money going out to savings keeps a savings category, so the
- * 50/30/20 split still counts it as saved.
+ * they count as neither spending nor income. A savings category on the side outside the savings account
+ * stays, so the 50/30/20 split still counts money going to savings as saved, and money coming back as
+ * taken out.
  */
 
 /** Two transactions that look like the two sides of one transfer. */
@@ -87,14 +88,18 @@ export function findOneSidedTransfers(transactions: Transaction[], pairs: Transf
   );
 }
 
+/** Accounts that hold savings: money moving inside them, or into them, isn't saved again. */
+const SAVINGS_ACCOUNTS = new Set<AccountType>(['savings', 'tfsa', 'rrsp', 'fhsa', 'investment']);
+
 /**
  * The category a side gets when linked: "Credit card payment" when the money goes into a card, otherwise
  * "Transfers between accounts". A transfer category chosen already stays, and so does a savings one on
- * money going out: it was saved.
+ * the side outside a savings account, either way: money out was saved, money back in un-saves it. The
+ * side in a savings account always gets a transfer category, so the money isn't counted twice.
  */
 export function linkCategory(t: Transaction, own: Pick<Account, 'type'> | undefined, other: Pick<Account, 'type'> | undefined, categories: Category[]): string {
   const current = t.categoryId ? categories.find((c) => c.id === t.categoryId) : undefined;
-  if (current && (current.group === 'transfer' || (current.group === 'savings' && t.amountCents < 0))) return current.id;
+  if (current && (current.group === 'transfer' || (current.group === 'savings' && !(own && SAVINGS_ACCOUNTS.has(own.type))))) return current.id;
   const intoCard = (t.amountCents < 0 ? other : own)?.type === 'credit';
   const wanted = intoCard ? 'cc-payment' : 'transfer';
   return categories.some((c) => c.id === wanted) ? wanted : (categories.find((c) => c.group === 'transfer')?.id ?? wanted);
