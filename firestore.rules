@@ -45,6 +45,14 @@ service cloud.firestore {
           || (m.registeredFrom is string && m.registeredFrom.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')));
     }
 
+    // The profile's tax set-aside: a rate from 0 to 100, and the account it's kept in (null: unset).
+    function isValidTaxSetAside(data) {
+      return (data.get('taxSetAsidePercent', null) == null
+          || (data.taxSetAsidePercent is number && data.taxSetAsidePercent >= 0 && data.taxSetAsidePercent <= 100))
+        && (data.get('taxSavingsAccountId', null) == null
+          || (data.taxSavingsAccountId is string && data.taxSavingsAccountId.size() <= 100));
+    }
+
     // The account fields an import changed, as they were or as it wrote them (null: unset).
     function isValidAccountFields(m) {
       return m is map
@@ -85,9 +93,11 @@ service cloud.firestore {
     }
 
     match /users/{uid} {
-      // The profile's other fields aren't checked (they never were); its GST/HST registration is.
+      // The profile's other fields aren't checked (they never were); its GST/HST registration and tax set-aside are.
       allow read, delete: if isOwner(uid);
-      allow create, update: if isOwner(uid) && (request.resource.data.get('hst', null) == null || isValidHst(request.resource.data.hst));
+      allow create, update: if isOwner(uid)
+        && (request.resource.data.get('hst', null) == null || isValidHst(request.resource.data.hst))
+        && isValidTaxSetAside(request.resource.data);
 
       match /transactions/{transactionId} {
         allow read, delete: if isOwner(uid);

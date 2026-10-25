@@ -225,6 +225,10 @@ export interface Profile {
   businesses?: Business[];
   /** The user's GST/HST registration, which covers all of their businesses. Unset: not registered. */
   hst?: HstRegistration;
+  /** The share of net business income to keep aside for income tax and CPP, 0 to 100. Unset: DEFAULT_TAX_SET_ASIDE_PERCENT. */
+  taxSetAsidePercent?: number | null;
+  /** The account the user keeps their tax money in, compared with what to set aside. Unset or null: none. */
+  taxSavingsAccountId?: string | null;
   createdAt: number;
 }
 

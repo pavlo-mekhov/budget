@@ -1,0 +1,206 @@
+import Papa from 'papaparse';
+
+import { missingBusinessCategories } from '../business';
+import { defaultCategories } from '../defaults';
+import type { ReceiptTaxes } from '../hst';
+import { expandSplits } from '../splits';
+import type { Business, HstRegistration, Transaction } from '../types';
+import { csvMoney, MISSING_RECEIPT_OVER_CENTS, toCsv, yearEndCsv, yearEndFileName, type YearEndInput } from '../year-end';
+
+const personal = defaultCategories();
+const categories = [...personal, ...missingBusinessCategories(personal), { id: 'biz-mystery', name: 'Mystery', group: 'business' as const, monthlyLimitCents: null, order: 99 }];
+const accountsById = new Map<string, { name: string; businessId: string | null; currency: 'CAD' | 'USD' }>([
+  ['acme-chq', { name: 'Acme chequing', businessId: 'acme', currency: 'CAD' }],
+  ['acme-usd', { name: 'Acme USD', businessId: 'acme', currency: 'USD' }],
+  ['side-visa', { name: 'Side, "Visa"', businessId: 'side', currency: 'CAD' }],
+  ['chq', { name: 'Personal chequing', businessId: null, currency: 'CAD' }],
+]);
+const businesses: Business[] = [
+  { id: 'acme', name: 'Acme' },
+  { id: 'side', name: 'Side' },
+];
+
+const tx = (id: string, accountId: string, date: string, amountCents: number, categoryId: string | null, patch: Partial<Transaction> = {}): Transaction => ({
+  id,
+  accountId,
+  date,
+  amountCents,
+  description: id,
+  categoryId,
+  notes: '',
+  source: 'csv',
+  createdAt: 0,
+  ...patch,
+});
+
+const rows = [
+  tx('inv', 'acme-chq', '2026-02-01', 113000, 'biz-sales', { description: 'INVOICE 12, "ACME"\nPAID' }),
+  tx('formula', 'acme-chq', '2026-02-02', -11300, 'biz-office', { description: '=HYPERLINK("http://x")', receiptId: 'r-read' }),
+  tx('costco', 'acme-chq', '2026-03-05', -20000, null, {
+    description: 'COSTCO',
+    receiptId: 'r-pending',
+    splits: [
+      { amountCents: -12000, categoryId: 'biz-supplies' },
+      { amountCents: -8000, categoryId: 'groceries', businessId: null },
+    ],
+  }),
+  tx('small', 'acme-chq', '2026-03-06', -7500, 'biz-office'),
+  tx('lunch', 'side-visa', '2026-04-01', -9000, 'biz-meals'),
+  tx('nocat', 'acme-chq', '2026-05-01', -4000, null),
+  tx('dining', 'acme-chq', '2026-05-02', -3000, 'dining'),
+  tx('mystery', 'acme-chq', '2026-05-03', -1000, 'biz-mystery'),
+  tx('usd', 'acme-usd', '2026-05-04', -5000, 'biz-office'),
+  tx('draw', 'acme-chq', '2026-06-01', -50000, 'transfer'),
+  tx('old', 'acme-chq', '2025-12-31', 99900, 'biz-sales'),
+  tx('mine', 'chq', '2026-02-01', -2500, 'dining'),
+];
+const receipts: ReceiptTaxes = new Map([['r-read', { taxCents: 1300, currency: 'CAD' }]]);
+
+const input = (registration: HstRegistration | undefined, patch: Partial<YearEndInput> = {}): YearEndInput => ({
+  year: '2026',
+  today: '2026-10-25',
+  name: 'Pavlo',
+  businesses,
+  parts: expandSplits(rows),
+  categories,
+  accountsById,
+  registration,
+  receipts,
+  ...patch,
+});
+
+/** The CSV parsed back, and its sections (split on blank rows) by their first row's first cell: the title. */
+function parse(csv: string) {
+  const parsed = Papa.parse<string[]>(csv.replace(/\r\n$/, ''), { newline: '\r\n', delimiter: ',' });
+  expect(parsed.errors).toEqual([]);
+  const groups: string[][][] = [[]];
+  for (const row of parsed.data) {
+    if (row.length === 1 && row[0] === '') groups.push([]);
+    else groups[groups.length - 1].push(row);
+  }
+  return { rows: parsed.data, sections: new Map(groups.map((g) => [g[0][0], g])) };
+}
+
+/** A section's rows (after its title and column names), by the start of its title. */
+function section(csv: string, title: string): Record<string, string>[] {
+  const { sections } = parse(csv);
+  const [, found] = [...sections].find(([k]) => k.startsWith(title)) ?? [];
+  if (!found) throw new Error(`No section ${title}`);
+  const [, head, ...body] = found;
+  return body.filter((r) => r.length === head.length).map((r) => Object.fromEntries(head.map((h, i) => [h, r[i]])));
+}
+
+describe('csvMoney and toCsv', () => {
+  it('formats cents as a plain decimal, a minus for money out', () => {
+    expect([123456, -1200, 5, -5, 0, 100].map(csvMoney)).toEqual(['1234.56', '-12.00', '0.05', '-0.05', '0.00', '1.00']);
+  });
+
+  it('quotes fields with commas, quotes or line breaks, CRLF between rows', () => {
+    expect(toCsv([['a,b', 'say "hi"', 'two\nlines', 'plain', 3, null]])).toBe('"a,b","say ""hi""","two\nlines",plain,3,\r\n');
+  });
+
+  it('keeps text that looks like a formula from running, but not money', () => {
+    expect(toCsv([['=SUM(A1)', '+1', '-x', '@me', 'ok']])).toBe("'=SUM(A1),'+1,'-x,'@me,ok\r\n");
+    expect(yearEndCsv(input(undefined))).toContain(',-113.00,');
+  });
+
+  it('names the file for the year', () => {
+    expect(yearEndFileName('2026')).toBe('year-end-pack-2026.csv');
+  });
+});
+
+describe('yearEndCsv', () => {
+  it('is well-formed CSV that parses back to the text it was given', () => {
+    const csv = yearEndCsv(input({ registered: true }));
+    const tx = section(csv, 'Transactions');
+    expect(tx.find((r) => r.Date === '2026-02-01')?.Description).toBe('INVOICE 12, "ACME"\nPAID');
+    expect(tx.find((r) => r.Date === '2026-04-01')?.Account).toBe('Side, "Visa"');
+    expect(tx.find((r) => r.Date === '2026-02-02')?.Description).toBe('\'=HYPERLINK("http://x")');
+  });
+
+  it('sums each business’s T2125 lines, with the HST out while registered', () => {
+    const t2125 = section(yearEndCsv(input({ registered: true })), 'T2125 summary');
+    const acme = t2125.filter((r) => r.Business === 'Acme');
+    expect(acme.filter((r) => r.Line).map((r) => [r.Line, r.Categories, r.Amount, r.Deductible, r.Transactions])).toEqual([
+      ['8000', 'Sales, fees & commissions', '1000.00', '1000.00', '1'],
+      ['8810', 'Office expenses', '166.37', '166.37', '2'],
+      ['8811', 'Supplies', '106.19', '106.19', '1'],
+    ]);
+    expect(acme.find((r) => r.Categories.startsWith('Net income'))?.Amount).toBe('727.44');
+    expect(acme.find((r) => r.Categories.startsWith('Money you took out'))?.Amount).toBe('500.00');
+    // Side: a $90 lunch less its $5.18 ITC (half of $10.35), half of the rest deducted.
+    expect(t2125.filter((r) => r.Business === 'Side' && r.Line).map((r) => [r.Line, r.Amount, r.Deductible])).toEqual([['8523', '84.82', '42.41']]);
+    expect(t2125.find((r) => r.Business === 'All businesses')?.Amount).toBe('685.03');
+  });
+
+  it('includes the HST in the amounts while not registered, and says there’s no return', () => {
+    const csv = yearEndCsv(input(undefined));
+    expect(section(csv, 'T2125 summary').find((r) => r.Business === 'Acme' && r.Line === '8000')?.Amount).toBe('1130.00');
+    expect(csv).toContain('Not registered for GST/HST: no return worked out for 2026.');
+  });
+
+  it('gives the year’s return, then each quarter’s for a quarterly filer, all businesses and each one’s share', () => {
+    const hst = section(yearEndCsv(input({ registered: true, period: 'quarterly' })), 'GST/HST return');
+    expect(hst.map((r) => [r.Period, r.Business, r['Line 101'], r['Line 103'], r['Line 106'], r['Line 109']])).toEqual([
+      // Office: $13.00 from its receipt and $8.63 estimated; supplies $13.81; the lunch's ITC $5.18.
+      ['2026', 'All businesses', '1000.00', '130.00', '40.62', '89.38'],
+      ['2026', 'Acme', '1000.00', '130.00', '35.44', '94.56'],
+      ['2026', 'Side', '0.00', '0.00', '5.18', '-5.18'],
+      ['Q1 2026', 'All businesses', '1000.00', '130.00', '35.44', '94.56'],
+      ['Q1 2026', 'Acme', '1000.00', '130.00', '35.44', '94.56'],
+      ['Q1 2026', 'Side', '0.00', '0.00', '0.00', '0.00'],
+      ['Q2 2026', 'All businesses', '0.00', '0.00', '5.18', '-5.18'],
+      ['Q2 2026', 'Acme', '0.00', '0.00', '0.00', '0.00'],
+      ['Q2 2026', 'Side', '0.00', '0.00', '5.18', '-5.18'],
+      ['Q3 2026', 'All businesses', '0.00', '0.00', '0.00', '0.00'],
+      ['Q3 2026', 'Acme', '0.00', '0.00', '0.00', '0.00'],
+      ['Q3 2026', 'Side', '0.00', '0.00', '0.00', '0.00'],
+      ['Q4 2026', 'All businesses', '0.00', '0.00', '0.00', '0.00'],
+      ['Q4 2026', 'Acme', '0.00', '0.00', '0.00', '0.00'],
+      ['Q4 2026', 'Side', '0.00', '0.00', '0.00', '0.00'],
+    ]);
+    expect(hst[0]['Purchases: tax from receipt']).toBe('1');
+    expect(hst[0]['Purchases: tax estimated']).toBe('3');
+  });
+
+  it('lists every business row in the year, a split’s parts each on their own, with their HST', () => {
+    const tx = section(yearEndCsv(input({ registered: true })), 'Transactions');
+    expect(tx.map((r) => [r.Business, r.Date, r.Amount, r.Category, r['T2125 line'], r['HST treatment'], r['HST amount'], r['ITC claimed'], r['HST source'], r['Split part'], r.Receipt])).toEqual([
+      ['Acme', '2026-02-01', '1130.00', 'Sales, fees & commissions', '8000', 'taxable', '130.00', '', '', '', ''],
+      ['Acme', '2026-02-02', '-113.00', 'Office expenses', '8810', 'taxable', '13.00', '13.00', 'receipt', '', 'read'],
+      ['Acme', '2026-03-05', '-120.00', 'Supplies', '8811', 'taxable', '13.81', '13.81', 'estimate', '1 of 2', 'not read'],
+      ['Acme', '2026-03-06', '-75.00', 'Office expenses', '8810', 'taxable', '8.63', '8.63', 'estimate', '', ''],
+      ['Acme', '2026-05-01', '-40.00', '', '', '', '', '', '', '', ''],
+      ['Acme', '2026-05-02', '-30.00', 'Dining & drinks', '', '', '', '', '', '', ''],
+      ['Acme', '2026-05-03', '-10.00', 'Mystery', '', '', '', '', '', '', ''],
+      ['Acme', '2026-05-04', '-50.00', 'Office expenses', '8810', '', '', '', '', '', ''],
+      ['Acme', '2026-06-01', '-500.00', 'Transfers between accounts', '', '', '', '', '', '', ''],
+      ['Side', '2026-04-01', '-90.00', 'Meals & entertainment', '8523', 'taxable', '10.35', '5.18', 'estimate', '', ''],
+    ]);
+  });
+
+  it('lists business expenses over $75 with no receipt read, a split row by its business parts', () => {
+    expect(MISSING_RECEIPT_OVER_CENTS).toBe(7500);
+    const missing = section(yearEndCsv(input({ registered: true })), 'Missing receipts');
+    // Not the $113 office purchase (its receipt was read), nor the $75.00 one (not over), nor the USD one.
+    expect(missing.map((r) => [r.Business, r.Date, r.Amount, r.Category, r.Receipt])).toEqual([
+      ['Acme', '2026-03-05', '-120.00', 'Supplies', 'Attached, not read'],
+      ['Side', '2026-04-01', '-90.00', 'Meals & entertainment', 'None'],
+    ]);
+  });
+
+  it('lists the rows the T2125 summary leaves out, and why', () => {
+    const attention = section(yearEndCsv(input(undefined)), 'Needs attention');
+    expect(attention.map((r) => [r.Date, r.Reason])).toEqual([
+      ['2026-05-01', 'No category'],
+      ['2026-05-02', 'On a personal category (Dining & drinks): re-file it on a business one'],
+      ['2026-05-03', 'Business category with no T2125 line (Mystery)'],
+      ['2026-05-04', 'In a USD account: no currency conversion yet'],
+    ]);
+  });
+
+  it('says so when a list is empty', () => {
+    const csv = yearEndCsv(input(undefined, { parts: [] }));
+    expect(parse(csv).rows.filter((r) => r[0] === 'None')).toHaveLength(2);
+  });
+});

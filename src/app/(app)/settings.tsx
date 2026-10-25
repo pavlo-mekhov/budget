@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
 import { useSheetConfirm } from '@/components/confirm';
-import { groupColor } from '@/components/finance';
+import { groupColor, isLiability } from '@/components/finance';
 import { Icon } from '@/components/icon';
 import { ThemedText } from '@/components/themed-text';
 import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen, Sheet, TextField } from '@/components/ui';
@@ -15,6 +15,7 @@ import { toISODate } from '@/lib/dates';
 import { BUSINESS_CATEGORIES, GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import { defaultHstFor, QUICK_RATE_PERMILLE } from '@/lib/hst';
+import { DEFAULT_TAX_SET_ASIDE_PERCENT, setAsidePercent } from '@/lib/tax-reserve';
 import type { Business, Category, CategoryGroup, HstRegistration, HstTreatment } from '@/lib/types';
 
 export default function SettingsScreen() {
@@ -27,6 +28,7 @@ export default function SettingsScreen() {
 
       <BusinessesCard />
       {profile?.businesses?.length ? <HstCard key={JSON.stringify(profile.hst ?? null)} /> : null}
+      {profile?.businesses?.length ? <TaxSetAsideCard key={`${profile.taxSetAsidePercent ?? ''}|${profile.taxSavingsAccountId ?? ''}`} /> : null}
       <CategoriesCard />
       <RulesCard />
 
@@ -219,7 +221,60 @@ function HstCard() {
   );
 }
 
-function BusinessEditor(props: { business: Business | null; visible: boolean; onClose: () => void; onSave: (b: Business) => Promise<void>; onDelete: (b: Business) => Promise<void> }) {
+/**
+ * The tax set-aside on the Business tab: the share of net business income kept for income tax and CPP,
+ * and the account it's kept in (an asset in CAD, as the amounts are).
+ */
+function TaxSetAsideCard() {
+  const { profile, accounts, store } = useFinance();
+  const storedPercent = setAsidePercent(profile?.taxSetAsidePercent);
+  const storedAccount = profile?.taxSavingsAccountId ?? null;
+  const [percent, setPercent] = useState(String(storedPercent));
+  const [accountId, setAccountId] = useState<string>(storedAccount && accounts.some((a) => a.id === storedAccount) ? storedAccount : '');
+  const [error, setError] = useState<string | null>(null);
+  const eligible = accounts.filter((a) => a.currency === 'CAD' && !isLiability(a));
+  const typed = Number(percent.trim().replace(/%$/, ''));
+
+  function save() {
+    if (!percent.trim() || !Number.isFinite(typed) || typed < 0 || typed > 100) return setError('Enter a rate from 0 to 100.');
+    setError(null);
+    // Null clears the account: Firestore's merge would keep a field left out.
+    return store
+      .updateProfile({ taxSetAsidePercent: Math.round(typed * 10) / 10, taxSavingsAccountId: accountId || null })
+      .catch((e) => setError(e instanceof Error ? e.message : 'Could not save.'));
+  }
+
+  const unchanged = percent.trim() !== '' && typed === storedPercent && accountId === (storedAccount ?? '');
+
+  return (
+    <Card title="Tax set-aside">
+      <ThemedText type="small" themeColor="textSecondary">
+        The Business tab suggests what to keep aside for tax: any GST/HST owing, plus this share of your net business income for income tax
+        and CPP. It’s a rough reserve, not a tax calculation: a common rule of thumb is 25–30%, but ask your accountant what fits your income.
+      </ThemedText>
+      <TextField
+        label="Share of net business income (%)"
+        value={percent}
+        onChangeText={setPercent}
+        keyboardType="decimal-pad"
+        placeholder={String(DEFAULT_TAX_SET_ASIDE_PERCENT)}
+        hint={`From 0 to 100. Until you set one, it’s ${DEFAULT_TAX_SET_ASIDE_PERCENT}%.`}
+        style={{ maxWidth: 260 }}
+      />
+      <ChipGroup
+        label="Tax savings account"
+        options={[{ value: '', label: 'None' }, ...eligible.map((a) => ({ value: a.id, label: a.name }))]}
+        value={accountId}
+        onChange={setAccountId}
+      />
+      <ThemedText type="caption">Its balance is compared with what to keep aside. Only accounts in CAD that hold money (not cards or loans) are listed.</ThemedText>
+      <InlineError message={error} />
+      <Button label="Save" variant="primary" disabled={unchanged} onPress={save} style={{ alignSelf: 'flex-start' }} />
+    </Card>
+  );
+}
+
+function BusinessEditor(props:{ business: Business | null; visible: boolean; onClose: () => void; onSave: (b: Business) => Promise<void>; onDelete: (b: Business) => Promise<void> }) {
   if (!props.visible) return null;
   return <BusinessForm key={props.business?.id ?? 'new'} {...props} />;
 }

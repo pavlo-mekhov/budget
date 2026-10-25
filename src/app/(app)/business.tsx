@@ -2,11 +2,13 @@ import { router } from 'expo-router';
 import { useMemo, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
+import { isLiability } from '@/components/finance';
 import { HstReturnCard, SmallSupplierCard } from '@/components/hst';
+import { TaxSetAsideCard, YearEndPackCard } from '@/components/tax';
 import { ThemedText } from '@/components/themed-text';
 import { Button, Card, ChipGroup, Divider, EmptyState, Grid, InlineError, Money, Screen } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
-import { useFinance, useReceiptTaxes, useTransactions } from '@/data/finance';
+import { useAccountBalances, useFinance, useReceiptTaxes, useTransactions } from '@/data/finance';
 import { useTheme } from '@/hooks/use-theme';
 import { toBusinessCategories } from '@/lib/business';
 import { summarizeBusiness } from '@/lib/business-summary';
@@ -14,7 +16,9 @@ import { hstRows, smallSupplier } from '@/lib/hst';
 import { categoryWrites, expandSplits } from '@/lib/splits';
 import { formatDay, formatMonth, todayISO } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
+import { taxReserve } from '@/lib/tax-reserve';
 import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
+import { yearEndCsv } from '@/lib/year-end';
 
 /**
  * A business's year on the lines of the CRA's T2125: revenue, expenses, net income, cash basis. Only for
@@ -61,6 +65,26 @@ export default function BusinessScreen() {
     () => (!registered && parts ? smallSupplier(parts, categories, accountsById, businesses, registration, year, todayISO()) : null),
     [registered, registration, parts, categories, accountsById, businesses, year]
   );
+
+  // The set-aside is the person's, across every business. The tax savings account picked in Settings
+  // counts while it's still there and is an asset in CAD, as the amounts are; its balance is the one now
+  // (the stored one until the transactions since have loaded).
+  const balances = useAccountBalances();
+  const savingsId = profile?.taxSavingsAccountId;
+  const savingsAccount = savingsId ? accountsById.get(savingsId) : undefined;
+  const savings = savingsAccount && savingsAccount.currency === 'CAD' && !isLiability(savingsAccount) ? savingsAccount : undefined;
+  const savingsCents = savings ? (balances?.get(savings.id)?.now?.cents ?? savings.balanceCents) : null;
+  const today = todayISO();
+  const percent = profile?.taxSetAsidePercent;
+  const reserve = useMemo(() => {
+    if (!parts || (registered && !hst)) return null;
+    const netIncomeCents = businesses.map((b) => summarizeBusiness(parts, categories, accountsById, businesses, b.id, year, { hst: hst ?? undefined }).netIncomeCents);
+    return taxReserve({ netIncomeCents, hst, registration, businesses, year, today, percent, savingsCents });
+  }, [parts, registered, hst, registration, businesses, categories, accountsById, year, today, percent, savingsCents]);
+  const buildPack =
+    parts && receipts
+      ? () => yearEndCsv({ year, today, name: profile?.displayName, businesses, parts, categories, accountsById, registration, receipts })
+      : null;
 
   if (!business) {
     return (
@@ -229,6 +253,16 @@ export default function BusinessScreen() {
             />
           ) : null}
           {supplier ? <SmallSupplierCard test={supplier} /> : null}
+          {reserve ? (
+            <TaxSetAsideCard
+              reserve={reserve}
+              year={year}
+              today={today}
+              several={businesses.length > 1}
+              quarterly={registration?.period === 'quarterly'}
+              savingsName={savings?.name ?? null}
+            />
+          ) : null}
 
           <Grid columns={2} minItemWidth={160}>
             <Card>
@@ -266,6 +300,8 @@ export default function BusinessScreen() {
               ))}
             </Card>
           ) : null}
+
+          <YearEndPackCard year={year} today={today} quarterly={registered && registration?.period === 'quarterly'} build={buildPack} />
         </>
       )}
     </Screen>
