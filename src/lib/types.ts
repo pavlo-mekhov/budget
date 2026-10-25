@@ -8,8 +8,8 @@ import type { CsvMapping } from './csv';
 
 export type Currency = 'CAD' | 'USD';
 
-/** The 50/30/20 buckets, plus income and transfers which sit outside them. */
-export type CategoryGroup = 'income' | 'needs' | 'wants' | 'savings' | 'transfer';
+/** The 50/30/20 buckets, plus income and transfers which sit outside them, and a business's own categories. */
+export type CategoryGroup = 'income' | 'needs' | 'wants' | 'savings' | 'transfer' | 'business';
 
 export const SPENDING_GROUPS = ['needs', 'wants', 'savings'] as const;
 export type SpendingGroup = (typeof SPENDING_GROUPS)[number];
@@ -39,6 +39,8 @@ export interface Account {
   importProfile?: ImportProfile;
   /** Last 4 digits of the account or card number, from a bank file, to pick the account for the next one. */
   accountNumberLast4?: string;
+  /** The business this account belongs to; unset or null for a personal account. */
+  businessId?: string | null;
   /** The latest balance a statement file stated, stored like balanceCents. */
   balanceAnchor?: BalanceAnchor;
   createdAt: number;
@@ -73,6 +75,11 @@ export interface ImportBatch {
   createdAt: number;
   /** The account fields this import changed, so undoing it can put them back. Absent when it changed none, and on older records. */
   accountChange?: AccountChange;
+  /**
+   * The balance the statement stated (OFX LEDGERBAL, a PDF's closing balance), stored like balanceCents.
+   * A PDF's opening balance too, stored the same way, to check it against the statement before.
+   */
+  statementBalance?: { cents: number; date: string; openingCents?: number };
 }
 
 export type ImportedAccountField = 'balanceCents' | 'balanceUpdatedAt' | 'balanceAnchor' | 'accountNumberLast4';
@@ -83,7 +90,7 @@ export interface AccountChange {
   after: { [K in ImportedAccountField]?: Account[K] | null };
 }
 
-export type NewImportBatch = Pick<ImportBatch, 'accountId' | 'format' | 'fileName' | 'accountChange'>;
+export type NewImportBatch = Pick<ImportBatch, 'accountId' | 'format' | 'fileName' | 'accountChange' | 'statementBalance'>;
 
 /** firestore.rules rejects a longer file name. */
 export const MAX_FILE_NAME_LENGTH = 120;
@@ -95,6 +102,108 @@ export interface Category {
   /** Optional per-category monthly spending limit. */
   monthlyLimitCents: number | null;
   order: number;
+  /** For a business category: where it goes on the CRA's T2125 (Statement of Business or Professional Activities). */
+  t2125?: T2125Line;
+  /** For a business category: whether GST/HST is charged or paid on its money. Unset: its line's default (see hstTreatment). */
+  hst?: HstTreatment;
+}
+
+/**
+ * GST/HST on a business category's money. Taxable: 13% HST charged or paid (Ontario). Zero-rated: a taxable
+ * supply at 0% (exports, basic groceries): no HST, but sales count toward the $30,000 small-supplier
+ * threshold. Exempt: no HST and no ITC, and sales don't count (interest, insurance, wages).
+ */
+export type HstTreatment = 'taxable' | 'zero-rated' | 'exempt';
+
+export interface T2125Line {
+  /** The form's line number, e.g. "8810". */
+  line: string;
+  /** Income, an expense deducted that year, or a capital purchase (claimed over years as CCA, not deducted). */
+  kind: 'income' | 'expense' | 'capital';
+  /** Share that's deductible, if not all of it: meals and entertainment are 50. */
+  deductiblePercent?: number;
+}
+
+/** A business the user runs, as a sole proprietor. Its accounts and transactions stay out of the personal budget. */
+export interface Business {
+  id: string;
+  name: string;
+  /** When invoice sync's secret was last made (ms). The secret itself can't be read back. Unset: never set up. */
+  webhookSecretAt?: number;
+  /** How its revenue is counted: from deposits on the day they land, or from its synced invoices on their dates (see revenue-basis.ts). Unset: cash. */
+  revenueBasis?: RevenueBasis;
+  /**
+   * On the 'invoices' basis: the first fiscal year on it, as its first day ("YYYY-01-01"). Earlier years stay
+   * on the cash basis, as they were filed. Unset (or null) on 'invoices': this year (see invoiceBasisFrom).
+   */
+  revenueBasisFrom?: string | null;
+}
+
+/** firestore.rules rejects a longer list of businesses: it checks each one by its index, as rules can't loop. */
+export const MAX_BUSINESSES = 20;
+
+/** 'cash': revenue is the business's deposits. 'invoices': its synced invoices, by issue date (accrual), with the deposits that pay them left out. */
+export type RevenueBasis = 'cash' | 'invoices';
+
+export type InvoiceStatus = 'sent' | 'paid' | 'partial' | 'void';
+export type PaymentMethod = 'etransfer' | 'cheque' | 'cash';
+
+/**
+ * An invoice from the user's invoicing platform, written only by the invoiceWebhook function
+ * (functions/src/invoice-webhook.ts checks it; keep the two in step). users/{uid}/invoices/{businessId}:{id}:
+ * keyed per business, so two businesses can have the same ID. Join to it on businessId and id.
+ */
+export interface Invoice {
+  /** The platform's ID, stored in the document (its document ID is storedId's). */
+  id: string;
+  businessId: string;
+  number: string;
+  client: { id: string; name: string };
+  /** "YYYY-MM-DD" */
+  issueDate: string;
+  dueDate: string | null;
+  currency: Currency;
+  subtotalCents: number;
+  taxCents: number;
+  totalCents: number;
+  status: InvoiceStatus;
+  url: string | null;
+  /** The platform's last change (ms): an older update than this one is ignored. */
+  updatedAt: number;
+  /** When the function stored it (ms). */
+  receivedAt: number;
+}
+
+/** A payment recorded on an invoice in the platform, written once by the function. users/{uid}/invoicePayments/{businessId}:{id}. */
+export interface InvoicePayment {
+  /** The platform's ID, as for Invoice. */
+  id: string;
+  businessId: string;
+  /** The platform's ID of the business's invoice it's on. */
+  invoiceId: string;
+  /** Positive: money received. In the invoice's currency. */
+  amountCents: number;
+  /** "YYYY-MM-DD" */
+  date: string;
+  method: PaymentMethod;
+  reference: string | null;
+  receivedAt: number;
+}
+
+/**
+ * The user's GST/HST registration. It's the person's, not a business's: a sole proprietor's businesses share
+ * one registration (one business number) and file one return covering all of them.
+ */
+export interface HstRegistration {
+  registered: boolean;
+  /** How net tax is worked out: from HST collected less ITCs, or the Quick Method's flat rate. Unset: regular. */
+  method?: 'regular' | 'quick';
+  /** The Quick Method's rate: services, or goods bought for resale. One for all the businesses. Unset: services. */
+  quickRate?: 'services' | 'goods';
+  /** How often a return is filed. Unset: annual. */
+  period?: 'annual' | 'quarterly';
+  /** The day registration took effect, "YYYY-MM-DD": HST is charged on sales from then. Unset or null: all along. */
+  registeredFrom?: string | null;
 }
 
 export interface Transaction {
@@ -120,13 +229,34 @@ export interface Transaction {
    * Written by every link; unset on links made before it existed.
    */
   categoryBeforeTransfer?: string | null;
+  /** Whose money this is, when not the account's: a business's ID, or null for personal. Unset: the account's. */
+  businessId?: string | null;
+  /** The row in parts, each with its own category (and owner). Their amounts add up to amountCents. */
+  splits?: Split[];
+  /** The receipt attached to it (users/{uid}/receipts/{id}). */
+  receiptId?: string;
   /** User said this isn't a transfer, so it's never suggested as one. */
   notTransfer?: boolean;
   /** Transactions the user said aren't this one's other side, so they're never suggested as a pair with it. */
   notTransferWith?: string[];
   /** User marked this a transfer whose other side isn't tracked here, so it isn't listed for review again. */
   noOtherSide?: boolean;
+  /** For a deposit: the invoice payments (InvoicePayment IDs, of the deposit's business) the user confirmed it's the money for. */
+  invoicePaymentIds?: string[];
+  /** For a deposit: invoices the user said it pays, before the invoicing platform recorded the payment. */
+  invoiceIds?: string[];
+  /** User said this deposit isn't an invoice payment, so it isn't listed on the Invoices screen. */
+  notInvoicePayment?: boolean;
+  /** Payments ("payment:<id>") and invoices ("invoice:<id>") the user said this deposit isn't for. */
+  notInvoiceMatch?: string[];
   createdAt: number;
+}
+
+export interface Split {
+  amountCents: number;
+  categoryId: string | null;
+  /** Whose money this part is, when not the row's. */
+  businessId?: string | null;
 }
 
 export type NewTransaction = Omit<Transaction, 'createdAt'>;
@@ -143,6 +273,9 @@ export interface Rule {
   createdAt: number;
 }
 
+/** Whose money a rule files: a business's (it has a business category) or personal (any other). */
+export type RuleSide = 'business' | 'personal';
+
 export interface BudgetTargets {
   needs: number;
   wants: number;
@@ -154,10 +287,28 @@ export interface Profile {
   /** Expected monthly take-home pay. Null = use actual income for the month. */
   monthlyIncomeCents: number | null;
   targets: BudgetTargets;
-  /** Other names the user's bank shows for them (legal name, business name), beside displayName. */
+  /** Other names the user's bank shows for them (a legal name), beside displayName. Businesses are in `businesses`. */
   ownNames?: string[];
+  /** The businesses the user runs. */
+  businesses?: Business[];
+  /** The user's GST/HST registration, which covers all of their businesses. Unset: not registered. */
+  hst?: HstRegistration;
+  /** The share of net business income to keep aside for income tax and CPP, 0 to 100. Unset: DEFAULT_TAX_SET_ASIDE_PERCENT. */
+  taxSetAsidePercent?: number | null;
+  /** The account the user keeps their tax money in, compared with what to set aside. Unset or null: none. */
+  taxSavingsAccountId?: string | null;
+  /** Merchant keys (merchantKey) the user said aren't recurring charges or deposits: the Plan tab leaves them out. */
+  dismissedRecurring?: string[];
+  /** Invoice payments the user said need no deposit found (paid into an account not tracked here), as `<businessId>:<id>` (paymentCheckKey): the Invoices screen stops flagging them. */
+  dismissedPaymentChecks?: string[];
   createdAt: number;
 }
+
+/** firestore.rules rejects a longer list of dismissed recurring merchants. */
+export const MAX_DISMISSED_RECURRING = 200;
+
+/** firestore.rules rejects a longer list of dismissed payment checks; the oldest are dropped first. */
+export const MAX_DISMISSED_PAYMENT_CHECKS = 500;
 
 /** The names an e-Transfer to or from the user can show: the display name and any others they gave. */
 export function ownNamesOf(profile: Pick<Profile, 'displayName' | 'ownNames'> | null): string[] {

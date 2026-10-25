@@ -228,6 +228,17 @@ function capDescription(s: string): string {
 }
 
 /**
+ * The day the closing balance is as of: the period's end, or a later transaction date if a row printed has
+ * one. Neo seems to put rows on a statement by transaction date (a row from the period's last day, posted
+ * the day after, is on it), so the rows dated after this day are taken as the ones the balance doesn't
+ * include. That's to be checked against real statements; consecutive PDFs are checked by their opening
+ * balance instead (reconcileStatements), which doesn't depend on it.
+ */
+export function statementBalanceDate(statement: Pick<NeoStatement, 'to' | 'rows'>): string {
+  return statement.rows.reduce((latest, r) => (r.date > latest ? r.date : latest), statement.to);
+}
+
+/**
  * Transactions with IDs from what the statement prints. The running balance is part of the ID, so two
  * identical rows on one day (two $3.30 fares) stay apart, and a later statement overlapping this one
  * gives the shared rows the same IDs.

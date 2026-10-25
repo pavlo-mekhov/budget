@@ -10,16 +10,19 @@ import { ThemedText } from '@/components/themed-text';
 import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
 import { runningAccountJob, startAccountJob, useFinance, useImports } from '@/data/finance';
+import { discardSharedReceipt, keepSharedReceipt, takeSharedFiles, useSharedReceipt, type SharedFile } from '@/data/pwa';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 import { applyMapping, buildTransactions, chooseMapping, columnLabels, detectInvertAmounts, findRemappedRows, importSignature, parseCsvText, remapLookupDates, type CsvMapping, type ParsedCsv } from '@/lib/csv';
 import { anchorPatch, storedBalanceCents } from '@/lib/balances';
+import { businessOf, rulesFor, toBusinessCategories, toPersonalCategories } from '@/lib/business';
 import { detectDateFormat, formatDay, type DateFormat } from '@/lib/dates';
 import { accountChange, findCrossFormatRows } from '@/lib/imports';
 import { formatMoney } from '@/lib/money';
-import { buildPdfTransactions, looksLikePdf, NeoStatementError, parseNeoStatement, type NeoStatement } from '@/lib/neo-pdf';
+import { buildPdfTransactions, looksLikePdf, NeoStatementError, parseNeoStatement, statementBalanceDate, type NeoStatement } from '@/lib/neo-pdf';
 import { accountFor, accountLast4, buildOfxTransactions, decodeBankFile, looksLikeOfx, lossyUtf8Text, parseOfx, type OfxStatement } from '@/lib/ofx';
 import { readPdfText } from '@/lib/pdf-text';
+import { pickSharedFile, receiptTypeOf } from '@/lib/pwa';
 import { ownNamesOf, type BalanceAnchor, type ImportBatch } from '@/lib/types';
 
 const MAX_BYTES = 5 * 1024 * 1024;
@@ -28,11 +31,11 @@ const HISTORY_SHOWN = 5;
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
 export default function ImportScreen() {
-  const params = useLocalSearchParams<{ account?: string }>();
-  const navigation = useNavigation<NavigationProp<{ import: { account?: string } }>>();
+  const params = useLocalSearchParams<{ account?: string; shared?: string }>();
+  const navigation = useNavigation<NavigationProp<{ import: { account?: string; shared?: string } }>>();
   const theme = useTheme();
   const { isCompact } = useBreakpoint();
-  const { accounts, accountsById, categoriesById, profile, rules, store } = useFinance();
+  const { accounts, accountsById, categories, categoriesById, profile, rules, store } = useFinance();
   const ownNames = useMemo(() => ownNamesOf(profile), [profile]);
   const imports = useImports();
   const [confirmDialog, confirm] = useConfirm();
@@ -241,6 +244,79 @@ export default function ImportScreen() {
     }, [])
   );
 
+  // Web (Android): files shared to the app arrive here as /import?shared=1 (see public/sw.js). A statement
+  // goes through the same path as a picked file; an image waits as a receipt for its transaction; a PDF
+  // could be either (a Neo statement or a receipt), so the user says which.
+  const sharedReceipt = useSharedReceipt();
+  const [shareNote, setShareNote] = useState<string | null>(null);
+  const [sharedPdf, setSharedPdf] = useState<SharedFile | null>(null);
+  const [canReadReceipts, setCanReadReceipts] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (!sharedReceipt) return;
+    let live = true;
+    store.canReadReceipts().then(
+      (can) => live && setCanReadReceipts(can),
+      () => live && setCanReadReceipts(false)
+    );
+    return () => {
+      live = false;
+    };
+  }, [store, sharedReceipt]);
+
+  function openSharedStatement(file: SharedFile) {
+    setSharedPdf(null);
+    if (!account) return setError('Add an account first, then share the file again.');
+    void loadFile(file.name, file.size, () => file.blob.arrayBuffer());
+  }
+
+  async function keepAsReceipt(file: SharedFile) {
+    setSharedPdf(null);
+    // Kept under a real type: a phone's application/octet-stream would be opened as an image, then refused.
+    const type = receiptTypeOf(file);
+    if (!type) return setShareNote(`${file.name} isn’t an image or PDF, so it can’t be read as a receipt.`);
+    await keepSharedReceipt({ ...file, type }).catch(() => setShareNote('The receipt couldn’t be kept. Share it again.'));
+  }
+
+  async function receiveShared(flag: string) {
+    setShareNote(null);
+    setSharedPdf(null);
+    if (flag === 'error') return setShareNote('The shared file couldn’t be received. Share it again, or choose it below.');
+    let files: SharedFile[];
+    try {
+      files = await takeSharedFiles();
+    } catch {
+      return setShareNote('The shared file couldn’t be opened. Share it again, or choose it below.');
+    }
+    // Already picked up (the page was reloaded, say).
+    if (!files.length) {
+      if (flag === 'none') setShareNote('No file came with the share. Share the file itself, not a link to it.');
+      return;
+    }
+    const { file, kind, extra, unsupported } = pickSharedFile(files);
+    const notes: string[] = [];
+    if (unsupported.length) {
+      notes.push(`${unsupported.join(', ')} can’t be used here. Share a CSV, OFX, QFX or QBO download, a Neo PDF statement, or a receipt photo or PDF.`);
+    }
+    if (file && extra) notes.push(`Only ${file.name} was opened: share the other ${plural(extra, 'file')} one at a time.`);
+    setShareNote(notes.join(' ') || null);
+    if (!file) return;
+    if (kind === 'statement') openSharedStatement(file);
+    else if (kind === 'image') await keepAsReceipt(file);
+    else setSharedPdf(file);
+  }
+
+  const onShared = useRef<(flag: string) => void>(() => {});
+  useEffect(() => {
+    onShared.current = (flag) => void receiveShared(flag);
+  });
+  useEffect(() => {
+    if (!params.shared) return;
+    const flag = params.shared;
+    // Cleared once read, so the next share (or a reload) isn't mistaken for this one.
+    navigation.setParams({ shared: undefined });
+    onShared.current(flag);
+  }, [params.shared, navigation]);
+
   function reset() {
     setFileName(null);
     setParsed(null);
@@ -260,16 +336,26 @@ export default function ImportScreen() {
   const lossyMapped = useMemo(() => (lossy && mapping ? applyMapping(lossy, mapping) : null), [lossy, mapping]);
   const validCategoryIds = useMemo(() => new Set(categoriesById.keys()), [categoriesById]);
   const statement = ofx ? ofx.statements[ofx.index] : null;
+  // A business account's rows are filed by the rules learned from a business's money, a personal one's by
+  // the personal rules: the same merchant can be a client lunch on one side and a coffee on the other.
+  const forBusiness = !!account && businessOf({ accountId: account.id }, accountsById, profile?.businesses ?? []) !== null;
+  const sideRules = useMemo(() => rulesFor(forBusiness ? 'business' : 'personal', rules, categoriesById), [forBusiness, rules, categoriesById]);
   const fromOfx = useMemo(
-    () => (statement && ofx && accountId ? buildOfxTransactions(statement, accountId, rules, validCategoryIds, ofx.invert, ownNames) : null),
-    [statement, ofx, accountId, rules, validCategoryIds, ownNames]
+    () => (statement && ofx && accountId ? buildOfxTransactions(statement, accountId, sideRules, validCategoryIds, ofx.invert, ownNames) : null),
+    [statement, ofx, accountId, sideRules, validCategoryIds, ownNames]
   );
-  const fromPdf = useMemo(() => (neo && accountId ? buildPdfTransactions(neo, accountId, rules, validCategoryIds, ownNames) : null), [neo, accountId, rules, validCategoryIds, ownNames]);
+  const fromPdf = useMemo(
+    () => (neo && accountId ? buildPdfTransactions(neo, accountId, sideRules, validCategoryIds, ownNames) : null),
+    [neo, accountId, sideRules, validCategoryIds, ownNames]
+  );
   const fromCsv = useMemo(
-    () => (accountId && !fromOfx && !fromPdf ? buildTransactions(mapped, accountId, rules, validCategoryIds, lossyMapped, ownNames) : []),
-    [mapped, accountId, rules, validCategoryIds, fromOfx, fromPdf, lossyMapped, ownNames]
+    () => (accountId && !fromOfx && !fromPdf ? buildTransactions(mapped, accountId, sideRules, validCategoryIds, lossyMapped, ownNames) : []),
+    [mapped, accountId, sideRules, validCategoryIds, fromOfx, fromPdf, lossyMapped, ownNames]
   );
-  const ready = fromOfx ? fromOfx.transactions : (fromPdf ?? fromCsv);
+  const built = fromOfx ? fromOfx.transactions : (fromPdf ?? fromCsv);
+  // A business account's rows go on its T2125 lines: dining becomes meals, groceries is left to decide. A
+  // personal account's keep off them (a safety net: neither its rules nor the built-in keywords pick one).
+  const ready = useMemo(() => (forBusiness ? toBusinessCategories : toPersonalCategories)(built, categories), [forBusiness, built, categories]);
   const errors = fromOfx ? fromOfx.errors.map((e) => ({ rowIndex: e.index, error: e.error })) : fromPdf ? [] : mapped.filter((r) => r.error);
   const loaded = !!(fromOfx || fromPdf || (parsed && mapping));
   // The statement's balance as the account stores it, and what saving it would change.
@@ -277,7 +363,7 @@ export default function ImportScreen() {
     statement?.ledgerBalance && account && ofx
       ? { cents: storedBalanceCents(statement.ledgerBalance.cents, account.type, ofx.invert), date: statement.ledgerBalance.date, source: 'ofx' }
       : neo && account
-        ? { cents: storedBalanceCents(neo.closingCents, account.type, false), date: neo.to, source: 'pdf' }
+        ? { cents: storedBalanceCents(neo.closingCents, account.type, false), date: statementBalanceDate(neo), source: 'pdf' }
         : null;
   const last4 = statement ? accountLast4(statement.accountId) : null;
   const ambiguousDates = useMemo(() => {
@@ -321,7 +407,21 @@ export default function ImportScreen() {
       const change = patch && accountChange(account, patch);
       const added = await store.addTransactions(
         ready.filter((t) => !remapped.has(t.id) && !crossFormat.has(t.id)),
-        { accountId, format: fromOfx ? 'ofx' : fromPdf ? 'pdf' : 'csv', fileName: fileName ?? '', ...(change && { accountChange: change }) }
+        {
+          accountId,
+          format: fromOfx ? 'ofx' : fromPdf ? 'pdf' : 'csv',
+          fileName: fileName ?? '',
+          ...(change && { accountChange: change }),
+          // Kept per import, so each statement can be checked against the one before (reconcile.ts): a PDF's
+          // opening balance against the previous statement's closing one.
+          ...(anchor && {
+            statementBalance: {
+              cents: anchor.cents,
+              date: anchor.date,
+              ...(anchor.source === 'pdf' && neo && { openingCents: storedBalanceCents(neo.openingCents, account.type, false) }),
+            },
+          }),
+        }
       );
       if (patch) {
         if (Object.keys(patch).length) await store.updateAccount(accountId, patch);
@@ -400,6 +500,50 @@ export default function ImportScreen() {
 
   return (
     <Screen title="Import transactions" subtitle="Bring in a CSV or OFX/QFX download from your bank, or a Neo PDF statement.">
+      {sharedPdf || sharedReceipt || shareNote ? (
+        <Card title={sharedPdf ? 'Shared PDF' : sharedReceipt ? 'Shared receipt' : 'Shared file'}>
+          {shareNote ? (
+            <ThemedText type="small" themeColor="textSecondary">
+              {shareNote}
+            </ThemedText>
+          ) : null}
+          {sharedPdf ? (
+            <>
+              <ThemedText type="small" themeColor="textSecondary">
+                Is {sharedPdf.name} a Neo statement to import, or a receipt for one of your transactions?
+              </ThemedText>
+              <View style={styles.fileRow}>
+                <Button label="Import the statement" variant="primary" icon="import" onPress={() => openSharedStatement(sharedPdf)} disabled={importing} />
+                <Button label="It’s a receipt" onPress={() => keepAsReceipt(sharedPdf)} />
+                <Button label="Discard" variant="ghost" onPress={() => setSharedPdf(null)} />
+              </View>
+            </>
+          ) : sharedReceipt ? (
+            canReadReceipts == null ? null : canReadReceipts ? (
+              <>
+                <ThemedText type="small" themeColor="textSecondary">
+                  {sharedReceipt.name} is ready to attach. Open the transaction it’s for on the Transactions tab and tap “Read the shared
+                  receipt”. It waits until you use it or discard it.
+                </ThemedText>
+                <View style={styles.fileRow}>
+                  <Button label="Open transactions" variant="primary" icon="transactions" onPress={() => router.navigate('/transactions')} />
+                  <Button label="Discard" variant="ghost" onPress={() => discardSharedReceipt().catch(() => undefined)} />
+                </View>
+              </>
+            ) : (
+              <>
+                <ThemedText type="small" themeColor="textSecondary">
+                  {sharedReceipt.name} looks like a receipt, but reading receipts isn’t turned on for this account, so it can’t be attached
+                  to a transaction.
+                </ThemedText>
+                <Button label="Discard" onPress={() => discardSharedReceipt().catch(() => undefined)} style={{ alignSelf: 'flex-start' }} />
+              </>
+            )
+          ) : (
+            <Button size="sm" variant="ghost" label="Dismiss" onPress={() => setShareNote(null)} style={{ alignSelf: 'flex-start', paddingHorizontal: 8 }} />
+          )}
+        </Card>
+      ) : null}
       <Card title="1. Which account is this for?">
         {accounts.length ? (
           <ChipGroup

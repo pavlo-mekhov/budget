@@ -19,15 +19,30 @@ import {
   type QueryDocumentSnapshot,
 } from 'firebase/firestore';
 
+import type { FirebaseApp } from 'firebase/app';
+import { getFunctions, httpsCallable } from 'firebase/functions';
+import { getDownloadURL, getStorage, ref, uploadBytes } from 'firebase/storage';
+
+import { ruleId } from '@/lib/business';
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
+import type { ReceiptTaxes } from '@/lib/hst';
 import { accountRestore, importRecord } from '@/lib/imports';
-import type { Account, Category, DateRange, ImportBatch, Profile, Rule, Transaction } from '@/lib/types';
+import { webhookUrl } from '@/lib/invoice-sync';
+import { parseReceiptResult, parseSavedReceipt, receiptErrorMessage } from '@/lib/receipts';
+import { assertRowId } from '@/lib/splits';
+import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
 
 import type { FinanceStore } from './store';
 
+/** Where the Cloud Functions run (functions/src/index.ts), next to the database. */
+const FUNCTIONS_REGION = 'northamerica-northeast2';
+
 const BATCH_LIMIT = 450; // Firestore allows 500 writes per batch
 const IN_LIMIT = 30; // Firestore allows 30 values in an 'in' filter
+
+/** How long setWebhookSecret waits for the server to confirm before saying it couldn't. */
+const SECRET_WRITE_MS = 15_000;
 
 function chunked<T>(values: T[], size: number): T[][] {
   const chunks: T[][] = [];
@@ -67,9 +82,10 @@ const UNSYNCED_AFTER_MS = 3000;
  * onUnsynced runs when a write the screens already show is still waiting for the server after a few
  * seconds, once until the server next confirms one (so once per offline spell, not per write).
  */
-export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: () => void): FinanceStore {
+export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: () => void, app?: FirebaseApp): FinanceStore {
   const userRef = doc(db, 'users', uid);
-  const col = (name: 'accounts' | 'categories' | 'rules' | 'transactions' | 'imports') => collection(db, 'users', uid, name);
+  const col = (name: 'accounts' | 'categories' | 'rules' | 'transactions' | 'imports' | 'receipts' | 'invoices' | 'invoicePayments' | 'webhookSecrets') =>
+    collection(db, 'users', uid, name);
   let unsyncedNoticed = false;
 
   /**
@@ -99,6 +115,23 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
       ops.slice(i, i + BATCH_LIMIT).forEach((op) => op(batch));
       await batch.commit();
     }
+  }
+
+  /**
+   * Watch a collection the app only reads: a failure (the rules not deployed yet, say) shows as none, and onError
+   * runs so a screen counting on them can say so. An invoice's or payment's stored `id` (the platform's) replaces
+   * its document ID (`<businessId>:<id>`) in fromDoc.
+   */
+  function watchAll<T>(name: 'invoices' | 'invoicePayments', cb: (rows: T[]) => void, onError?: () => void) {
+    return onSnapshot(
+      col(name),
+      (s) => cb(s.docs.map((d) => fromDoc<T>(d))),
+      (e) => {
+        console.error(`Watching ${name} failed`, e);
+        cb([]);
+        onError?.();
+      }
+    );
   }
 
   return {
@@ -180,9 +213,9 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
       await deleteDoc(doc(col('categories'), id));
     },
 
-    async saveRule(pattern, categoryId) {
-      // One rule per pattern: the ID is derived from it, so re-saving overwrites.
-      const id = pattern.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 120) || randomId();
+    async saveRule(pattern, categoryId, side) {
+      // One rule per pattern and side: the ID is derived from them, so re-saving overwrites.
+      const id = ruleId(pattern, side) || randomId();
       inBackground(setDoc(doc(col('rules'), id), { pattern, categoryId, createdAt: Date.now() }));
     },
     async deleteRule(id) {
@@ -236,9 +269,11 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
       await deleteDoc(doc(col('imports'), id));
     },
     async updateTransaction(id, patch) {
+      assertRowId(id);
       inBackground(updateDoc(doc(col('transactions'), id), clean(patch)));
     },
     async recategorize(ids, categoryId) {
+      ids.forEach(assertRowId);
       // Issue every batch at once: commitInChunks holds each back until the server confirms the one before.
       for (const chunk of chunked(ids, BATCH_LIMIT)) {
         const batch = writeBatch(db);
@@ -246,8 +281,96 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
         inBackground(batch.commit());
       }
     },
+    async canReadReceipts() {
+      if (!app) return false;
+      try {
+        return (await getDoc(doc(db, 'receiptReaders', uid))).exists();
+      } catch {
+        return false;
+      }
+    },
+    async readReceipt(transactionId, file) {
+      if (!app) throw new Error('Reading receipts needs a signed-in account.');
+      assertRowId(transactionId);
+      const receiptId = randomId();
+      const path = `users/${uid}/receipts/${receiptId}`;
+      try {
+        await uploadBytes(ref(getStorage(app), path), file.blob, { contentType: file.contentType });
+        // Awaited: the function reads it from the server. The function, not the app, links the transaction to
+        // it (a first receipt once claimed, a replacement once read), so a refused or failed read leaves any
+        // earlier receipt linked.
+        await setDoc(doc(col('receipts'), receiptId), { transactionId, path, contentType: file.contentType, status: 'pending', createdAt: Date.now() });
+        // Longer than the function's own 300 s limit, so the app doesn't give up on a read that's still going.
+        const { data } = await httpsCallable(getFunctions(app, FUNCTIONS_REGION), 'readReceipt', { timeout: 310_000 })({ receiptId });
+        const result = parseReceiptResult((data as { result?: unknown } | null)?.result);
+        if (!result) throw new Error('The receipt couldn’t be read. Try a clearer photo.');
+        return { receiptId, result };
+      } catch (e) {
+        throw new Error(receiptErrorMessage(e));
+      }
+    },
+    async getReceipt(receiptId) {
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(receiptId)) return null;
+      const snap = await getDoc(doc(col('receipts'), receiptId));
+      return snap.exists() ? parseSavedReceipt(snap.data()) : null;
+    },
+    watchReceiptTaxes(cb) {
+      // Watched, not read once: a row's first receipt is linked when its read starts, and its result comes later.
+      // One field filtered, so the automatic single-field index serves it.
+      return onSnapshot(
+        query(col('receipts'), where('status', '==', 'read')),
+        (s) => {
+          const taxes: ReceiptTaxes = new Map();
+          for (const d of s.docs) {
+            const saved = parseSavedReceipt(d.data());
+            if (saved?.result) taxes.set(d.id, { taxCents: saved.result.taxCents, currency: saved.result.currency });
+          }
+          cb(taxes);
+        },
+        // The return then estimates, as with no receipts.
+        (e) => {
+          console.error('Watching receipts’ tax failed', e);
+          cb(new Map());
+        }
+      );
+    },
+    async receiptUrl(receiptId) {
+      if (!app) return null;
+      try {
+        return await getDownloadURL(ref(getStorage(app), `users/${uid}/receipts/${receiptId}`));
+      } catch {
+        return null;
+      }
+    },
     async deleteTransaction(id) {
+      assertRowId(id);
       inBackground(deleteDoc(doc(col('transactions'), id)));
+    },
+
+    watchInvoices: (cb, onError) => watchAll<Invoice>('invoices', cb, onError),
+    watchInvoicePayments: (cb, onError) => watchAll<InvoicePayment>('invoicePayments', cb, onError),
+    invoiceWebhookUrl(businessId) {
+      const projectId = db.app.options.projectId;
+      return projectId ? webhookUrl(projectId, uid, businessId, FUNCTIONS_REGION) : null;
+    },
+    async setWebhookSecret(businessId, secret) {
+      // Awaited, unlike other writes: a secret shown but never stored would make every request fail.
+      const write = setDoc(doc(col('webhookSecrets'), businessId), { secret, createdAt: Date.now() });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('Couldn’t reach the server to save the secret. Check your connection, then make a new one: this one may or may not have been saved.')),
+          SECRET_WRITE_MS
+        );
+      });
+      try {
+        await Promise.race([write, timeout]);
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    async deleteWebhookSecret(businessId) {
+      inBackground(deleteDoc(doc(col('webhookSecrets'), businessId)));
     },
   };
 }

@@ -1,4 +1,5 @@
 import { summarizeMonth } from '@/lib/budget';
+import { businessOf, missingBusinessCategories } from '@/lib/business';
 import { categorize } from '@/lib/categorize';
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { findCrossFormatRows } from '@/lib/imports';
@@ -44,7 +45,7 @@ describe('transfer actions', () => {
   it('links a card payment, filing both sides as one, and unlinks it putting the categories back', async () => {
     const { store, byId } = await setup([tx('pay', 'chq', -50000, 'VISA PAYMENT'), tx('rcv', 'visa', 50000, 'PAYMENT THANK YOU')]);
     const [pair] = findTransferPairs([...(await byId()).values()]);
-    await linkPair(store, pair, accountsById, categories);
+    await linkPair(store, pair, accountsById, categories, []);
     let rows = await byId();
     expect([rows.get('pay'), rows.get('rcv')].map((t) => [t?.transferId, t?.categoryId])).toEqual([
       ['rcv', 'cc-payment'],
@@ -63,7 +64,7 @@ describe('transfer actions', () => {
       { ...tx('loblaws', 'chq', -5000, 'LOBLAWS'), categoryId: 'groceries' },
       { ...tx('refund', 'visa', 5000, 'AMAZON REFUND'), date: '2026-10-03' },
     ]);
-    await linkPair(store, findTransferPairs([...(await byId()).values()])[0], accountsById, categories);
+    await linkPair(store, findTransferPairs([...(await byId()).values()])[0], accountsById, categories, []);
     let rows = await byId();
     expect(rows.get('loblaws')?.categoryId).toBe('cc-payment');
     // From the other side, as deleting or unlinking the refund would.
@@ -80,7 +81,7 @@ describe('transfer actions', () => {
 
   it('keeps a category chosen after linking', async () => {
     const { store, byId } = await setup([{ ...tx('a', 'chq', -5000), categoryId: 'groceries' }, { ...tx('b', 'sav', 5000), categoryId: 'dining' }]);
-    await linkPair(store, findTransferPairs([...(await byId()).values()])[0], accountsById, categories);
+    await linkPair(store, findTransferPairs([...(await byId()).values()])[0], accountsById, categories, []);
     await store.updateTransaction('b', { categoryId: 'gifts' });
     await unlink(store, (await byId()).get('a')!, categories);
     const rows = await byId();
@@ -105,7 +106,7 @@ describe('transfer actions', () => {
 
   it('adds the other side to an account with no statement, and unlinking frees both, keeping it', async () => {
     const { store, byId } = await setup([{ ...tx('neo', 'chq', -25000, 'Transfer to Savings'), categoryId: 'shopping' }]);
-    await addOtherSide(store, (await byId()).get('neo')!, accountsById.get('sav')!, accountsById, categories);
+    await addOtherSide(store, (await byId()).get('neo')!, accountsById.get('sav')!, accountsById, categories, []);
     let rows = await byId();
     const side = [...rows.values()].find((t) => t.source === 'transfer')!;
     expect(side).toMatchObject({ accountId: 'sav', amountCents: 25000, transferId: 'neo', categoryId: 'transfer' });
@@ -120,7 +121,7 @@ describe('transfer actions', () => {
   describe('an added side a later statement skipped as its twin', () => {
     async function imported() {
       const { store, byId } = await setup([{ ...tx('chq-row', 'chq', -50000, 'Transfer to Savings'), date: '2026-10-03' }]);
-      await addOtherSide(store, (await byId()).get('chq-row')!, accountsById.get('sav')!, accountsById, categories);
+      await addOtherSide(store, (await byId()).get('chq-row')!, accountsById.get('sav')!, accountsById, categories, []);
       const statement = [{ ...tx('sav-row', 'sav', 50000, 'Transfer from Chequing'), date: '2026-10-03', source: 'pdf' as const }];
       const twins = findCrossFormatRows(statement, [...(await byId()).values()]);
       expect(twins).toEqual(new Set(['sav-row']));
@@ -190,7 +191,7 @@ describe('transfer actions', () => {
         { ...tx('wd', 'tfsa', -50000, 'WITHDRAWAL'), date: '2026-10-20', categoryId: 'tfsa' },
         chequingSide('from', 50000, 'TRANSFER FROM TFSA', '2026-10-20'),
       ]);
-      for (const pair of findTransferPairs([...(await byId()).values()])) await linkPair(store, pair, accountsById, categories);
+      for (const pair of findTransferPairs([...(await byId()).values()])) await linkPair(store, pair, accountsById, categories, []);
       const rows = await byId();
       expect(['to', 'dep', 'wd', 'from'].map((id) => [rows.get(id)?.transferId != null, rows.get(id)?.categoryId])).toEqual([
         [true, 'tfsa'],
@@ -206,7 +207,7 @@ describe('transfer actions', () => {
       let rows = await byId();
       expect(saved(rows)).toBe(0);
       await markOneSided(store, rows.get('to')!, accountsById, categories);
-      await addOtherSide(store, rows.get('from')!, accountsById.get('tfsa')!, accountsById, categories);
+      await addOtherSide(store, rows.get('from')!, accountsById.get('tfsa')!, accountsById, categories, []);
       rows = await byId();
       expect([rows.get('to')?.categoryId, rows.get('from')?.categoryId]).toEqual(['tfsa', 'tfsa']);
       expect([...rows.values()].find((t) => t.source === 'transfer')?.categoryId).toBe('transfer');
@@ -215,7 +216,7 @@ describe('transfer actions', () => {
 
     it('adding a chequing side to a TFSA deposit counts it as saved', async () => {
       const { store, byId } = await setup([{ ...tx('dep', 'tfsa', 50000, 'CONTRIBUTION'), categoryId: 'tfsa' }]);
-      await addOtherSide(store, (await byId()).get('dep')!, accountsById.get('chq')!, accountsById, categories);
+      await addOtherSide(store, (await byId()).get('dep')!, accountsById.get('chq')!, accountsById, categories, []);
       const rows = await byId();
       expect([...rows.values()].map((t) => [t.accountId, t.categoryId])).toEqual(expect.arrayContaining([
         ['tfsa', 'transfer'],
@@ -223,5 +224,70 @@ describe('transfer actions', () => {
       ]));
       expect(saved(rows)).toBe(50000);
     });
+  });
+});
+
+describe('money between the user and their business', () => {
+  const businesses = [{ id: 'acme' }];
+  const biz: Account = { ...account('biz', 'chequing'), businessId: 'acme' };
+  const bizAccounts = new Map([...accountsById, ['biz', biz]]);
+  const withBusiness = [...categories, ...missingBusinessCategories(categories)];
+  const valid = new Set(withBusiness.map((c) => c.id));
+  const own = ['Pavlo Mekhov'];
+  // The household budget's rows, as useBudgetTransactions picks them: personal money only.
+  const household = (rows: Map<string, Transaction>) =>
+    summarizeMonth(
+      [...rows.values()].filter((t) => businessOf(t, bizAccounts, businesses) === null),
+      withBusiness,
+      { monthlyIncomeCents: null, targets: DEFAULT_TARGETS },
+      '2026-10'
+    );
+
+  async function setupBiz(rows: NewTransaction[]) {
+    const store = createMemoryStore(() => ({ accounts: [...accounts, biz], categories: withBusiness, rules: [], transactions: [] }));
+    await store.ensureSetup('Pavlo Mekhov');
+    await store.addTransactions(rows);
+    const byId = async () => new Map((await latest(store)).map((t) => [t.id, t]));
+    return { store, byId };
+  }
+
+  it('files pay drawn from the business as household income, not a transfer', async () => {
+    const description = 'INTERAC E-TRANSFER FROM PAVLO A MEKHOV';
+    // The own-name e-Transfer is filed as a transfer on import, before the business side is in.
+    const pay = { ...tx('pay', 'chq', 300000, description), categoryId: categorize(description, 300000, [], valid, own).categoryId };
+    expect(pay.categoryId).toBe('transfer');
+    const { store, byId } = await setupBiz([pay, { ...tx('draw', 'biz', -300000, 'E-TRANSFER SENT PAVLO MEKHOV'), categoryId: 'biz-other' }]);
+    expect(household(await byId()).incomeCents).toBe(0);
+    // Still suggested as a pair though it's in a transfer category.
+    const [pair] = findTransferPairs([...(await byId()).values()]);
+    expect([pair.out.id, pair.in.id]).toEqual(['draw', 'pay']);
+    await linkPair(store, pair, bizAccounts, withBusiness, businesses);
+    let rows = await byId();
+    expect([rows.get('draw')?.categoryId, rows.get('pay')?.categoryId]).toEqual(['transfer', 'owner-draw']);
+    expect(household(rows).incomeCents).toBe(300000);
+    // Unlinking puts back what each side had.
+    await unlink(store, rows.get('pay')!, withBusiness);
+    rows = await byId();
+    expect([rows.get('draw')?.categoryId, rows.get('pay')?.categoryId]).toEqual(['biz-other', 'transfer']);
+  });
+
+  it('files money put into the business as neither spending nor saving', async () => {
+    const { store, byId } = await setupBiz([{ ...tx('lend', 'chq', -100000, 'E-TRANSFER SENT ACME'), categoryId: 'emergency-fund' }, tx('loan', 'biz', 100000, 'E-TRANSFER RECEIVED')]);
+    await linkPair(store, findTransferPairs([...(await byId()).values()])[0], bizAccounts, withBusiness, businesses);
+    const rows = await byId();
+    expect([rows.get('lend')?.categoryId, rows.get('loan')?.categoryId]).toEqual(['owner-contribution', 'transfer']);
+    const s = household(rows);
+    expect([s.groups.savings.spentCents, s.uncategorizedOutCents, s.netCents]).toEqual([0, 0, 0]);
+  });
+
+  it('files an added other side in the business account the same way', async () => {
+    const { store, byId } = await setupBiz([{ ...tx('pay', 'chq', 250000, 'E-TRANSFER FROM PAVLO MEKHOV'), categoryId: 'transfer' }]);
+    await addOtherSide(store, (await byId()).get('pay')!, biz, bizAccounts, withBusiness, businesses);
+    const rows = await byId();
+    expect([...rows.values()].map((t) => [t.accountId, t.categoryId])).toEqual(expect.arrayContaining([
+      ['chq', 'owner-draw'],
+      ['biz', 'transfer'],
+    ]));
+    expect(household(rows).incomeCents).toBe(250000);
   });
 });

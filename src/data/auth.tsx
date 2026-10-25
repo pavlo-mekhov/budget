@@ -145,7 +145,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
               'Your changes are saved on this device but haven’t reached the server yet. They’ll sync when you’re back online. Keep the app open until then: closing it now will discard them.'
             );
           };
-    return createFirestoreStore(getFirebase().db, uid, onUnsynced);
+    return createFirestoreStore(getFirebase().db, uid, onUnsynced, getFirebase().app);
   }, [uid, demo]);
 
   const signInWithEmail = useCallback(async (email: string, password: string) => {

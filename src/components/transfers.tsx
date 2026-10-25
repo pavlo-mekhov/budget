@@ -78,7 +78,7 @@ export function TransfersReview({ range }: { range: DateRange }) {
                 <Side t={item.pair.out} />
                 <Side t={item.pair.in} />
                 <View style={styles.actions}>
-                  <Button size="sm" variant="primary" icon="check" label="Link as a transfer" loading={busy === key} disabled={!!busy} onPress={() => run(key, () => linkPair(store, item.pair, accountsById, categories))} />
+                  <Button size="sm" variant="primary" icon="check" label="Link as a transfer" loading={busy === key} disabled={!!busy} onPress={() => run(key, () => linkPair(store, item.pair, accountsById, categories, profile?.businesses ?? []))} />
                   <Button size="sm" variant="ghost" label="Not a transfer" disabled={!!busy} onPress={() => run(key, () => markNotPair(store, item.pair))} />
                 </View>
               </>
@@ -97,7 +97,7 @@ export function TransfersReview({ range }: { range: DateRange }) {
                     disabled={!!busy}
                     onChange={(id) => {
                       const target = accountsById.get(id);
-                      if (target) void run(key, () => addOtherSide(store, item.t, target, accountsById, categories)).then(() => setSideFor(null));
+                      if (target) void run(key, () => addOtherSide(store, item.t, target, accountsById, categories, profile?.businesses ?? [])).then(() => setSideFor(null));
                     }}
                   />
                 ) : null}

@@ -1,5 +1,5 @@
 import { detectDateFormat, parseDate } from '../dates';
-import { formatMoney, parseAmountToCents } from '../money';
+import { formatMoney, formatTotals, parseAmountToCents, totalsByCurrency } from '../money';
 
 describe('parseAmountToCents', () => {
   it.each([
@@ -40,6 +40,14 @@ describe('formatMoney', () => {
   it('formats CAD in en-CA', () => {
     expect(formatMoney(123456)).toBe('$1,234.56');
     expect(formatMoney(-500)).toBe('-$5.00');
+  });
+});
+
+describe('formatTotals', () => {
+  it('shows each currency’s total apart, CAD first, and zero when there are none', () => {
+    expect(formatTotals(totalsByCurrency([{ c: 'USD' as const, n: 50000 }, { c: 'CAD' as const, n: 100000 }], (x) => x.c, (x) => x.n))).toBe('$1,000.00 + US$500.00');
+    expect(formatTotals({ USD: 500 })).toBe('US$5.00');
+    expect(formatTotals({})).toBe('$0.00');
   });
 });
 

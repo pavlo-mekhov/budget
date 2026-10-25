@@ -1,5 +1,6 @@
 import { eTransferName, isOwnName, normalizeDescription } from './categorize';
 import { stableHash } from './hash';
+import { isSplit } from './splits';
 import { MAX_DESCRIPTION_LENGTH, type Account, type AccountType, type Category, type NewTransaction, type Transaction } from './types';
 
 /**
@@ -28,12 +29,12 @@ const TRANSFER_HINT = /\b(TRANSFER|TFR|XFER|PAYMENT|PAIEMENT|VIREMENT)\b/;
 
 /**
  * Suggested pairs among these transactions: equal and opposite amounts in two different accounts, at most
- * MAX_TRANSFER_DAYS apart, neither linked already nor marked "not a transfer", and not a pair the user
- * dismissed. Each transaction is in one pair at most: the closest dates win, then descriptions that mention
+ * MAX_TRANSFER_DAYS apart, neither linked already, split in parts (they're spending, not a transfer) nor
+ * marked "not a transfer", and not a pair the user dismissed. Each transaction is in one pair at most: the closest dates win, then descriptions that mention
  * a transfer.
  */
 export function findTransferPairs(transactions: Transaction[]): TransferPair[] {
-  const open = transactions.filter((t) => t.amountCents !== 0 && !t.transferId && !t.notTransfer);
+  const open = transactions.filter((t) => t.amountCents !== 0 && !t.transferId && !t.notTransfer && !isSplit(t));
   const ins = new Map<number, Transaction[]>();
   for (const t of open) if (t.amountCents > 0) ins.set(t.amountCents, [...(ins.get(t.amountCents) ?? []), t]);
   const candidates: (TransferPair & { hints: number })[] = [];
@@ -71,7 +72,8 @@ export function looksLikeOwnTransfer(description: string, ownNames: string[]): b
 /**
  * Transactions that say they're transfers to or from the user's own accounts but have no other side here
  * (it's in an account with no statement, like Neo Savings). Leaves out ones in a transfer category already,
- * linked, in a suggested pair, marked as a transfer with no other side here, or marked "not a transfer".
+ * linked, split in parts, in a suggested pair, marked as a transfer with no other side here, or marked
+ * "not a transfer".
  */
 export function findOneSidedTransfers(transactions: Transaction[], pairs: TransferPair[], categories: Category[], ownNames: string[]): Transaction[] {
   const transferIds = new Set(categories.filter((c) => c.group === 'transfer').map((c) => c.id));
@@ -82,6 +84,7 @@ export function findOneSidedTransfers(transactions: Transaction[], pairs: Transf
       !t.transferId &&
       !t.notTransfer &&
       !t.noOtherSide &&
+      !isSplit(t) &&
       !paired.has(t.id) &&
       !(t.categoryId && transferIds.has(t.categoryId)) &&
       looksLikeOwnTransfer(t.description, ownNames)
@@ -96,12 +99,28 @@ const SAVINGS_ACCOUNTS = new Set<AccountType>(['savings', 'tfsa', 'rrsp', 'fhsa'
  * "Transfers between accounts". A transfer category chosen already stays, and so does a savings one on
  * the side outside a savings account, either way: money out was saved, money back in un-saves it. The
  * side in a savings account always gets a transfer category, so the money isn't counted twice.
+ *
+ * Between the user and their business (`owners`: each side's business ID, null for personal), the personal
+ * side is pay drawn from the business ("owner-draw", income, unless an income category was chosen already)
+ * or money put into it ("owner-contribution", still the user's money), and a business's side is a transfer.
  */
-export function linkCategory(t: Transaction, own: Pick<Account, 'type'> | undefined, other: Pick<Account, 'type'> | undefined, categories: Category[]): string {
+export function linkCategory(
+  t: Transaction,
+  own: Pick<Account, 'type'> | undefined,
+  other: Pick<Account, 'type'> | undefined,
+  categories: Category[],
+  owners?: { own: string | null; other: string | null }
+): string {
   const current = t.categoryId ? categories.find((c) => c.id === t.categoryId) : undefined;
-  if (current && (current.group === 'transfer' || (current.group === 'savings' && !(own && SAVINGS_ACCOUNTS.has(own.type))))) return current.id;
+  const betweenOwners = !!owners && owners.own !== owners.other;
+  if (betweenOwners && owners.own === null) {
+    if (t.amountCents > 0 && current?.group === 'income') return current.id;
+    const wanted = t.amountCents > 0 ? 'owner-draw' : 'owner-contribution';
+    if (categories.some((c) => c.id === wanted)) return wanted;
+  }
+  if (!betweenOwners && current && (current.group === 'transfer' || (current.group === 'savings' && !(own && SAVINGS_ACCOUNTS.has(own.type))))) return current.id;
   const intoCard = (t.amountCents < 0 ? other : own)?.type === 'credit';
-  const wanted = intoCard ? 'cc-payment' : 'transfer';
+  const wanted = intoCard && !betweenOwners ? 'cc-payment' : 'transfer';
   return categories.some((c) => c.id === wanted) ? wanted : (categories.find((c) => c.group === 'transfer')?.id ?? wanted);
 }
 

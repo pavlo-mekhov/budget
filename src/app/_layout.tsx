@@ -3,12 +3,16 @@ import * as SplashScreen from 'expo-splash-screen';
 import { useEffect } from 'react';
 import { ActivityIndicator, View } from 'react-native';
 
+import { UpdateBanner } from '@/components/pwa';
 import { Colors } from '@/constants/theme';
 import { AuthProvider, useAuth } from '@/data/auth';
+import { startPwa } from '@/data/pwa';
 import { useColorScheme } from '@/hooks/use-color-scheme';
 import { useTheme } from '@/hooks/use-theme';
 
 SplashScreen.preventAutoHideAsync();
+// Web: the install prompt and service worker (a no-op elsewhere). Early, as the prompt fires once.
+startPwa();
 
 export default function RootLayout() {
   const scheme = useColorScheme() === 'dark' ? 'dark' : 'light';
@@ -22,6 +26,7 @@ export default function RootLayout() {
     <ThemeProvider value={navTheme}>
       <AuthProvider>
         <RootNavigator />
+        <UpdateBanner />
       </AuthProvider>
     </ThemeProvider>
   );

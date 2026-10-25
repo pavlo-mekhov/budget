@@ -8,31 +8,30 @@ import { Icon } from '@/components/icon';
 import { ThemedText } from '@/components/themed-text';
 import { Button, Card, Divider, EmptyState, Grid, InlineError, Screen } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
-import { runningAccountJob, startAccountJob, useFinance } from '@/data/finance';
+import { runningAccountJob, startAccountJob, useAccountBalances, useFinance } from '@/data/finance';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
+import { formatDay } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
-import type { Account, Currency } from '@/lib/types';
+import { netWorth, type AccountBalanceInfo } from '@/lib/reconcile';
+import type { Account } from '@/lib/types';
 
 export default function AccountsScreen() {
   const theme = useTheme();
   const { isCompact } = useBreakpoint();
   const { accounts, store } = useFinance();
+  const balances = useAccountBalances();
   const [editing, setEditing] = useState<Account | null>(null);
   const [creating, setCreating] = useState(false);
   const [confirmDialog, confirm] = useConfirm();
   const [error, setError] = useState<string | null>(null);
 
+  // From each account's balance now: its last known one plus the transactions since.
   const totals = useMemo(() => {
-    const byCurrency = new Map<Currency, { assets: number; debts: number }>();
-    for (const a of accounts) {
-      const t = byCurrency.get(a.currency) ?? { assets: 0, debts: 0 };
-      if (isLiability(a)) t.debts += a.balanceCents;
-      else t.assets += a.balanceCents;
-      byCurrency.set(a.currency, t);
-    }
-    return [...byCurrency.entries()];
-  }, [accounts]);
+    const now = new Map<string, number>();
+    for (const [id, b] of balances ?? []) if (b.now) now.set(id, b.now.cents);
+    return netWorth(accounts, now).map(({ currency, ...t }) => [currency, t] as const);
+  }, [accounts, balances]);
 
   async function remove(account: Account) {
     const ok = await confirm({
@@ -99,28 +98,24 @@ export default function AccountsScreen() {
               <View key={a.id}>
                 {i > 0 ? <Divider /> : null}
                 <View style={[styles.accountRow, isCompact && styles.accountRowCompact]}>
-                  <View style={styles.accountInfo}>
-                    <View style={[styles.accountIcon, { backgroundColor: theme.backgroundElement }]}>
-                      <Icon name={isLiability(a) ? 'card' : a.type === 'tfsa' || a.type === 'rrsp' || a.type === 'fhsa' || a.type === 'investment' ? 'savings' : 'accounts'} size={18} color={theme.textSecondary} />
-                    </View>
-                    <View style={{ flex: 1, minWidth: 0 }}>
-                      <ThemedText type="heading" numberOfLines={1}>
-                        {a.name}
-                      </ThemedText>
-                      <ThemedText type="small" themeColor="textSecondary" numberOfLines={1}>
-                        {[a.institution, ACCOUNT_TYPE_LABELS[a.type], a.currency !== 'CAD' ? a.currency : null].filter(Boolean).join(' · ')}
-                      </ThemedText>
-                    </View>
-                    <View style={{ alignItems: 'flex-end' }}>
-                      <ThemedText tabular style={{ fontWeight: 600 }}>
-                        {formatMoney(isLiability(a) ? -a.balanceCents : a.balanceCents, { currency: a.currency })}
-                      </ThemedText>
-                      {a.balanceUpdatedAt ? (
-                        <ThemedText type="caption">
-                          as of {new Date(a.balanceUpdatedAt).toLocaleDateString('en-CA', { month: 'short', day: 'numeric' })}
+                  <View style={styles.accountMain}>
+                    <View style={styles.accountInfo}>
+                      <View style={[styles.accountIcon, { backgroundColor: theme.backgroundElement }]}>
+                        <Icon name={isLiability(a) ? 'card' : a.type === 'tfsa' || a.type === 'rrsp' || a.type === 'fhsa' || a.type === 'investment' ? 'savings' : 'accounts'} size={18} color={theme.textSecondary} />
+                      </View>
+                      <View style={{ flex: 1, minWidth: 0 }}>
+                        <ThemedText type="heading" numberOfLines={1}>
+                          {a.name}
                         </ThemedText>
-                      ) : null}
+                        <ThemedText type="small" themeColor="textSecondary" numberOfLines={1}>
+                          {[a.institution, ACCOUNT_TYPE_LABELS[a.type], a.currency !== 'CAD' ? a.currency : null].filter(Boolean).join(' · ')}
+                        </ThemedText>
+                      </View>
+                      <View style={{ alignItems: 'flex-end' }}>
+                        <AccountBalance account={a} balance={balances?.get(a.id)} />
+                      </View>
                     </View>
+                    <StatementCheck account={a} balance={balances?.get(a.id)} />
                   </View>
                   <View style={styles.accountActions}>
                     <Button size="sm" label="Import" icon="import" onPress={() => router.navigate({ pathname: '/import', params: { account: a.id } })} />
@@ -135,9 +130,10 @@ export default function AccountsScreen() {
           <Card>
             <ThemedText type="heading">About bank linking</ThemedText>
             <ThemedText type="small" themeColor="textSecondary">
-              Canada’s open banking system isn’t live yet, so for now balances are entered by you and transactions come from
-              your bank’s CSV export. Automatic syncing through an aggregator is planned. It will feed the same accounts, so
-              nothing you set up here is wasted.
+              Canada’s open banking system isn’t live yet, so for now transactions come from your bank’s downloads (OFX, CSV) or
+              statements (Neo PDF). Each balance here is the last one you entered or a statement stated, plus the transactions
+              since. Import consecutive statements and they’re checked against each other. Automatic syncing through an
+              aggregator is planned; it will feed the same accounts, so nothing you set up here is wasted.
             </ThemedText>
           </Card>
         </>
@@ -146,6 +142,7 @@ export default function AccountsScreen() {
       <AccountEditor
         visible={creating || editing !== null}
         account={editing}
+        balanceNowCents={editing ? balances?.get(editing.id)?.now?.cents : undefined}
         onClose={() => {
           setCreating(false);
           setEditing(null);
@@ -156,11 +153,55 @@ export default function AccountsScreen() {
   );
 }
 
+/** The account's balance now and what it's worked out from. A liability shows what's owed as negative. */
+function AccountBalance({ account: a, balance }: { account: Account; balance: AccountBalanceInfo | undefined }) {
+  const now = balance?.now;
+  const cents = now?.cents ?? a.balanceCents;
+  return (
+    <>
+      <ThemedText tabular style={{ fontWeight: 600 }}>
+        {formatMoney(isLiability(a) ? -cents : cents, { currency: a.currency })}
+      </ThemedText>
+      {now ? (
+        <ThemedText type="caption" style={{ textAlign: 'right' }}>
+          {now.basis === 'statement' ? 'Statement' : 'Entered'} {formatDay(now.from)}
+          {now.since ? ` + ${now.since} since` : ''}
+        </ThemedText>
+      ) : null}
+    </>
+  );
+}
+
+/**
+ * Whether the account's statements add up, on its own line under the name: in the balance column, a
+ * mismatch's caption would squeeze the name out at phone width.
+ */
+function StatementCheck({ account: a, balance }: { account: Account; balance: AccountBalanceInfo | undefined }) {
+  const theme = useTheme();
+  const mismatch = balance?.statements.mismatches[0];
+  if (mismatch) {
+    return (
+      <ThemedText type="caption" style={[styles.statementCheck, { color: theme.criticalText }]}>
+        Off by {formatMoney(Math.abs(mismatch.statedCents - mismatch.expectedCents), { currency: a.currency })} between {formatDay(mismatch.from)} and{' '}
+        {formatDay(mismatch.to)}
+      </ThemedText>
+    );
+  }
+  return balance?.statements.checked ? (
+    <ThemedText type="caption" style={styles.statementCheck}>
+      {balance.statements.checked + 1} statements add up
+    </ThemedText>
+  ) : null;
+}
+
 const styles = StyleSheet.create({
   netRow: { flexDirection: 'row', gap: Spacing.three, flexWrap: 'wrap' },
   accountRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.three, padding: Spacing.three },
   accountRowCompact: { flexDirection: 'column', alignItems: 'stretch', gap: Spacing.two },
-  accountInfo: { flexDirection: 'row', alignItems: 'center', gap: 12, flex: 1, minWidth: 0 },
+  accountMain: { flex: 1, minWidth: 0, gap: Spacing.one },
+  accountInfo: { flexDirection: 'row', alignItems: 'center', gap: 12 },
   accountIcon: { width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center' },
+  // Lined up with the name, past the icon and its gap.
+  statementCheck: { marginLeft: 36 + 12 },
   accountActions: { flexDirection: 'row', gap: Spacing.one, flexWrap: 'wrap' },
 });

@@ -22,17 +22,30 @@ export function editedBalanceCents(cents: number, negative: boolean): number {
 }
 
 /**
- * balanceUpdatedAt for a save from the account editor: `now` when the balance changed, or was typed for a
- * new account; otherwise what it was. A rename isn't entering a balance, and anchorPatch reads it as one.
+ * balanceUpdatedAt for a save from the account editor: `now` when the balance was typed for a new account.
+ * For an existing one, the editor shows the balance now (`shownCents`: the stored one plus the transactions
+ * since). Left `touched` false (neither typed in nor its sign flipped), the stored balance is saved as it
+ * was and keeps its day, whatever was shown: a rename isn't entering a balance, and anchorPatch reads it as
+ * one, and a balance now that's off (rows not imported yet) isn't confirmed by it. Touched, it's `now` when
+ * the figure saved isn't both the stored one and the one shown: typing the stored figure back over a
+ * balance now that's off counts as entering it, and so does retyping the balance now.
  */
 export function editedBalanceUpdatedAt(
   account: Pick<Account, 'balanceCents' | 'balanceUpdatedAt'> | null,
   balanceCents: number,
   typed: boolean,
-  now: number
+  now: number,
+  touched = true,
+  shownCents: number = account?.balanceCents ?? 0
 ): number | null {
   if (!account) return typed ? now : null;
-  return balanceCents === account.balanceCents ? account.balanceUpdatedAt : now;
+  if (!touched) return account.balanceUpdatedAt;
+  return balanceCents === account.balanceCents && balanceCents === shownCents ? account.balanceUpdatedAt : now;
+}
+
+/** balanceCents for a save from the account editor: the stored one when the balance field wasn't touched. */
+export function editedBalanceToSave(account: Pick<Account, 'balanceCents'> | null, balanceCents: number, touched: boolean): number {
+  return account && !touched ? account.balanceCents : balanceCents;
 }
 
 // Noon local time, so "as of" shows the statement's day in any time zone near this one.

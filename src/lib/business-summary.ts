@@ -1,0 +1,264 @@
+import { businessOf } from './business';
+import type { HstRows } from './hst';
+import { INVOICE_SALES_LINE, invoiceBasis, invoiceBasisIds, invoiceRowId, invoicesIn, isInvoicePayment } from './revenue-basis';
+import type { Account, Business, Category, Currency, Invoice, InvoicePayment, RevenueBasis, T2125Line, Transaction } from './types';
+
+/**
+ * A business's year on its revenue basis (revenue-basis.ts). Cash: money counted on the day it moved.
+ * Invoices: its sales are its invoices, on their issue dates, and the deposits that pay them aren't counted
+ * again; everything else (expenses, other income) is still counted on the day it moved. Amounts include any
+ * GST/HST collected or paid, unless the HST is passed (hstRows, while the user is registered): then each row
+ * and invoice from the day registration took effect is counted without it.
+ */
+
+export interface LineTotal {
+  line: string;
+  kind: T2125Line['kind'];
+  /** The categories filed on this line, by name. */
+  names: string[];
+  /** Money on the line: income in, or expenses out (refunds subtract). */
+  amountCents: number;
+  /** The part that's deductible (meals: 50%). Same as amountCents for income and capital. */
+  deductibleCents: number;
+  count: number;
+}
+
+export interface BusinessSummary {
+  revenueCents: number;
+  /** Expenses paid, in full. */
+  expensesCents: number;
+  /** Expenses as deducted: meals and entertainment at 50%. */
+  deductibleCents: number;
+  /** Revenue less deductible expenses. Capital purchases aren't deducted: they're claimed as CCA. */
+  netIncomeCents: number;
+  /** Equipment and vehicles bought (line 9936 starts from these). */
+  capitalCents: number;
+  /** By T2125 line number. */
+  lines: LineTotal[];
+  /** Owner's money put into the business, and taken out (draws). Neither is income or an expense. */
+  contributionsCents: number;
+  drawsCents: number;
+  /** `months` ("YYYY-MM", sorted) holds the ones with any, so the Transactions tab can open on the first. */
+  uncategorized: { count: number; inCents: number; outCents: number; months: string[] };
+  /** Rows on a business category with no T2125 line (one the user made): not counted, as there's no line to file them on. */
+  noLine: { names: string[]; count: number; inCents: number; outCents: number };
+  /** The business's rows in non-CAD accounts, by currency: not counted, as there's no FX conversion yet. */
+  otherCurrencies: { currency: Currency; count: number; inCents: number; outCents: number }[];
+  /** The business's rows still on personal categories (from before its account was the business's): to re-file. */
+  onPersonalCategories: Transaction[];
+  /** Revenue and deductible expenses by month, "YYYY-MM". */
+  months: { month: string; revenueCents: number; deductibleCents: number }[];
+  /** With `hst`: what came off revenue (the HST collected, or the Quick Method's remittance) and off costs (the ITCs). */
+  hstOffRevenueCents: number;
+  hstOffCostsCents: number;
+  basis: RevenueBasis;
+  /**
+   * 'invoices' basis: the year's invoices counted as revenue (not void, in CAD), on line 8000 as "Invoices":
+   * what they add to revenue (without the HST when registered), their tax and their totals. The void ones and
+   * those in other currencies aren't counted. Null on the cash basis.
+   */
+  invoices: {
+    list: Invoice[];
+    revenueCents: number;
+    taxCents: number;
+    totalCents: number;
+    voidCount: number;
+    otherCurrencies: { currency: Currency; count: number; totalCents: number }[];
+  } | null;
+  /** 'invoices' basis: the deposits in CAD accounts that pay invoices (isInvoicePayment), left out as their invoices are the revenue. */
+  invoicePayments: { count: number; cents: number };
+  /**
+   * 'invoices' basis: deposits on the sales line (8000) not tied to an invoice, which are counted as revenue
+   * as they land. One may be a payment on an invoice from the switch on not matched yet, which would then be
+   * counted twice (one paying an invoice from before it rightly counts). Not the ones the user said aren't
+   * invoice payments. A year before the switch is on the cash basis, so has none.
+   */
+  unmatchedSales: { count: number; cents: number };
+}
+
+/**
+ * Sum the business's transactions dated in `year`, in CAD accounts (the rest are listed in otherCurrencies).
+ * A transfer between the business and the owner is a contribution or a draw; one between two of the
+ * business's own accounts (paying its card) is neither. A linked row is a transfer whatever its category (a
+ * side outside a savings account keeps its savings one). `transactions` should cover the year and
+ * MAX_TRANSFER_DAYS either side of it: the other side of a linked transfer is looked up among them.
+ *
+ * With `hst` (hstRows for the year: every business's rows while the user is registered), the business's
+ * amounts leave out the GST/HST: regular method, a sale less the HST in it and a purchase less the ITC claimed (meals: the half of their
+ * tax that isn't claimed stays in their cost, and half of that is deducted). Quick Method, as best we read
+ * the CRA's T4002 guide (check with an accountant): sales are reported with their HST, less what's remitted
+ * on them, which leaves the 1% credit and the flat rate's margin in income; expenses keep their HST, as no
+ * ITC is claimed on them, and a capital purchase is counted less its ITC (its capital cost for CCA).
+ *
+ * On the 'invoices' basis (the business's revenueBasis, from the year in its revenueBasisFrom on), `invoices`
+ * are the synced ones (any business's; the business's own are picked out): see BusinessSummary.invoices.
+ * `payments` are the ones recorded on them, which say which invoice a matched deposit pays (isInvoicePayment).
+ * Without `hst`, or issued before
+ * registration took effect, an invoice counts at its total, as no HST was charged; with it, at its subtotal
+ * (Quick Method: its total less what's remitted on it, as for a deposit).
+ */
+export function summarizeBusiness(
+  transactions: Transaction[],
+  categories: Category[],
+  accountsById: Map<string, Pick<Account, 'businessId' | 'currency'>>,
+  businesses: Pick<Business, 'id' | 'revenueBasis' | 'revenueBasisFrom'>[],
+  businessId: string,
+  year: string,
+  options: { hst?: HstRows; invoices?: Invoice[]; payments?: InvoicePayment[] } = {}
+): BusinessSummary {
+  const basis = invoiceBasis(businesses, options.invoices, options.payments);
+  const categoriesById = new Map(categories.map((c) => [c.id, c]));
+  const byId = new Map(transactions.map((t) => [t.id, t]));
+  const owner = (t: Transaction) => businessOf(t, accountsById, businesses);
+  const lines = new Map<string, LineTotal>();
+  const months = new Map<string, { month: string; revenueCents: number; deductibleCents: number }>();
+  const otherCurrencies = new Map<Currency, BusinessSummary['otherCurrencies'][number]>();
+  const s: BusinessSummary = {
+    revenueCents: 0,
+    expensesCents: 0,
+    deductibleCents: 0,
+    netIncomeCents: 0,
+    capitalCents: 0,
+    lines: [],
+    contributionsCents: 0,
+    drawsCents: 0,
+    uncategorized: { count: 0, inCents: 0, outCents: 0, months: [] },
+    noLine: { names: [], count: 0, inCents: 0, outCents: 0 },
+    otherCurrencies: [],
+    onPersonalCategories: [],
+    months: [],
+    hstOffRevenueCents: 0,
+    hstOffCostsCents: 0,
+    basis: invoiceBasisIds(basis, year).has(businessId) ? 'invoices' : 'cash',
+    invoices: null,
+    invoicePayments: { count: 0, cents: 0 },
+    unmatchedSales: { count: 0, cents: 0 },
+  };
+  const onInvoices = s.basis === 'invoices';
+
+  const addLine = (line: T2125Line, name: string, amount: number, deductible: number) => {
+    const total = lines.get(line.line) ?? { line: line.line, kind: line.kind, names: [], amountCents: 0, deductibleCents: 0, count: 0 };
+    if (!total.names.includes(name)) total.names.push(name);
+    total.amountCents += amount;
+    total.deductibleCents += deductible;
+    total.count++;
+    lines.set(line.line, total);
+  };
+  const monthOf = (date: string) => {
+    const month = months.get(date.slice(0, 7)) ?? { month: date.slice(0, 7), revenueCents: 0, deductibleCents: 0 };
+    months.set(month.month, month);
+    return month;
+  };
+
+  for (const t of transactions) {
+    if (t.date.slice(0, 4) !== year || owner(t) !== businessId) continue;
+    const currency = accountsById.get(t.accountId)?.currency ?? 'CAD';
+    // Money for invoices, whatever its category: the invoices are the revenue. One in another currency is
+    // left out without a word, as its invoice (in that currency too) is the one listed as not counted.
+    if (isInvoicePayment(basis, t, businessId)) {
+      if (currency === 'CAD') {
+        s.invoicePayments.count++;
+        s.invoicePayments.cents += t.amountCents;
+      }
+      continue;
+    }
+    if (currency !== 'CAD') {
+      const total = otherCurrencies.get(currency) ?? { currency, count: 0, inCents: 0, outCents: 0 };
+      total.count++;
+      if (t.amountCents > 0) total.inCents += t.amountCents;
+      else total.outCents -= t.amountCents;
+      otherCurrencies.set(currency, total);
+      continue;
+    }
+    const category = t.categoryId ? categoriesById.get(t.categoryId) : undefined;
+    if (t.transferId || category?.group === 'transfer') {
+      // Linked: the other side says whose it is. Unlinked: a card payment stays inside the business; other
+      // transfers are the owner's, as the business's money only moves between its own accounts or to them.
+      // Linked with the other side not here (its date edited beyond MAX_TRANSFER_DAYS): counted as inside
+      // the business. Draws and contributions aren't income or expenses, so leaving one out changes no tax
+      // line, while guessing "the owner's" would show a transfer between its own accounts as a draw.
+      const other = t.transferId ? byId.get(t.transferId) : undefined;
+      const internal = t.transferId ? !other || owner(other) === businessId : category?.id === 'cc-payment';
+      if (internal) continue;
+      if (t.amountCents > 0) s.contributionsCents += t.amountCents;
+      else s.drawsCents -= t.amountCents;
+      continue;
+    }
+    if (!category) {
+      s.uncategorized.count++;
+      if (t.amountCents > 0) s.uncategorized.inCents += t.amountCents;
+      else s.uncategorized.outCents -= t.amountCents;
+      if (!s.uncategorized.months.includes(t.date.slice(0, 7))) s.uncategorized.months.push(t.date.slice(0, 7));
+      continue;
+    }
+    if (category.group !== 'business') {
+      s.onPersonalCategories.push(t);
+      continue;
+    }
+    const line = category.t2125;
+    if (!line) {
+      // Guessing a line would turn income on it into a negative expense, or the reverse.
+      if (!s.noLine.names.includes(category.name)) s.noLine.names.push(category.name);
+      s.noLine.count++;
+      if (t.amountCents > 0) s.noLine.inCents += t.amountCents;
+      else s.noLine.outCents -= t.amountCents;
+      continue;
+    }
+    const off = options.hst?.byId.get(t.id)?.offT2125Cents ?? 0;
+    if (line.kind === 'income') s.hstOffRevenueCents += off;
+    else s.hstOffCostsCents += off;
+    const amount = (line.kind === 'income' ? t.amountCents : -t.amountCents) - off;
+    const deductible = line.kind === 'expense' ? Math.round((amount * (line.deductiblePercent ?? 100)) / 100) : amount;
+    addLine(line, category.name, amount, deductible);
+    // A deposit tied to an invoice from before the switch counts here, rightly, and isn't unmatched.
+    if (onInvoices && line.line === INVOICE_SALES_LINE && t.amountCents > 0 && !t.notInvoicePayment && !t.invoicePaymentIds?.length && !t.invoiceIds?.length) {
+      s.unmatchedSales.count++;
+      s.unmatchedSales.cents += t.amountCents;
+    }
+
+    const month = monthOf(t.date);
+    if (line.kind === 'income') {
+      s.revenueCents += amount;
+      month.revenueCents += amount;
+    } else if (line.kind === 'expense') {
+      s.expensesCents += amount;
+      s.deductibleCents += deductible;
+      month.deductibleCents += deductible;
+    } else {
+      s.capitalCents += amount;
+    }
+  }
+
+  if (onInvoices) {
+    const found = invoicesIn(options.invoices ?? [], businessId, `${year}-01-01`, `${year}-12-31`);
+    const invoices: NonNullable<BusinessSummary['invoices']> = {
+      list: found.counted,
+      revenueCents: 0,
+      taxCents: 0,
+      totalCents: 0,
+      voidCount: found.void.length,
+      otherCurrencies: found.otherCurrencies,
+    };
+    for (const i of found.counted) {
+      // hstRows has it while registered on its date: regular method, its total less its own tax (its
+      // subtotal, as the webhook checks they add up); Quick Method, less the remittance on it.
+      const off = options.hst?.byId.get(invoiceRowId(i))?.offT2125Cents ?? 0;
+      const amount = i.totalCents - off;
+      s.hstOffRevenueCents += off;
+      addLine({ line: INVOICE_SALES_LINE, kind: 'income' }, 'Invoices', amount, amount);
+      s.revenueCents += amount;
+      monthOf(i.issueDate).revenueCents += amount;
+      invoices.revenueCents += amount;
+      invoices.taxCents += i.taxCents;
+      invoices.totalCents += i.totalCents;
+    }
+    s.invoices = invoices;
+  }
+
+  s.netIncomeCents = s.revenueCents - s.deductibleCents;
+  s.lines = [...lines.values()].sort((a, b) => a.line.localeCompare(b.line));
+  s.months = [...months.values()].sort((a, b) => a.month.localeCompare(b.month));
+  s.uncategorized.months.sort();
+  s.otherCurrencies = [...otherCurrencies.values()].sort((a, b) => a.currency.localeCompare(b.currency));
+  return s;
+}

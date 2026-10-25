@@ -11,6 +11,7 @@ import { Spacing } from '@/constants/theme';
 import { useFinance, useTransactions } from '@/data/finance';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
+import { rowNeedsCategory } from '@/lib/splits';
 import { formatDay, formatMonth, monthKey, monthRange, todayISO } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
 import type { Transaction } from '@/lib/types';
@@ -22,7 +23,8 @@ export default function TransactionsScreen() {
   const navigation = useNavigation<NavigationProp<{ transactions: { filter?: string; month?: string } }>>();
   const theme = useTheme();
   const { isWide, isCompact } = useBreakpoint();
-  const { accounts, accountsById, categoriesById } = useFinance();
+  const { accounts, accountsById, categoriesById, profile } = useFinance();
+  const businesses = profile?.businesses;
   const [month, setMonth] = useState(() => (params.month && /^\d{4}-\d{2}$/.test(params.month) ? params.month : monthKey(todayISO())));
   const [filter, setFilter] = useState<Filter>(params.filter === 'uncategorized' ? 'uncategorized' : 'all');
   const [selectedAccountFilter, setAccountFilter] = useState<string>('all');
@@ -60,7 +62,7 @@ export default function TransactionsScreen() {
     const q = search.trim().toLowerCase();
     return transactions.filter((t) => {
       if (accountFilter !== 'all' && t.accountId !== accountFilter) return false;
-      if (filter === 'uncategorized' && t.categoryId && categoriesById.has(t.categoryId)) return false;
+      if (filter === 'uncategorized' && !rowNeedsCategory(t, categoriesById, accountsById, businesses ?? [])) return false;
       if (filter === 'in' && t.amountCents <= 0) return false;
       if (filter === 'out' && t.amountCents >= 0) return false;
       if (q) {
@@ -70,7 +72,7 @@ export default function TransactionsScreen() {
       }
       return true;
     });
-  }, [transactions, search, accountFilter, filter, categoriesById]);
+  }, [transactions, search, accountFilter, filter, categoriesById, accountsById, businesses]);
 
   const byDate = useMemo(() => {
     const groups: { date: string; items: Transaction[] }[] = [];
@@ -94,7 +96,7 @@ export default function TransactionsScreen() {
     return { inCents, outCents };
   }, [visible, accountsById]);
 
-  const uncategorizedCount = transactions?.filter((t) => !t.categoryId || !categoriesById.has(t.categoryId)).length ?? 0;
+  const uncategorizedCount = transactions?.filter((t) => rowNeedsCategory(t, categoriesById, accountsById, businesses ?? [])).length ?? 0;
 
   return (
     <Screen

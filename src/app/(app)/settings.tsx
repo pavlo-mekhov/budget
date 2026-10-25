@@ -2,16 +2,23 @@ import { useRef, useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
 import { useSheetConfirm } from '@/components/confirm';
-import { groupColor } from '@/components/finance';
+import { groupColor, isLiability } from '@/components/finance';
 import { Icon } from '@/components/icon';
+import { InvoiceSyncCard } from '@/components/invoices';
+import { InstallCard } from '@/components/pwa';
 import { ThemedText } from '@/components/themed-text';
 import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen, Sheet, TextField } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
 import { useAuth } from '@/data/auth';
 import { useFinance } from '@/data/finance';
 import { useTheme } from '@/hooks/use-theme';
-import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
-import type { Category, CategoryGroup } from '@/lib/types';
+import { missingBusinessCategories } from '@/lib/business';
+import { toISODate } from '@/lib/dates';
+import { BUSINESS_CATEGORIES, GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
+import { randomId } from '@/lib/hash';
+import { defaultHstFor, QUICK_RATE_PERMILLE } from '@/lib/hst';
+import { DEFAULT_TAX_SET_ASIDE_PERCENT, setAsidePercent } from '@/lib/tax-reserve';
+import { MAX_BUSINESSES, type Business, type Category, type CategoryGroup, type HstRegistration, type HstTreatment } from '@/lib/types';
 
 export default function SettingsScreen() {
   const { mode, signOut } = useAuth();
@@ -21,8 +28,13 @@ export default function SettingsScreen() {
     <Screen title="Settings">
       <ProfileCard key={`${profile?.displayName ?? ''}|${(profile?.ownNames ?? []).join('|')}`} />
 
+      <BusinessesCard />
+      {profile?.businesses?.length ? <HstCard key={JSON.stringify(profile.hst ?? null)} /> : null}
+      {profile?.businesses?.length ? <TaxSetAsideCard key={`${profile.taxSetAsidePercent ?? ''}|${profile.taxSavingsAccountId ?? ''}`} /> : null}
+      {profile?.businesses?.length ? <InvoiceSyncCard /> : null}
       <CategoriesCard />
       <RulesCard />
+      <InstallCard />
 
       <Card title="Session">
         {mode === 'demo' ? <Badge status="info" label="Exiting demo deletes the sample data from this browser" /> : null}
@@ -53,8 +65,8 @@ function ProfileCard() {
           label="Other names your bank shows for you"
           value={otherNames}
           onChangeText={setOtherNames}
-          placeholder="e.g. your legal name, a business name"
-          hint="Separate them with commas. An e-Transfer to or from any of your names counts as a transfer, not income or spending."
+          placeholder="e.g. your legal name"
+          hint="Separate them with commas. An e-Transfer to or from any of your names counts as a transfer, not income or spending. Add a business under Businesses instead, so the pay you take from it counts as income."
           style={{ flexGrow: 1, flexBasis: 220 }}
         />
         <Button
@@ -71,6 +83,270 @@ function ProfileCard() {
 }
 
 const splitNames = (s: string) => s.split(',').map((n) => n.trim()).filter(Boolean);
+
+/** A sole proprietor's businesses: their accounts and money stay out of the household budget. */
+function BusinessesCard() {
+  const { profile, accounts, categories, store } = useFinance();
+  const [editing, setEditing] = useState<Business | 'new' | null>(null);
+  const businesses = profile?.businesses ?? [];
+
+  return (
+    <Card
+      title="Businesses"
+      action={<Button size="sm" icon="add" label="Add" disabled={businesses.length >= MAX_BUSINESSES} onPress={() => setEditing('new')} />}>
+      <ThemedText type="small" themeColor="textSecondary">
+        If you run a business as a sole proprietor, add it here, then mark its accounts as the business’s on the Accounts tab.
+        Its money stays out of your personal budget and is filed on the lines of the CRA’s T2125 form.
+      </ThemedText>
+      {businesses.map((b, i) => (
+        <View key={b.id}>
+          {i > 0 ? <Divider /> : null}
+          <Pressable onPress={() => setEditing(b)} accessibilityRole="button" accessibilityLabel={`Edit ${b.name}`} style={styles.businessRow}>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <ThemedText numberOfLines={1}>{b.name}</ThemedText>
+              <ThemedText type="small" themeColor="textSecondary">
+                {accounts.filter((a) => a.businessId === b.id).length} account
+                {accounts.filter((a) => a.businessId === b.id).length === 1 ? '' : 's'}
+              </ThemedText>
+            </View>
+          </Pressable>
+        </View>
+      ))}
+      <BusinessEditor
+        business={editing === 'new' ? null : editing}
+        visible={editing !== null}
+        onClose={() => setEditing(null)}
+        onSave={async (b) => {
+          const exists = businesses.some((x) => x.id === b.id);
+          // The edit onto the stored business: the form has only the name, and the rest (webhookSecretAt) stays.
+          await store.updateProfile({ businesses: exists ? businesses.map((x) => (x.id === b.id ? { ...x, ...b } : x)) : [...businesses, b] });
+          // The T2125 categories come with the first business.
+          for (const c of missingBusinessCategories(categories)) await store.saveCategory(c);
+        }}
+        onDelete={async (b) => {
+          // Its accounts go back to personal first, so none points at a business that's gone. Its invoice sync
+          // secret goes too (the function also refuses a business that's no longer in the profile).
+          for (const a of accounts.filter((x) => x.businessId === b.id)) await store.updateAccount(a.id, { businessId: null });
+          await store.deleteWebhookSecret(b.id);
+          await store.updateProfile({ businesses: businesses.filter((x) => x.id !== b.id) });
+        }}
+      />
+    </Card>
+  );
+}
+
+/** A real calendar date typed as "YYYY-MM-DD". */
+const isISODate = (s: string) => /^\d{4}-\d{2}-\d{2}$/.test(s) && toISODate(Number(s.slice(0, 4)), Number(s.slice(5, 7)), Number(s.slice(8, 10))) === s;
+
+/**
+ * The user's GST/HST registration. It's the person's, not a business's, so one registration and one return
+ * cover all of their businesses.
+ */
+function HstCard() {
+  const { profile, store } = useFinance();
+  const stored = profile?.hst;
+  const [registered, setRegistered] = useState(stored?.registered ?? false);
+  const [method, setMethod] = useState<NonNullable<HstRegistration['method']>>(stored?.method ?? 'regular');
+  const [quickRate, setQuickRate] = useState<NonNullable<HstRegistration['quickRate']>>(stored?.quickRate ?? 'services');
+  const [period, setPeriod] = useState<NonNullable<HstRegistration['period']>>(stored?.period ?? 'annual');
+  const [registeredFrom, setRegisteredFrom] = useState(stored?.registeredFrom ?? '');
+  const [error, setError] = useState<string | null>(null);
+  const several = (profile?.businesses?.length ?? 0) > 1;
+
+  function save() {
+    const from = registeredFrom.trim();
+    if (from && !isISODate(from)) return setError('Enter the registration date as YYYY-MM-DD, or leave it blank.');
+    setError(null);
+    // The settings stay while unregistered, so registering again brings them back. Null clears the date:
+    // Firestore merges a map field by field, so leaving it out would keep the old one.
+    const hst: HstRegistration = { registered, method, quickRate, period, registeredFrom: from || null };
+    return store.updateProfile({ hst }).catch((e) => setError(e instanceof Error ? e.message : 'Could not save.'));
+  }
+
+  const unchanged =
+    registered === (stored?.registered ?? false) &&
+    method === (stored?.method ?? 'regular') &&
+    quickRate === (stored?.quickRate ?? 'services') &&
+    period === (stored?.period ?? 'annual') &&
+    registeredFrom.trim() === (stored?.registeredFrom ?? '');
+
+  return (
+    <Card title="GST/HST">
+      <ThemedText type="small" themeColor="textSecondary">
+        Registration is yours, not a business’s: {several ? 'one registration and one return cover all your businesses' : 'it covers any business you add'}.
+        The Business tab works out the return from your businesses’ money.
+      </ThemedText>
+      <ChipGroup multiple options={[{ value: 'gst', label: 'Registered for GST/HST' }]} value={registered ? ['gst'] : []} onChange={() => setRegistered((v) => !v)} />
+      {registered ? (
+        <>
+          <ChipGroup
+            label="Method"
+            options={[
+              { value: 'regular', label: 'Regular: HST collected less ITCs' },
+              { value: 'quick', label: 'Quick Method' },
+            ]}
+            value={method}
+            onChange={setMethod}
+          />
+          {method === 'quick' ? (
+            <>
+              <ChipGroup
+                label="Quick Method rate"
+                options={[
+                  { value: 'services', label: `Services · ${QUICK_RATE_PERMILLE.services / 10}%` },
+                  { value: 'goods', label: `Goods for resale · ${QUICK_RATE_PERMILLE.goods / 10}%` },
+                ]}
+                value={quickRate}
+                onChange={setQuickRate}
+              />
+              <ThemedText type="caption">
+                The rates are Ontario’s, from the CRA’s tables, and are estimates here: check them each year.
+                {several ? ' One rate is used for all your businesses; if they sell different kinds of things, check which applies with your accountant.' : ''}
+              </ThemedText>
+            </>
+          ) : null}
+          <ChipGroup
+            label="Files a return"
+            options={[
+              { value: 'annual', label: 'Yearly' },
+              { value: 'quarterly', label: 'Quarterly' },
+            ]}
+            value={period}
+            onChange={setPeriod}
+          />
+          <TextField
+            label="Registered from"
+            value={registeredFrom}
+            onChangeText={setRegisteredFrom}
+            placeholder="YYYY-MM-DD"
+            autoCapitalize="none"
+            hint="The day registration took effect: HST is worked out on money from then. Leave it blank if you’ve been registered all along."
+          />
+        </>
+      ) : null}
+      <InlineError message={error} />
+      <Button label="Save" variant="primary" disabled={unchanged} onPress={save} style={{ alignSelf: 'flex-start' }} />
+    </Card>
+  );
+}
+
+/**
+ * The tax set-aside on the Business tab: the share of net business income kept for income tax and CPP,
+ * and the account it's kept in (an asset in CAD, as the amounts are).
+ */
+function TaxSetAsideCard() {
+  const { profile, accounts, store } = useFinance();
+  const storedPercent = setAsidePercent(profile?.taxSetAsidePercent);
+  const storedAccount = profile?.taxSavingsAccountId ?? null;
+  const [percent, setPercent] = useState(String(storedPercent));
+  const [accountId, setAccountId] = useState<string>(storedAccount && accounts.some((a) => a.id === storedAccount) ? storedAccount : '');
+  const [error, setError] = useState<string | null>(null);
+  const eligible = accounts.filter((a) => a.currency === 'CAD' && !isLiability(a));
+  const typed = Number(percent.trim().replace(/%$/, ''));
+
+  function save() {
+    if (!percent.trim() || !Number.isFinite(typed) || typed < 0 || typed > 100) return setError('Enter a rate from 0 to 100.');
+    setError(null);
+    // Null clears the account: Firestore's merge would keep a field left out.
+    return store
+      .updateProfile({ taxSetAsidePercent: Math.round(typed * 10) / 10, taxSavingsAccountId: accountId || null })
+      .catch((e) => setError(e instanceof Error ? e.message : 'Could not save.'));
+  }
+
+  const unchanged = percent.trim() !== '' && typed === storedPercent && accountId === (storedAccount ?? '');
+
+  return (
+    <Card title="Tax set-aside">
+      <ThemedText type="small" themeColor="textSecondary">
+        The Business tab suggests what to keep aside for tax: any GST/HST owing, plus this share of your net business income for income tax
+        and CPP. It’s a rough reserve, not a tax calculation: a common rule of thumb is 25–30%, but ask your accountant what fits your income.
+      </ThemedText>
+      <TextField
+        label="Share of net business income (%)"
+        value={percent}
+        onChangeText={setPercent}
+        keyboardType="decimal-pad"
+        placeholder={String(DEFAULT_TAX_SET_ASIDE_PERCENT)}
+        hint={`From 0 to 100. Until you set one, it’s ${DEFAULT_TAX_SET_ASIDE_PERCENT}%.`}
+        style={{ maxWidth: 260 }}
+      />
+      <ChipGroup
+        label="Tax savings account"
+        options={[{ value: '', label: 'None' }, ...eligible.map((a) => ({ value: a.id, label: a.name }))]}
+        value={accountId}
+        onChange={setAccountId}
+      />
+      <ThemedText type="caption">Its balance is compared with what to keep aside. Only accounts in CAD that hold money (not cards or loans) are listed.</ThemedText>
+      <InlineError message={error} />
+      <Button label="Save" variant="primary" disabled={unchanged} onPress={save} style={{ alignSelf: 'flex-start' }} />
+    </Card>
+  );
+}
+
+function BusinessEditor(props:{ business: Business | null; visible: boolean; onClose: () => void; onSave: (b: Business) => Promise<void>; onDelete: (b: Business) => Promise<void> }) {
+  if (!props.visible) return null;
+  return <BusinessForm key={props.business?.id ?? 'new'} {...props} />;
+}
+
+function BusinessForm({ business, visible, onClose, onSave, onDelete }: { business: Business | null; visible: boolean; onClose: () => void; onSave: (b: Business) => Promise<void>; onDelete: (b: Business) => Promise<void> }) {
+  const [name, setName] = useState(business?.name ?? '');
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [confirmFooter, confirm] = useSheetConfirm();
+
+  async function run(action: () => Promise<void>) {
+    setSaving(true);
+    setError(null);
+    try {
+      await action();
+      onClose();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not save.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function save() {
+    if (!name.trim()) return setError('Give the business a name.');
+    return run(() => onSave({ id: business?.id ?? randomId(), name: name.trim() }));
+  }
+
+  async function remove() {
+    if (!business) return;
+    const ok = await confirm({
+      title: `Delete ${business.name}?`,
+      message: 'Its accounts become personal again, and their money counts in your personal budget. No transactions are deleted.',
+      confirmLabel: 'Delete business',
+      destructive: true,
+    });
+    if (ok) await run(() => onDelete(business));
+  }
+
+  return (
+    <Sheet
+      visible={visible}
+      onClose={onClose}
+      title={business ? 'Edit business' : 'Add business'}
+      footer={
+        confirmFooter ?? (
+          <>
+            {business ? <Button label="Delete" icon="delete" variant="ghost" onPress={remove} style={{ marginRight: 'auto' }} /> : null}
+            <Button label="Cancel" onPress={onClose} />
+            <Button
+              label="Save"
+              variant="primary"
+              loading={saving}
+              onPress={save}
+            />
+          </>
+        )
+      }>
+      <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Mekhov Consulting" />
+      <InlineError message={error} />
+    </Sheet>
+  );
+}
 
 function CategoriesCard() {
   const theme = useTheme();
@@ -129,11 +405,28 @@ function CategoryEditor(props: CategoryEditorProps) {
   return <CategoryForm key={props.category?.id ?? 'new'} {...props} />;
 }
 
+/**
+ * The T2125 lines a business category can go on: the built-in categories' (meals keep their 50%). The
+ * percent is always written, as Firestore merges nested fields: moving Meals to another line would keep its 50.
+ */
+const T2125_LINES = BUSINESS_CATEGORIES.flatMap((c) => (c.t2125 ? [{ t2125: { deductiblePercent: 100, ...c.t2125 }, name: c.name }] : []));
+
+/** A business category's GST/HST treatment, picked next to its line (see hstTreatment). */
+const HST_TREATMENTS: { value: HstTreatment; label: string; hint: string }[] = [
+  { value: 'taxable', label: 'Taxable', hint: '13% HST is in its money: collected on sales, claimed back as an ITC on costs.' },
+  { value: 'zero-rated', label: 'Zero-rated', hint: 'Taxable at 0%, like most exports: no HST, but its sales count toward the $30,000 small-supplier limit.' },
+  { value: 'exempt', label: 'Exempt or no HST', hint: 'No HST and no ITC: interest and bank charges, insurance, wages, property taxes.' },
+];
+
 function CategoryForm({ category, visible, nextOrder, onClose, onDelete }: CategoryEditorProps) {
   const { store } = useFinance();
   const [confirmFooter, confirm] = useSheetConfirm();
   const [name, setName] = useState(category?.name ?? '');
   const [group, setGroup] = useState<CategoryGroup>(category?.group ?? 'wants');
+  const [line, setLine] = useState<string | null>(category?.t2125?.line ?? null);
+  // Unset until picked (or saved): it then follows the line's usual treatment.
+  const [hst, setHst] = useState<HstTreatment | null>(category?.hst ?? null);
+  const shownHst = hst ?? (line ? defaultHstFor(line) : null);
   const [error, setError] = useState<string | null>(null);
   // Each save of a new category creates a document, so a double tap mustn't save twice.
   const saving = useRef(false);
@@ -141,12 +434,16 @@ function CategoryForm({ category, visible, nextOrder, onClose, onDelete }: Categ
   async function save() {
     if (saving.current) return;
     if (!name.trim()) return setError('Give the category a name.');
+    const t2125 = group === 'business' ? T2125_LINES.find((l) => l.t2125.line === line)?.t2125 : undefined;
+    // Without a line, the Business tab can't tell income from an expense, so it leaves the money out.
+    if (group === 'business' && !t2125) return setError('Pick the T2125 line it goes on.');
     saving.current = true;
     try {
       await store.saveCategory({
         id: category?.id,
         name: name.trim(),
         group,
+        ...(t2125 ? { t2125, hst: hst ?? defaultHstFor(t2125.line) } : {}),
         monthlyLimitCents: category?.monthlyLimitCents ?? null,
         order: category?.order ?? nextOrder,
       });
@@ -190,6 +487,25 @@ function CategoryForm({ category, visible, nextOrder, onClose, onDelete }: Categ
       }>
       <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Pet care" autoFocus />
       <ChipGroup label="Group" options={GROUP_ORDER.map((g) => ({ value: g, label: GROUP_LABELS[g] }))} value={group} onChange={setGroup} />
+      {group === 'business' ? (
+        <>
+          <ChipGroup
+            label="T2125 line"
+            options={T2125_LINES.map((l) => ({ value: l.t2125.line, label: `${l.t2125.line} · ${l.name}` }))}
+            value={line}
+            onChange={(l) => {
+              // A new line brings its usual treatment, which can then be changed.
+              setLine(l);
+              setHst(null);
+            }}
+          />
+          <ChipGroup label="GST/HST" options={HST_TREATMENTS.map((t) => ({ value: t.value, label: t.label }))} value={shownHst} onChange={setHst} />
+          <ThemedText type="caption">
+            {shownHst ? HST_TREATMENTS.find((t) => t.value === shownHst)?.hint : 'Pick the line first: it sets the usual treatment.'} Check it with
+            your accountant.
+          </ThemedText>
+        </>
+      ) : null}
       <InlineError message={error} />
     </Sheet>
   );
@@ -233,4 +549,5 @@ const styles = StyleSheet.create({
   categoryChip: { flexDirection: 'row', alignItems: 'center', gap: 6, minHeight: 34, paddingHorizontal: 10, borderRadius: 999, borderWidth: 1 },
   dot: { width: 8, height: 8, borderRadius: 4 },
   ruleRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, paddingVertical: 4 },
+  businessRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, paddingVertical: Spacing.two },
 });

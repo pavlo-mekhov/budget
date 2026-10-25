@@ -1,7 +1,10 @@
+import { ruleId } from '@/lib/business';
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
+import type { ReceiptTaxes } from '@/lib/hst';
 import { accountRestore, importRecord } from '@/lib/imports';
-import type { Account, Category, DateRange, ImportBatch, Profile, Rule, Transaction } from '@/lib/types';
+import { assertRowId } from '@/lib/splits';
+import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
 
 import type { FinanceStore } from './store';
 
@@ -12,9 +15,17 @@ interface State {
   rules: Rule[];
   transactions: Transaction[];
   imports: ImportBatch[];
+  /**
+   * The demo has no invoicing platform to sync with, so these start empty. Saved demo data can hold some
+   * (put there by hand, to try the Invoices screen), and they're kept like the rest.
+   */
+  invoices?: Invoice[];
+  invoicePayments?: InvoicePayment[];
 }
 
 const STORAGE_KEY = 'budget-demo-v1';
+
+const NO_RECEIPT_TAXES: ReceiptTaxes = new Map();
 
 function load(): State | null {
   try {
@@ -139,8 +150,8 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
       });
     },
 
-    async saveRule(pattern, categoryId) {
-      const rule: Rule = { id: pattern.toLowerCase().replace(/[^a-z0-9]+/g, '-'), pattern, categoryId, createdAt: Date.now() };
+    async saveRule(pattern, categoryId, side) {
+      const rule: Rule = { id: ruleId(pattern, side), pattern, categoryId, createdAt: Date.now() };
       commit({ ...state, rules: [...state.rules.filter((r) => r.id !== rule.id), rule] });
     },
     async deleteRule(id) {
@@ -171,14 +182,40 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
       commit({ ...state, accounts, transactions: state.transactions.filter((t) => t.importId !== id), imports: state.imports.filter((b) => b.id !== id) });
     },
     async updateTransaction(id, patch) {
+      assertRowId(id);
       commit({ ...state, transactions: state.transactions.map((t) => (t.id === id ? { ...t, ...patch } : t)) });
     },
     async recategorize(ids, categoryId) {
+      ids.forEach(assertRowId);
       const set = new Set(ids);
       commit({ ...state, transactions: state.transactions.map((t) => (set.has(t.id) ? { ...t, categoryId } : t)) });
     },
+    async canReadReceipts() {
+      return false;
+    },
+    async readReceipt() {
+      throw new Error('Reading receipts needs a signed-in account. It isn’t available in the demo.');
+    },
+    async getReceipt() {
+      return null;
+    },
+    // The demo can't read receipts, so there are none.
+    watchReceiptTaxes: (cb) => watch(() => NO_RECEIPT_TAXES, cb),
+    async receiptUrl() {
+      return null;
+    },
     async deleteTransaction(id) {
+      assertRowId(id);
       commit({ ...state, transactions: state.transactions.filter((t) => t.id !== id) });
     },
+
+    watchInvoices: (cb) => watch(() => state.invoices ?? [], cb),
+    watchInvoicePayments: (cb) => watch(() => state.invoicePayments ?? [], cb),
+    // There's no function to post to in the demo.
+    invoiceWebhookUrl: () => null,
+    async setWebhookSecret() {
+      throw new Error('Invoice sync needs a signed-in account. It isn’t available in the demo.');
+    },
+    async deleteWebhookSecret() {},
   };
 }
