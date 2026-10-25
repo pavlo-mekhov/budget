@@ -14,6 +14,7 @@ import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 import { applyMapping, buildTransactions, chooseMapping, columnLabels, detectInvertAmounts, findRemappedRows, importSignature, parseCsvText, remapLookupDates, type CsvMapping, type ParsedCsv } from '@/lib/csv';
 import { anchorPatch, storedBalanceCents } from '@/lib/balances';
+import { businessOf, rulesFor, toBusinessCategories, toPersonalCategories } from '@/lib/business';
 import { detectDateFormat, formatDay, type DateFormat } from '@/lib/dates';
 import { accountChange, findCrossFormatRows } from '@/lib/imports';
 import { formatMoney } from '@/lib/money';
@@ -32,7 +33,7 @@ export default function ImportScreen() {
   const navigation = useNavigation<NavigationProp<{ import: { account?: string } }>>();
   const theme = useTheme();
   const { isCompact } = useBreakpoint();
-  const { accounts, accountsById, categoriesById, profile, rules, store } = useFinance();
+  const { accounts, accountsById, categories, categoriesById, profile, rules, store } = useFinance();
   const ownNames = useMemo(() => ownNamesOf(profile), [profile]);
   const imports = useImports();
   const [confirmDialog, confirm] = useConfirm();
@@ -260,16 +261,26 @@ export default function ImportScreen() {
   const lossyMapped = useMemo(() => (lossy && mapping ? applyMapping(lossy, mapping) : null), [lossy, mapping]);
   const validCategoryIds = useMemo(() => new Set(categoriesById.keys()), [categoriesById]);
   const statement = ofx ? ofx.statements[ofx.index] : null;
+  // A business account's rows are filed by the rules learned from a business's money, a personal one's by
+  // the personal rules: the same merchant can be a client lunch on one side and a coffee on the other.
+  const forBusiness = !!account && businessOf({ accountId: account.id }, accountsById, profile?.businesses ?? []) !== null;
+  const sideRules = useMemo(() => rulesFor(forBusiness ? 'business' : 'personal', rules, categoriesById), [forBusiness, rules, categoriesById]);
   const fromOfx = useMemo(
-    () => (statement && ofx && accountId ? buildOfxTransactions(statement, accountId, rules, validCategoryIds, ofx.invert, ownNames) : null),
-    [statement, ofx, accountId, rules, validCategoryIds, ownNames]
+    () => (statement && ofx && accountId ? buildOfxTransactions(statement, accountId, sideRules, validCategoryIds, ofx.invert, ownNames) : null),
+    [statement, ofx, accountId, sideRules, validCategoryIds, ownNames]
   );
-  const fromPdf = useMemo(() => (neo && accountId ? buildPdfTransactions(neo, accountId, rules, validCategoryIds, ownNames) : null), [neo, accountId, rules, validCategoryIds, ownNames]);
+  const fromPdf = useMemo(
+    () => (neo && accountId ? buildPdfTransactions(neo, accountId, sideRules, validCategoryIds, ownNames) : null),
+    [neo, accountId, sideRules, validCategoryIds, ownNames]
+  );
   const fromCsv = useMemo(
-    () => (accountId && !fromOfx && !fromPdf ? buildTransactions(mapped, accountId, rules, validCategoryIds, lossyMapped, ownNames) : []),
-    [mapped, accountId, rules, validCategoryIds, fromOfx, fromPdf, lossyMapped, ownNames]
+    () => (accountId && !fromOfx && !fromPdf ? buildTransactions(mapped, accountId, sideRules, validCategoryIds, lossyMapped, ownNames) : []),
+    [mapped, accountId, sideRules, validCategoryIds, fromOfx, fromPdf, lossyMapped, ownNames]
   );
-  const ready = fromOfx ? fromOfx.transactions : (fromPdf ?? fromCsv);
+  const built = fromOfx ? fromOfx.transactions : (fromPdf ?? fromCsv);
+  // A business account's rows go on its T2125 lines: dining becomes meals, groceries is left to decide. A
+  // personal account's keep off them (a safety net: neither its rules nor the built-in keywords pick one).
+  const ready = useMemo(() => (forBusiness ? toBusinessCategories : toPersonalCategories)(built, categories), [forBusiness, built, categories]);
   const errors = fromOfx ? fromOfx.errors.map((e) => ({ rowIndex: e.index, error: e.error })) : fromPdf ? [] : mapped.filter((r) => r.error);
   const loaded = !!(fromOfx || fromPdf || (parsed && mapping));
   // The statement's balance as the account stores it, and what saving it would change.

@@ -1,3 +1,4 @@
+import { ruleId } from '@/lib/business';
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import { accountRestore, importRecord } from '@/lib/imports';
@@ -139,8 +140,8 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
       });
     },
 
-    async saveRule(pattern, categoryId) {
-      const rule: Rule = { id: pattern.toLowerCase().replace(/[^a-z0-9]+/g, '-'), pattern, categoryId, createdAt: Date.now() };
+    async saveRule(pattern, categoryId, side) {
+      const rule: Rule = { id: ruleId(pattern, side), pattern, categoryId, createdAt: Date.now() };
       commit({ ...state, rules: [...state.rules.filter((r) => r.id !== rule.id), rule] });
     },
     async deleteRule(id) {

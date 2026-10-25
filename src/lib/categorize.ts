@@ -162,11 +162,14 @@ export function eTransferName(description: string): string[] | null {
  * in either order ("PAVLO M", "MEKHOV PAVLO"), and it takes two: a first name alone is too common.
  */
 export function isOwnName(printed: string[], ownNames: string[]): boolean {
-  if (printed.length < 2) return false;
+  // A middle initial ("PAVLO A MEKHOV") isn't in a name typed without it; two full words are enough.
+  const full = printed.filter((p) => p.length > 1);
+  const words = full.length >= 2 ? full : printed;
+  if (words.length < 2) return false;
   return ownNames.some((own) => {
     const left = normalizeDescription(own).split(' ').filter(Boolean);
     if (left.length < 2) return false;
-    return printed.every((p) => {
+    return words.every((p) => {
       const i = left.findIndex((w) => w.startsWith(p));
       if (i >= 0) left.splice(i, 1);
       return i >= 0;

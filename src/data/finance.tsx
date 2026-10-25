@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type PropsWithChildren } from 'react';
 
 import { averageMonthlyIncome, computeSafeToSpend, summarizeMonth } from '@/lib/budget';
+import { businessOf } from '@/lib/business';
 import { addMonths, monthKey, monthsRange, todayISO } from '@/lib/dates';
 import { generateInsights } from '@/lib/insights';
 import { detectRecurring, upcomingCharges } from '@/lib/recurring';
@@ -135,12 +136,18 @@ export function useTransactions(range: DateRange) {
   return result?.key === key ? result.data : null;
 }
 
-/** Only CAD accounts count toward the budget — there's no FX conversion yet. */
+/**
+ * The household budget's transactions: personal ones only (a business's money is on the Business tab),
+ * and only in CAD accounts, as there's no FX conversion yet.
+ */
 export function useBudgetTransactions(transactions: Transaction[] | null) {
-  const { accountsById } = useFinance();
+  const { accountsById, profile } = useFinance();
+  const businesses = profile?.businesses;
   return useMemo(
-    () => transactions?.filter((t) => (accountsById.get(t.accountId)?.currency ?? 'CAD') === 'CAD') ?? null,
-    [transactions, accountsById]
+    () =>
+      transactions?.filter((t) => (accountsById.get(t.accountId)?.currency ?? 'CAD') === 'CAD' && businessOf(t, accountsById, businesses ?? []) === null) ??
+      null,
+    [transactions, accountsById, businesses]
   );
 }
 

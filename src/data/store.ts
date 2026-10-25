@@ -1,4 +1,4 @@
-import type { Account, Category, DateRange, ImportBatch, NewImportBatch, NewTransaction, Profile, Rule, Transaction } from '@/lib/types';
+import type { Account, Category, DateRange, ImportBatch, NewImportBatch, NewTransaction, Profile, Rule, RuleSide, Transaction } from '@/lib/types';
 
 export type Unsubscribe = () => void;
 
@@ -43,7 +43,11 @@ export interface FinanceStore {
   /** Transactions in the category become uncategorized; rules pointing at it are removed. */
   deleteCategory(id: string): Promise<void>;
 
-  saveRule(pattern: string, categoryId: string): Promise<void>;
+  /**
+   * One rule per pattern and side: re-saving overwrites, and a business's rule for a merchant doesn't
+   * replace the personal one (see ruleSide). Personal rules keep the pattern's slug as their ID.
+   */
+  saveRule(pattern: string, categoryId: string, side: RuleSide): Promise<void>;
   deleteRule(id: string): Promise<void>;
 
   /**

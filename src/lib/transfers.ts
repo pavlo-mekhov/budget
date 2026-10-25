@@ -96,12 +96,28 @@ const SAVINGS_ACCOUNTS = new Set<AccountType>(['savings', 'tfsa', 'rrsp', 'fhsa'
  * "Transfers between accounts". A transfer category chosen already stays, and so does a savings one on
  * the side outside a savings account, either way: money out was saved, money back in un-saves it. The
  * side in a savings account always gets a transfer category, so the money isn't counted twice.
+ *
+ * Between the user and their business (`owners`: each side's business ID, null for personal), the personal
+ * side is pay drawn from the business ("owner-draw", income, unless an income category was chosen already)
+ * or money put into it ("owner-contribution", still the user's money), and a business's side is a transfer.
  */
-export function linkCategory(t: Transaction, own: Pick<Account, 'type'> | undefined, other: Pick<Account, 'type'> | undefined, categories: Category[]): string {
+export function linkCategory(
+  t: Transaction,
+  own: Pick<Account, 'type'> | undefined,
+  other: Pick<Account, 'type'> | undefined,
+  categories: Category[],
+  owners?: { own: string | null; other: string | null }
+): string {
   const current = t.categoryId ? categories.find((c) => c.id === t.categoryId) : undefined;
-  if (current && (current.group === 'transfer' || (current.group === 'savings' && !(own && SAVINGS_ACCOUNTS.has(own.type))))) return current.id;
+  const betweenOwners = !!owners && owners.own !== owners.other;
+  if (betweenOwners && owners.own === null) {
+    if (t.amountCents > 0 && current?.group === 'income') return current.id;
+    const wanted = t.amountCents > 0 ? 'owner-draw' : 'owner-contribution';
+    if (categories.some((c) => c.id === wanted)) return wanted;
+  }
+  if (!betweenOwners && current && (current.group === 'transfer' || (current.group === 'savings' && !(own && SAVINGS_ACCOUNTS.has(own.type))))) return current.id;
   const intoCard = (t.amountCents < 0 ? other : own)?.type === 'credit';
-  const wanted = intoCard ? 'cc-payment' : 'transfer';
+  const wanted = intoCard && !betweenOwners ? 'cc-payment' : 'transfer';
   return categories.some((c) => c.id === wanted) ? wanted : (categories.find((c) => c.group === 'transfer')?.id ?? wanted);
 }
 

@@ -10,8 +10,10 @@ import { Spacing } from '@/constants/theme';
 import { useAuth } from '@/data/auth';
 import { useFinance } from '@/data/finance';
 import { useTheme } from '@/hooks/use-theme';
+import { missingBusinessCategories } from '@/lib/business';
 import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
-import type { Category, CategoryGroup } from '@/lib/types';
+import { randomId } from '@/lib/hash';
+import type { Business, Category, CategoryGroup } from '@/lib/types';
 
 export default function SettingsScreen() {
   const { mode, signOut } = useAuth();
@@ -21,6 +23,7 @@ export default function SettingsScreen() {
     <Screen title="Settings">
       <ProfileCard key={`${profile?.displayName ?? ''}|${(profile?.ownNames ?? []).join('|')}`} />
 
+      <BusinessesCard />
       <CategoriesCard />
       <RulesCard />
 
@@ -53,8 +56,8 @@ function ProfileCard() {
           label="Other names your bank shows for you"
           value={otherNames}
           onChangeText={setOtherNames}
-          placeholder="e.g. your legal name, a business name"
-          hint="Separate them with commas. An e-Transfer to or from any of your names counts as a transfer, not income or spending."
+          placeholder="e.g. your legal name"
+          hint="Separate them with commas. An e-Transfer to or from any of your names counts as a transfer, not income or spending. Add a business under Businesses instead, so the pay you take from it counts as income."
           style={{ flexGrow: 1, flexBasis: 220 }}
         />
         <Button
@@ -71,6 +74,114 @@ function ProfileCard() {
 }
 
 const splitNames = (s: string) => s.split(',').map((n) => n.trim()).filter(Boolean);
+
+/** A sole proprietor's businesses: their accounts and money stay out of the household budget. */
+function BusinessesCard() {
+  const { profile, accounts, categories, store } = useFinance();
+  const [editing, setEditing] = useState<Business | 'new' | null>(null);
+  const businesses = profile?.businesses ?? [];
+
+  return (
+    <Card title="Businesses" action={<Button size="sm" icon="add" label="Add" onPress={() => setEditing('new')} />}>
+      <ThemedText type="small" themeColor="textSecondary">
+        If you run a business as a sole proprietor, add it here, then mark its accounts as the business’s on the Accounts tab.
+        Its money stays out of your personal budget and is filed on the lines of the CRA’s T2125 form.
+      </ThemedText>
+      {businesses.map((b, i) => (
+        <View key={b.id}>
+          {i > 0 ? <Divider /> : null}
+          <Pressable onPress={() => setEditing(b)} accessibilityRole="button" accessibilityLabel={`Edit ${b.name}`} style={styles.businessRow}>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <ThemedText numberOfLines={1}>{b.name}</ThemedText>
+              <ThemedText type="small" themeColor="textSecondary">
+                {b.gstRegistered ? 'GST/HST registered' : 'Not registered for GST/HST'} · {accounts.filter((a) => a.businessId === b.id).length} account
+                {accounts.filter((a) => a.businessId === b.id).length === 1 ? '' : 's'}
+              </ThemedText>
+            </View>
+          </Pressable>
+        </View>
+      ))}
+      <BusinessEditor
+        business={editing === 'new' ? null : editing}
+        visible={editing !== null}
+        onClose={() => setEditing(null)}
+        onSave={async (b) => {
+          const exists = businesses.some((x) => x.id === b.id);
+          await store.updateProfile({ businesses: exists ? businesses.map((x) => (x.id === b.id ? b : x)) : [...businesses, b] });
+          // The T2125 categories come with the first business.
+          for (const c of missingBusinessCategories(categories)) await store.saveCategory(c);
+        }}
+        onDelete={async (b) => {
+          // Its accounts go back to personal first, so none points at a business that's gone.
+          for (const a of accounts.filter((x) => x.businessId === b.id)) await store.updateAccount(a.id, { businessId: null });
+          await store.updateProfile({ businesses: businesses.filter((x) => x.id !== b.id) });
+        }}
+      />
+    </Card>
+  );
+}
+
+function BusinessEditor(props: { business: Business | null; visible: boolean; onClose: () => void; onSave: (b: Business) => Promise<void>; onDelete: (b: Business) => Promise<void> }) {
+  if (!props.visible) return null;
+  return <BusinessForm key={props.business?.id ?? 'new'} {...props} />;
+}
+
+function BusinessForm({ business, visible, onClose, onSave, onDelete }: { business: Business | null; visible: boolean; onClose: () => void; onSave: (b: Business) => Promise<void>; onDelete: (b: Business) => Promise<void> }) {
+  const [name, setName] = useState(business?.name ?? '');
+  const [gst, setGst] = useState(business?.gstRegistered ?? false);
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [confirmFooter, confirm] = useSheetConfirm();
+
+  async function run(action: () => Promise<void>) {
+    setSaving(true);
+    setError(null);
+    try {
+      await action();
+      onClose();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not save.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function remove() {
+    if (!business) return;
+    const ok = await confirm({
+      title: `Delete ${business.name}?`,
+      message: 'Its accounts become personal again, and their money counts in your personal budget. No transactions are deleted.',
+      confirmLabel: 'Delete business',
+      destructive: true,
+    });
+    if (ok) await run(() => onDelete(business));
+  }
+
+  return (
+    <Sheet
+      visible={visible}
+      onClose={onClose}
+      title={business ? 'Edit business' : 'Add business'}
+      footer={
+        confirmFooter ?? (
+          <>
+            {business ? <Button label="Delete" icon="delete" variant="ghost" onPress={remove} style={{ marginRight: 'auto' }} /> : null}
+            <Button label="Cancel" onPress={onClose} />
+            <Button
+              label="Save"
+              variant="primary"
+              loading={saving}
+              onPress={() => (name.trim() ? run(() => onSave({ id: business?.id ?? randomId(), name: name.trim(), gstRegistered: gst })) : setError('Give the business a name.'))}
+            />
+          </>
+        )
+      }>
+      <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Mekhov Consulting" />
+      <ChipGroup multiple options={[{ value: 'gst', label: 'Registered for GST/HST' }]} value={gst ? ['gst'] : []} onChange={() => setGst((v) => !v)} />
+      <InlineError message={error} />
+    </Sheet>
+  );
+}
 
 function CategoriesCard() {
   const theme = useTheme();
@@ -233,4 +344,5 @@ const styles = StyleSheet.create({
   categoryChip: { flexDirection: 'row', alignItems: 'center', gap: 6, minHeight: 34, paddingHorizontal: 10, borderRadius: 999, borderWidth: 1 },
   dot: { width: 8, height: 8, borderRadius: 4 },
   ruleRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, paddingVertical: 4 },
+  businessRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, paddingVertical: Spacing.two },
 });

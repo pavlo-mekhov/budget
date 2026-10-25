@@ -19,6 +19,7 @@ service cloud.firestore {
         && (data.get('categoryId', null) == null || data.categoryId is string)
         && (data.get('importId', null) == null || data.importId is string)
         && (data.get('transferId', null) == null || data.transferId is string)
+        && (data.get('businessId', null) == null || data.businessId is string)
         && (data.get('categoryBeforeTransfer', null) == null || data.categoryBeforeTransfer is string)
         && (data.get('notTransfer', false) is bool)
         && (data.get('notTransferWith', []) is list && data.get('notTransferWith', []).size() <= 100)

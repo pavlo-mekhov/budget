@@ -1,3 +1,4 @@
+import { needsCategory } from './business';
 import { daysInMonth, monthKey } from './dates';
 import type { Category, CategoryGroup, Profile, SpendingGroup, Transaction } from './types';
 
@@ -62,14 +63,16 @@ export function summarizeMonth(
 
   for (const t of transactions) {
     if (monthKey(t.date) !== month) continue;
+    // Only personal money comes here (a business's is filtered out before), so a business category on it
+    // needs a category like none, rather than leaving it out of the budget unseen.
     const category = t.categoryId ? byId.get(t.categoryId) : undefined;
-    if (!category) {
+    if (!category || needsCategory(t, byId)) {
       uncategorizedCount++;
       if (t.amountCents < 0) uncategorizedOutCents += -t.amountCents;
       else uncategorizedInCents += t.amountCents;
       continue;
     }
-    if (category.group === 'transfer') continue;
+    if (category.group === 'transfer' || category.group === 'business') continue;
     if (category.group === 'income') {
       incomeCents += t.amountCents;
       continue;
