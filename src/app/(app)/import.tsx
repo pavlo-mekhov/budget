@@ -18,7 +18,7 @@ import { businessOf, rulesFor, toBusinessCategories, toPersonalCategories } from
 import { detectDateFormat, formatDay, type DateFormat } from '@/lib/dates';
 import { accountChange, findCrossFormatRows } from '@/lib/imports';
 import { formatMoney } from '@/lib/money';
-import { buildPdfTransactions, looksLikePdf, NeoStatementError, parseNeoStatement, type NeoStatement } from '@/lib/neo-pdf';
+import { buildPdfTransactions, looksLikePdf, NeoStatementError, parseNeoStatement, statementBalanceDate, type NeoStatement } from '@/lib/neo-pdf';
 import { accountFor, accountLast4, buildOfxTransactions, decodeBankFile, looksLikeOfx, lossyUtf8Text, parseOfx, type OfxStatement } from '@/lib/ofx';
 import { readPdfText } from '@/lib/pdf-text';
 import { ownNamesOf, type BalanceAnchor, type ImportBatch } from '@/lib/types';
@@ -288,7 +288,7 @@ export default function ImportScreen() {
     statement?.ledgerBalance && account && ofx
       ? { cents: storedBalanceCents(statement.ledgerBalance.cents, account.type, ofx.invert), date: statement.ledgerBalance.date, source: 'ofx' }
       : neo && account
-        ? { cents: storedBalanceCents(neo.closingCents, account.type, false), date: neo.to, source: 'pdf' }
+        ? { cents: storedBalanceCents(neo.closingCents, account.type, false), date: statementBalanceDate(neo), source: 'pdf' }
         : null;
   const last4 = statement ? accountLast4(statement.accountId) : null;
   const ambiguousDates = useMemo(() => {

@@ -228,6 +228,14 @@ function capDescription(s: string): string {
 }
 
 /**
+ * The day the closing balance is as of: the period's end, or a later posted date if a row printed has one.
+ * The balance covers every row printed, so the rows posted after this day are the ones it doesn't include.
+ */
+export function statementBalanceDate(statement: Pick<NeoStatement, 'to' | 'rows'>): string {
+  return statement.rows.reduce((latest, r) => (r.postedDate > latest ? r.postedDate : latest), statement.to);
+}
+
+/**
  * Transactions with IDs from what the statement prints. The running balance is part of the ID, so two
  * identical rows on one day (two $3.30 fares) stay apart, and a later statement overlapping this one
  * gives the shared rows the same IDs.
@@ -243,6 +251,7 @@ export function buildPdfTransactions(
     id: `pdf-${stableHash(`${accountId}|${r.date}|${r.amountCents}|${r.description.toUpperCase()}|${r.balanceCents}`)}`,
     accountId,
     date: r.date,
+    ...(r.postedDate !== r.date && { postedDate: r.postedDate }),
     amountCents: r.amountCents,
     description: r.description || 'Neo transaction',
     categoryId: categorize(r.description, r.amountCents, rules, validCategoryIds, ownNames).categoryId,

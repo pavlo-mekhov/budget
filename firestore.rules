@@ -13,6 +13,7 @@ service cloud.firestore {
         && data.accountId is string
         && data.date is string
         && data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && (!('postedDate' in data) || (data.postedDate is string && data.postedDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')))
         && data.amountCents is int
         && data.description is string
         && data.description.size() <= 500

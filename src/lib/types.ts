@@ -125,6 +125,8 @@ export interface Transaction {
   accountId: string;
   /** "YYYY-MM-DD" */
   date: string;
+  /** "YYYY-MM-DD" it posted to the account, when the statement prints a day other than `date` (PDF rows). */
+  postedDate?: string;
   /** Negative = money out, positive = money in. */
   amountCents: number;
   description: string;
