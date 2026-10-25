@@ -1,5 +1,6 @@
-import { hstPeriods, hstReturn, type HstPeriod, type HstRows } from './hst';
-import type { Business, HstRegistration } from './types';
+import { summarizeBusiness } from './business-summary';
+import { hstPeriods, hstReturn, hstRows, type HstPeriod, type HstRows, type ReceiptTaxes } from './hst';
+import type { Account, Business, Category, HstRegistration, Transaction } from './types';
 
 /**
  * What to keep aside for tax on the businesses' money as of today, the person's across all of them (a sole
@@ -136,4 +137,27 @@ export function taxReserve(input: {
     totalCents,
     savings: input.savingsCents == null ? null : { balanceCents: input.savingsCents, differenceCents: input.savingsCents - totalCents },
   };
+}
+
+/**
+ * taxReserve's `years`, from the transactions (split rows as their parts): each year's net income for every
+ * business and, while registered, the year's hstRows. `known` is one year's hstRows worked out already (the
+ * year the Business tab shows), so they aren't worked out twice.
+ */
+export function taxReserveYears(input: {
+  years: string[];
+  parts: Transaction[];
+  categories: Category[];
+  accountsById: Map<string, Pick<Account, 'businessId' | 'currency'>>;
+  businesses: Pick<Business, 'id'>[];
+  registration: HstRegistration | undefined;
+  receipts: ReceiptTaxes;
+  known?: { year: string; hst: HstRows } | null;
+}): { year: string; netIncomeCents: number[]; hst: HstRows | null }[] {
+  const { parts, categories, accountsById, businesses, registration, receipts, known } = input;
+  return input.years.map((year) => {
+    const hst = !registration?.registered ? null : known?.year === year ? known.hst : hstRows(parts, categories, accountsById, businesses, registration, year, receipts);
+    const netIncomeCents = businesses.map((b) => summarizeBusiness(parts, categories, accountsById, businesses, b.id, year, { hst: hst ?? undefined }).netIncomeCents);
+    return { year, netIncomeCents, hst };
+  });
 }

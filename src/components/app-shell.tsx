@@ -37,6 +37,10 @@ export function AppShell() {
           <TabTrigger name="budget" href="/budget" asChild>
             <NavItem variant={variant} icon="budget" label="Budget" shortLabel="Budget" />
           </TabTrigger>
+          <TabTrigger name="plan" href="/plan" asChild>
+            {/* On phones, Plan is reached from the Overview, to keep the bar to six items. */}
+            <NavItem variant={variant} icon="plan" label="Plan" shortLabel="Plan" hiddenInBar />
+          </TabTrigger>
           <TabTrigger name="business" href="/business" asChild>
             {/* Only for someone who runs a business: six items still fit a phone's bar. */}
             <NavItem variant={variant} icon="business" label="Business" shortLabel="Business" hidden={!hasBusiness} />

@@ -1,0 +1,220 @@
+import { merchantKey } from './categorize';
+import { addDays, addMonths, daysBetween, monthKey } from './dates';
+import { dayIn, isCounted, type RecurringItem } from './subscriptions';
+import type { TaxReserveItem } from './tax-reserve';
+import type { Account, AccountType, Category, Transaction } from './types';
+
+/**
+ * A cash-flow forecast for the next 30, 60 or 90 days, day by day, from today's balances. It's an estimate
+ * built from patterns, not a plan of what will happen:
+ *
+ * - The money: the user's CAD chequing, savings and cash accounts, personal and business alike (a sole
+ *   proprietor's business money is theirs), less what's owed on CAD credit cards. A card charge counts on
+ *   the day it's made and what's owed on the card already counts from today, so paying the card off is a
+ *   transfer between the user's own accounts and changes nothing: it's never counted. Loans, investment
+ *   and registered accounts (TFSA, RRSP, FHSA) and USD accounts are left out, and so is the tax savings
+ *   account, as its money is kept for tax.
+ * - What's expected: the monthly charges and deposits findRecurring found, not dismissed and not looking
+ *   cancelled, on the forecast's accounts. A charge that's late (expected on or before today, not seen) is
+ *   counted tomorrow, once; a late deposit isn't counted until it shows up, so the forecast errs low.
+ * - Tax: each amount the tax set-aside (taxReserve) has due within the forecast, on its due date, less what
+ *   the tax savings account covers (it pays the earliest first). One still under way counts what it is so
+ *   far, so it's low: it grows until its period ends.
+ * - Everyday spending: optionally, the household's average a day of needs and wants that aren't recurring,
+ *   over the last 90 days of imports (everydaySpending), taken off every day.
+ *
+ * Left out: spending that isn't monthly or everyday (a trip, a repair, a yearly renewal), anything paid
+ * every two weeks or yearly (detectRecurring only finds a monthly rhythm, so pay every two weeks isn't
+ * expected at all), a business's irregular spending and sales, and interest. Rows not imported yet are
+ * missing from today's balances too.
+ */
+
+export const FORECAST_HORIZONS = [30, 60, 90] as const;
+
+/** Accounts whose money the forecast counts: assets in it as they are, cards as what's owed. */
+const CASH_TYPES = new Set<AccountType>(['chequing', 'savings', 'cash']);
+
+/** The accounts the forecast adds up: CAD chequing, savings, cash and credit cards, but not the tax savings account. */
+export function forecastAccounts<A extends Pick<Account, 'id' | 'type' | 'currency'>>(accounts: A[], taxSavingsAccountId?: string | null): A[] {
+  return accounts.filter((a) => a.currency === 'CAD' && (CASH_TYPES.has(a.type) || a.type === 'credit') && a.id !== taxSavingsAccountId);
+}
+
+/** The forecast's starting point: each account's balance now (`now`, else its stored one), what's owed on a card taken off. */
+export function startingBalance(accounts: Pick<Account, 'id' | 'type' | 'balanceCents'>[], now: Map<string, number>): { cents: number; accounts: { id: string; cents: number }[] } {
+  const each = accounts.map((a) => {
+    const cents = now.get(a.id) ?? a.balanceCents;
+    return { id: a.id, cents: (a.type === 'credit' ? -cents : cents) || 0 };
+  });
+  return { cents: each.reduce((s, a) => s + a.cents, 0), accounts: each };
+}
+
+/**
+ * The days a monthly item is expected from its nextDate up to `end`: after today, and `late`, the first day
+ * it was expected on or before today (null when it isn't late).
+ */
+export function occurrences(item: Pick<RecurringItem, 'nextDate' | 'dayOfMonth'>, today: string, end: string): { dates: string[]; late: string | null } {
+  let month = monthKey(item.nextDate);
+  let date = item.nextDate;
+  let late: string | null = null;
+  while (date <= today) {
+    late ??= date;
+    month = addMonths(month, 1);
+    date = dayIn(month, item.dayOfMonth);
+  }
+  const dates: string[] = [];
+  while (date <= end) {
+    dates.push(date);
+    month = addMonths(month, 1);
+    date = dayIn(month, item.dayOfMonth);
+  }
+  return { dates, late };
+}
+
+export interface ForecastEvent {
+  date: string;
+  kind: 'charge' | 'income' | 'tax';
+  label: string;
+  /** Money out is negative. */
+  cents: number;
+  /** The RecurringItem's id, or the tax item's kind and period. */
+  sourceId: string;
+  /** A late charge, counted tomorrow: the day it was expected. */
+  lateSince?: string;
+  /** Tax: still under way, so it's what's owed so far. */
+  sofar?: boolean;
+  /** Tax: what the tax savings account covers of it, already taken off `cents`. */
+  coveredCents?: number;
+}
+
+export interface ForecastDay {
+  date: string;
+  /** The total at the end of the day. */
+  cents: number;
+}
+
+export interface Forecast {
+  /** Today (the starting balance) and each day after it, to the horizon. */
+  days: ForecastDay[];
+  /** The lowest day, the earliest if several are. */
+  lowest: ForecastDay;
+  /** In date order, money out before money in on a day. */
+  events: ForecastEvent[];
+  /** Everyday spending taken off each day (0 when it's off), and all of it over the forecast. */
+  everydayPerDayCents: number;
+  everydayTotalCents: number;
+}
+
+type TaxItem = Pick<TaxReserveItem, 'kind' | 'period' | 'open' | 'dueDate' | 'cents'>;
+
+export function forecast(input: {
+  today: string;
+  /** Days after today. */
+  horizonDays: number;
+  startCents: number;
+  /** forecastAccounts' IDs: an item charged to another account doesn't change the total. */
+  accountIds: Set<string>;
+  /** findRecurring's charges and deposits; the ones not counted (isCounted) are skipped. */
+  recurring: RecurringItem[];
+  /** taxReserve's items, and the tax savings account's balance now (null without one). */
+  tax: { items: TaxItem[]; savingsCents: number | null } | null;
+  /** everydaySpending's average a day, or null to leave it out. */
+  everydayPerDayCents: number | null;
+}): Forecast {
+  const { today, horizonDays } = input;
+  const end = addDays(today, horizonDays);
+  const tomorrow = addDays(today, 1);
+  const events: ForecastEvent[] = [];
+
+  for (const item of input.recurring) {
+    if (!isCounted(item) || !input.accountIds.has(item.accountId)) continue;
+    const kind = item.direction === 'out' ? 'charge' : 'income';
+    const cents = item.direction === 'out' ? -item.monthlyCents : item.monthlyCents;
+    const { dates, late } = occurrences(item, today, end);
+    if (late && kind === 'charge') events.push({ date: tomorrow, kind, label: item.description, cents, sourceId: item.id, lateSince: late });
+    for (const date of dates) events.push({ date, kind, label: item.description, cents, sourceId: item.id });
+  }
+
+  // The tax savings account pays the earliest due first; only what it can't cover comes out of the forecast's money.
+  let savings = Math.max(input.tax?.savingsCents ?? 0, 0);
+  for (const item of [...(input.tax?.items ?? [])].sort((a, b) => a.dueDate.localeCompare(b.dueDate))) {
+    const covered = Math.min(savings, item.cents);
+    savings -= covered;
+    const owing = item.cents - covered;
+    if (owing <= 0 || item.dueDate > end) continue;
+    events.push({
+      date: item.dueDate > today ? item.dueDate : tomorrow,
+      kind: 'tax',
+      label: `${item.period.label} ${item.kind === 'hst' ? 'GST/HST' : 'income tax and CPP'}`,
+      cents: -owing,
+      sourceId: `${item.kind}|${item.period.label}`,
+      ...(item.open && { sofar: true }),
+      ...(covered > 0 && { coveredCents: covered }),
+    });
+  }
+
+  events.sort((a, b) => a.date.localeCompare(b.date) || a.cents - b.cents || a.sourceId.localeCompare(b.sourceId));
+  const byDay = new Map<string, number>();
+  for (const e of events) byDay.set(e.date, (byDay.get(e.date) ?? 0) + e.cents);
+
+  const perDay = Math.max(input.everydayPerDayCents ?? 0, 0);
+  const days: ForecastDay[] = [{ date: today, cents: input.startCents }];
+  let cents = input.startCents;
+  for (let d = 1; d <= horizonDays; d++) {
+    const date = addDays(today, d);
+    cents += (byDay.get(date) ?? 0) - perDay;
+    days.push({ date, cents });
+  }
+  const lowest = days.reduce((low, day) => (day.cents < low.cents ? day : low));
+  return { days, lowest, events, everydayPerDayCents: perDay, everydayTotalCents: perDay * horizonDays };
+}
+
+export interface EverydaySpending {
+  perDayCents: number;
+  /** The days it's averaged over, inclusive. */
+  from: string;
+  to: string;
+  days: number;
+}
+
+/** Fewer days of history than this, and there's no average to go by. */
+export const MIN_EVERYDAY_DAYS = 28;
+
+/**
+ * The household's everyday spending a day: needs and wants, refunds taken off, over the 90 days up to the
+ * latest day imported (not today, so imports a few weeks behind don't read as weeks of no spending), and
+ * from `historyFrom` (the earliest row loaded) when there's less. `parts` are householdTransactions' parts:
+ * personal, in CAD, split rows as their parts. Rows of the merchants in `recurringKeys` (the personal
+ * charges the forecast counts already, and the ones that look cancelled) and linked transfers are left
+ * out, and so are accounts outside `accountIds`. Null with under MIN_EVERYDAY_DAYS of history.
+ */
+export function everydaySpending(input: {
+  parts: Transaction[];
+  categories: Pick<Category, 'id' | 'group'>[];
+  accountIds: Set<string>;
+  recurringKeys: Set<string>;
+  today: string;
+  historyFrom: string | null;
+}): EverydaySpending | null {
+  const groups = new Map(input.categories.map((c) => [c.id, c.group]));
+  const rows = input.parts.filter((t) => input.accountIds.has(t.accountId) && t.date <= input.today);
+  if (!rows.length || !input.historyFrom) return null;
+  const to = rows.reduce((latest, t) => (t.date > latest ? t.date : latest), rows[0].date);
+  const earliest = addDays(to, -89);
+  const from = input.historyFrom > earliest ? input.historyFrom : earliest;
+  const days = daysBetween(from, to) + 1;
+  if (days < MIN_EVERYDAY_DAYS) return null;
+  let spent = 0;
+  for (const t of rows) {
+    if (t.date < from || t.transferId) continue;
+    const group = t.categoryId ? groups.get(t.categoryId) : undefined;
+    if (group !== 'needs' && group !== 'wants') continue;
+    if (input.recurringKeys.has(merchantKey(t.description))) continue;
+    spent -= t.amountCents;
+  }
+  return { perDayCents: Math.max(Math.round(spent / days), 0), from, to, days };
+}
+
+/** The merchants everydaySpending leaves out: personal charges counted already, or looking cancelled (they've stopped). */
+export function recurringKeysToSkip(items: Pick<RecurringItem, 'key' | 'owner' | 'direction' | 'dismissed'>[]): Set<string> {
+  return new Set(items.filter((r) => r.owner === null && r.direction === 'out' && !r.dismissed).map((r) => r.key));
+}

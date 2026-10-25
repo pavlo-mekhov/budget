@@ -1,12 +1,16 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type PropsWithChildren } from 'react';
 
 import { averageMonthlyIncome, computeSafeToSpend, summarizeMonth } from '@/lib/budget';
-import { householdTransactions, rowsAsSpent } from '@/lib/splits';
+import { expandSplits, householdTransactions, rowsAsSpent } from '@/lib/splits';
 import { balancesFrom, computedBalance, reconcileStatements, type AccountBalanceInfo } from '@/lib/reconcile';
-import { addMonths, monthKey, monthsRange, todayISO } from '@/lib/dates';
+import { addDays, addMonths, monthKey, monthsRange, todayISO } from '@/lib/dates';
+import { everydaySpending, forecast, forecastAccounts, recurringKeysToSkip, startingBalance } from '@/lib/forecast';
 import type { ReceiptTaxes } from '@/lib/hst';
 import { generateInsights } from '@/lib/insights';
 import { detectRecurring, upcomingCharges } from '@/lib/recurring';
+import { findRecurring, recurringTotals } from '@/lib/subscriptions';
+import { taxReserve, taxReserveYears, taxYears } from '@/lib/tax-reserve';
+import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
 import type { Account, Category, DateRange, ImportBatch, Profile, Rule, Transaction } from '@/lib/types';
 
 import { useAuth } from './auth';
@@ -219,4 +223,82 @@ export function useMonthOverview(month: string) {
       insights: generateInsights({ transactions, rows, categories, profile, month, recurring, expectedIncomeCents: expected }),
     };
   }, [budget, profile, categories, month]);
+}
+
+/** Months of history the Plan tab looks for monthly charges in: enough to tell a steady price, and one that stopped. */
+const PLAN_HISTORY_MONTHS = 6;
+
+/**
+ * Everything the Plan tab shows: the monthly charges and deposits (findRecurring, personal and business),
+ * their totals, and the cash-flow forecast for `horizonDays` from today's balances, with everyday spending
+ * or without. With a business, the tax set-aside's amounts due within it count too: it loads from the first
+ * of taxYears (as the Business tab does), else PLAN_HISTORY_MONTHS. Null while loading.
+ */
+export function usePlan(horizonDays: number, withEveryday: boolean) {
+  const { accounts, accountsById, categories, profile } = useFinance();
+  const businesses = useMemo(() => profile?.businesses ?? [], [profile]);
+  const registration = profile?.hst;
+  const today = todayISO();
+  const range = useMemo(() => {
+    const history = monthsRange(monthKey(today), PLAN_HISTORY_MONTHS).from;
+    const taxFrom = businesses.length ? addDays(`${taxYears(today)[0]}-01-01`, -MAX_TRANSFER_DAYS) : history;
+    return { from: taxFrom < history ? taxFrom : history, to: addDays(`${today.slice(0, 4)}-12-31`, MAX_TRANSFER_DAYS) };
+  }, [today, businesses.length]);
+  const transactions = useTransactions(range);
+  const household = useBudgetTransactions(transactions);
+  const receipts = useReceiptTaxes(transactions);
+  const balances = useAccountBalances();
+
+  // The tax savings account counts while it's an asset in CAD, as on the Business tab; its money is kept
+  // for tax, so it's out of the forecast's total and pays the tax first.
+  const savingsAccount = profile?.taxSavingsAccountId ? accountsById.get(profile.taxSavingsAccountId) : undefined;
+  const savings = savingsAccount && savingsAccount.currency === 'CAD' && savingsAccount.type !== 'credit' && savingsAccount.type !== 'loan' ? savingsAccount : undefined;
+  const dismissed = profile?.dismissedRecurring;
+
+  const found = useMemo(() => {
+    if (!transactions || !household || !balances || (businesses.length && registration?.registered && !receipts)) return null;
+    const common = { transactions, categories, accountsById, businesses, dismissed, today };
+    const charges = findRecurring({ ...common, direction: 'out' });
+    const income = findRecurring({ ...common, direction: 'in' });
+    const now = new Map([...balances].flatMap(([id, b]) => (b.now ? [[id, b.now.cents] as const] : [])));
+    const savingsCents = savings ? (now.get(savings.id) ?? savings.balanceCents) : null;
+    const reserve = businesses.length
+      ? taxReserve({
+          years: taxReserveYears({ years: taxYears(today), parts: expandSplits(transactions), categories, accountsById, businesses, registration, receipts: receipts ?? new Map() }),
+          registration,
+          businesses,
+          today,
+          percent: profile?.taxSetAsidePercent,
+          savingsCents,
+        })
+      : null;
+    const included = forecastAccounts(accounts, savings?.id);
+    const accountIds = new Set(included.map((a) => a.id));
+    const historyFrom = transactions.reduce<string | null>((first, t) => (first === null || t.date < first ? t.date : first), null);
+    const everyday = everydaySpending({ parts: household.parts, categories, accountIds, recurringKeys: recurringKeysToSkip(charges), today, historyFrom });
+    return {
+      charges,
+      income,
+      totals: recurringTotals(charges),
+      start: startingBalance(included, now),
+      accountIds,
+      reserve,
+      savingsCents,
+      everyday,
+    };
+  }, [transactions, household, balances, receipts, accounts, accountsById, categories, businesses, registration, dismissed, savings, profile?.taxSetAsidePercent, today]);
+
+  return useMemo(() => {
+    if (!found) return null;
+    const result = forecast({
+      today,
+      horizonDays,
+      startCents: found.start.cents,
+      accountIds: found.accountIds,
+      recurring: [...found.charges, ...found.income],
+      tax: found.reserve ? { items: found.reserve.items, savingsCents: found.savingsCents } : null,
+      everydayPerDayCents: withEveryday ? (found.everyday?.perDayCents ?? null) : null,
+    });
+    return { ...found, savingsAccount: savings ?? null, forecast: result };
+  }, [found, today, horizonDays, withEveryday, savings]);
 }

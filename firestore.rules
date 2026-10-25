@@ -53,6 +53,13 @@ service cloud.firestore {
           || (data.taxSavingsAccountId is string && data.taxSavingsAccountId.size() <= 100));
     }
 
+    // The merchants the user said aren't recurring (the Plan tab), by merchant key: a list of at most 200
+    // (MAX_DISMISSED_RECURRING). Rules can't look inside a list, so its items aren't checked to be strings.
+    function isValidDismissedRecurring(data) {
+      return data.get('dismissedRecurring', null) == null
+        || (data.dismissedRecurring is list && data.dismissedRecurring.size() <= 200);
+    }
+
     // The account fields an import changed, as they were or as it wrote them (null: unset).
     function isValidAccountFields(m) {
       return m is map
@@ -93,11 +100,13 @@ service cloud.firestore {
     }
 
     match /users/{uid} {
-      // The profile's other fields aren't checked (they never were); its GST/HST registration and tax set-aside are.
+      // The profile's other fields aren't checked (they never were); its GST/HST registration, tax set-aside
+      // and dismissed recurring merchants are.
       allow read, delete: if isOwner(uid);
       allow create, update: if isOwner(uid)
         && (request.resource.data.get('hst', null) == null || isValidHst(request.resource.data.hst))
-        && isValidTaxSetAside(request.resource.data);
+        && isValidTaxSetAside(request.resource.data)
+        && isValidDismissedRecurring(request.resource.data);
 
       match /transactions/{transactionId} {
         allow read, delete: if isOwner(uid);

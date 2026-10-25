@@ -229,8 +229,13 @@ export interface Profile {
   taxSetAsidePercent?: number | null;
   /** The account the user keeps their tax money in, compared with what to set aside. Unset or null: none. */
   taxSavingsAccountId?: string | null;
+  /** Merchant keys (merchantKey) the user said aren't recurring charges or deposits: the Plan tab leaves them out. */
+  dismissedRecurring?: string[];
   createdAt: number;
 }
+
+/** firestore.rules rejects a longer list of dismissed recurring merchants. */
+export const MAX_DISMISSED_RECURRING = 200;
 
 /** The names an e-Transfer to or from the user can show: the display name and any others they gave. */
 export function ownNamesOf(profile: Pick<Profile, 'displayName' | 'ownNames'> | null): string[] {

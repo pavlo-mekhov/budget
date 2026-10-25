@@ -1,0 +1,231 @@
+import { missingBusinessCategories } from '../business';
+import { defaultCategories } from '../defaults';
+import {
+  findRecurring,
+  importedThrough,
+  nextExpectedDate,
+  priceChange,
+  recurringTotals,
+  withDismissed,
+  type RecurringItem,
+} from '../subscriptions';
+import { MAX_DISMISSED_RECURRING, type Account, type Business, type Transaction } from '../types';
+
+const personal = defaultCategories();
+const categories = [...personal, ...missingBusinessCategories(personal)];
+const businesses: Business[] = [{ id: 'acme', name: 'Acme' }];
+const accountsById = new Map<string, Pick<Account, 'businessId' | 'currency'>>([
+  ['chq', { businessId: null, currency: 'CAD' }],
+  ['visa', { businessId: null, currency: 'CAD' }],
+  ['usd', { businessId: null, currency: 'USD' }],
+  ['acme-chq', { businessId: 'acme', currency: 'CAD' }],
+]);
+const today = '2026-10-25';
+
+let n = 0;
+const tx = (accountId: string, date: string, amountCents: number, description: string, categoryId: string | null, extra: Partial<Transaction> = {}): Transaction => ({
+  id: `t${n++}`,
+  accountId,
+  date,
+  amountCents,
+  description,
+  categoryId,
+  notes: '',
+  source: 'csv',
+  createdAt: 0,
+  ...extra,
+});
+
+/** One row a month on `day` in each of `months` ("YYYY-MM"), with `amounts` in turn (the last repeating). */
+function monthly(accountId: string, day: string, months: string[], amounts: number[], description: string, categoryId: string | null, extra: Partial<Transaction> = {}) {
+  return months.map((m, i) => tx(accountId, `${m}-${day}`, amounts[Math.min(i, amounts.length - 1)], description, categoryId, extra));
+}
+
+const MONTHS = ['2026-06', '2026-07', '2026-08', '2026-09', '2026-10'];
+
+const find = (transactions: Transaction[], direction: 'out' | 'in' = 'out', dismissed?: string[]) =>
+  findRecurring({ transactions, categories, accountsById, businesses, direction, dismissed, today });
+
+/** Each item as [id, a month of it, a year of it, last charged, next expected]. */
+const summary = (items: RecurringItem[]) => items.map((r) => [r.id, r.monthlyCents, r.yearlyCents, r.lastDate, r.nextDate]);
+
+describe('nextExpectedDate', () => {
+  it('is the charge’s day in a later month, at least 15 days on', () => {
+    expect(nextExpectedDate('2026-10-03', 3)).toBe('2026-11-03');
+    // Usually the 30th, posted on the 1st: next on the 30th of the same month.
+    expect(nextExpectedDate('2026-10-01', 30)).toBe('2026-10-30');
+    // Usually the 1st, posted early on the 30th: that was November's, so December's is next.
+    expect(nextExpectedDate('2026-10-30', 1)).toBe('2026-12-01');
+    // The 31st in a shorter month is its last day.
+    expect(nextExpectedDate('2026-01-31', 31)).toBe('2026-02-28');
+  });
+});
+
+describe('priceChange', () => {
+  const c = (...amounts: number[]) => amounts.map((amountCents, i) => ({ date: `2026-0${i + 1}-03`, amountCents }));
+
+  it('flags a steady price that changed, old to new, from the first charge at the new one', () => {
+    expect(priceChange(c(1649, 1649, 1649, 1899))).toEqual({ fromCents: 1649, toCents: 1899, since: '2026-04-03' });
+    expect(priceChange(c(1649, 1649, 1899, 1899))).toEqual({ fromCents: 1649, toCents: 1899, since: '2026-03-03' });
+    expect(priceChange(c(1899, 1899, 1649))).toEqual({ fromCents: 1899, toCents: 1649, since: '2026-03-03' });
+  });
+
+  it('leaves a small difference, a bill that varies anyway, and too few charges to tell', () => {
+    // 2% of $16.49 is under the 50-cent floor.
+    expect(priceChange(c(1649, 1649, 1690))).toBeNull();
+    expect(priceChange(c(9000, 11000, 10000, 12000))).toBeNull();
+    expect(priceChange(c(1649))).toBeNull();
+    // One charge before isn't a steady price: two charges of something that varies would look like a change.
+    expect(priceChange(c(4182, 4421))).toBeNull();
+    expect(priceChange(c(1649, 1649, 1649))).toBeNull();
+  });
+});
+
+describe('findRecurring', () => {
+  it('lists monthly charges with a month and a year of each, personal and business apart', () => {
+    const items = find([
+      ...monthly('visa', '03', MONTHS, [-1649], 'NETFLIX.COM', 'subscriptions'),
+      ...monthly('acme-chq', '12', MONTHS, [-5650], 'ADOBE CREATIVE CLOUD', 'biz-licences'),
+      ...monthly('chq', '01', MONTHS, [-185000], 'E-TRANSFER SENT JORDAN LEE', 'housing'),
+    ]);
+    expect(summary(items)).toEqual([
+      ['personal|E TRANSFER SENT', 185000, 2220000, '2026-10-01', '2026-11-01'],
+      ['acme|ADOBE CREATIVE CLOUD', 5650, 67800, '2026-10-12', '2026-11-12'],
+      ['personal|NETFLIX COM', 1649, 19788, '2026-10-03', '2026-11-03'],
+    ]);
+    expect(items.map((r) => [r.owner, r.accountId, r.direction])).toEqual([
+      [null, 'chq', 'out'],
+      ['acme', 'acme-chq', 'out'],
+      [null, 'visa', 'out'],
+    ]);
+  });
+
+  it('counts a month at the new price after a price change', () => {
+    const [netflix] = find(monthly('visa', '03', MONTHS, [-1649, -1649, -1649, -1899], 'NETFLIX.COM', 'subscriptions'));
+    expect(netflix.priceChange).toEqual({ fromCents: 1649, toCents: 1899, since: '2026-09-03' });
+    expect([netflix.monthlyCents, netflix.yearlyCents]).toEqual([1899, 22788]);
+  });
+
+  it('splits a bill shared with the business into each owner’s share', () => {
+    const rows = MONTHS.map((m) =>
+      tx('chq', `${m}-20`, -10000, 'ROGERS 4421', null, {
+        splits: [
+          { amountCents: -6000, categoryId: 'phone-internet' },
+          { amountCents: -4000, categoryId: 'biz-phone', businessId: 'acme' },
+        ],
+      })
+    );
+    expect(summary(find(rows)).map(([id, monthlyCents]) => [id, monthlyCents])).toEqual([
+      ['personal|ROGERS', 6000],
+      ['acme|ROGERS', 4000],
+    ]);
+  });
+
+  it('leaves out transfers, linked or filed as one, USD accounts and uncategorized rows', () => {
+    expect(
+      find([
+        ...monthly('chq', '22', MONTHS, [-120000], 'VISA PAYMENT', 'cc-payment'),
+        ...monthly('chq', '16', MONTHS, [-50000], 'TFSA CONTRIBUTION', 'tfsa', { transferId: 'x' }),
+        ...monthly('usd', '05', MONTHS, [-2000], 'GITHUB', 'subscriptions'),
+        ...monthly('chq', '09', MONTHS, [-3000], 'MYSTERY CHARGE', null),
+      ]).map((r) => r.id)
+    ).toEqual([]);
+  });
+
+  it('marks one with no charge 45 days past when it was expected, going by how far its account is imported', () => {
+    const stopped = monthly('visa', '03', ['2026-05', '2026-06', '2026-07'], [-1199], 'SPOTIFY P1A2B3', 'subscriptions');
+    // Visa is imported through October: August 3 came and went 82 days before.
+    const imported = [...stopped, tx('visa', '2026-10-24', -500, 'TIM HORTONS', 'coffee')];
+    const [spotify] = find(imported);
+    expect([spotify.nextDate, spotify.looksCancelled]).toEqual(['2026-08-03', true]);
+    // Imports that stop in mid-August say nothing yet about a charge due August 3.
+    expect(find([...stopped, tx('visa', '2026-08-15', -500, 'TIM HORTONS', 'coffee')])[0].looksCancelled).toBe(false);
+    // 45 days past is still not cancelled; 46 is.
+    expect(find([...stopped, tx('visa', '2026-09-17', -500, 'TIM HORTONS', 'coffee')])[0].looksCancelled).toBe(false);
+    expect(find([...stopped, tx('visa', '2026-09-18', -500, 'TIM HORTONS', 'coffee')])[0].looksCancelled).toBe(true);
+  });
+
+  it('marks the merchants the user dismissed', () => {
+    const items = find(
+      [...monthly('visa', '03', MONTHS, [-1649], 'NETFLIX.COM', 'subscriptions'), ...monthly('visa', '09', MONTHS, [-1199], 'SPOTIFY', 'subscriptions')],
+      'out',
+      ['NETFLIX COM']
+    );
+    expect(items.map((r) => [r.key, r.dismissed])).toEqual([
+      ['NETFLIX COM', true],
+      ['SPOTIFY', false],
+    ]);
+  });
+
+  it('finds monthly deposits: pay and a business’s sales, not pay drawn from the business', () => {
+    const items = find(
+      [
+        ...monthly('chq', '15', MONTHS, [400000], 'PAYROLL ACME CORP', 'salary'),
+        ...monthly('acme-chq', '28', MONTHS.slice(0, 4), [339000], 'E-TRANSFER RECEIVED CLIENT CO', 'biz-sales'),
+        ...monthly('chq', '02', MONTHS, [200000], 'TRANSFER FROM ACME', 'owner-draw'),
+        ...monthly('visa', '03', MONTHS, [-1649], 'NETFLIX.COM', 'subscriptions'),
+      ],
+      'in'
+    );
+    expect(summary(items)).toEqual([
+      ['personal|PAYROLL ACME CORP', 400000, 4800000, '2026-10-15', '2026-11-15'],
+      ['acme|E TRANSFER RECEIVED', 339000, 4068000, '2026-09-28', '2026-10-28'],
+    ]);
+    expect(items.every((r) => r.direction === 'in')).toBe(true);
+  });
+
+  it('doesn’t find pay every two weeks: only a monthly rhythm', () => {
+    const fridays: Transaction[] = [];
+    for (let d = Date.UTC(2026, 5, 5); d <= Date.UTC(2026, 9, 23); d += 14 * 86_400_000) {
+      fridays.push(tx('chq', new Date(d).toISOString().slice(0, 10), 245000, 'PAYROLL DEPOSIT ACME CORP', 'salary'));
+    }
+    expect(find(fridays, 'in')).toEqual([]);
+  });
+});
+
+describe('importedThrough', () => {
+  it('is each account’s latest day, up to today', () => {
+    const through = importedThrough(
+      [tx('chq', '2026-10-01', -1, 'A', null), tx('chq', '2026-10-20', -1, 'A', null), tx('chq', '2026-11-02', -1, 'A', null), tx('visa', '2026-09-30', -1, 'A', null)],
+      today
+    );
+    expect([...through]).toEqual([
+      ['chq', '2026-10-20'],
+      ['visa', '2026-09-30'],
+    ]);
+  });
+});
+
+describe('recurringTotals', () => {
+  it('adds up a month and a year, personal and business apart, without the dismissed or cancelled', () => {
+    const item = (id: string, owner: string | null, monthlyCents: number, extra: Partial<RecurringItem> = {}) =>
+      ({ id, owner, monthlyCents, dismissed: false, looksCancelled: false, ...extra }) as RecurringItem;
+    const totals = recurringTotals([
+      item('a', null, 1649),
+      item('b', null, 1199),
+      item('c', 'acme', 5650),
+      item('d', 'side', 1000),
+      item('e', null, 9999, { dismissed: true }),
+      item('f', 'acme', 9999, { looksCancelled: true }),
+    ]);
+    expect(totals).toEqual({
+      monthly: { personalCents: 2848, businessCents: 6650, totalCents: 9498 },
+      yearly: { personalCents: 34176, businessCents: 79800, totalCents: 113976 },
+      byBusiness: [
+        { businessId: 'acme', monthlyCents: 5650 },
+        { businessId: 'side', monthlyCents: 1000 },
+      ],
+    });
+  });
+});
+
+describe('withDismissed', () => {
+  it('adds a key once, takes it back out, and keeps the latest within the limit', () => {
+    expect(withDismissed(undefined, 'A', true)).toEqual(['A']);
+    expect(withDismissed(['A', 'B'], 'A', true)).toEqual(['B', 'A']);
+    expect(withDismissed(['A', 'B'], 'A', false)).toEqual(['B']);
+    const full = Array.from({ length: MAX_DISMISSED_RECURRING }, (_, i) => `K${i}`);
+    const next = withDismissed(full, 'NEW', true);
+    expect([next.length, next[0], next[next.length - 1]]).toEqual([MAX_DISMISSED_RECURRING, 'K1', 'NEW']);
+  });
+});

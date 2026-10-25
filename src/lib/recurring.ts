@@ -13,6 +13,8 @@ export interface RecurringCharge {
   dayOfMonth: number;
   months: string[];
   lastDate: string;
+  /** Each charge (or deposit) found, oldest first: its row, account, day and amount (positive). */
+  charges: { id: string; accountId: string; date: string; amountCents: number }[];
 }
 
 const median = (xs: number[]) => {
@@ -31,11 +33,15 @@ function monthSpan(first: string, last: string): number {
  * Find monthly bills/subscriptions: the same merchant charging a similar
  * amount on a similar day in at least two different months, no more than
  * ~twice a month (so a coffee shop you visit weekly doesn't count).
+ * With direction 'in', the same for deposits: pay or a client paying monthly.
+ * Only a monthly rhythm is found: pay every two weeks posts three times in
+ * some months and on a different day each month, so it isn't.
  */
-export function detectRecurring(transactions: Transaction[]): RecurringCharge[] {
+export function detectRecurring(transactions: Transaction[], direction: 'out' | 'in' = 'out'): RecurringCharge[] {
+  const sign = direction === 'out' ? -1 : 1;
   const groups = new Map<string, Transaction[]>();
   for (const t of transactions) {
-    if (t.amountCents >= 0) continue;
+    if (t.amountCents * sign <= 0) continue;
     const key = merchantKey(t.description);
     if (!key) continue;
     const list = groups.get(key) ?? [];
@@ -51,7 +57,7 @@ export function detectRecurring(transactions: Transaction[]): RecurringCharge[] 
     // Allow at most one missing month between first and last sighting.
     if (monthSpan(months[0], months[months.length - 1]) - months.length > 1) continue;
 
-    const amounts = txs.map((t) => -t.amountCents);
+    const amounts = txs.map((t) => t.amountCents * sign);
     const typical = median(amounts);
     const tolerance = Math.max(typical * 0.2, 200);
     const consistent = amounts.filter((a) => Math.abs(a - typical) <= tolerance).length;
@@ -71,6 +77,9 @@ export function detectRecurring(transactions: Transaction[]): RecurringCharge[] 
       dayOfMonth: typicalDay,
       months,
       lastDate: latest.date,
+      charges: [...txs]
+        .sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id))
+        .map((t) => ({ id: t.id, accountId: t.accountId, date: t.date, amountCents: t.amountCents * sign })),
     });
   }
   return result.sort((a, b) => a.dayOfMonth - b.dayOfMonth);

@@ -1,0 +1,278 @@
+import { missingBusinessCategories } from '../business';
+import { defaultCategories } from '../defaults';
+import {
+  everydaySpending,
+  forecast,
+  forecastAccounts,
+  MIN_EVERYDAY_DAYS,
+  occurrences,
+  recurringKeysToSkip,
+  startingBalance,
+  type Forecast,
+} from '../forecast';
+import { findRecurring, type RecurringItem } from '../subscriptions';
+import type { Account, Transaction } from '../types';
+
+const personal = defaultCategories();
+const categories = [...personal, ...missingBusinessCategories(personal)];
+const today = '2026-10-25';
+
+const account = (id: string, type: Account['type'], balanceCents: number, extra: Partial<Account> = {}): Account => ({
+  id,
+  name: id,
+  institution: '',
+  type,
+  currency: 'CAD',
+  balanceCents,
+  balanceUpdatedAt: 0,
+  createdAt: 0,
+  ...extra,
+});
+
+let n = 0;
+const tx = (accountId: string, date: string, amountCents: number, description: string, categoryId: string | null, extra: Partial<Transaction> = {}): Transaction => ({
+  id: `t${n++}`,
+  accountId,
+  date,
+  amountCents,
+  description,
+  categoryId,
+  notes: '',
+  source: 'csv',
+  createdAt: 0,
+  ...extra,
+});
+
+/** A monthly item as findRecurring makes it, with only what the forecast reads. */
+const item = (id: string, direction: 'out' | 'in', monthlyCents: number, nextDate: string, extra: Partial<RecurringItem> = {}): RecurringItem =>
+  ({
+    id,
+    key: id,
+    description: id,
+    direction,
+    owner: null,
+    accountId: 'chq',
+    monthlyCents,
+    dayOfMonth: Number(nextDate.slice(8, 10)),
+    nextDate,
+    dismissed: false,
+    looksCancelled: false,
+    ...extra,
+  }) as RecurringItem;
+
+const run = (input: Partial<Parameters<typeof forecast>[0]>): Forecast =>
+  forecast({ today, horizonDays: 30, startCents: 100000, accountIds: new Set(['chq', 'visa']), recurring: [], tax: null, everydayPerDayCents: null, ...input });
+
+/** The total on these days. */
+const on = (f: Forecast, ...dates: string[]) => dates.map((d) => f.days.find((day) => day.date === d)?.cents);
+
+describe('forecastAccounts', () => {
+  it('counts CAD chequing, savings, cash and cards, not loans, investments, USD or the tax savings account', () => {
+    const accounts = [
+      account('chq', 'chequing', 0),
+      account('sav', 'savings', 0),
+      account('cash', 'cash', 0),
+      account('visa', 'credit', 0),
+      account('loan', 'loan', 0),
+      account('tfsa', 'tfsa', 0),
+      account('usd', 'chequing', 0, { currency: 'USD' }),
+      account('tax', 'savings', 0),
+    ];
+    expect(forecastAccounts(accounts, 'tax').map((a) => a.id)).toEqual(['chq', 'sav', 'cash', 'visa']);
+    expect(forecastAccounts(accounts).map((a) => a.id)).toContain('tax');
+  });
+});
+
+describe('startingBalance', () => {
+  it('adds the balances now, less what’s owed on cards, using the stored balance where there’s none now', () => {
+    const start = startingBalance([account('chq', 'chequing', 1), account('visa', 'credit', 30000), account('sav', 'savings', 50000)], new Map([['chq', 400000]]));
+    expect(start).toEqual({
+      cents: 400000 - 30000 + 50000,
+      accounts: [
+        { id: 'chq', cents: 400000 },
+        { id: 'visa', cents: -30000 },
+        { id: 'sav', cents: 50000 },
+      ],
+    });
+  });
+});
+
+describe('occurrences', () => {
+  it('is each month’s day after today, to the end, short months on their last day', () => {
+    expect(occurrences({ nextDate: '2026-10-31', dayOfMonth: 31 }, today, '2027-01-23')).toEqual({ dates: ['2026-10-31', '2026-11-30', '2026-12-31'], late: null });
+  });
+
+  it('says when it’s late: expected on or before today', () => {
+    expect(occurrences({ nextDate: '2026-10-25', dayOfMonth: 25 }, today, '2026-11-24')).toEqual({ dates: [], late: '2026-10-25' });
+    expect(occurrences({ nextDate: '2026-09-20', dayOfMonth: 20 }, today, '2026-11-24')).toEqual({ dates: ['2026-11-20'], late: '2026-09-20' });
+  });
+});
+
+describe('forecast', () => {
+  it('starts from today’s total and moves on each expected charge and deposit', () => {
+    const f = run({ recurring: [item('rent', 'out', 185000, '2026-11-01'), item('pay', 'in', 400000, '2026-10-31'), item('netflix', 'out', 1649, '2026-11-03', { accountId: 'visa' })] });
+    expect(f.days).toHaveLength(31);
+    expect(f.days[0]).toEqual({ date: today, cents: 100000 });
+    expect(on(f, '2026-10-30', '2026-10-31', '2026-11-01', '2026-11-03', '2026-11-24')).toEqual([100000, 500000, 315000, 313351, 313351]);
+    expect(f.lowest).toEqual({ date: today, cents: 100000 });
+    expect(f.events.map((e) => [e.date, e.kind, e.cents])).toEqual([
+      ['2026-10-31', 'income', 400000],
+      ['2026-11-01', 'charge', -185000],
+      ['2026-11-03', 'charge', -1649],
+    ]);
+  });
+
+  it('finds the lowest day, the earliest of equal ones', () => {
+    const f = run({ recurring: [item('rent', 'out', 185000, '2026-11-01'), item('pay', 'in', 185000, '2026-11-15')] });
+    expect(f.lowest).toEqual({ date: '2026-11-01', cents: -85000 });
+    const flat = run({});
+    expect(flat.lowest).toEqual({ date: today, cents: 100000 });
+  });
+
+  it('runs to 60 and 90 days, counting each month again', () => {
+    const f = run({ horizonDays: 90, recurring: [item('rent', 'out', 185000, '2026-11-01')] });
+    expect([f.days.length, f.days[90].date]).toEqual([91, '2027-01-23']);
+    expect(f.events.map((e) => e.date)).toEqual(['2026-11-01', '2026-12-01', '2027-01-01']);
+    expect(f.days[90].cents).toBe(100000 - 3 * 185000);
+    expect(run({ horizonDays: 60, recurring: [item('rent', 'out', 185000, '2026-11-01')] }).events).toHaveLength(2);
+  });
+
+  it('skips what’s dismissed, looks cancelled or is charged to an account it doesn’t count', () => {
+    const f = run({
+      recurring: [
+        item('dismissed', 'out', 1000, '2026-11-01', { dismissed: true }),
+        item('cancelled', 'out', 1000, '2026-11-01', { looksCancelled: true }),
+        item('usd', 'out', 1000, '2026-11-01', { accountId: 'usd' }),
+        item('tfsa', 'in', 1000, '2026-11-01', { accountId: 'tfsa' }),
+      ],
+    });
+    expect(f.events).toEqual([]);
+    expect(f.days[30].cents).toBe(100000);
+  });
+
+  it('counts a late charge tomorrow, once, but not a late deposit', () => {
+    const f = run({ recurring: [item('hydro', 'out', 10000, '2026-10-08'), item('client', 'in', 300000, '2026-10-20')] });
+    expect(f.events.map((e) => [e.date, e.sourceId, e.cents, e.lateSince])).toEqual([
+      ['2026-10-26', 'hydro', -10000, '2026-10-08'],
+      ['2026-11-08', 'hydro', -10000, undefined],
+      ['2026-11-20', 'client', 300000, undefined],
+    ]);
+  });
+
+  it('takes everyday spending off every day, and says how much', () => {
+    const f = run({ everydayPerDayCents: 2500 });
+    expect(on(f, today, '2026-10-26', '2026-11-24')).toEqual([100000, 97500, 25000]);
+    expect([f.everydayPerDayCents, f.everydayTotalCents]).toEqual([2500, 75000]);
+    expect(f.lowest.date).toBe('2026-11-24');
+    expect(run({ everydayPerDayCents: null }).everydayTotalCents).toBe(0);
+  });
+
+  describe('tax', () => {
+    const due = (kind: 'hst' | 'income', label: string, dueDate: string, cents: number, open = false) => ({
+      kind,
+      period: { from: '2026-07-01', to: '2026-09-30', label },
+      open,
+      dueDate,
+      cents,
+    });
+
+    it('counts each amount due within the forecast on its due day', () => {
+      const f = run({ horizonDays: 90, tax: { items: [due('hst', 'Q3 2026', '2026-10-31', 65000), due('hst', 'Q4 2026', '2027-01-31', 30000, true), due('income', '2026', '2027-04-30', 339000)], savingsCents: null } });
+      expect(f.events.map((e) => [e.date, e.kind, e.label, e.cents, e.sofar])).toEqual([['2026-10-31', 'tax', 'Q3 2026 GST/HST', -65000, undefined]]);
+      expect(on(f, '2026-10-30', '2026-10-31')).toEqual([100000, 35000]);
+    });
+
+    it('labels one still under way as so far, and one due today counts tomorrow', () => {
+      const f = run({ tax: { items: [due('hst', 'Q3 2026', today, 65000), due('hst', 'Q4 2026', '2026-11-20', 30000, true)], savingsCents: null } });
+      expect(f.events.map((e) => [e.date, e.label, e.cents, e.sofar])).toEqual([
+        ['2026-10-26', 'Q3 2026 GST/HST', -65000, undefined],
+        ['2026-11-20', 'Q4 2026 GST/HST', -30000, true],
+      ]);
+    });
+
+    it('takes off what the tax savings account covers, the earliest due first, and leaves out what it covers whole', () => {
+      const items = [due('hst', 'Q3 2026', '2026-10-31', 65000), due('hst', 'Q4 2026', '2026-11-20', 30000)];
+      const part = run({ tax: { items, savingsCents: 80000 } });
+      expect(part.events.map((e) => [e.label, e.cents, e.coveredCents])).toEqual([['Q4 2026 GST/HST', -15000, 15000]]);
+      expect(run({ tax: { items, savingsCents: 100000 } }).events).toEqual([]);
+      // An overdrawn tax account covers nothing.
+      expect(run({ tax: { items, savingsCents: -500 } }).events.map((e) => e.cents)).toEqual([-65000, -30000]);
+    });
+
+    it('lets an amount due after the forecast use the savings only after the earlier ones', () => {
+      const items = [due('income', '2026', '2027-04-30', 339000), due('hst', 'Q3 2026', '2026-10-31', 65000)];
+      expect(run({ tax: { items, savingsCents: 65000 } }).events).toEqual([]);
+    });
+  });
+
+  it('counts a card charge once: paying the card off is a transfer, so it isn’t expected', () => {
+    // Netflix on the card; chequing pays the card each month (a linked transfer, filed as one).
+    const months = ['2026-06', '2026-07', '2026-08', '2026-09', '2026-10'];
+    const rows = months.flatMap((m) => [
+      tx('visa', `${m}-03`, -1649, 'NETFLIX.COM', 'subscriptions'),
+      tx('chq', `${m}-22`, -1649, 'VISA PAYMENT', 'cc-payment', { transferId: `in-${m}` }),
+      tx('visa', `${m}-23`, 1649, 'PAYMENT - THANK YOU', 'cc-payment', { transferId: `out-${m}` }),
+    ]);
+    const accountsById = new Map([
+      ['chq', { businessId: null, currency: 'CAD' as const }],
+      ['visa', { businessId: null, currency: 'CAD' as const }],
+    ]);
+    const common = { transactions: rows, categories, accountsById, businesses: [], today };
+    const recurring = [...findRecurring({ ...common, direction: 'out' }), ...findRecurring({ ...common, direction: 'in' })];
+    const f = run({ recurring });
+    expect(f.events.map((e) => [e.date, e.label, e.cents])).toEqual([['2026-11-03', 'NETFLIX.COM', -1649]]);
+  });
+});
+
+describe('everydaySpending', () => {
+  const ids = new Set(['chq', 'visa']);
+  const spend = (parts: Transaction[], historyFrom: string | null = '2026-01-01', recurringKeys = new Set<string>()) =>
+    everydaySpending({ parts, categories, accountIds: ids, recurringKeys, today, historyFrom });
+
+  it('averages needs and wants a day over the 90 days to the latest day imported, refunds taken off', () => {
+    const parts = [
+      tx('visa', '2026-10-20', -9000, 'LOBLAWS', 'groceries'),
+      tx('visa', '2026-10-21', 1000, 'LOBLAWS REFUND', 'groceries'),
+      tx('visa', '2026-07-24', -9000, 'SUSHI GO', 'dining'),
+      // Before the 90 days to the latest day imported, October 21 (the refund): July 24 on.
+      tx('visa', '2026-07-23', -99900, 'OLD', 'dining'),
+      // Not spending: savings, a transfer, income, uncategorized.
+      tx('chq', '2026-10-01', -50000, 'TFSA', 'tfsa'),
+      tx('chq', '2026-10-02', -40000, 'VISA PAYMENT', 'cc-payment'),
+      tx('chq', '2026-10-03', 400000, 'PAYROLL', 'salary'),
+      tx('chq', '2026-10-04', -7000, 'MYSTERY', null),
+      // An account the forecast doesn't count.
+      tx('usd', '2026-10-05', -7000, 'AMAZON', 'shopping'),
+      // A split row's part linked as a transfer.
+      tx('chq', '2026-10-06', -7000, 'TFR', 'groceries', { transferId: 'x' }),
+    ];
+    expect(spend(parts)).toEqual({ perDayCents: Math.round((9000 - 1000 + 9000) / 90), from: '2026-07-24', to: '2026-10-21', days: 90 });
+  });
+
+  it('leaves out the merchants the forecast counts as recurring', () => {
+    const parts = [tx('visa', '2026-10-03', -1649, 'NETFLIX.COM', 'subscriptions'), tx('visa', '2026-10-20', -9000, 'LOBLAWS', 'groceries')];
+    expect(spend(parts, '2026-01-01', new Set(['NETFLIX COM']))?.perDayCents).toBe(100);
+  });
+
+  it('averages over less history when that’s all there is, and gives none under four weeks', () => {
+    const parts = [tx('visa', '2026-10-20', -60000, 'LOBLAWS', 'groceries')];
+    expect(spend(parts, '2026-09-21')).toEqual({ perDayCents: 2000, from: '2026-09-21', to: '2026-10-20', days: 30 });
+    expect(spend(parts, '2026-09-23')?.days).toBe(MIN_EVERYDAY_DAYS);
+    expect(spend(parts, '2026-09-24')).toBeNull();
+    expect(spend([], '2026-01-01')).toBeNull();
+    expect(spend(parts, null)).toBeNull();
+  });
+});
+
+describe('recurringKeysToSkip', () => {
+  it('is the personal charges not dismissed, cancelled or not', () => {
+    const items = [
+      item('A', 'out', 1, '2026-11-01'),
+      item('B', 'out', 1, '2026-11-01', { looksCancelled: true }),
+      item('C', 'out', 1, '2026-11-01', { dismissed: true }),
+      item('D', 'out', 1, '2026-11-01', { owner: 'acme' }),
+      item('E', 'in', 1, '2026-11-01'),
+    ];
+    expect([...recurringKeysToSkip(items)]).toEqual(['A', 'B']);
+  });
+});

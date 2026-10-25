@@ -3,7 +3,7 @@ import { summarizeBusiness } from '../business-summary';
 import { defaultCategories } from '../defaults';
 import { hstRows } from '../hst';
 import { expandSplits } from '../splits';
-import { DEFAULT_TAX_SET_ASIDE_PERCENT, setAsidePercent, taxReserve, taxYears, type TaxReserve } from '../tax-reserve';
+import { DEFAULT_TAX_SET_ASIDE_PERCENT, setAsidePercent, taxReserve, taxReserveYears, taxYears, type TaxReserve } from '../tax-reserve';
 import type { Business, HstRegistration, Transaction } from '../types';
 
 const personal = defaultCategories();
@@ -169,5 +169,35 @@ describe('taxReserve', () => {
   it('compares the tax savings account with the total: a surplus positive, a shortfall negative', () => {
     expect(reserve(year, undefined, '2026-10-25', { savingsCents: 400000 }).savings).toEqual({ balanceCents: 400000, differenceCents: 61000 });
     expect(reserve(year, undefined, '2026-10-25', { savingsCents: 100000 }).savings).toEqual({ balanceCents: 100000, differenceCents: -239000 });
+  });
+});
+
+describe('taxReserveYears', () => {
+  const txs = [tx('inv', 'acme-chq', '2026-02-01', 1130000, 'biz-sales'), tx('side', 'side-chq', '2025-11-01', 565000, 'biz-sales')];
+  const parts = expandSplits(txs);
+  const input = { years: ['2025', '2026'], parts, categories, accountsById, businesses, receipts: new Map() };
+
+  it('is each year’s net income for every business, and its GST/HST rows while registered', () => {
+    const registration: HstRegistration = { registered: true, period: 'quarterly' };
+    const years = taxReserveYears({ ...input, registration });
+    expect(years.map((y) => [y.year, y.netIncomeCents])).toEqual([
+      ['2025', [0, 500000]],
+      ['2026', [1000000, 0]],
+    ]);
+    expect(years.map((y) => y.hst?.rows.length)).toEqual([1, 1]);
+    // The same as working it out by hand, as the Business tab did.
+    const by = (y: string) => hstRows(parts, categories, accountsById, businesses, registration, y);
+    expect(years.map((y) => y.hst)).toEqual([by('2025'), by('2026')]);
+  });
+
+  it('reuses the rows given for a year, and has none while not registered', () => {
+    const registration: HstRegistration = { registered: true };
+    const known = { year: '2026', hst: hstRows(parts, categories, accountsById, businesses, registration, '2026') };
+    expect(taxReserveYears({ ...input, registration, known })[1].hst).toBe(known.hst);
+    const unregistered = taxReserveYears({ ...input, registration: undefined });
+    expect(unregistered.map((y) => [y.hst, y.netIncomeCents])).toEqual([
+      [null, [0, 565000]],
+      [null, [1130000, 0]],
+    ]);
   });
 });

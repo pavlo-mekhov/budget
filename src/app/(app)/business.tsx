@@ -16,7 +16,7 @@ import { hstRows, smallSupplier } from '@/lib/hst';
 import { categoryWrites, expandSplits } from '@/lib/splits';
 import { formatDay, formatMonth, todayISO } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
-import { taxReserve, taxYears } from '@/lib/tax-reserve';
+import { taxReserve, taxReserveYears, taxYears } from '@/lib/tax-reserve';
 import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
 import { yearEndCsv } from '@/lib/year-end';
 
@@ -83,10 +83,15 @@ export default function BusinessScreen() {
   const percent = profile?.taxSetAsidePercent;
   const reserve = useMemo(() => {
     if (!parts || (registered && !receipts)) return null;
-    const years = reserveYears.map((y) => {
-      const rows = !registered || !receipts ? null : y === year && hst ? hst : hstRows(parts, categories, accountsById, businesses, registration, y, receipts);
-      const netIncomeCents = businesses.map((b) => summarizeBusiness(parts, categories, accountsById, businesses, b.id, y, { hst: rows ?? undefined }).netIncomeCents);
-      return { year: y, netIncomeCents, hst: rows };
+    const years = taxReserveYears({
+      years: reserveYears,
+      parts,
+      categories,
+      accountsById,
+      businesses,
+      registration,
+      receipts: receipts ?? new Map(),
+      known: hst ? { year, hst } : null,
     });
     return taxReserve({ years, registration, businesses, today, percent, savingsCents });
   }, [parts, registered, receipts, hst, registration, businesses, categories, accountsById, year, reserveYears, today, percent, savingsCents]);

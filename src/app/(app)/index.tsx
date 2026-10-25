@@ -67,6 +67,7 @@ export default function OverviewScreen() {
     <View style={styles.column}>
       <InsightsCard insights={overview.insights} month={overview.summary.month} />
       {isCurrent ? <UpcomingCard upcoming={overview.upcoming} /> : null}
+      <PlanCard />
     </View>
   ) : null;
 
@@ -307,6 +308,19 @@ function UpcomingCard({ upcoming }: { upcoming: UpcomingCharge[] }) {
         ))}
       </View>
       <ThemedText type="caption">Detected from charges that repeat monthly. Already counted in safe-to-spend.</ThemedText>
+    </Card>
+  );
+}
+
+/** The way to the Plan tab on phones, where it isn't in the tab bar. */
+function PlanCard() {
+  return (
+    <Card title="Plan ahead">
+      <ThemedText type="small" themeColor="textSecondary">
+        Your balance over the next 30 to 90 days, estimated from your monthly bills, deposits and tax due, and what your subscriptions cost a
+        year.
+      </ThemedText>
+      <Button size="sm" icon="plan" label="Open Plan" onPress={() => router.navigate('/plan')} style={{ alignSelf: 'flex-start' }} />
     </Card>
   );
 }
