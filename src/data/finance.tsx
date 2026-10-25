@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState, t
 
 import { averageMonthlyIncome, computeSafeToSpend, summarizeMonth } from '@/lib/budget';
 import { businessOf } from '@/lib/business';
+import { expandSplits } from '@/lib/splits';
 import { balancesFrom, computedBalance, reconcileStatements, type AccountBalanceInfo } from '@/lib/reconcile';
 import { addMonths, monthKey, monthsRange, todayISO } from '@/lib/dates';
 import { generateInsights } from '@/lib/insights';
@@ -164,7 +165,11 @@ export function useBudgetTransactions(transactions: Transaction[] | null) {
   const businesses = profile?.businesses;
   return useMemo(
     () =>
-      transactions?.filter((t) => (accountsById.get(t.accountId)?.currency ?? 'CAD') === 'CAD' && businessOf(t, accountsById, businesses ?? []) === null) ??
+      // A split row counts as its parts, each with its own category and owner.
+      (transactions &&
+        expandSplits(transactions).filter(
+          (t) => (accountsById.get(t.accountId)?.currency ?? 'CAD') === 'CAD' && businessOf(t, accountsById, businesses ?? []) === null
+        )) ??
       null,
     [transactions, accountsById, businesses]
   );

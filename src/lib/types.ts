@@ -148,6 +148,8 @@ export interface Transaction {
   categoryBeforeTransfer?: string | null;
   /** Whose money this is, when not the account's: a business's ID, or null for personal. Unset: the account's. */
   businessId?: string | null;
+  /** The row in parts, each with its own category (and owner). Their amounts add up to amountCents. */
+  splits?: Split[];
   /** User said this isn't a transfer, so it's never suggested as one. */
   notTransfer?: boolean;
   /** Transactions the user said aren't this one's other side, so they're never suggested as a pair with it. */
@@ -155,6 +157,13 @@ export interface Transaction {
   /** User marked this a transfer whose other side isn't tracked here, so it isn't listed for review again. */
   noOtherSide?: boolean;
   createdAt: number;
+}
+
+export interface Split {
+  amountCents: number;
+  categoryId: string | null;
+  /** Whose money this part is, when not the row's. */
+  businessId?: string | null;
 }
 
 export type NewTransaction = Omit<Transaction, 'createdAt'>;

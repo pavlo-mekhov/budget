@@ -11,7 +11,7 @@ import { Spacing } from '@/constants/theme';
 import { useFinance, useTransactions } from '@/data/finance';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
-import { businessOf, needsCategory } from '@/lib/business';
+import { rowNeedsCategory } from '@/lib/splits';
 import { formatDay, formatMonth, monthKey, monthRange, todayISO } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
 import type { Transaction } from '@/lib/types';
@@ -62,7 +62,7 @@ export default function TransactionsScreen() {
     const q = search.trim().toLowerCase();
     return transactions.filter((t) => {
       if (accountFilter !== 'all' && t.accountId !== accountFilter) return false;
-      if (filter === 'uncategorized' && !needsCategory(t, categoriesById, businessOf(t, accountsById, businesses ?? []) === null)) return false;
+      if (filter === 'uncategorized' && !rowNeedsCategory(t, categoriesById, accountsById, businesses ?? [])) return false;
       if (filter === 'in' && t.amountCents <= 0) return false;
       if (filter === 'out' && t.amountCents >= 0) return false;
       if (q) {
@@ -96,7 +96,7 @@ export default function TransactionsScreen() {
     return { inCents, outCents };
   }, [visible, accountsById]);
 
-  const uncategorizedCount = transactions?.filter((t) => needsCategory(t, categoriesById, businessOf(t, accountsById, businesses ?? []) === null)).length ?? 0;
+  const uncategorizedCount = transactions?.filter((t) => rowNeedsCategory(t, categoriesById, accountsById, businesses ?? [])).length ?? 0;
 
   return (
     <Screen

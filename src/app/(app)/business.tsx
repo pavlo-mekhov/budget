@@ -9,6 +9,7 @@ import { useFinance, useTransactions } from '@/data/finance';
 import { useTheme } from '@/hooks/use-theme';
 import { toBusinessCategories } from '@/lib/business';
 import { summarizeBusiness } from '@/lib/business-summary';
+import { expandSplits } from '@/lib/splits';
 import { formatMonth, todayISO } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
 import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
@@ -35,7 +36,7 @@ export default function BusinessScreen() {
   const [error, setError] = useState<string | null>(null);
 
   const summary = useMemo(
-    () => (business && transactions ? summarizeBusiness(transactions, categories, accountsById, businesses, business.id, year) : null),
+    () => (business && transactions ? summarizeBusiness(expandSplits(transactions), categories, accountsById, businesses, business.id, year) : null),
     [business, transactions, categories, accountsById, businesses, year]
   );
 

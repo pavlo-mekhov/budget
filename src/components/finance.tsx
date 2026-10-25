@@ -11,8 +11,9 @@ import { normalizePattern, rulePatternFor } from '@/lib/categorize';
 import { addMonths, formatDay, formatMonth, monthKey, parseDate, todayISO } from '@/lib/dates';
 import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { centsToInput, formatMoney, parseUserMoney } from '@/lib/money';
-import { businessOf, categoryFitsOwner, categoryGroupsFor, needsCategory, ownerPatch, rowsToRefile, ruleSide } from '@/lib/business';
-import { MAX_DESCRIPTION_LENGTH, type Account, type Category, type CategoryGroup, type Transaction } from '@/lib/types';
+import { businessOf, categoryFitsOwner, categoryGroupsFor, ownerPatch, rowsToRefile, ruleSide } from '@/lib/business';
+import { remainder, rowNeedsCategory, splitProblem } from '@/lib/splits';
+import { MAX_DESCRIPTION_LENGTH, type Account, type Category, type CategoryGroup, type Split, type Transaction } from '@/lib/types';
 
 import { useSheetConfirm } from './confirm';
 import { Icon } from './icon';
@@ -108,16 +109,17 @@ export function TransactionRow({ transaction, onPress, showDate }: { transaction
   const { accountsById, categoriesById, profile } = useFinance();
   const [hovered, setHovered] = useState(false);
   const account = accountsById.get(transaction.accountId);
-  // Personal money on a business's category needs one, as the budget counts it.
-  const personal = businessOf(transaction, accountsById, profile?.businesses ?? []) === null;
-  const category = needsCategory(transaction, categoriesById, personal) ? undefined : categoriesById.get(transaction.categoryId!);
+  // Personal money on a business's category needs one, as the budget counts it; a split, if any part does.
+  const split = !!transaction.splits?.length;
+  const needs = rowNeedsCategory(transaction, categoriesById, accountsById, profile?.businesses ?? []);
+  const category = needs || split ? undefined : categoriesById.get(transaction.categoryId!);
   const isIncome = transaction.amountCents > 0;
 
   const categoryLabel = (
     <View style={styles.categoryLabel}>
-      <View style={[styles.dot, { backgroundColor: category ? groupColor(theme, category.group) : 'transparent', borderColor: theme.borderStrong, borderWidth: category ? 0 : 1 }]} />
-      <ThemedText type="small" themeColor={category ? 'textSecondary' : 'text'} style={!category && { fontWeight: 600 }} numberOfLines={1}>
-        {category?.name ?? 'Needs a category'}
+      <View style={[styles.dot, { backgroundColor: category ? groupColor(theme, category.group) : 'transparent', borderColor: theme.borderStrong, borderWidth: category || (split && !needs) ? 0 : 1 }]} />
+      <ThemedText type="small" themeColor={needs ? 'text' : 'textSecondary'} style={needs && { fontWeight: 600 }} numberOfLines={1}>
+        {needs ? 'Needs a category' : split ? `Split · ${transaction.splits!.length} parts` : category?.name}
       </ThemedText>
     </View>
   );
@@ -200,12 +202,19 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   const [notes, setNotes] = useState(transaction?.notes ?? '');
   // Who the money belongs to, when the user picks it: '' personal, or a business. Null follows the account.
   const [pickedOwner, setPickedOwner] = useState<string | null>(null);
+  // The row in parts (null: not split). A part's owner null follows the row's.
+  const [parts, setParts] = useState<PartDraft[] | null>(
+    transaction?.splits?.length
+      ? transaction.splits.map((s) => ({ amount: centsToInput(Math.abs(s.amountCents)), categoryId: s.categoryId, owner: s.businessId === undefined ? null : (s.businessId ?? '') }))
+      : null
+  );
   const [remember, setRemember] = useState(true);
   const [pattern, setPattern] = useState(transaction ? rulePatternFor(transaction.description) : '');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
-  const categoryChanged = !!transaction && categoryId !== transaction.categoryId && categoryId !== null;
+  // A split row's categories are its parts': no rule is learned from it.
+  const categoryChanged = !!transaction && !parts && categoryId !== transaction.categoryId && categoryId !== null;
   const cleanPattern = normalizePattern(pattern);
   // Whose money it is: what the user picked, else the transaction's own setting, else its account's.
   const ownerOf = (t: Pick<Transaction, 'accountId' | 'businessId'>) => businessOf(t, accountsById, businesses) ?? '';
@@ -239,6 +248,13 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
 
     // `|| 0`: -0 would be stored as a double, which the rules reject.
     const amountCents = direction === 'out' ? -cents || 0 : cents;
+    const split = parts ? toSplits(parts, direction) : null;
+    if (split) {
+      const problem = splitProblem(split, amountCents);
+      if (problem) return setError(problem);
+    }
+    // Parts replace the row's own category; an empty list ends a split (a field can't be removed in a patch).
+    const splitPatch = split ? { splits: split, categoryId: null } : transaction?.splits?.length ? { splits: [] } : {};
     setSaving(true);
     setError(null);
     try {
@@ -251,6 +267,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
           categoryId,
           notes,
           ...ownerPatch(transaction, accountId, owner || null, accountsById, businesses),
+          ...splitPatch,
         });
         if (categoryChanged && remember && cleanPattern.length >= 3) {
           // Saved for the side its category is on, next to the other side's rule for this merchant.
@@ -354,10 +371,24 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
           onChange={pickOwner}
         />
       ) : null}
+      {parts ? (
+        <SplitParts parts={parts} onChange={setParts} rowOwner={owner} totalCents={parseUserMoney(amount) ?? 0} onUnsplit={() => setParts(null)} />
+      ) : (
       <View style={{ gap: 6 }}>
         <ThemedText type="smallBold">Category</ThemedText>
         <CategoryPicker value={categoryId} onChange={setCategoryId} groups={categoryGroupsFor(owner || null)} />
+        {/* A linked transfer is one movement of money; it isn't split. */}
+        {transaction && !transaction.transferId ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            label="Split into parts"
+            onPress={() => setParts([{ amount: amount, categoryId, owner: null }, { amount: '', categoryId: null, owner: null }])}
+            style={{ alignSelf: 'flex-start', paddingHorizontal: 8 }}
+          />
+        ) : null}
       </View>
+      )}
       {categoryChanged ? (
         <View style={styles.rememberBox}>
           <ChipGroup
@@ -405,6 +436,79 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
       ) : null}
       <InlineError message={error} />
     </Sheet>
+  );
+}
+
+/* ------------------------------------------------------------- SplitParts */
+
+interface PartDraft {
+  amount: string;
+  categoryId: string | null;
+  /** '' personal, a business's ID, or null: the row's owner. */
+  owner: string | null;
+}
+
+/** The parts as stored: signed like the row, a part's owner only when it isn't the row's. */
+function toSplits(parts: PartDraft[], direction: 'out' | 'in'): Split[] {
+  return parts.map((p) => {
+    const cents = parseUserMoney(p.amount) ?? 0;
+    return {
+      amountCents: direction === 'out' ? -cents || 0 : cents,
+      categoryId: p.categoryId,
+      ...(p.owner !== null && { businessId: p.owner || null }),
+    };
+  });
+}
+
+/** A row's parts, each with an amount, a category and (with a business) whose money it is. */
+function SplitParts({ parts, onChange, rowOwner, totalCents, onUnsplit }: { parts: PartDraft[]; onChange: (parts: PartDraft[]) => void; rowOwner: string; totalCents: number; onUnsplit: () => void }) {
+  const { profile, categoriesById } = useFinance();
+  const businesses = profile?.businesses ?? [];
+  const left = remainder(parts.map((p) => ({ amountCents: parseUserMoney(p.amount) ?? 0 })), totalCents);
+  const update = (i: number, patch: Partial<PartDraft>) => onChange(parts.map((p, j) => (j === i ? { ...p, ...patch } : p)));
+  return (
+    <View style={{ gap: Spacing.two }}>
+      <ThemedText type="smallBold">Split into parts</ThemedText>
+      {parts.map((p, i) => {
+        const partOwner = p.owner ?? rowOwner;
+        return (
+          <View key={i} style={styles.rememberBox}>
+            <View style={styles.twoCol}>
+              <TextField label={`Part ${i + 1}`} prefix="$" value={p.amount} onChangeText={(amount) => update(i, { amount })} inputMode="decimal" placeholder="0.00" style={styles.twoColItem} />
+              {parts.length > 2 ? (
+                <Button size="sm" variant="ghost" icon="delete" accessibilityLabel={`Remove part ${i + 1}`} onPress={() => onChange(parts.filter((_, j) => j !== i))} style={{ alignSelf: 'flex-end' }} />
+              ) : null}
+            </View>
+            {businesses.length ? (
+              <ChipGroup
+                label="Belongs to"
+                options={[{ value: 'row', label: 'Same as the row' }, { value: '', label: 'Personal' }, ...businesses.map((b) => ({ value: b.id, label: b.name }))]}
+                value={p.owner ?? 'row'}
+                onChange={(v) => {
+                  const owner = v === 'row' ? null : v;
+                  // A category the part's new owner can't use goes, as for the whole row.
+                  update(i, { owner, ...(!categoryFitsOwner(p.categoryId, (owner ?? rowOwner) || null, categoriesById) && { categoryId: null }) });
+                }}
+              />
+            ) : null}
+            <CategoryPicker value={p.categoryId} onChange={(categoryId) => update(i, { categoryId })} groups={categoryGroupsFor(partOwner || null)} />
+          </View>
+        );
+      })}
+      <ThemedText type="small" themeColor={left === 0 ? 'textSecondary' : 'text'}>
+        {left === 0 ? 'The parts add up to the whole amount.' : `${formatMoney(Math.abs(left))} ${left > 0 ? 'left to assign' : 'too much'}.`}
+      </ThemedText>
+      <View style={{ flexDirection: 'row', gap: Spacing.two, flexWrap: 'wrap' }}>
+        <Button
+          size="sm"
+          icon="add"
+          label="Add a part"
+          onPress={() => onChange([...parts, { amount: left > 0 ? centsToInput(left) : '', categoryId: null, owner: null }])}
+          disabled={parts.length >= 20}
+        />
+        <Button size="sm" variant="ghost" label="Don’t split" onPress={onUnsplit} />
+      </View>
+    </View>
   );
 }
 
