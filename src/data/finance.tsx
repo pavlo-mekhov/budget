@@ -1,8 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type PropsWithChildren } from 'react';
 
 import { averageMonthlyIncome, computeSafeToSpend, summarizeMonth } from '@/lib/budget';
-import { businessOf } from '@/lib/business';
-import { expandSplits } from '@/lib/splits';
+import { householdTransactions, rowsAsSpent } from '@/lib/splits';
 import { balancesFrom, computedBalance, reconcileStatements, type AccountBalanceInfo } from '@/lib/reconcile';
 import { addMonths, monthKey, monthsRange, todayISO } from '@/lib/dates';
 import { generateInsights } from '@/lib/insights';
@@ -158,21 +157,13 @@ export function useTransactions(range: DateRange) {
 
 /**
  * The household budget's transactions: personal ones only (a business's money is on the Business tab),
- * and only in CAD accounts, as there's no FX conversion yet.
+ * and only in CAD accounts, as there's no FX conversion yet. `parts` has split rows as their parts, for
+ * category totals; `rows` has them whole, for double charges and monthly bills (householdTransactions).
  */
 export function useBudgetTransactions(transactions: Transaction[] | null) {
   const { accountsById, profile } = useFinance();
   const businesses = profile?.businesses;
-  return useMemo(
-    () =>
-      // A split row counts as its parts, each with its own category and owner.
-      (transactions &&
-        expandSplits(transactions).filter(
-          (t) => (accountsById.get(t.accountId)?.currency ?? 'CAD') === 'CAD' && businessOf(t, accountsById, businesses ?? []) === null
-        )) ??
-      null,
-    [transactions, accountsById, businesses]
-  );
+  return useMemo(() => (transactions ? householdTransactions(transactions, accountsById, businesses ?? []) : null), [transactions, accountsById, businesses]);
 }
 
 /**
@@ -183,17 +174,19 @@ export function useMonthOverview(month: string) {
   const { profile, categories } = useFinance();
   const range = useMemo(() => monthsRange(month, 4), [month]);
   const raw = useTransactions(range);
-  const transactions = useBudgetTransactions(raw);
+  const budget = useBudgetTransactions(raw);
 
   return useMemo(() => {
-    if (!transactions || !profile) return null;
+    if (!budget || !profile) return null;
+    const { parts: transactions, rows } = budget;
     const today = todayISO();
     const spendingGroupIds = new Set(categories.filter((c) => c.group === 'needs' || c.group === 'wants').map((c) => c.id));
     // Mid-month, only some paycheques have landed; budget from typical income instead.
     const isCurrent = month === monthKey(today);
     const expected = isCurrent ? averageMonthlyIncome(transactions, categories, [1, 2, 3].map((n) => addMonths(month, -n))) : null;
     const summary = summarizeMonth(transactions, categories, profile, month, expected);
-    const recurring = detectRecurring(transactions.filter((t) => t.categoryId && spendingGroupIds.has(t.categoryId)));
+    // By row: a bill split in parts is still one charge a month.
+    const recurring = detectRecurring(rowsAsSpent(transactions, rows, (id) => spendingGroupIds.has(id)));
     const upcoming = upcomingCharges(recurring, month, today);
     const upcomingTotal = upcoming.reduce((s, u) => s + u.amountCents, 0);
     return {
@@ -202,7 +195,7 @@ export function useMonthOverview(month: string) {
       recurring,
       upcoming,
       safe: computeSafeToSpend(summary, upcomingTotal, today),
-      insights: generateInsights({ transactions, categories, profile, month, recurring, expectedIncomeCents: expected }),
+      insights: generateInsights({ transactions, rows, categories, profile, month, recurring, expectedIncomeCents: expected }),
     };
-  }, [transactions, profile, categories, month]);
+  }, [budget, profile, categories, month]);
 }

@@ -2,6 +2,7 @@ import { ruleId } from '@/lib/business';
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import { accountRestore, importRecord } from '@/lib/imports';
+import { assertRowId } from '@/lib/splits';
 import type { Account, Category, DateRange, ImportBatch, Profile, Rule, Transaction } from '@/lib/types';
 
 import type { FinanceStore } from './store';
@@ -172,13 +173,16 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
       commit({ ...state, accounts, transactions: state.transactions.filter((t) => t.importId !== id), imports: state.imports.filter((b) => b.id !== id) });
     },
     async updateTransaction(id, patch) {
+      assertRowId(id);
       commit({ ...state, transactions: state.transactions.map((t) => (t.id === id ? { ...t, ...patch } : t)) });
     },
     async recategorize(ids, categoryId) {
+      ids.forEach(assertRowId);
       const set = new Set(ids);
       commit({ ...state, transactions: state.transactions.map((t) => (set.has(t.id) ? { ...t, categoryId } : t)) });
     },
     async deleteTransaction(id) {
+      assertRowId(id);
       commit({ ...state, transactions: state.transactions.filter((t) => t.id !== id) });
     },
   };

@@ -9,7 +9,7 @@ import { useFinance, useTransactions } from '@/data/finance';
 import { useTheme } from '@/hooks/use-theme';
 import { toBusinessCategories } from '@/lib/business';
 import { summarizeBusiness } from '@/lib/business-summary';
-import { expandSplits } from '@/lib/splits';
+import { categoryWrites, expandSplits } from '@/lib/splits';
 import { formatMonth, todayISO } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
 import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
@@ -56,12 +56,13 @@ export default function BusinessScreen() {
   }
 
   async function refile() {
-    if (!summary) return;
+    if (!summary || !transactions) return;
     setRefiling(true);
     setError(null);
     try {
+      // A split row's parts are re-filed inside its splits.
       const mapped = toBusinessCategories(summary.onPersonalCategories, categories);
-      await Promise.all(mapped.map((t) => store.updateTransaction(t.id, { categoryId: t.categoryId })));
+      await Promise.all(categoryWrites(mapped, transactions).map((w) => store.updateTransaction(w.id, w.patch)));
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Couldn’t re-file them.');
     } finally {

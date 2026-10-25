@@ -12,7 +12,7 @@ import { addMonths, formatDay, formatMonth, monthKey, parseDate, todayISO } from
 import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { centsToInput, formatMoney, parseUserMoney } from '@/lib/money';
 import { businessOf, categoryFitsOwner, categoryGroupsFor, ownerPatch, rowsToRefile, ruleSide } from '@/lib/business';
-import { remainder, rowNeedsCategory, splitProblem } from '@/lib/splits';
+import { isSplit, remainder, rowNeedsCategory, splitProblem } from '@/lib/splits';
 import { MAX_DESCRIPTION_LENGTH, type Account, type Category, type CategoryGroup, type Split, type Transaction } from '@/lib/types';
 
 import { useSheetConfirm } from './confirm';
@@ -110,7 +110,7 @@ export function TransactionRow({ transaction, onPress, showDate }: { transaction
   const [hovered, setHovered] = useState(false);
   const account = accountsById.get(transaction.accountId);
   // Personal money on a business's category needs one, as the budget counts it; a split, if any part does.
-  const split = !!transaction.splits?.length;
+  const split = isSplit(transaction);
   const needs = rowNeedsCategory(transaction, categoriesById, accountsById, profile?.businesses ?? []);
   const category = needs || split ? undefined : categoriesById.get(transaction.categoryId!);
   const isIncome = transaction.amountCents > 0;
@@ -202,10 +202,10 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   const [notes, setNotes] = useState(transaction?.notes ?? '');
   // Who the money belongs to, when the user picks it: '' personal, or a business. Null follows the account.
   const [pickedOwner, setPickedOwner] = useState<string | null>(null);
-  // The row in parts (null: not split). A part's owner null follows the row's.
+  // The row in parts (null: not split). A part's owner null follows the row's. A linked transfer isn't split.
   const [parts, setParts] = useState<PartDraft[] | null>(
-    transaction?.splits?.length
-      ? transaction.splits.map((s) => ({ amount: centsToInput(Math.abs(s.amountCents)), categoryId: s.categoryId, owner: s.businessId === undefined ? null : (s.businessId ?? '') }))
+    transaction && isSplit(transaction)
+      ? transaction.splits!.map((s) => ({ amount: centsToInput(Math.abs(s.amountCents)), categoryId: s.categoryId, owner: s.businessId === undefined ? null : (s.businessId ?? '') }))
       : null
   );
   const [remember, setRemember] = useState(true);
@@ -223,6 +223,8 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   // A category the new owner can't use goes (a business's meals on personal money would count nowhere).
   const keepCategoryFor = (next: string) => {
     if (!categoryFitsOwner(categoryId, next || null, categoriesById)) setCategoryId(null);
+    // Parts that follow the row's owner too.
+    setParts((ps) => ps && ps.map((p) => (p.owner === null && !categoryFitsOwner(p.categoryId, next || null, categoriesById) ? { ...p, categoryId: null } : p)));
   };
   const pickOwner = (next: string) => {
     setPickedOwner(next);

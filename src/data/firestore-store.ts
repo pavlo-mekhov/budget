@@ -23,6 +23,7 @@ import { ruleId } from '@/lib/business';
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import { accountRestore, importRecord } from '@/lib/imports';
+import { assertRowId } from '@/lib/splits';
 import type { Account, Category, DateRange, ImportBatch, Profile, Rule, Transaction } from '@/lib/types';
 
 import type { FinanceStore } from './store';
@@ -237,9 +238,11 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
       await deleteDoc(doc(col('imports'), id));
     },
     async updateTransaction(id, patch) {
+      assertRowId(id);
       inBackground(updateDoc(doc(col('transactions'), id), clean(patch)));
     },
     async recategorize(ids, categoryId) {
+      ids.forEach(assertRowId);
       // Issue every batch at once: commitInChunks holds each back until the server confirms the one before.
       for (const chunk of chunked(ids, BATCH_LIMIT)) {
         const batch = writeBatch(db);
@@ -248,6 +251,7 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
       }
     },
     async deleteTransaction(id) {
+      assertRowId(id);
       inBackground(deleteDoc(doc(col('transactions'), id)));
     },
   };
