@@ -6,6 +6,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { APP_NAME } from '@/constants/app';
 import { Radius, Spacing } from '@/constants/theme';
 import { useAuth } from '@/data/auth';
+import { useFinance } from '@/data/finance';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 
@@ -21,6 +22,7 @@ import { Badge, Button } from './ui';
 export function AppShell() {
   const { hasSidebar } = useBreakpoint();
   const variant = hasSidebar ? 'sidebar' : 'bar';
+  const hasBusiness = !!useFinance().profile?.businesses?.length;
 
   return (
     <Tabs style={[styles.flex, { flexDirection: hasSidebar ? 'row' : 'column-reverse' }]}>
@@ -34,6 +36,10 @@ export function AppShell() {
           </TabTrigger>
           <TabTrigger name="budget" href="/budget" asChild>
             <NavItem variant={variant} icon="budget" label="Budget" shortLabel="Budget" />
+          </TabTrigger>
+          <TabTrigger name="business" href="/business" asChild>
+            {/* Only for someone who runs a business: six items still fit a phone's bar. */}
+            <NavItem variant={variant} icon="business" label="Business" shortLabel="Business" hidden={!hasBusiness} />
           </TabTrigger>
           <TabTrigger name="accounts" href="/accounts" asChild>
             <NavItem variant={variant} icon="accounts" label="Accounts" shortLabel="Accounts" />
@@ -108,15 +114,18 @@ type NavItemProps = TabTriggerSlotProps & {
   label: string;
   shortLabel: string;
   hiddenInBar?: boolean;
+  /** Not shown at all. */
+  hidden?: boolean;
 };
 
 const NavItem = forwardRef<View, NavItemProps>(function NavItem(
-  { variant, icon, label, shortLabel, hiddenInBar, isFocused, style: _style, ...props },
+  { variant, icon, label, shortLabel, hiddenInBar, hidden, isFocused, style: _style, ...props },
   ref
 ) {
   const theme = useTheme();
   const [hovered, setHovered] = useState(false);
 
+  if (hidden) return <View ref={ref} style={{ display: 'none' }} />;
   if (variant === 'bar') {
     if (hiddenInBar) return <View ref={ref} style={{ display: 'none' }} />;
     return (

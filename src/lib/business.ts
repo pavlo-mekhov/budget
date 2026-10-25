@@ -71,13 +71,14 @@ export function toPersonalCategories<T extends Pick<NewTransaction, 'categoryId'
 /**
  * Imported rows for a business account, on business categories: a personal category the categorizer
  * picked maps to its business one (dining → meals), and one with no business meaning (groceries) is
- * cleared for the user to decide. Business and transfer categories stay.
+ * cleared for the user to decide. Business and transfer categories stay, and so does a linked transfer's
+ * (linkCategory filed it: a side outside a savings account keeps its savings one).
  */
-export function toBusinessCategories<T extends Pick<NewTransaction, 'categoryId'>>(rows: T[], categories: Category[]): T[] {
+export function toBusinessCategories<T extends Pick<NewTransaction, 'categoryId'> & Partial<Pick<NewTransaction, 'transferId'>>>(rows: T[], categories: Category[]): T[] {
   const byId = new Map(categories.map((c) => [c.id, c]));
   return rows.map((t) => {
     const current = t.categoryId ? byId.get(t.categoryId) : undefined;
-    if (!current || current.group === 'business' || current.group === 'transfer') return t;
+    if (t.transferId || !current || current.group === 'business' || current.group === 'transfer') return t;
     const mapped = PERSONAL_TO_BUSINESS[current.id];
     return { ...t, categoryId: mapped && byId.get(mapped)?.group === 'business' ? mapped : null };
   });
