@@ -59,7 +59,6 @@ export default function InvoicesScreen() {
   const [error, setError] = useState<string | null>(null);
   // This business's only: another business can have an invoice with the same ID.
   const invoicesById = useMemo(() => new Map((result?.review.invoices ?? []).map((b) => [b.invoice.id, b.invoice])), [result]);
-  const payerNames = result?.data.payerNames ?? [];
 
   if (!business) {
     return (
@@ -138,7 +137,7 @@ export default function InvoicesScreen() {
                         label="Confirm match"
                         loading={busy === `s|${s.deposit.id}`}
                         disabled={!!busy}
-                        onPress={() => run(`s|${s.deposit.id}`, () => confirmMatch(store, s.deposit, s.payments, invoicesById, payerNames))}
+                        onPress={() => run(`s|${s.deposit.id}`, () => confirmMatch(store, s.deposit, s.payments))}
                       />
                       <Button size="sm" variant="ghost" label="Not this one" disabled={!!busy} onPress={() => run(`s|${s.deposit.id}`, () => notThesePayments(store, s.deposit, s.payments))} />
                     </View>
@@ -174,12 +173,12 @@ export default function InvoicesScreen() {
                           label="This is it"
                           loading={busy === `c|${x.payment.id}|${t.id}`}
                           disabled={!!busy}
-                          onPress={() => run(`c|${x.payment.id}|${t.id}`, () => confirmMatch(store, t, [x.payment], invoicesById, payerNames))}
+                          onPress={() => run(`c|${x.payment.id}|${t.id}`, () => confirmMatch(store, t, [x.payment]))}
                         />
                       </View>
                     ))}
                     <View style={styles.actions}>
-                      <Button size="sm" variant="ghost" label="Dismiss: no deposit here" disabled={!!busy} onPress={() => run(`p|${x.payment.id}`, () => dismissPaymentCheck(store, profile, x.payment.id))} />
+                      <Button size="sm" variant="ghost" label="Dismiss: no deposit here" disabled={!!busy} onPress={() => run(`p|${x.payment.id}`, () => dismissPaymentCheck(store, profile, x.payment))} />
                     </View>
                   </>
                 )}
@@ -297,7 +296,7 @@ export default function InvoicesScreen() {
                         icon="undo"
                         label="Unmatch"
                         disabled={!!busy}
-                        onPress={() => run(`m|${m.deposit.id}`, () => unmatch(store, m.deposit, m.payments, invoicesById, payerNames))}
+                        onPress={() => run(`m|${m.deposit.id}`, () => unmatch(store, m.deposit))}
                       />
                     </View>
                   </>

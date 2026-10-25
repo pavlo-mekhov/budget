@@ -28,11 +28,10 @@ import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
 import { accountRestore, importRecord } from '@/lib/imports';
-import { payerNameId } from '@/lib/invoice-match';
 import { webhookUrl } from '@/lib/invoice-sync';
 import { parseReceiptResult, parseSavedReceipt, receiptErrorMessage } from '@/lib/receipts';
 import { assertRowId } from '@/lib/splits';
-import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, PayerName, Profile, Rule, Transaction } from '@/lib/types';
+import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
 
 import type { FinanceStore } from './store';
 
@@ -85,7 +84,7 @@ const UNSYNCED_AFTER_MS = 3000;
  */
 export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: () => void, app?: FirebaseApp): FinanceStore {
   const userRef = doc(db, 'users', uid);
-  const col = (name: 'accounts' | 'categories' | 'rules' | 'transactions' | 'imports' | 'receipts' | 'invoices' | 'invoicePayments' | 'payerNames' | 'webhookSecrets') =>
+  const col = (name: 'accounts' | 'categories' | 'rules' | 'transactions' | 'imports' | 'receipts' | 'invoices' | 'invoicePayments' | 'webhookSecrets') =>
     collection(db, 'users', uid, name);
   let unsyncedNoticed = false;
 
@@ -122,7 +121,7 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
    * Watch a collection the app only reads: a failure (the rules not deployed yet, say) shows as none. An invoice's
    * or payment's stored `id` (the platform's) replaces its document ID (`<businessId>:<id>`) in fromDoc.
    */
-  function watchAll<T>(name: 'invoices' | 'invoicePayments' | 'payerNames', cb: (rows: T[]) => void) {
+  function watchAll<T>(name: 'invoices' | 'invoicePayments', cb: (rows: T[]) => void) {
     return onSnapshot(
       col(name),
       (s) => cb(s.docs.map((d) => fromDoc<T>(d))),
@@ -348,14 +347,6 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
 
     watchInvoices: (cb) => watchAll<Invoice>('invoices', cb),
     watchInvoicePayments: (cb) => watchAll<InvoicePayment>('invoicePayments', cb),
-    watchPayerNames: (cb) => watchAll<PayerName>('payerNames', cb),
-    async savePayerName(businessId, printed, clientId) {
-      const name: Omit<PayerName, 'id'> = { businessId, name: printed.join(' '), clientId, createdAt: Date.now() };
-      inBackground(setDoc(doc(col('payerNames'), payerNameId(businessId, printed)), name));
-    },
-    async deletePayerName(id) {
-      inBackground(deleteDoc(doc(col('payerNames'), id)));
-    },
     invoiceWebhookUrl(businessId) {
       const projectId = db.app.options.projectId;
       return projectId ? webhookUrl(projectId, uid, businessId, FUNCTIONS_REGION) : null;

@@ -27,8 +27,6 @@ service cloud.firestore {
         && (data.get('notTransferWith', []) is list && data.get('notTransferWith', []).size() <= 100)
         && (data.get('noOtherSide', false) is bool)
         && (data.get('invoicePaymentIds', []) is list && data.get('invoicePaymentIds', []).size() <= 20)
-        && (data.get('learnedPayerNameId', null) == null
-          || (data.learnedPayerNameId is string && data.learnedPayerNameId.size() <= 200))
         && (data.get('invoiceIds', []) is list && data.get('invoiceIds', []).size() <= 20)
         && (data.get('notInvoicePayment', false) is bool)
         && (data.get('notInvoiceMatch', []) is list && data.get('notInvoiceMatch', []).size() <= 100);
@@ -66,8 +64,8 @@ service cloud.firestore {
         || (data.dismissedRecurring is list && data.dismissedRecurring.size() <= 200);
     }
 
-    // Invoice payments the user said need no deposit found (the Invoices screen): at most 500
-    // (MAX_DISMISSED_PAYMENT_CHECKS). As above, the items aren't checked to be strings.
+    // Invoice payments the user said need no deposit found (the Invoices screen), as `<businessId>:<id>`: at
+    // most 500 (MAX_DISMISSED_PAYMENT_CHECKS). As above, the items aren't checked to be strings.
     function isValidDismissedPaymentChecks(data) {
       return data.get('dismissedPaymentChecks', null) == null
         || (data.dismissedPaymentChecks is list && data.dismissedPaymentChecks.size() <= 500);
@@ -174,23 +172,6 @@ service cloud.firestore {
           && request.resource.data.secret.matches('^[0-9a-f]{64}$')
           && request.resource.data.createdAt is int;
         allow delete: if isOwner(uid);
-      }
-
-      // An e-Transfer sender name learned for a client when the user confirms a match (payerNameId). Deleted
-      // when that match is undone (the deposit's learnedPayerNameId).
-      match /payerNames/{nameId} {
-        allow read, delete: if isOwner(uid);
-        allow create, update: if isOwner(uid)
-          && nameId.size() <= 200
-          && request.resource.data.keys().hasOnly(['businessId', 'name', 'clientId', 'createdAt'])
-          && request.resource.data.keys().hasAll(['businessId', 'name', 'clientId', 'createdAt'])
-          && request.resource.data.businessId is string
-          && request.resource.data.businessId.size() <= 128
-          && request.resource.data.name is string
-          && request.resource.data.name.size() <= 100
-          && request.resource.data.clientId is string
-          && request.resource.data.clientId.size() <= 128
-          && request.resource.data.createdAt is int;
       }
 
       // Written once by an import, deleted by its undo (or the account's deletion).

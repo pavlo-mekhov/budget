@@ -3,9 +3,8 @@ import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
 import { accountRestore, importRecord } from '@/lib/imports';
-import { payerNameId } from '@/lib/invoice-match';
 import { assertRowId } from '@/lib/splits';
-import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, PayerName, Profile, Rule, Transaction } from '@/lib/types';
+import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
 
 import type { FinanceStore } from './store';
 
@@ -22,7 +21,6 @@ interface State {
    */
   invoices?: Invoice[];
   invoicePayments?: InvoicePayment[];
-  payerNames?: PayerName[];
 }
 
 const STORAGE_KEY = 'budget-demo-v1';
@@ -213,14 +211,6 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
 
     watchInvoices: (cb) => watch(() => state.invoices ?? [], cb),
     watchInvoicePayments: (cb) => watch(() => state.invoicePayments ?? [], cb),
-    watchPayerNames: (cb) => watch(() => state.payerNames ?? [], cb),
-    async savePayerName(businessId, printed, clientId) {
-      const name: PayerName = { id: payerNameId(businessId, printed), businessId, name: printed.join(' '), clientId, createdAt: Date.now() };
-      commit({ ...state, payerNames: [...(state.payerNames ?? []).filter((n) => n.id !== name.id), name] });
-    },
-    async deletePayerName(id) {
-      commit({ ...state, payerNames: (state.payerNames ?? []).filter((n) => n.id !== id) });
-    },
     // There's no function to post to in the demo.
     invoiceWebhookUrl: () => null,
     async setWebhookSecret() {

@@ -128,7 +128,7 @@ async function send(url, secret, event) {
 ```
 
 - `method` is `etransfer`, `cheque` or `cash`, and `amountCents` is more than 0. `reference` is up to 200 characters, or `null`.
-- `date` is the day you recorded it as paid. e-Transfers are matched to deposits up to 7 days either side of it, including one e-Transfer that paid several of a client's invoices (send a payment for each invoice). Cheques are matched from 3 days before to 14 days after, including several cheques in one deposit. Cash isn't expected in the bank.
+- `date` is the day you recorded it as paid. e-Transfers are matched to deposits up to 7 days either side of it, including one e-Transfer that paid several of a client's invoices (send a payment for each invoice). Cheques are matched from 3 days before to 14 days after, including several cheques in one deposit. Cash isn't expected in the bank. An e-Transfer's sender is matched by the client's name, or as a sender you confirmed for that client before (worked out from your confirmed matches, so unmatching one takes it back). A payment is flagged as having no deposit only once its days are over and every chequing, savings or cash account of the business that statements are imported into has rows past them (a card's statement or a row added by hand doesn't count).
 - A payment is stored once, by its ID within the business. Sending it again is acknowledged and changes nothing. There's no way yet to change or delete a payment once it's sent, so get it right on the platform first.
 - IDs only need to be unique within a business: two businesses can use the same invoice or payment ID.
 

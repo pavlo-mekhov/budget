@@ -12,7 +12,7 @@ import { detectRecurring, upcomingCharges } from '@/lib/recurring';
 import { findRecurring, recurringTotals } from '@/lib/subscriptions';
 import { taxReserve, taxReserveYears, taxYears } from '@/lib/tax-reserve';
 import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
-import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, PayerName, Profile, Rule, Transaction } from '@/lib/types';
+import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
 
 import { useAuth } from './auth';
 import type { FinanceStore } from './store';
@@ -307,25 +307,24 @@ export function usePlan(horizonDays: number, withEveryday: boolean) {
 }
 
 /**
- * Every business's synced invoices, their payments, and the learned e-Transfer sender names; null while loading.
+ * Every business's synced invoices and their payments; null while loading.
  * Only the profile's businesses': a deleted business's stay stored (the app can't delete them) but aren't shown.
  */
 export function useInvoiceData() {
   const { store, profile } = useFinance();
   const [invoices, setInvoices] = useState<Invoice[] | null>(null);
   const [payments, setPayments] = useState<InvoicePayment[] | null>(null);
-  const [payerNames, setPayerNames] = useState<PayerName[] | null>(null);
   useEffect(() => {
-    const subs = [store.watchInvoices(setInvoices), store.watchInvoicePayments(setPayments), store.watchPayerNames(setPayerNames)];
+    const subs = [store.watchInvoices(setInvoices), store.watchInvoicePayments(setPayments)];
     return () => subs.forEach((unsub) => unsub());
   }, [store]);
   const businesses = profile?.businesses;
   return useMemo(() => {
-    if (!invoices || !payments || !payerNames) return null;
+    if (!invoices || !payments) return null;
     const ids = new Set((businesses ?? []).map((b) => b.id));
     const own = <T extends { businessId: string }>(rows: T[]) => rows.filter((r) => ids.has(r.businessId));
-    return { invoices: own(invoices), payments: own(payments), payerNames: own(payerNames) };
-  }, [invoices, payments, payerNames, businesses]);
+    return { invoices: own(invoices), payments: own(payments) };
+  }, [invoices, payments, businesses]);
 }
 
 /** How far back the Invoices screen loads deposits when there's nothing synced to start from. */
@@ -362,7 +361,6 @@ export function useInvoiceReview(businessId: string | undefined) {
       accountsById,
       businesses: businesses ?? [],
       categories,
-      payerNames: data.payerNames,
       dismissedPayments: dismissed,
       today,
     });

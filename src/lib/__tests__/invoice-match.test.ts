@@ -1,16 +1,18 @@
 import { missingBusinessCategories } from '../business';
 import { defaultCategories } from '../defaults';
-import { depositWindow, invoiceBalances, isBusinessDeposit, nameMatchesClient, payerNameId, reviewInvoices, type InvoiceReviewInput } from '../invoice-match';
+import { depositWindow, invoiceBalances, isBusinessDeposit, nameMatchesClient, paymentCheckKey, reviewInvoices, type InvoiceReviewInput } from '../invoice-match';
 import { newWebhookSecret, syncStatus, webhookUrl, WEBHOOK_SECRET } from '../invoice-sync';
-import type { Invoice, InvoicePayment, PayerName, Transaction } from '../types';
+import type { AccountType, Invoice, InvoicePayment, Transaction } from '../types';
 
 const personal = defaultCategories();
 const categories = [...personal, ...missingBusinessCategories(personal)];
-const accountsById = new Map<string, { businessId: string | null; currency: 'CAD' | 'USD' }>([
-  ['biz-chq', { businessId: 'acme', currency: 'CAD' }],
-  ['biz-usd', { businessId: 'acme', currency: 'USD' }],
-  ['other-chq', { businessId: 'other', currency: 'CAD' }],
-  ['chq', { businessId: null, currency: 'CAD' }],
+const accountsById = new Map<string, { businessId: string | null; currency: 'CAD' | 'USD'; type: AccountType }>([
+  ['biz-chq', { businessId: 'acme', currency: 'CAD', type: 'chequing' }],
+  ['biz-usd', { businessId: 'acme', currency: 'USD', type: 'chequing' }],
+  ['biz-sav', { businessId: 'acme', currency: 'CAD', type: 'savings' }],
+  ['biz-card', { businessId: 'acme', currency: 'CAD', type: 'credit' }],
+  ['other-chq', { businessId: 'other', currency: 'CAD', type: 'chequing' }],
+  ['chq', { businessId: null, currency: 'CAD', type: 'chequing' }],
 ]);
 const businesses = [{ id: 'acme' }, { id: 'other' }];
 
@@ -58,7 +60,7 @@ const pay = (id: string, invoiceId: string, amountCents: number, date: string, m
 });
 
 const review = (patch: Partial<InvoiceReviewInput>) =>
-  reviewInvoices({ businessId: 'acme', invoices: [], payments: [], transactions: [], accountsById, businesses, categories, payerNames: [], today: '2026-10-25', ...patch });
+  reviewInvoices({ businessId: 'acme', invoices: [], payments: [], transactions: [], accountsById, businesses, categories, today: '2026-10-25', ...patch });
 
 const ids = (rows: { id: string }[]) => rows.map((r) => r.id);
 
@@ -117,10 +119,10 @@ describe('nameMatchesClient', () => {
   });
 });
 
-describe('payerNameId', () => {
-  it('is one per business and name', () => {
-    expect(payerNameId('acme', ['RYAN', 'X'])).toBe('acme--ryan-x');
-    expect(payerNameId('other', ['RYAN', 'X'])).not.toBe(payerNameId('acme', ['RYAN', 'X']));
+describe('paymentCheckKey', () => {
+  it('is one per business and payment ID, as the payment’s document ID is', () => {
+    expect(paymentCheckKey(pay('p1', 'inv1', 100, '2026-10-01'))).toBe('acme:p1');
+    expect(paymentCheckKey({ businessId: 'other', id: 'p1' })).not.toBe(paymentCheckKey({ businessId: 'acme', id: 'p1' }));
   });
 });
 
@@ -174,17 +176,59 @@ describe('reviewInvoices: e-Transfers', () => {
     }
   });
 
-  it('uses a sender name learned for the client, and not one learned for another client', () => {
-    const payments = [pay('p1', 'inv1', 113000, '2026-10-10')];
-    const deposit = tx('d1', '2026-10-10', 113000, 'E-TRANSFER RECEIVED J SMITH');
-    const name = (clientId: string): PayerName => ({ id: payerNameId('acme', ['J', 'SMITH']), businessId: 'acme', name: 'J SMITH', clientId, createdAt: 0 });
-    expect(review({ invoices, payments, transactions: [deposit], payerNames: [name('c-ryan')] }).suggestions.map((s) => s.reason)).toEqual(['learned-name']);
-    expect(review({ invoices, payments, transactions: [deposit], payerNames: [name('c-other')] }).suggestions).toEqual([]);
-    // Another business's name doesn't count.
-    expect(review({ invoices, payments, transactions: [deposit], payerNames: [{ ...name('c-ryan'), businessId: 'other' }] }).suggestions).toEqual([]);
-    // Learned for another client, it isn't this one's even when the name looks like it.
-    const ryan = tx('d2', '2026-10-10', 113000, 'E-TRANSFER RECEIVED RYAN X');
-    expect(review({ invoices, payments, transactions: [ryan], payerNames: [{ ...name('c-other'), name: 'RYAN X' }] }).suggestions).toEqual([]);
+  describe('senders learned from confirmed matches', () => {
+    const olga = { id: 'c-olga', name: 'Olga Petrova' };
+    // An earlier e-Transfer, confirmed for the invoice `invoiceId`.
+    const confirmed = (id: string, invoiceId: string, description = 'E-TRANSFER RECEIVED J SMITH', patch: Partial<Transaction> = {}) => ({
+      payment: pay(`p-${id}`, invoiceId, 1000, '2026-09-10', 'etransfer', { businessId: patch.accountId === 'other-chq' ? 'other' : 'acme' }),
+      deposit: tx(id, '2026-09-10', 1000, description, { invoicePaymentIds: [`p-${id}`], ...patch }),
+    });
+    const earlier = [inv('old-ryan', 1000, { status: 'paid' }), inv('old-olga', 1000, { status: 'paid', client: olga })];
+    const ryanPays = pay('p1', 'inv1', 113000, '2026-10-10');
+    const olgaPays = pay('p2', 'inv2', 70000, '2026-10-10');
+    const open = [inv('inv1', 113000), inv('inv2', 70000, { client: olga })];
+    const reasons = (before: { payment: InvoicePayment; deposit: Transaction }[], deposits: Transaction[]) =>
+      review({
+        invoices: [...earlier, ...open, inv('old-ryan', 1000, { businessId: 'other' })],
+        payments: [...before.map((b) => b.payment), ryanPays, olgaPays],
+        transactions: [...before.map((b) => b.deposit), ...deposits],
+      }).suggestions.map((s) => [s.deposit.id, s.payments[0].id, s.reason]);
+    const forRyan = tx('d1', '2026-10-10', 113000, 'E-TRANSFER RECEIVED J SMITH');
+    const forOlga = tx('d2', '2026-10-10', 70000, 'E-TRANSFER RECEIVED J SMITH');
+
+    it('suggests a sender confirmed for the client before, though the name isn’t theirs', () => {
+      expect(reasons([], [forRyan])).toEqual([]);
+      expect(reasons([confirmed('d0', 'old-ryan')], [forRyan])).toEqual([['d1', 'p1', 'learned-name']]);
+      // Another business's match doesn't count.
+      expect(reasons([confirmed('d0', 'old-ryan', undefined, { accountId: 'other-chq' })], [forRyan])).toEqual([]);
+    });
+
+    it('learns a sender who pays for two clients for both', () => {
+      const both = [confirmed('d0', 'old-ryan'), confirmed('d9', 'old-olga')];
+      expect(reasons(both, [forRyan, forOlga]).sort()).toEqual([
+        ['d1', 'p1', 'learned-name'],
+        ['d2', 'p2', 'learned-name'],
+      ]);
+    });
+
+    it('still matches by name a client the sender wasn’t confirmed for', () => {
+      const ryan = tx('d1', '2026-10-10', 113000, 'E-TRANSFER RECEIVED RYAN X');
+      expect(reasons([confirmed('d0', 'old-olga', 'E-TRANSFER RECEIVED RYAN X')], [ryan])).toEqual([['d1', 'p1', 'name']]);
+    });
+
+    it('takes back what a mistaken confirm taught once it’s unmatched', () => {
+      const before = [confirmed('d0', 'old-ryan')];
+      const mistake = confirmed('d9', 'old-olga');
+      expect(reasons(before, [forRyan, forOlga])).toEqual([['d1', 'p1', 'learned-name']]);
+      // Confirmed for Olga by mistake: Ryan's sender still, and Olga's too for now.
+      expect(reasons([...before, mistake], [forRyan, forOlga]).sort()).toEqual([
+        ['d1', 'p1', 'learned-name'],
+        ['d2', 'p2', 'learned-name'],
+      ]);
+      // Unmatched: as before it.
+      const unmatched = { ...mistake, deposit: { ...mistake.deposit, invoicePaymentIds: [] } };
+      expect(reasons([...before, unmatched], [forRyan, forOlga])).toEqual([['d1', 'p1', 'learned-name']]);
+    });
   });
 
   it('pairs one to one: the surer reason first, then the closest day', () => {
@@ -220,14 +264,16 @@ describe('reviewInvoices: e-Transfers', () => {
     const deposit = tx('d', '2026-10-11', 50000, 'E-TRANSFER RECEIVED J SMITH');
     const invoices2 = [inv('inv1', 30000), inv('inv2', 20000, { client: { id: 'c-jane', name: 'Jane Smith' } })];
     const payments = [pay('p1', 'inv1', 30000, '2026-10-10'), pay('p2', 'inv2', 20000, '2026-10-10')];
-    // inv1 is Ryan Xu's, and J SMITH isn't his name.
+    // inv1 is Ryan Xu's, and J SMITH isn't his name: only inv2 (Jane Smith's) is the sender's.
     expect(review({ invoices: invoices2, payments, transactions: [deposit] }).suggestions).toEqual([]);
-    // Learned for Ryan: inv1 is his now, but inv2 is Jane's, so still none.
-    const learnedRyan: PayerName = { id: payerNameId('acme', ['J', 'SMITH']), businessId: 'acme', name: 'J SMITH', clientId: 'c-ryan', createdAt: 0 };
-    expect(review({ invoices: invoices2, payments, transactions: [deposit], payerNames: [learnedRyan] }).suggestions).toEqual([]);
-    // Both Ryan's, and the name is learned for him.
+    // J SMITH confirmed for Ryan before: inv1 is the sender's too.
+    const old = inv('inv0', 1000, { status: 'paid' });
+    const learned = { invoices: [old], payments: [pay('p0', 'inv0', 1000, '2026-09-10')], transactions: [tx('d0', '2026-09-10', 1000, 'E-TRANSFER RECEIVED J SMITH', { invoicePaymentIds: ['p0'] })] };
+    const withLearned = (invoices: Invoice[], more: InvoicePayment[], t: Transaction) =>
+      review({ invoices: [...learned.invoices, ...invoices], payments: [...learned.payments, ...more], transactions: [...learned.transactions, t] });
+    expect(withLearned(invoices2, payments, deposit).suggestions.map((s) => [s.reason, ids(s.payments)])).toEqual([['etransfers', ['p1', 'p2']]]);
     const ryans = [inv('inv1', 30000), inv('inv2', 20000)];
-    expect(review({ invoices: ryans, payments, transactions: [deposit], payerNames: [learnedRyan] }).suggestions.map((s) => [s.reason, ids(s.payments)])).toEqual([['etransfers', ['p1', 'p2']]]);
+    expect(withLearned(ryans, payments, deposit).suggestions.map((s) => [s.reason, ids(s.payments)])).toEqual([['etransfers', ['p1', 'p2']]]);
     // A payment more than a week off isn't in the e-Transfer's days.
     const late = [pay('p1', 'inv1', 30000, '2026-10-10'), pay('p2', 'inv2', 20000, '2026-10-19')];
     expect(review({ invoices: ryans, payments: late, transactions: [{ ...deposit, description: 'E-TRANSFER RECEIVED RYAN X' }] }).suggestions).toEqual([]);
@@ -306,8 +352,38 @@ describe('reviewInvoices: what’s checked both ways', () => {
     // Its days aren't over yet.
     expect(ids(review({ invoices, payments, transactions: [later], today: '2026-10-08' }).waiting)).toEqual(['p1']);
     // Dismissed: neither.
-    const dismissed = review({ invoices, payments, transactions: [later], dismissedPayments: ['p1'] });
+    const dismissed = review({ invoices, payments, transactions: [later], dismissedPayments: ['acme:p1'] });
     expect([dismissed.paidNoDeposit, dismissed.waiting]).toEqual([[], []]);
+    // Another business's payment with that ID dismissed, or an entry without the business: still flagged.
+    for (const dismissedPayments of [['other:p1'], ['p1']]) {
+      expect(review({ invoices, payments, transactions: [later], dismissedPayments }).paidNoDeposit).toHaveLength(1);
+    }
+  });
+
+  it('counts a statement as covering the days only from imported rows of every account deposits go into', () => {
+    const invoices = [inv('inv1', 113000, { status: 'paid' })];
+    const payments = [pay('p1', 'inv1', 113000, '2026-10-01')];
+    const chequing = tx('c', '2026-10-07', -500, 'BANK FEE');
+    const status = (transactions: Transaction[]) => {
+      const r = review({ invoices, payments, transactions });
+      return r.paidNoDeposit.length ? 'flagged' : r.waiting.length ? 'waiting' : 'none';
+    };
+    // Chequing imported only to the 7th; the window ends on the 8th.
+    expect(status([chequing])).toBe('waiting');
+    // A card's later statement, or a row added by hand, doesn't cover chequing.
+    expect(status([chequing, tx('card', '2026-10-20', -500, 'COFFEE', { accountId: 'biz-card' })])).toBe('waiting');
+    expect(status([chequing, tx('m', '2026-10-20', -500, 'CASH', { source: 'manual' })])).toBe('waiting');
+    expect(status([chequing, tx('m', '2026-10-20', -500, 'CASH', { source: 'manual' }), { ...chequing, id: 'c2', date: '2026-10-20' }])).toBe('flagged');
+    // Two accounts deposits go into: both need a statement past the 8th.
+    const savings = tx('s', '2026-10-20', 100, 'INTEREST', { accountId: 'biz-sav' });
+    expect(status([{ ...chequing, date: '2026-10-20' }, { ...savings, date: '2026-10-07' }])).toBe('waiting');
+    expect(status([{ ...chequing, date: '2026-10-20' }, savings])).toBe('flagged');
+    // No statement imported at all: it waits.
+    expect(status([tx('m', '2026-10-20', -500, 'CASH', { source: 'manual' })])).toBe('waiting');
+    // A business with no account of its own: the accounts its deposits are in.
+    const personal = (patch: Partial<Transaction>) => tx('x', '2026-10-20', 100, 'x', { accountId: 'chq', ...patch });
+    expect(status([personal({ id: 'dep', date: '2026-10-05', businessId: 'acme' }), personal({ id: 'fee', amountCents: -500 })])).toBe('flagged');
+    expect(status([personal({ id: 'dep', date: '2026-10-05', businessId: 'acme' })])).toBe('waiting');
   });
 
   it('offers deposits of the same amount that weren’t suggested, such as an e-Transfer from another name', () => {

@@ -3,12 +3,12 @@ import { eTransferName, normalizePattern } from './categorize';
 import { addDays, daysBetween } from './dates';
 import { totalsByCurrency, type CurrencyTotals } from './money';
 import { isSplit } from './splits';
-import type { Account, Business, Category, Currency, Invoice, InvoicePayment, PayerName, Transaction } from './types';
+import type { Account, AccountType, Business, Category, Currency, Invoice, InvoicePayment, Transaction } from './types';
 
 /**
  * Invoices and the payments recorded on them in the user's invoicing platform, checked against the bank's
  * deposits. A payment by e-Transfer matches a deposit of the same amount from the client (by the sender's
- * name, or a name the user confirmed for that client before), a few days either side, or with the client's
+ * name, or a sender the user confirmed for that client before), a few days either side, or with the client's
  * other payments when one e-Transfer paid several invoices; a cheque matches a deposit of the same amount, or
  * with others deposited together, in the days after. Cash isn't expected in the bank. Matches are only
  * suggested: the user confirms them (Transaction.invoicePaymentIds).
@@ -92,11 +92,10 @@ export interface InvoiceReviewInput {
   payments: InvoicePayment[];
   /** Whole rows (not split parts), covering the payments' days. */
   transactions: Transaction[];
-  accountsById: Map<string, Pick<Account, 'businessId' | 'currency'>>;
+  accountsById: Map<string, Pick<Account, 'businessId' | 'currency' | 'type'>>;
   businesses: Pick<Business, 'id'>[];
   categories: Pick<Category, 'id' | 'group' | 't2125'>[];
-  payerNames: PayerName[];
-  /** Payment IDs the user said need no deposit (Profile.dismissedPaymentChecks). */
+  /** Payments the user said need no deposit, by paymentCheckKey (Profile.dismissedPaymentChecks). */
   dismissedPayments?: string[];
   today: string;
 }
@@ -145,10 +144,19 @@ export function nameMatchesClient(printed: string[], clientName: string): boolea
   return full > 0;
 }
 
-/** A learned sender name's document ID: one per business and name, so confirming again overwrites. */
-export function payerNameId(businessId: string, printed: string[]): string {
-  return `${businessId}--${printed.join('-').toLowerCase()}`.slice(0, 200);
+/**
+ * How a dismissed payment check is stored (Profile.dismissedPaymentChecks): `<businessId>:<id>`, as the payment's
+ * document ID is, since two businesses can use the same payment ID. An entry without the business never matches.
+ */
+export function paymentCheckKey(p: Pick<InvoicePayment, 'businessId' | 'id'>): string {
+  return `${p.businessId}:${p.id}`;
 }
+
+/** Accounts deposits go into: not a card, a loan or an investment account. */
+const DEPOSIT_ACCOUNT_TYPES = new Set<AccountType>(['chequing', 'savings', 'cash']);
+
+/** A row from a statement file, not one added by hand (which can be dated today, before its statement is in). */
+const isImported = (t: Transaction) => t.source === 'csv' || t.source === 'ofx' || t.source === 'pdf';
 
 /**
  * Is this row one of the business's deposits that could be an invoice payment? Money in, the business's
@@ -183,7 +191,6 @@ export function reviewInvoices(input: InvoiceReviewInput): InvoiceReview {
   const currencyOf = (t: Transaction): Currency | undefined => accountsById.get(t.accountId)?.currency;
   // A payment is in its invoice's currency; one whose invoice hasn't arrived yet is taken to be in CAD.
   const currencyOfPayment = (p: InvoicePayment): Currency => invoicesById.get(p.invoiceId)?.currency ?? 'CAD';
-  const learned = new Map(input.payerNames.filter((n) => n.businessId === businessId).map((n) => [n.name, n.clientId]));
   const byDate = (a: Transaction, b: Transaction) => b.date.localeCompare(a.date) || a.id.localeCompare(b.id);
 
   // Confirmed: whatever the row is now, its payments are matched.
@@ -197,6 +204,20 @@ export function reviewInvoices(input: InvoiceReviewInput): InvoiceReview {
       return { deposit, payments: found };
     });
 
+  // Senders learned from the confirmed e-Transfers: each sender's name, for the clients of the invoices it paid.
+  // Worked out from the matches rather than stored, so a sender who pays for two clients is learned for both,
+  // and unmatching a mistaken confirm takes back what it taught.
+  const learned = new Map<string, Set<string>>();
+  for (const m of matched) {
+    const printed = eTransferName(m.deposit.description);
+    if (!printed) continue;
+    const name = printed.join(' ');
+    for (const p of m.payments) {
+      const clientId = invoicesById.get(p.invoiceId)?.client.id;
+      if (clientId) learned.set(name, (learned.get(name) ?? new Set()).add(clientId));
+    }
+  }
+
   const open = owned.filter((t) => !t.invoicePaymentIds?.length && isBusinessDeposit(t, businessId, accountsById, businesses, categoriesById));
   const pending = payments.filter((p) => !matchedIds.has(p.id) && p.method !== 'cash');
   const cash = payments.filter((p) => p.method === 'cash' && !matchedIds.has(p.id));
@@ -207,13 +228,14 @@ export function reviewInvoices(input: InvoiceReviewInput): InvoiceReview {
     return t.date >= from && t.date <= to;
   };
 
-  /** Is the e-Transfer's sender the client of the payment's invoice? By a name learned for them, or theirs. */
+  /**
+   * Is the e-Transfer's sender the client of the payment's invoice? By a sender confirmed for them before, or
+   * their name. A sender confirmed only for other clients may still be this one's (a parent paying for two).
+   */
   function sender(printed: string[], p: InvoicePayment): 'learned-name' | 'name' | null {
     const invoice = invoicesById.get(p.invoiceId);
     if (!invoice) return null;
-    const client = learned.get(printed.join(' '));
-    // A name the user confirmed for another client isn't this one's.
-    if (client !== undefined) return client === invoice.client.id ? 'learned-name' : null;
+    if (learned.get(printed.join(' '))?.has(invoice.client.id)) return 'learned-name';
     return nameMatchesClient(printed, invoice.client.name) ? 'name' : null;
   }
 
@@ -267,16 +289,26 @@ export function reviewInvoices(input: InvoiceReviewInput): InvoiceReview {
     if (group) take({ deposit: t, payments: group, reason: printed ? 'etransfers' : 'cheques', days: Math.max(...group.map((p) => Math.abs(daysBetween(p.date, t.date)))) });
   }
 
-  // The rest of the payments: flagged once their days are over and a statement covers them.
-  const businessAccounts = new Set([...accountsById].filter(([, a]) => a.businessId === businessId).map(([id]) => id));
-  const statementRows = input.transactions.filter((t) => businessAccounts.has(t.accountId));
-  const coveredTo = (statementRows.length ? statementRows : input.transactions).reduce((max, t) => (t.date > max ? t.date : max), '');
+  // The rest of the payments: flagged once their days are over and statements cover them. Covered: up to the
+  // last imported row of each account a deposit can go into, the earliest of them, since the deposit can be in
+  // any (a card's statement, or a row added by hand, says nothing about chequing). The business's own accounts;
+  // with none imported, the ones its deposits are in (a personal account, set on each row).
+  const lastImported = new Map<string, string>();
+  for (const t of input.transactions) {
+    const type = accountsById.get(t.accountId)?.type;
+    if (type && DEPOSIT_ACCOUNT_TYPES.has(type) && isImported(t) && t.date > (lastImported.get(t.accountId) ?? '')) lastImported.set(t.accountId, t.date);
+  }
+  const ownAccounts = [...lastImported].filter(([id]) => accountsById.get(id)?.businessId === businessId);
+  const depositAccounts = new Set(owned.filter((t) => t.amountCents > 0).map((t) => t.accountId));
+  const covering = ownAccounts.length ? ownAccounts : [...lastImported].filter(([id]) => depositAccounts.has(id));
+  // No statement imported: nothing is covered, so every payment waits.
+  const coveredTo = covering.reduce((min, [, date]) => (!min || date < min ? date : min), '');
   const dismissed = new Set(input.dismissedPayments ?? []);
   const offered = new Set<string>();
   const paidNoDeposit: PaidNoDeposit[] = [];
   const waiting: InvoicePayment[] = [];
   for (const p of pending) {
-    if (usedPayments.has(p.id) || dismissed.has(p.id)) continue;
+    if (usedPayments.has(p.id) || dismissed.has(paymentCheckKey(p))) continue;
     const { to } = depositWindow(p);
     if (!(to < today && to <= coveredTo)) {
       waiting.push(p);

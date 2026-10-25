@@ -177,16 +177,6 @@ export interface InvoicePayment {
   receivedAt: number;
 }
 
-/** A learned "e-Transfer sender name → client": written when the user confirms a match. users/{uid}/payerNames/{id}. */
-export interface PayerName {
-  id: string;
-  businessId: string;
-  /** The sender's name as eTransferName reads it, words joined by spaces ("RYAN X"). */
-  name: string;
-  clientId: string;
-  createdAt: number;
-}
-
 /**
  * The user's GST/HST registration. It's the person's, not a business's: a sole proprietor's businesses share
  * one registration (one business number) and file one return covering all of them.
@@ -240,8 +230,6 @@ export interface Transaction {
   noOtherSide?: boolean;
   /** For a deposit: the invoice payments (InvoicePayment IDs, of the deposit's business) the user confirmed it's the money for. */
   invoicePaymentIds?: string[];
-  /** The PayerName that confirming the match created (null or unset: none), so unmatching it can take it back. */
-  learnedPayerNameId?: string | null;
   /** For a deposit: invoices the user said it pays, before the invoicing platform recorded the payment. */
   invoiceIds?: string[];
   /** User said this deposit isn't an invoice payment, so it isn't listed on the Invoices screen. */
@@ -298,7 +286,7 @@ export interface Profile {
   taxSavingsAccountId?: string | null;
   /** Merchant keys (merchantKey) the user said aren't recurring charges or deposits: the Plan tab leaves them out. */
   dismissedRecurring?: string[];
-  /** Invoice payments the user said need no deposit found (paid into an account not tracked here): the Invoices screen stops flagging them. */
+  /** Invoice payments the user said need no deposit found (paid into an account not tracked here), as `<businessId>:<id>` (paymentCheckKey): the Invoices screen stops flagging them. */
   dismissedPaymentChecks?: string[];
   createdAt: number;
 }
