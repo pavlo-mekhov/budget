@@ -1,6 +1,7 @@
 import { summarizeMonth } from '@/lib/budget';
 import { categorize } from '@/lib/categorize';
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
+import { findCrossFormatRows } from '@/lib/imports';
 import { findOneSidedTransfers, findTransferPairs } from '@/lib/transfers';
 import type { Account, NewTransaction, Transaction } from '@/lib/types';
 
@@ -102,18 +103,48 @@ describe('transfer actions', () => {
     ]);
   });
 
-  it('adds the other side to an account with no statement, and unlinking removes it', async () => {
+  it('adds the other side to an account with no statement, and unlinking frees both, keeping it', async () => {
     const { store, byId } = await setup([{ ...tx('neo', 'chq', -25000, 'Transfer to Savings'), categoryId: 'shopping' }]);
     await addOtherSide(store, (await byId()).get('neo')!, accountsById.get('sav')!, accountsById, categories);
     let rows = await byId();
     const side = [...rows.values()].find((t) => t.source === 'transfer')!;
     expect(side).toMatchObject({ accountId: 'sav', amountCents: 25000, transferId: 'neo', categoryId: 'transfer' });
     expect(rows.get('neo')).toMatchObject({ transferId: side.id, categoryId: 'transfer' });
-    // From the created side too: it goes, and the original is freed.
+    // From the created side too: it stays, out of the budget, and the original gets its category back.
     await unlink(store, side, categories);
     rows = await byId();
-    expect(rows.has(side.id)).toBe(false);
+    expect(rows.get(side.id)).toMatchObject({ accountId: 'sav', amountCents: 25000, transferId: null, categoryId: 'transfer' });
     expect(rows.get('neo')).toMatchObject({ transferId: null, categoryId: 'shopping' });
+  });
+
+  describe('an added side a later statement skipped as its twin', () => {
+    async function imported() {
+      const { store, byId } = await setup([{ ...tx('chq-row', 'chq', -50000, 'Transfer to Savings'), date: '2026-10-03' }]);
+      await addOtherSide(store, (await byId()).get('chq-row')!, accountsById.get('sav')!, accountsById, categories);
+      const statement = [{ ...tx('sav-row', 'sav', 50000, 'Transfer from Chequing'), date: '2026-10-03', source: 'pdf' as const }];
+      const twins = findCrossFormatRows(statement, [...(await byId()).values()]);
+      expect(twins).toEqual(new Set(['sav-row']));
+      await store.addTransactions(statement.filter((t) => !twins.has(t.id)));
+      const savBalance = async () => [...(await byId()).values()].filter((t) => t.accountId === 'sav').reduce((sum, t) => sum + t.amountCents, 0);
+      expect(await savBalance()).toBe(50000);
+      return { store, byId, savBalance };
+    }
+
+    it('survives unlinking the original', async () => {
+      const { store, byId, savBalance } = await imported();
+      await unlink(store, (await byId()).get('chq-row')!, categories);
+      expect(await savBalance()).toBe(50000);
+    });
+
+    it('survives deleting the original, as the editor does', async () => {
+      const { store, byId, savBalance } = await imported();
+      await unlink(store, (await byId()).get('chq-row')!, categories);
+      await store.deleteTransaction('chq-row');
+      const rows = await byId();
+      expect(rows.has('chq-row')).toBe(false);
+      expect([...rows.values()]).toEqual([expect.objectContaining({ accountId: 'sav', source: 'transfer', transferId: null })]);
+      expect(await savBalance()).toBe(50000);
+    });
   });
 
   it('remembers a transaction isn’t a transfer', async () => {

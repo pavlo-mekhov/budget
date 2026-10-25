@@ -57,18 +57,20 @@ function datesAround(date: string): string[] {
 }
 
 /**
- * Undo a link, before deleting a side or when the user unlinks it. A side this app created goes with it;
- * a real one is freed, getting back the category it had before the link if it's still filed as a transfer
- * (a category the user chose since stays). Reading the other side needs the server, as imports do.
+ * Undo a link, before deleting a side or when the user unlinks it. Both sides are freed, never deleted: a
+ * side this app created may since stand in for a statement's row (that import skipped the row as its twin),
+ * so it stays as a row of its own. Each side gets back the category it had before the link if it's still
+ * filed as a transfer (a category the user chose since stays). A created side had none before, so it keeps
+ * its transfer category and stays out of the budget, which counts the money once, through the original's
+ * category. Reading the other side needs the server, as imports do.
  */
 export async function unlink(store: FinanceStore, t: Transaction, categories: Category[]) {
   const otherId = t.transferId;
   if (!otherId) return;
   // Not found if its date was edited since: it's freed all the same, keeping its category.
-  const other = isCreatedSide(otherId) ? undefined : (await store.getTransactionsOn(datesAround(t.date))).find((o) => o.id === otherId);
+  const other = (await store.getTransactionsOn(datesAround(t.date))).find((o) => o.id === otherId);
   const transferIds = new Set(categories.filter((c) => c.group === 'transfer').map((c) => c.id));
   const free = (id: string, row: Transaction | undefined) => {
-    if (isCreatedSide(id)) return store.deleteTransaction(id);
     const before = row?.categoryBeforeTransfer;
     const restore = before !== undefined && !!row?.categoryId && transferIds.has(row.categoryId);
     return store.updateTransaction(id, restore ? { transferId: null, categoryId: before } : { transferId: null });

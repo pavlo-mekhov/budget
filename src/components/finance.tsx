@@ -264,9 +264,10 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
     });
     if (!ok) return;
     try {
-      // Free the other side of a transfer, or delete it if this app created it.
+      // Free the other side of a transfer, then delete only this one: an added other side stays, as it may
+      // stand in for a row its account's statement skipped.
       await unlink(store, transaction, categories);
-      if (!isCreatedSide(transaction.id)) await store.deleteTransaction(transaction.id);
+      await store.deleteTransaction(transaction.id);
       onClose();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not delete.');
@@ -352,9 +353,9 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
         <View style={styles.rememberBox}>
           <ThemedText type="small" themeColor="textSecondary">
             {isCreatedSide(transaction.id)
-              ? 'Added as the other side of a transfer. Unlinking removes it.'
+              ? 'Added as the other side of a transfer. Unlinking keeps it here as a transaction of its own.'
               : isCreatedSide(transaction.transferId)
-                ? 'A transfer: its other side was added to the other account by hand. Unlinking removes that side.'
+                ? 'A transfer: its other side was added to the other account by hand. Unlinking or deleting this one keeps that side.'
                 : 'A transfer between two of your accounts, linked to its other side.'}
           </ThemedText>
           <Button size="sm" label="Unlink" onPress={unlinkTransfer} style={{ alignSelf: 'flex-start' }} />
