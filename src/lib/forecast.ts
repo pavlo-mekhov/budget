@@ -15,7 +15,8 @@ import type { Account, AccountType, Category, Transaction } from './types';
  *   and registered accounts (TFSA, RRSP, FHSA) and USD accounts are left out, and so is the tax savings
  *   account, as its money is kept for tax. A monthly transfer into a loan, investment, registered or
  *   USD account (a mortgage payment, a TFSA contribution) is a charge, and one out of them a deposit
- *   (findRecurring); one into the tax savings account isn't, as the tax counts on its due date.
+ *   (findRecurring); one into the tax savings account isn't, whatever its type, as the tax counts on its
+ *   due date (transferAccountIds).
  * - What's expected: the monthly charges and deposits findRecurring found, not dismissed and not looking
  *   cancelled, on the forecast's accounts. A charge that's late (expected on or before today, not seen) is
  *   counted tomorrow, once; a late deposit isn't counted until it shows up, so the forecast errs low.
@@ -39,6 +40,16 @@ const CASH_TYPES = new Set<AccountType>(['chequing', 'savings', 'cash']);
 /** The accounts the forecast adds up: CAD chequing, savings, cash and credit cards, but not the tax savings account. */
 export function forecastAccounts<A extends Pick<Account, 'id' | 'type' | 'currency'>>(accounts: A[], taxSavingsAccountId?: string | null): A[] {
   return accounts.filter((a) => a.currency === 'CAD' && (CASH_TYPES.has(a.type) || a.type === 'credit') && a.id !== taxSavingsAccountId);
+}
+
+/**
+ * findRecurring's cashAccountIds: the forecast's accounts and the tax savings account, whatever its type (a
+ * TFSA, an investment account). A transfer into it isn't a charge: that money pays tax, which counts on its due date.
+ */
+export function transferAccountIds(accounts: Pick<Account, 'id' | 'type' | 'currency'>[], taxSavingsAccountId?: string | null): Set<string> {
+  const ids = new Set(forecastAccounts(accounts).map((a) => a.id));
+  if (taxSavingsAccountId) ids.add(taxSavingsAccountId);
+  return ids;
 }
 
 /** The forecast's starting point: each account's balance now (`now`, else its stored one), what's owed on a card taken off. */

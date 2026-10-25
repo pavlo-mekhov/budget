@@ -113,7 +113,8 @@ export const isIncomeCategory = (c: Pick<Category, 'id' | 'group' | 't2125'>) =>
  * isn't. One from there to an account outside it (a mortgage or loan payment, a TFSA contribution), or in
  * from one (from a USD or investment account), or whose other side isn't loaded, is kept whatever its
  * category, as money out or in, named for its category unless that's a transfer one: "Transfer" says
- * nothing, and the bank's words for it can be the same for different accounts.
+ * nothing, and the bank's words for it can be the same for different accounts. One marked as having no
+ * other side here (noOtherSide: to or from an account not tracked, like Neo Savings) is kept the same way.
  */
 export function ownedRows<T extends Transaction>(
   transactions: T[],
@@ -127,8 +128,8 @@ export function ownedRows<T extends Transaction>(
   const result: T[] = [];
   for (const t of transactions) {
     if ((accountsById.get(t.accountId)?.currency ?? 'CAD') !== 'CAD') continue;
-    if (t.transferId) {
-      const other = byId.get(t.transferId);
+    if (t.transferId || t.noOtherSide) {
+      const other = t.transferId ? byId.get(t.transferId) : undefined;
       if (!cashAccountIds.has(t.accountId) || (other && cashAccountIds.has(other.accountId))) continue;
       const category = t.categoryId ? categoriesById.get(t.categoryId) : undefined;
       const description = category && category.group !== 'transfer' ? category.name : t.description;

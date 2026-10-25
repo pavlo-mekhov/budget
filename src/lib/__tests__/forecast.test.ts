@@ -8,6 +8,7 @@ import {
   occurrences,
   recurringKeysToSkip,
   startingBalance,
+  transferAccountIds,
   type Forecast,
 } from '../forecast';
 import { findRecurring, type RecurringItem } from '../subscriptions';
@@ -80,6 +81,14 @@ describe('forecastAccounts', () => {
     ];
     expect(forecastAccounts(accounts, 'tax').map((a) => a.id)).toEqual(['chq', 'sav', 'cash', 'visa']);
     expect(forecastAccounts(accounts).map((a) => a.id)).toContain('tax');
+  });
+});
+
+describe('transferAccountIds', () => {
+  it('is the forecast’s accounts and the tax savings account, whatever its type', () => {
+    const accounts = [account('chq', 'chequing', 0), account('visa', 'credit', 0), account('loan', 'loan', 0), account('tax', 'tfsa', 0)];
+    expect([...transferAccountIds(accounts, 'tax')]).toEqual(['chq', 'visa', 'tax']);
+    expect([...transferAccountIds(accounts)]).toEqual(['chq', 'visa']);
   });
 });
 
@@ -212,6 +221,23 @@ describe('forecast', () => {
     it('lets an amount due after the forecast use the savings only after the earlier ones', () => {
       const items = [due('income', '2026', '2027-04-30', 339000), due('hst', 'Q3 2026', '2026-10-31', 65000)];
       expect(run({ tax: { items, savingsCents: 65000 } }).events).toEqual([]);
+    });
+
+    it('doesn’t count a monthly transfer into a tax savings TFSA too: the tax counts on its due date', () => {
+      const accounts = [account('chq', 'chequing', 0), account('visa', 'credit', 0), account('taxtfsa', 'tfsa', 0)];
+      const rows = ['2026-06', '2026-07', '2026-08', '2026-09', '2026-10'].flatMap((m) => [
+        tx('chq', `${m}-15`, -100000, 'INTERNET TRANSFER 000321', 'tfsa', { id: `tax-${m}`, transferId: `tax-in-${m}` }),
+        tx('taxtfsa', `${m}-15`, 100000, 'TRANSFER IN', 'transfer', { id: `tax-in-${m}`, transferId: `tax-${m}` }),
+      ]);
+      const input = {
+        ...common(rows),
+        accountsById: new Map(['chq', 'visa', 'taxtfsa'].map((id) => [id, { businessId: null, currency: 'CAD' as const }])),
+        cashAccountIds: transferAccountIds(accounts, 'taxtfsa'),
+      };
+      const recurring = [...findRecurring({ ...input, direction: 'out' }), ...findRecurring({ ...input, direction: 'in' })];
+      const f = run({ horizonDays: 90, recurring, tax: { items: [due('hst', 'Q3 2026', '2026-10-31', 300000)], savingsCents: 0 } });
+      expect(f.events.map((e) => [e.date, e.kind, e.cents])).toEqual([['2026-10-31', 'tax', -300000]]);
+      expect(f.days[90].cents).toBe(100000 - 300000);
     });
   });
 

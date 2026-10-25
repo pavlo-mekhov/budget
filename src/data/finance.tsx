@@ -4,7 +4,7 @@ import { averageMonthlyIncome, computeSafeToSpend, summarizeMonth } from '@/lib/
 import { expandSplits, householdTransactions, rowsAsSpent } from '@/lib/splits';
 import { balancesFrom, computedBalance, reconcileStatements, type AccountBalanceInfo } from '@/lib/reconcile';
 import { addDays, addMonths, monthKey, monthsRange, todayISO } from '@/lib/dates';
-import { everydaySpending, forecast, forecastAccounts, recurringKeysToSkip, startingBalance } from '@/lib/forecast';
+import { everydaySpending, forecast, forecastAccounts, recurringKeysToSkip, startingBalance, transferAccountIds } from '@/lib/forecast';
 import type { ReceiptTaxes } from '@/lib/hst';
 import { generateInsights } from '@/lib/insights';
 import { detectRecurring, upcomingCharges } from '@/lib/recurring';
@@ -259,8 +259,7 @@ export function usePlan(horizonDays: number, withEveryday: boolean) {
 
   const found = useMemo(() => {
     if (!transactions || !household || !balances || (businesses.length && registration?.registered && !receipts)) return null;
-    // A transfer into the tax savings account isn't a charge: that money pays tax, which counts on its due date.
-    const cashAccountIds = new Set(forecastAccounts(accounts).map((a) => a.id));
+    const cashAccountIds = transferAccountIds(accounts, savings?.id);
     const common = { transactions, categories, accountsById, businesses, cashAccountIds, dismissed, today };
     const charges = findRecurring({ ...common, direction: 'out' });
     const income = findRecurring({ ...common, direction: 'in' });

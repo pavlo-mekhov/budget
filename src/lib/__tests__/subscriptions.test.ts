@@ -171,6 +171,24 @@ describe('findRecurring', () => {
     expect(find(rows, 'in')).toEqual([]);
   });
 
+  it('keeps a monthly transfer marked as having no other side here, out or in, whatever its category', () => {
+    // To and from Neo Savings, which has no statement: the money leaves chequing, or comes into it.
+    const rows = [
+      ...monthly('chq', '05', MONTHS, [-50000], 'TRANSFER TO NEO SAVINGS', 'transfer', { noOtherSide: true }),
+      ...monthly('chq', '12', MONTHS, [-30000], 'INTERNET TRANSFER 000789', 'emergency-fund', { noOtherSide: true }),
+      ...monthly('chq', '20', MONTHS, [25000], 'TRANSFER FROM NEO SAVINGS', 'transfer', { noOtherSide: true }),
+      // In an account the forecast doesn't count: left out.
+      ...monthly('tfsa', '08', MONTHS, [-40000], 'TRANSFER OUT', 'transfer', { noOtherSide: true }),
+    ];
+    const out = find(rows);
+    expect(out.map((r) => [r.description, r.monthlyCents, r.accountId, r.nextDate])).toEqual([
+      ['TRANSFER TO NEO SAVINGS', 50000, 'chq', '2026-11-05'],
+      ['Emergency fund', 30000, 'chq', '2026-11-12'],
+    ]);
+    const deposits = find(rows, 'in');
+    expect(deposits.map((r) => [r.description, r.monthlyCents, r.accountId, r.nextDate])).toEqual([['TRANSFER FROM NEO SAVINGS', 25000, 'chq', '2026-11-20']]);
+  });
+
   it('keeps a monthly transfer in from an account the forecast doesn’t count as a deposit', () => {
     const items = find(linkedMonthly('usd', 'chq', '15', MONTHS, 100000, 'TRANSFER FROM USD', 'transfer'), 'in');
     expect(summary(items)).toEqual([['personal|TRANSFER FROM USD', 100000, 1200000, '2026-10-15', '2026-11-15']]);
