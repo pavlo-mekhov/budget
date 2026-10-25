@@ -11,6 +11,7 @@ import { toBusinessCategories } from '@/lib/business';
 import { summarizeBusiness } from '@/lib/business-summary';
 import { formatMonth, todayISO } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
+import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
 
 /**
  * A business's year on the lines of the CRA's T2125: revenue, expenses, net income, cash basis. Only for
@@ -24,7 +25,11 @@ export default function BusinessScreen() {
   const business = businesses.find((b) => b.id === selected) ?? businesses[0];
   const thisYear = todayISO().slice(0, 4);
   const [year, setYear] = useState(thisYear);
-  const range = useMemo(() => ({ from: `${year}-01-01`, to: `${year}-12-31` }), [year]);
+  // The year and MAX_TRANSFER_DAYS either side, so a transfer linked across Jan 1 finds its other side.
+  const range = useMemo(() => {
+    const day = (month: number, d: number) => new Date(Date.UTC(Number(year), month, d)).toISOString().slice(0, 10);
+    return { from: day(0, 1 - MAX_TRANSFER_DAYS), to: day(11, 31 + MAX_TRANSFER_DAYS) };
+  }, [year]);
   const transactions = useTransactions(range);
   const [refiling, setRefiling] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -106,8 +111,14 @@ export default function BusinessScreen() {
             accountant before you file.
           </ThemedText>
 
-          {summary.uncategorized.count || summary.onPersonalCategories.length ? (
+          {summary.uncategorized.count || summary.onPersonalCategories.length || summary.otherCurrencies.length ? (
             <Card title="Needs your attention">
+              {summary.otherCurrencies.map((c) => (
+                <ThemedText key={c.currency} type="small">
+                  {c.count} transaction{c.count === 1 ? '' : 's'} in {c.currency} accounts ({formatMoney(c.inCents, { currency: c.currency })} in,{' '}
+                  {formatMoney(c.outCents, { currency: c.currency })} out) aren’t counted above: there’s no currency conversion yet.
+                </ThemedText>
+              ))}
               {summary.uncategorized.count ? (
                 <View style={styles.attention}>
                   <ThemedText type="small" style={{ flex: 1 }}>

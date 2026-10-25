@@ -1,5 +1,5 @@
 import { businessOf } from './business';
-import type { Account, Business, Category, T2125Line, Transaction } from './types';
+import type { Account, Business, Category, Currency, T2125Line, Transaction } from './types';
 
 /**
  * A business's year, cash basis: money counted on the day it moved, as a sole proprietor reports it until
@@ -34,6 +34,8 @@ export interface BusinessSummary {
   contributionsCents: number;
   drawsCents: number;
   uncategorized: { count: number; inCents: number; outCents: number };
+  /** The business's rows in non-CAD accounts, by currency: not counted, as there's no FX conversion yet. */
+  otherCurrencies: { currency: Currency; count: number; inCents: number; outCents: number }[];
   /** The business's rows still on personal categories (from before its account was the business's): to re-file. */
   onPersonalCategories: Transaction[];
   /** Revenue and deductible expenses by month, "YYYY-MM". */
@@ -41,14 +43,16 @@ export interface BusinessSummary {
 }
 
 /**
- * Sum the business's transactions dated in `year`. A transfer between the business and the owner is a
- * contribution or a draw; one between two of the business's own accounts (paying its card) is neither.
- * `transactions` should cover the year; the other side of a linked transfer is looked up among them.
+ * Sum the business's transactions dated in `year`, in CAD accounts (the rest are listed in otherCurrencies).
+ * A transfer between the business and the owner is a contribution or a draw; one between two of the
+ * business's own accounts (paying its card) is neither. A linked row is a transfer whatever its category (a
+ * side outside a savings account keeps its savings one). `transactions` should cover the year and
+ * MAX_TRANSFER_DAYS either side of it: the other side of a linked transfer is looked up among them.
  */
 export function summarizeBusiness(
   transactions: Transaction[],
   categories: Category[],
-  accountsById: Map<string, Pick<Account, 'businessId'>>,
+  accountsById: Map<string, Pick<Account, 'businessId' | 'currency'>>,
   businesses: Pick<Business, 'id'>[],
   businessId: string,
   year: string
@@ -58,6 +62,7 @@ export function summarizeBusiness(
   const owner = (t: Transaction) => businessOf(t, accountsById, businesses);
   const lines = new Map<string, LineTotal>();
   const months = new Map<string, { month: string; revenueCents: number; deductibleCents: number }>();
+  const otherCurrencies = new Map<Currency, BusinessSummary['otherCurrencies'][number]>();
   const s: BusinessSummary = {
     revenueCents: 0,
     expensesCents: 0,
@@ -68,27 +73,40 @@ export function summarizeBusiness(
     contributionsCents: 0,
     drawsCents: 0,
     uncategorized: { count: 0, inCents: 0, outCents: 0 },
+    otherCurrencies: [],
     onPersonalCategories: [],
     months: [],
   };
 
   for (const t of transactions) {
     if (t.date.slice(0, 4) !== year || owner(t) !== businessId) continue;
+    const currency = accountsById.get(t.accountId)?.currency ?? 'CAD';
+    if (currency !== 'CAD') {
+      const total = otherCurrencies.get(currency) ?? { currency, count: 0, inCents: 0, outCents: 0 };
+      total.count++;
+      if (t.amountCents > 0) total.inCents += t.amountCents;
+      else total.outCents -= t.amountCents;
+      otherCurrencies.set(currency, total);
+      continue;
+    }
     const category = t.categoryId ? categoriesById.get(t.categoryId) : undefined;
+    if (t.transferId || category?.group === 'transfer') {
+      // Linked: the other side says whose it is. Unlinked: a card payment stays inside the business; other
+      // transfers are the owner's, as the business's money only moves between its own accounts or to them.
+      // Linked with the other side not here (its date edited beyond MAX_TRANSFER_DAYS): counted as inside
+      // the business. Draws and contributions aren't income or expenses, so leaving one out changes no tax
+      // line, while guessing "the owner's" would show a transfer between its own accounts as a draw.
+      const other = t.transferId ? byId.get(t.transferId) : undefined;
+      const internal = t.transferId ? !other || owner(other) === businessId : category?.id === 'cc-payment';
+      if (internal) continue;
+      if (t.amountCents > 0) s.contributionsCents += t.amountCents;
+      else s.drawsCents -= t.amountCents;
+      continue;
+    }
     if (!category) {
       s.uncategorized.count++;
       if (t.amountCents > 0) s.uncategorized.inCents += t.amountCents;
       else s.uncategorized.outCents -= t.amountCents;
-      continue;
-    }
-    if (category.group === 'transfer') {
-      // Linked: the other side says whose it is. Unlinked: a card payment stays inside the business; other
-      // transfers are the owner's, as the business's money only moves between its own accounts or to them.
-      const other = t.transferId ? byId.get(t.transferId) : undefined;
-      const internal = other ? owner(other) === businessId : category.id === 'cc-payment';
-      if (internal) continue;
-      if (t.amountCents > 0) s.contributionsCents += t.amountCents;
-      else s.drawsCents -= t.amountCents;
       continue;
     }
     if (category.group !== 'business') {
@@ -122,5 +140,6 @@ export function summarizeBusiness(
   s.netIncomeCents = s.revenueCents - s.deductibleCents;
   s.lines = [...lines.values()].sort((a, b) => a.line.localeCompare(b.line));
   s.months = [...months.values()].sort((a, b) => a.month.localeCompare(b.month));
+  s.otherCurrencies = [...otherCurrencies.values()].sort((a, b) => a.currency.localeCompare(b.currency));
   return s;
 }

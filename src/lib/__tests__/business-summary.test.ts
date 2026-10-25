@@ -5,10 +5,13 @@ import type { Transaction } from '../types';
 
 const personal = defaultCategories();
 const categories = [...personal, ...missingBusinessCategories(personal)];
-const accountsById = new Map([
-  ['biz-chq', { businessId: 'acme' }],
-  ['biz-visa', { businessId: 'acme' }],
-  ['chq', { businessId: null }],
+const accountsById = new Map<string, { businessId: string | null; currency: 'CAD' | 'USD' }>([
+  ['biz-chq', { businessId: 'acme', currency: 'CAD' }],
+  ['biz-sav', { businessId: 'acme', currency: 'CAD' }],
+  ['biz-visa', { businessId: 'acme', currency: 'CAD' }],
+  ['biz-usd', { businessId: 'acme', currency: 'USD' }],
+  ['chq', { businessId: null, currency: 'CAD' }],
+  ['tfsa', { businessId: null, currency: 'CAD' }],
 ]);
 const businesses = [{ id: 'acme' }];
 
@@ -25,7 +28,7 @@ const tx = (id: string, accountId: string, date: string, amountCents: number, ca
   ...patch,
 });
 
-const year = (txs: Transaction[]) => summarizeBusiness(txs, categories, accountsById, businesses, 'acme', '2026');
+const year = (txs: Transaction[], y = '2026') => summarizeBusiness(txs, categories, accountsById, businesses, 'acme', y);
 
 describe('summarizeBusiness', () => {
   it('sums revenue and expenses on their T2125 lines, with meals at 50%', () => {
@@ -83,5 +86,48 @@ describe('summarizeBusiness', () => {
     expect(s.uncategorized).toEqual({ count: 2, inCents: 12000, outCents: 3000 });
     expect(s.onPersonalCategories.map((t) => t.id)).toEqual(['old']);
     expect(s.expensesCents).toBe(0);
+  });
+
+  it('keeps a USD account’s money out of the CAD totals, and lists it', () => {
+    const s = year([
+      tx('cad', 'biz-chq', '2026-05-01', 2000000, 'biz-sales'),
+      tx('usd', 'biz-usd', '2026-05-02', 1000000, 'biz-sales'),
+      tx('usdFee', 'biz-usd', '2026-05-03', -2500, 'biz-licences'),
+      tx('paidPersonally', 'chq', '2026-05-04', -1000, 'biz-supplies', { businessId: 'acme' }),
+    ]);
+    expect([s.revenueCents, s.expensesCents]).toEqual([2000000, 1000]);
+    expect(s.otherCurrencies).toEqual([{ currency: 'USD', count: 2, inCents: 1000000, outCents: 2500 }]);
+    expect(s.onPersonalCategories).toEqual([]);
+  });
+
+  it('finds a linked transfer’s other side across Jan 1, and doesn’t guess when it’s missing', () => {
+    // Business chequing → business savings, posted Dec 30 and Jan 2, linked.
+    const rows = [
+      tx('out', 'biz-chq', '2026-12-30', -500000, 'transfer', { transferId: 'in' }),
+      tx('in', 'biz-sav', '2027-01-02', 500000, 'transfer', { transferId: 'out' }),
+    ];
+    for (const y of ['2026', '2027']) {
+      const s = year(rows, y);
+      expect([s.drawsCents, s.contributionsCents]).toEqual([0, 0]);
+    }
+    // Its other side's date was moved out of reach: not counted as the owner's money.
+    expect(year([rows[0]]).drawsCents).toBe(0);
+    // Not linked: still the owner's.
+    expect(year([{ ...rows[0], transferId: undefined }]).drawsCents).toBe(500000);
+  });
+
+  it('counts a linked side as a transfer whatever its category, and leaves it off the list to re-file', () => {
+    // From when chequing was personal: chequing → TFSA kept its savings category, and pay from the
+    // business kept its income one. Chequing is now the business's.
+    const s = year([
+      tx('save', 'biz-chq', '2026-06-01', -100000, 'tfsa', { transferId: 'saveIn' }),
+      tx('saveIn', 'tfsa', '2026-06-01', 100000, 'transfer', { transferId: 'save' }),
+      tx('pay', 'biz-chq', '2026-06-02', 300000, 'owner-draw', { transferId: 'payOut' }),
+      tx('payOut', 'chq', '2026-06-02', -300000, 'transfer', { transferId: 'pay' }),
+      tx('own', 'biz-chq', '2026-06-03', -20000, 'tfsa', { transferId: 'ownIn' }),
+      tx('ownIn', 'biz-sav', '2026-06-03', 20000, 'transfer', { transferId: 'own' }),
+    ]);
+    expect(s.onPersonalCategories).toEqual([]);
+    expect([s.drawsCents, s.contributionsCents, s.revenueCents]).toEqual([100000, 300000, 0]);
   });
 });

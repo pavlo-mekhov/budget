@@ -58,6 +58,11 @@ describe('business categories', () => {
   it('moves a business account’s rows onto business categories', () => {
     const rows = [{ categoryId: 'dining' }, { categoryId: 'phone-internet' }, { categoryId: 'groceries' }, { categoryId: 'cc-payment' }, { categoryId: 'biz-rent' }, { categoryId: null }];
     expect(toBusinessCategories(rows, withBusiness).map((r) => r.categoryId)).toEqual(['biz-meals', 'biz-phone', null, 'cc-payment', 'biz-rent', null]);
+    // A linked transfer's side keeps the category linking gave it, a savings one too.
+    expect(toBusinessCategories([{ categoryId: 'tfsa', transferId: 'other' }, { categoryId: 'owner-draw', transferId: 'x' }], withBusiness).map((r) => r.categoryId)).toEqual([
+      'tfsa',
+      'owner-draw',
+    ]);
     // Before any business category exists there's nothing to map to.
     expect(toBusinessCategories([{ categoryId: 'dining' }], personal)[0].categoryId).toBeNull();
   });
