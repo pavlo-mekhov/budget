@@ -59,6 +59,7 @@ export function ReceiptSection({ transaction, owner, amountCents, onSplit }: { t
   /** About the receipt saved earlier: still being read, or why it couldn't be. */
   const [note, setNote] = useState<string | null>(null);
   const picked = useRef(false);
+  const busy = useRef(false);
   /** Only accounts the owner turned it on for can read (and upload) receipts; others can still view a linked one. */
   const [canRead, setCanRead] = useState(false);
   const shared = useSharedReceipt();
@@ -105,15 +106,21 @@ export function ReceiptSection({ transaction, owner, amountCents, onSplit }: { t
   }
 
   // A receipt shared to the app (web, Android's share sheet), kept until it's used here. It's used up
-  // once tried, so a failed read isn't sent (and paid for) again by tapping twice; it can be shared again.
+  // once it's sent to be read, so a failed read isn't sent (and paid for) again by tapping twice; it can be
+  // shared again. One that can't be opened stays, so the error shows and the user can discard it.
   async function readShared() {
     if (!shared) return;
-    await read(async () => ({ blob: shared.blob, type: shared.type || shared.blob.type }));
-    await discardSharedReceipt().catch(() => undefined);
+    await read(
+      async () => ({ blob: shared.blob, type: shared.type || shared.blob.type }),
+      () => void discardSharedReceipt().catch(() => undefined)
+    );
   }
 
-  async function read(source: () => Promise<{ blob: Blob; type: string }>) {
-    if (reading) return;
+  /** `onSend` runs once the file is ready, just before it's sent to be read. */
+  async function read(source: () => Promise<{ blob: Blob; type: string }>, onSend?: () => void) {
+    // A ref, not `reading`: two quick taps both run before the re-render that disables the button.
+    if (busy.current) return;
+    busy.current = true;
     setError(null);
     picked.current = true;
     setNote(null);
@@ -122,6 +129,7 @@ export function ReceiptSection({ transaction, owner, amountCents, onSplit }: { t
       const { blob, type } = await source();
       const file = await prepare(blob, type);
       if (file.blob.size > MAX_BYTES) throw new Error('That file is over 10 MB.');
+      onSend?.();
       const done = await store.readReceipt(transaction.id, file);
       setReceiptId(done.receiptId);
       setResult(done.result);
@@ -130,6 +138,7 @@ export function ReceiptSection({ transaction, owner, amountCents, onSplit }: { t
       const message = e instanceof Error ? e.message : 'The receipt couldn’t be read.';
       setError(receiptId && message === STILL_READING ? STILL_READING_REPLACEMENT : message);
     } finally {
+      busy.current = false;
       setReading(false);
     }
   }

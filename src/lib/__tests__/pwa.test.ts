@@ -8,6 +8,7 @@ import {
   IMAGE_EXTENSIONS,
   isNewDeploy,
   pickSharedFile,
+  receiptTypeOf,
   SHARE_CACHE,
   SHARE_INBOX,
   SHELL_FILE,
@@ -63,6 +64,29 @@ describe('classifySharedFile', () => {
     expect(classifySharedFile({ name: 'budget.xlsx', type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })).toBe('unsupported');
     expect(classifySharedFile({ name: 'notes.txt', type: 'text/plain' })).toBe('unsupported');
     expect(classifySharedFile({ name: 'clip.mp4', type: 'video/mp4' })).toBe('unsupported');
+  });
+});
+
+describe('receiptTypeOf', () => {
+  it('gives a mislabelled PDF or photo a type the receipt reader takes', () => {
+    expect(receiptTypeOf({ name: 'scan.pdf', type: 'application/octet-stream' })).toBe('application/pdf');
+    expect(receiptTypeOf({ name: 'shared', type: 'application/pdf' })).toBe('application/pdf');
+    expect(receiptTypeOf({ name: 'receipt.JPG', type: 'application/octet-stream' })).toBe('image/jpeg');
+    expect(receiptTypeOf({ name: 'receipt.jpeg', type: '' })).toBe('image/jpeg');
+    expect(receiptTypeOf({ name: 'receipt.png', type: 'application/octet-stream' })).toBe('image/png');
+    expect(receiptTypeOf({ name: 'receipt.webp', type: 'image/webp' })).toBe('image/webp');
+  });
+
+  it('keeps other images as images, so they’re converted to JPEG', () => {
+    expect(receiptTypeOf({ name: 'IMG_0042.HEIC', type: 'image/heic' })).toBe('image/heic');
+    expect(receiptTypeOf({ name: 'IMG_0042.heif', type: 'application/octet-stream' })).toBe('image/heif');
+    expect(receiptTypeOf({ name: 'shared', type: 'image/avif' })).toBe('image/avif');
+  });
+
+  it('has none for anything that isn’t an image or PDF', () => {
+    expect(receiptTypeOf({ name: 'cibc.csv', type: 'text/csv' })).toBeNull();
+    expect(receiptTypeOf({ name: 'notes.txt', type: 'image/png' })).toBeNull();
+    expect(receiptTypeOf({ name: 'shared', type: 'application/octet-stream' })).toBeNull();
   });
 });
 

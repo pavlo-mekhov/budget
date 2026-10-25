@@ -58,6 +58,30 @@ export function classifySharedFile(file: { name: string; type: string }): Shared
   return 'unsupported';
 }
 
+const IMAGE_TYPES: Record<string, string> = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  heic: 'image/heic',
+  heif: 'image/heif',
+  gif: 'image/gif',
+};
+
+/**
+ * The MIME type to keep a shared file under as a receipt, or null if it isn't an image or PDF. Phones
+ * often label files `application/octet-stream`, which the receipt reader won't take and would try to
+ * open as an image, so the type comes from what the file was classified as. Images other than JPEG, PNG
+ * and WebP keep an image/* type, so the app converts them to JPEG before uploading.
+ */
+export function receiptTypeOf(file: { name: string; type: string }): string | null {
+  const kind = classifySharedFile(file);
+  if (kind === 'pdf') return 'application/pdf';
+  if (kind !== 'image') return null;
+  const type = file.type.toLowerCase().split(';')[0].trim();
+  return IMAGE_TYPES[extensionOf(file.name)] ?? (type.startsWith('image/') ? type : null);
+}
+
 /**
  * Which of the shared files to open: the first one the app can use (the import screen and a receipt
  * take one file at a time). `extra` counts the other usable files, `unsupported` names the rest.

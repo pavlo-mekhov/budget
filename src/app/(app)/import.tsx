@@ -22,7 +22,7 @@ import { formatMoney } from '@/lib/money';
 import { buildPdfTransactions, looksLikePdf, NeoStatementError, parseNeoStatement, statementBalanceDate, type NeoStatement } from '@/lib/neo-pdf';
 import { accountFor, accountLast4, buildOfxTransactions, decodeBankFile, looksLikeOfx, lossyUtf8Text, parseOfx, type OfxStatement } from '@/lib/ofx';
 import { readPdfText } from '@/lib/pdf-text';
-import { pickSharedFile } from '@/lib/pwa';
+import { pickSharedFile, receiptTypeOf } from '@/lib/pwa';
 import { ownNamesOf, type BalanceAnchor, type ImportBatch } from '@/lib/types';
 
 const MAX_BYTES = 5 * 1024 * 1024;
@@ -271,7 +271,10 @@ export default function ImportScreen() {
 
   async function keepAsReceipt(file: SharedFile) {
     setSharedPdf(null);
-    await keepSharedReceipt(file).catch(() => setShareNote('The receipt couldn’t be kept. Share it again.'));
+    // Kept under a real type: a phone's application/octet-stream would be opened as an image, then refused.
+    const type = receiptTypeOf(file);
+    if (!type) return setShareNote(`${file.name} isn’t an image or PDF, so it can’t be read as a receipt.`);
+    await keepSharedReceipt({ ...file, type }).catch(() => setShareNote('The receipt couldn’t be kept. Share it again.'));
   }
 
   async function receiveShared(flag: string) {
