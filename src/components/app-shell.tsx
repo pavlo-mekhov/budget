@@ -48,6 +48,10 @@ export function AppShell() {
             {/* Only for someone who runs a business: six items still fit a phone's bar. */}
             <NavItem variant={variant} icon="business" label="Business" shortLabel="Business" hidden={!hasBusiness} />
           </TabTrigger>
+          <TabTrigger name="invoices" href="/invoices" asChild>
+            {/* Reached from the Business tab. */}
+            <NavItem variant={variant} icon="transactions" label="Invoices" shortLabel="Invoices" hidden />
+          </TabTrigger>
           <TabTrigger name="accounts" href="/accounts" asChild>
             <NavItem variant={variant} icon="accounts" label="Accounts" shortLabel="Accounts" />
           </TabTrigger>

@@ -28,9 +28,11 @@ import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
 import { accountRestore, importRecord } from '@/lib/imports';
+import { payerNameId } from '@/lib/invoice-match';
+import { webhookUrl } from '@/lib/invoice-sync';
 import { parseReceiptResult, parseSavedReceipt, receiptErrorMessage } from '@/lib/receipts';
 import { assertRowId } from '@/lib/splits';
-import type { Account, Category, DateRange, ImportBatch, Profile, Rule, Transaction } from '@/lib/types';
+import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, PayerName, Profile, Rule, Transaction } from '@/lib/types';
 
 import type { FinanceStore } from './store';
 
@@ -39,6 +41,9 @@ const FUNCTIONS_REGION = 'northamerica-northeast2';
 
 const BATCH_LIMIT = 450; // Firestore allows 500 writes per batch
 const IN_LIMIT = 30; // Firestore allows 30 values in an 'in' filter
+
+/** How long setWebhookSecret waits for the server to confirm before saying it couldn't. */
+const SECRET_WRITE_MS = 15_000;
 
 function chunked<T>(values: T[], size: number): T[][] {
   const chunks: T[][] = [];
@@ -80,7 +85,8 @@ const UNSYNCED_AFTER_MS = 3000;
  */
 export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: () => void, app?: FirebaseApp): FinanceStore {
   const userRef = doc(db, 'users', uid);
-  const col = (name: 'accounts' | 'categories' | 'rules' | 'transactions' | 'imports' | 'receipts') => collection(db, 'users', uid, name);
+  const col = (name: 'accounts' | 'categories' | 'rules' | 'transactions' | 'imports' | 'receipts' | 'invoices' | 'invoicePayments' | 'payerNames' | 'webhookSecrets') =>
+    collection(db, 'users', uid, name);
   let unsyncedNoticed = false;
 
   /**
@@ -110,6 +116,18 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
       ops.slice(i, i + BATCH_LIMIT).forEach((op) => op(batch));
       await batch.commit();
     }
+  }
+
+  /** Watch a collection the app only reads: a failure (the rules not deployed yet, say) shows as none. */
+  function watchAll<T>(name: 'invoices' | 'invoicePayments' | 'payerNames', cb: (rows: T[]) => void) {
+    return onSnapshot(
+      col(name),
+      (s) => cb(s.docs.map((d) => fromDoc<T>(d))),
+      (e) => {
+        console.error(`Watching ${name} failed`, e);
+        cb([]);
+      }
+    );
   }
 
   return {
@@ -323,6 +341,37 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
     async deleteTransaction(id) {
       assertRowId(id);
       inBackground(deleteDoc(doc(col('transactions'), id)));
+    },
+
+    watchInvoices: (cb) => watchAll<Invoice>('invoices', cb),
+    watchInvoicePayments: (cb) => watchAll<InvoicePayment>('invoicePayments', cb),
+    watchPayerNames: (cb) => watchAll<PayerName>('payerNames', cb),
+    async savePayerName(businessId, printed, clientId) {
+      const name: Omit<PayerName, 'id'> = { businessId, name: printed.join(' '), clientId, createdAt: Date.now() };
+      inBackground(setDoc(doc(col('payerNames'), payerNameId(businessId, printed)), name));
+    },
+    invoiceWebhookUrl(businessId) {
+      const projectId = db.app.options.projectId;
+      return projectId ? webhookUrl(projectId, uid, businessId, FUNCTIONS_REGION) : null;
+    },
+    async setWebhookSecret(businessId, secret) {
+      // Awaited, unlike other writes: a secret shown but never stored would make every request fail.
+      const write = setDoc(doc(col('webhookSecrets'), businessId), { secret, createdAt: Date.now() });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('Couldn’t reach the server to save the secret. Check your connection, then make a new one: this one may or may not have been saved.')),
+          SECRET_WRITE_MS
+        );
+      });
+      try {
+        await Promise.race([write, timeout]);
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    async deleteWebhookSecret(businessId) {
+      inBackground(deleteDoc(doc(col('webhookSecrets'), businessId)));
     },
   };
 }

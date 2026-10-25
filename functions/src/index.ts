@@ -2,9 +2,11 @@ import Anthropic from '@anthropic-ai/sdk';
 import { initializeApp } from 'firebase-admin/app';
 import { getFirestore, type DocumentReference } from 'firebase-admin/firestore';
 import { getStorage } from 'firebase-admin/storage';
-import { HttpsError, onCall } from 'firebase-functions/https';
+import { HttpsError, onCall, onRequest } from 'firebase-functions/https';
+import { logger } from 'firebase-functions/logger';
 import { defineSecret } from 'firebase-functions/params';
 
+import { ID as PLATFORM_ID, invoiceWrite, MAX_BODY_BYTES, parseWebhookEvent, signatureMatches, timestampFresh, UID } from './invoice-webhook';
 import { mediaTypeOf, RECEIPT_PROMPT, RECEIPT_SCHEMA } from './receipt';
 
 initializeApp();
@@ -146,3 +148,95 @@ async function readClaimed(doc: DocumentReference, transaction: DocumentReferenc
   });
   return { result };
 }
+
+/**
+ * Invoices and payments pushed by the user's own invoicing platform (README, "Invoice sync"). The URL names the
+ * user and the business (?u=<uid>&b=<businessId>); the request is theirs only if its X-Signature is the HMAC of
+ * `<X-Timestamp>.<raw body>` with that business's secret, which the app wrote to users/{uid}/webhookSecrets/{businessId}
+ * (firestore.rules let the app write it but never read it back). Every refusal of the signature or timestamp is
+ * the same 401, so the response doesn't tell whether a user, a business or a secret exists.
+ *
+ * 2xx for anything stored or already there (a duplicate, or an update older than the stored one), so the platform
+ * stops retrying; 4xx for a request that would fail again the same way; 5xx only when storing failed.
+ */
+export const invoiceWebhook = onRequest({ region: REGION, maxInstances: 2, timeoutSeconds: 30, memory: '256MiB', invoker: 'public' }, async (req, res) => {
+  const refuse = (status: number, error: string) => {
+    res.status(status).json({ error });
+  };
+  if (req.method !== 'POST') {
+    res.set('Allow', 'POST');
+    return refuse(405, 'Use POST.');
+  }
+  const uid = req.query.u;
+  const businessId = req.query.b;
+  if (typeof uid !== 'string' || !UID.test(uid) || typeof businessId !== 'string' || !PLATFORM_ID.test(businessId)) {
+    return refuse(400, 'The URL needs ?u=<user>&b=<business>, as shown in the app.');
+  }
+  // The raw bytes, as signed: the parsed body could re-serialize differently.
+  const raw = req.rawBody;
+  if (!raw?.length) return refuse(400, 'The body is empty.');
+  if (raw.length > MAX_BODY_BYTES) return refuse(413, `The body is over ${MAX_BODY_BYTES / 1024} KB.`);
+  // Only the reason is logged: never the headers, the body or the secret.
+  const unauthorized = (reason: string) => {
+    logger.warn('invoiceWebhook refused a request', { reason });
+    refuse(401, 'Unauthorized.');
+  };
+  const timestamp = req.get('X-Timestamp');
+  if (!timestampFresh(timestamp, Date.now())) return unauthorized('timestamp missing or not within 5 minutes');
+
+  const db = getFirestore();
+  try {
+    const [secretDoc, profile] = await db.getAll(db.doc(`users/${uid}/webhookSecrets/${businessId}`), db.doc(`users/${uid}`));
+    const secret: unknown = secretDoc.get('secret');
+    if (typeof secret !== 'string' || !secret) return unauthorized('no secret');
+    if (!signatureMatches(secret, timestamp, raw, req.get('X-Signature'))) return unauthorized('signature');
+    // A business deleted in the app keeps nothing coming in, even if its secret was left behind.
+    const businesses: unknown = profile.get('businesses');
+    if (!Array.isArray(businesses) || !businesses.some((b) => b?.id === businessId)) return unauthorized('no such business');
+  } catch (e) {
+    logger.error('invoiceWebhook couldn’t read the secret', { message: e instanceof Error ? e.message : String(e) });
+    return refuse(500, 'Try again later.');
+  }
+
+  let body: unknown;
+  try {
+    body = JSON.parse(raw.toString('utf8'));
+  } catch {
+    return refuse(400, 'The body isn’t JSON.');
+  }
+  const parsed = parseWebhookEvent(body);
+  if (!parsed.ok) return refuse(400, parsed.error);
+  const { event } = parsed;
+
+  try {
+    const receivedAt = Date.now();
+    if (event.type === 'invoice.upserted') {
+      const { id, ...invoice } = event.invoice;
+      const ref = db.doc(`users/${uid}/invoices/${id}`);
+      // In a transaction: of two updates racing, the older can't land after the newer.
+      const result = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        const action = invoiceWrite(snap.exists ? { businessId: snap.get('businessId'), updatedAt: snap.get('updatedAt') } : null, businessId, invoice.updatedAt);
+        if (action === 'write') tx.set(ref, { ...invoice, businessId, receivedAt });
+        return action;
+      });
+      if (result === 'conflict') return refuse(409, 'That invoice ID belongs to another business.');
+      res.status(200).json({ result: result === 'write' ? 'stored' : 'stale' });
+      return;
+    }
+    const { id, ...payment } = event.payment;
+    const ref = db.doc(`users/${uid}/invoicePayments/${id}`);
+    // A payment is stored once: the same ID again is a retry, and changes nothing.
+    const result = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (snap.exists) return snap.get('businessId') === businessId ? 'duplicate' : 'conflict';
+      tx.set(ref, { ...payment, businessId, receivedAt });
+      return 'stored';
+    });
+    if (result === 'conflict') return refuse(409, 'That payment ID belongs to another business.');
+    res.status(200).json({ result });
+  } catch (e) {
+    logger.error('invoiceWebhook couldn’t store an event', { type: event.type, message: e instanceof Error ? e.message : String(e) });
+    refuse(500, 'Try again later.');
+  }
+});

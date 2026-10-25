@@ -128,6 +128,59 @@ export interface T2125Line {
 export interface Business {
   id: string;
   name: string;
+  /** When invoice sync's secret was last made (ms). The secret itself can't be read back. Unset: never set up. */
+  webhookSecretAt?: number;
+}
+
+export type InvoiceStatus = 'sent' | 'paid' | 'partial' | 'void';
+export type PaymentMethod = 'etransfer' | 'cheque' | 'cash';
+
+/**
+ * An invoice from the user's invoicing platform, written only by the invoiceWebhook function
+ * (functions/src/invoice-webhook.ts checks it; keep the two in step). users/{uid}/invoices/{id}.
+ */
+export interface Invoice {
+  id: string;
+  businessId: string;
+  number: string;
+  client: { id: string; name: string };
+  /** "YYYY-MM-DD" */
+  issueDate: string;
+  dueDate: string | null;
+  currency: Currency;
+  subtotalCents: number;
+  taxCents: number;
+  totalCents: number;
+  status: InvoiceStatus;
+  url: string | null;
+  /** The platform's last change (ms): an older update than this one is ignored. */
+  updatedAt: number;
+  /** When the function stored it (ms). */
+  receivedAt: number;
+}
+
+/** A payment recorded on an invoice in the platform, written once by the function. users/{uid}/invoicePayments/{id}. */
+export interface InvoicePayment {
+  id: string;
+  businessId: string;
+  invoiceId: string;
+  /** Positive: money received. In the invoice's currency. */
+  amountCents: number;
+  /** "YYYY-MM-DD" */
+  date: string;
+  method: PaymentMethod;
+  reference: string | null;
+  receivedAt: number;
+}
+
+/** A learned "e-Transfer sender name → client": written when the user confirms a match. users/{uid}/payerNames/{id}. */
+export interface PayerName {
+  id: string;
+  businessId: string;
+  /** The sender's name as eTransferName reads it, words joined by spaces ("RYAN X"). */
+  name: string;
+  clientId: string;
+  createdAt: number;
 }
 
 /**
@@ -181,6 +234,14 @@ export interface Transaction {
   notTransferWith?: string[];
   /** User marked this a transfer whose other side isn't tracked here, so it isn't listed for review again. */
   noOtherSide?: boolean;
+  /** For a deposit: the invoice payments (InvoicePayment IDs) the user confirmed it's the money for. */
+  invoicePaymentIds?: string[];
+  /** For a deposit: invoices the user said it pays, before the invoicing platform recorded the payment. */
+  invoiceIds?: string[];
+  /** User said this deposit isn't an invoice payment, so it isn't listed on the Invoices screen. */
+  notInvoicePayment?: boolean;
+  /** Payments ("payment:<id>") and invoices ("invoice:<id>") the user said this deposit isn't for. */
+  notInvoiceMatch?: string[];
   createdAt: number;
 }
 
@@ -231,11 +292,16 @@ export interface Profile {
   taxSavingsAccountId?: string | null;
   /** Merchant keys (merchantKey) the user said aren't recurring charges or deposits: the Plan tab leaves them out. */
   dismissedRecurring?: string[];
+  /** Invoice payments the user said need no deposit found (paid into an account not tracked here): the Invoices screen stops flagging them. */
+  dismissedPaymentChecks?: string[];
   createdAt: number;
 }
 
 /** firestore.rules rejects a longer list of dismissed recurring merchants. */
 export const MAX_DISMISSED_RECURRING = 200;
+
+/** firestore.rules rejects a longer list of dismissed payment checks; the oldest are dropped first. */
+export const MAX_DISMISSED_PAYMENT_CHECKS = 500;
 
 /** The names an e-Transfer to or from the user can show: the display name and any others they gave. */
 export function ownNamesOf(profile: Pick<Profile, 'displayName' | 'ownNames'> | null): string[] {

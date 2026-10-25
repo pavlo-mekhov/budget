@@ -7,11 +7,12 @@ import { addDays, addMonths, monthKey, monthsRange, todayISO } from '@/lib/dates
 import { everydaySpending, forecast, forecastAccounts, recurringKeysToSkip, startingBalance, transferAccountIds } from '@/lib/forecast';
 import type { ReceiptTaxes } from '@/lib/hst';
 import { generateInsights } from '@/lib/insights';
+import { CHEQUE_DAYS_BEFORE, ETRANSFER_DAYS, reviewInvoices } from '@/lib/invoice-match';
 import { detectRecurring, upcomingCharges } from '@/lib/recurring';
 import { findRecurring, recurringTotals } from '@/lib/subscriptions';
 import { taxReserve, taxReserveYears, taxYears } from '@/lib/tax-reserve';
 import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
-import type { Account, Category, DateRange, ImportBatch, Profile, Rule, Transaction } from '@/lib/types';
+import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, PayerName, Profile, Rule, Transaction } from '@/lib/types';
 
 import { useAuth } from './auth';
 import type { FinanceStore } from './store';
@@ -303,4 +304,59 @@ export function usePlan(horizonDays: number, withEveryday: boolean) {
     });
     return { ...found, savingsAccount: savings ?? null, forecast: result };
   }, [found, today, horizonDays, withEveryday, savings]);
+}
+
+/** Every business's synced invoices, their payments, and the learned e-Transfer sender names; null while loading. */
+export function useInvoiceData() {
+  const { store } = useFinance();
+  const [invoices, setInvoices] = useState<Invoice[] | null>(null);
+  const [payments, setPayments] = useState<InvoicePayment[] | null>(null);
+  const [payerNames, setPayerNames] = useState<PayerName[] | null>(null);
+  useEffect(() => {
+    const subs = [store.watchInvoices(setInvoices), store.watchInvoicePayments(setPayments), store.watchPayerNames(setPayerNames)];
+    return () => subs.forEach((unsub) => unsub());
+  }, [store]);
+  return useMemo(() => (invoices && payments && payerNames ? { invoices, payments, payerNames } : null), [invoices, payments, payerNames]);
+}
+
+/** How far back the Invoices screen loads deposits when there's nothing synced to start from. */
+const INVOICE_DEFAULT_DAYS = 90;
+
+/**
+ * A business's invoices checked against its deposits (reviewInvoices). Loads transactions from the earliest
+ * day a deposit for its invoices could be on: the first invoice's issue date or the first payment's window.
+ * Null while loading.
+ */
+export function useInvoiceReview(businessId: string | undefined) {
+  const { accountsById, categories, profile } = useFinance();
+  const data = useInvoiceData();
+  const today = todayISO();
+  const from = useMemo(() => {
+    if (!data || !businessId) return null;
+    const days = [
+      ...data.invoices.filter((i) => i.businessId === businessId).map((i) => i.issueDate),
+      ...data.payments.filter((p) => p.businessId === businessId).map((p) => addDays(p.date, -Math.max(ETRANSFER_DAYS, CHEQUE_DAYS_BEFORE))),
+    ].sort();
+    return days[0] ?? addDays(today, -INVOICE_DEFAULT_DAYS);
+  }, [data, businessId, today]);
+  // Nothing to start from yet: an empty range far in the future rather than a hook called conditionally.
+  const transactions = useTransactions(from ? { from, to: '9999-12-31' } : { from: '9999-12-31', to: '9999-12-31' });
+  const businesses = profile?.businesses;
+  const dismissed = profile?.dismissedPaymentChecks;
+  const review = useMemo(() => {
+    if (!data || !transactions || !businessId) return null;
+    return reviewInvoices({
+      businessId,
+      invoices: data.invoices,
+      payments: data.payments,
+      transactions,
+      accountsById,
+      businesses: businesses ?? [],
+      categories,
+      payerNames: data.payerNames,
+      dismissedPayments: dismissed,
+      today,
+    });
+  }, [data, transactions, businessId, accountsById, businesses, categories, dismissed, today]);
+  return review && data ? { review, data } : null;
 }

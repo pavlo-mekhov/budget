@@ -4,6 +4,7 @@ import { Pressable, StyleSheet, View } from 'react-native';
 import { useSheetConfirm } from '@/components/confirm';
 import { groupColor, isLiability } from '@/components/finance';
 import { Icon } from '@/components/icon';
+import { InvoiceSyncCard } from '@/components/invoices';
 import { InstallCard } from '@/components/pwa';
 import { ThemedText } from '@/components/themed-text';
 import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen, Sheet, TextField } from '@/components/ui';
@@ -30,6 +31,7 @@ export default function SettingsScreen() {
       <BusinessesCard />
       {profile?.businesses?.length ? <HstCard key={JSON.stringify(profile.hst ?? null)} /> : null}
       {profile?.businesses?.length ? <TaxSetAsideCard key={`${profile.taxSetAsidePercent ?? ''}|${profile.taxSavingsAccountId ?? ''}`} /> : null}
+      {profile?.businesses?.length ? <InvoiceSyncCard /> : null}
       <CategoriesCard />
       <RulesCard />
       <InstallCard />
@@ -119,8 +121,10 @@ function BusinessesCard() {
           for (const c of missingBusinessCategories(categories)) await store.saveCategory(c);
         }}
         onDelete={async (b) => {
-          // Its accounts go back to personal first, so none points at a business that's gone.
+          // Its accounts go back to personal first, so none points at a business that's gone. Its invoice sync
+          // secret goes too (the function also refuses a business that's no longer in the profile).
           for (const a of accounts.filter((x) => x.businessId === b.id)) await store.updateAccount(a.id, { businessId: null });
+          await store.deleteWebhookSecret(b.id);
           await store.updateProfile({ businesses: businesses.filter((x) => x.id !== b.id) });
         }}
       />

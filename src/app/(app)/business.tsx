@@ -4,6 +4,7 @@ import { StyleSheet, View } from 'react-native';
 
 import { isLiability } from '@/components/finance';
 import { HstReturnCard, SmallSupplierCard } from '@/components/hst';
+import { InvoicesSummaryCard } from '@/components/invoices';
 import { TaxSetAsideCard, YearEndPackCard } from '@/components/tax';
 import { ThemedText } from '@/components/themed-text';
 import { Button, Card, ChipGroup, Divider, EmptyState, Grid, InlineError, Money, Screen } from '@/components/ui';
@@ -222,6 +223,8 @@ export default function BusinessScreen() {
               <InlineError message={error} />
             </Card>
           ) : null}
+
+          <InvoicesSummaryCard business={business} />
 
           <Card title="T2125 lines" padded={false}>
             {summary.lines.length === 0 ? (

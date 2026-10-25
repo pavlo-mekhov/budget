@@ -1,6 +1,6 @@
 import type { ReceiptTaxes } from '@/lib/hst';
 import type { ReceiptResult, SavedReceipt } from '@/lib/receipts';
-import type { Account, Category, DateRange, ImportBatch, NewImportBatch, NewTransaction, Profile, Rule, RuleSide, Transaction } from '@/lib/types';
+import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, NewImportBatch, NewTransaction, PayerName, Profile, Rule, RuleSide, Transaction } from '@/lib/types';
 
 export type Unsubscribe = () => void;
 
@@ -80,4 +80,24 @@ export interface FinanceStore {
   watchReceiptTaxes(cb: (taxes: ReceiptTaxes) => void): Unsubscribe;
   /** A link to view an attached receipt's file, or null where there is none. */
   receiptUrl(receiptId: string): Promise<string | null>;
+
+  /**
+   * Every business's invoices and the payments recorded on them, as the invoicing platform sent them (only the
+   * invoiceWebhook function writes them; the app reads). Empty if watching fails, and in the demo.
+   */
+  watchInvoices(cb: (invoices: Invoice[]) => void): Unsubscribe;
+  watchInvoicePayments(cb: (payments: InvoicePayment[]) => void): Unsubscribe;
+  /** The e-Transfer sender names learned for clients. */
+  watchPayerNames(cb: (names: PayerName[]) => void): Unsubscribe;
+  /** Learn that e-Transfers from this sender (eTransferName's words) pay for this client: one per business and name. */
+  savePayerName(businessId: string, printed: string[], clientId: string): Promise<void>;
+  /** Where the invoicing platform posts a business's invoices and payments; null where sync isn't available (the demo). */
+  invoiceWebhookUrl(businessId: string): string | null;
+  /**
+   * Replace the business's invoice sync secret (users/{uid}/webhookSecrets/{businessId}, which the app can write
+   * but never read). Resolves once the server has it, so the secret shown is the one stored; fails offline.
+   */
+  setWebhookSecret(businessId: string, secret: string): Promise<void>;
+  /** Delete it, so nothing more comes in for the business. */
+  deleteWebhookSecret(businessId: string): Promise<void>;
 }

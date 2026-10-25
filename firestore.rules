@@ -25,7 +25,11 @@ service cloud.firestore {
         && (data.get('categoryBeforeTransfer', null) == null || data.categoryBeforeTransfer is string)
         && (data.get('notTransfer', false) is bool)
         && (data.get('notTransferWith', []) is list && data.get('notTransferWith', []).size() <= 100)
-        && (data.get('noOtherSide', false) is bool);
+        && (data.get('noOtherSide', false) is bool)
+        && (data.get('invoicePaymentIds', []) is list && data.get('invoicePaymentIds', []).size() <= 20)
+        && (data.get('invoiceIds', []) is list && data.get('invoiceIds', []).size() <= 20)
+        && (data.get('notInvoicePayment', false) is bool)
+        && (data.get('notInvoiceMatch', []) is list && data.get('notInvoiceMatch', []).size() <= 100);
     }
 
     // A category's other fields aren't checked (they never were); its GST/HST treatment is one of three.
@@ -58,6 +62,13 @@ service cloud.firestore {
     function isValidDismissedRecurring(data) {
       return data.get('dismissedRecurring', null) == null
         || (data.dismissedRecurring is list && data.dismissedRecurring.size() <= 200);
+    }
+
+    // Invoice payments the user said need no deposit found (the Invoices screen): at most 500
+    // (MAX_DISMISSED_PAYMENT_CHECKS). As above, the items aren't checked to be strings.
+    function isValidDismissedPaymentChecks(data) {
+      return data.get('dismissedPaymentChecks', null) == null
+        || (data.dismissedPaymentChecks is list && data.dismissedPaymentChecks.size() <= 500);
     }
 
     // The account fields an import changed, as they were or as it wrote them (null: unset).
@@ -100,13 +111,14 @@ service cloud.firestore {
     }
 
     match /users/{uid} {
-      // The profile's other fields aren't checked (they never were); its GST/HST registration, tax set-aside
-      // and dismissed recurring merchants are.
+      // The profile's other fields aren't checked (they never were); its GST/HST registration, tax set-aside,
+      // dismissed recurring merchants and dismissed payment checks are.
       allow read, delete: if isOwner(uid);
       allow create, update: if isOwner(uid)
         && (request.resource.data.get('hst', null) == null || isValidHst(request.resource.data.hst))
         && isValidTaxSetAside(request.resource.data)
-        && isValidDismissedRecurring(request.resource.data);
+        && isValidDismissedRecurring(request.resource.data)
+        && isValidDismissedPaymentChecks(request.resource.data);
 
       match /transactions/{transactionId} {
         allow read, delete: if isOwner(uid);
@@ -137,6 +149,44 @@ service cloud.firestore {
           && request.resource.data.keys().hasOnly(['transactionId', 'path', 'contentType', 'status', 'createdAt'])
           && request.resource.data.path == 'users/' + uid + '/receipts/' + receiptId
           && request.resource.data.status == 'pending';
+      }
+
+      // Invoice sync (Phase 8a). Invoices and the payments recorded on them come only from the invoiceWebhook
+      // function, with admin access: the app reads them and can't write or delete any.
+      match /invoices/{invoiceId} {
+        allow read: if isOwner(uid);
+      }
+
+      match /invoicePayments/{paymentId} {
+        allow read: if isOwner(uid);
+      }
+
+      // A business's webhook secret, made in the browser and written once by Settings. Write-only: the app
+      // can replace or delete it but never read it back (only the function does), so it's shown once.
+      match /webhookSecrets/{businessId} {
+        allow create, update: if isOwner(uid)
+          && request.resource.data.keys().hasOnly(['secret', 'createdAt'])
+          && request.resource.data.keys().hasAll(['secret', 'createdAt'])
+          && request.resource.data.secret is string
+          && request.resource.data.secret.matches('^[0-9a-f]{64}$')
+          && request.resource.data.createdAt is int;
+        allow delete: if isOwner(uid);
+      }
+
+      // An e-Transfer sender name learned for a client when the user confirms a match (payerNameId).
+      match /payerNames/{nameId} {
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid)
+          && nameId.size() <= 200
+          && request.resource.data.keys().hasOnly(['businessId', 'name', 'clientId', 'createdAt'])
+          && request.resource.data.keys().hasAll(['businessId', 'name', 'clientId', 'createdAt'])
+          && request.resource.data.businessId is string
+          && request.resource.data.businessId.size() <= 128
+          && request.resource.data.name is string
+          && request.resource.data.name.size() <= 100
+          && request.resource.data.clientId is string
+          && request.resource.data.clientId.size() <= 128
+          && request.resource.data.createdAt is int;
       }
 
       // Written once by an import, deleted by its undo (or the account's deletion).

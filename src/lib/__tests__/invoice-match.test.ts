@@ -1,0 +1,357 @@
+import { missingBusinessCategories } from '../business';
+import { defaultCategories } from '../defaults';
+import { depositWindow, invoiceBalances, isBusinessDeposit, nameMatchesClient, payerNameId, reviewInvoices, type InvoiceReviewInput } from '../invoice-match';
+import { newWebhookSecret, syncStatus, webhookUrl, WEBHOOK_SECRET } from '../invoice-sync';
+import type { Invoice, InvoicePayment, PayerName, Transaction } from '../types';
+
+const personal = defaultCategories();
+const categories = [...personal, ...missingBusinessCategories(personal)];
+const accountsById = new Map<string, { businessId: string | null; currency: 'CAD' | 'USD' }>([
+  ['biz-chq', { businessId: 'acme', currency: 'CAD' }],
+  ['biz-usd', { businessId: 'acme', currency: 'USD' }],
+  ['other-chq', { businessId: 'other', currency: 'CAD' }],
+  ['chq', { businessId: null, currency: 'CAD' }],
+]);
+const businesses = [{ id: 'acme' }, { id: 'other' }];
+
+const tx = (id: string, date: string, amountCents: number, description = 'DEPOSIT', patch: Partial<Transaction> = {}): Transaction => ({
+  id,
+  accountId: 'biz-chq',
+  date,
+  amountCents,
+  description,
+  categoryId: null,
+  notes: '',
+  source: 'csv',
+  createdAt: 0,
+  ...patch,
+});
+
+const inv = (id: string, totalCents: number, patch: Partial<Invoice> = {}): Invoice => ({
+  id,
+  businessId: 'acme',
+  number: id.replace('inv', ''),
+  client: { id: 'c-ryan', name: 'Ryan Xu' },
+  issueDate: '2026-09-01',
+  dueDate: '2026-10-01',
+  currency: 'CAD',
+  subtotalCents: totalCents,
+  taxCents: 0,
+  totalCents,
+  status: 'sent',
+  url: null,
+  updatedAt: 1,
+  receivedAt: 1,
+  ...patch,
+});
+
+const pay = (id: string, invoiceId: string, amountCents: number, date: string, method: InvoicePayment['method'] = 'etransfer', patch: Partial<InvoicePayment> = {}): InvoicePayment => ({
+  id,
+  businessId: 'acme',
+  invoiceId,
+  amountCents,
+  date,
+  method,
+  reference: null,
+  receivedAt: 1,
+  ...patch,
+});
+
+const review = (patch: Partial<InvoiceReviewInput>) =>
+  reviewInvoices({ businessId: 'acme', invoices: [], payments: [], transactions: [], accountsById, businesses, categories, payerNames: [], today: '2026-10-25', ...patch });
+
+const ids = (rows: { id: string }[]) => rows.map((r) => r.id);
+
+describe('invoiceBalances', () => {
+  it('adds up each invoice’s payments, and owes nothing on a paid or void one', () => {
+    const invoices = [inv('inv1', 1000), inv('inv2', 1000, { status: 'partial', issueDate: '2026-09-05' }), inv('inv3', 1000, { status: 'paid' }), inv('inv4', 1000, { status: 'void' })];
+    const payments = [pay('p1', 'inv2', 400, '2026-09-10'), pay('p2', 'inv3', 900, '2026-09-10'), pay('p3', 'inv2', 100, '2026-09-11', 'cash')];
+    const b = invoiceBalances(invoices, payments);
+    expect(b.map((x) => [x.invoice.id, x.paidCents, x.balanceCents])).toEqual([
+      ['inv2', 500, 500],
+      ['inv4', 0, 0],
+      ['inv3', 900, 0],
+      ['inv1', 0, 1000],
+    ]);
+  });
+
+  it('owes nothing when overpaid, and sorts by issue date then number, numerically', () => {
+    const b = invoiceBalances([inv('inv9', 100), inv('inv10', 100)], [pay('p', 'inv9', 150, '2026-09-02')]);
+    expect(b.map((x) => [x.invoice.id, x.balanceCents])).toEqual([
+      ['inv10', 100],
+      ['inv9', 0],
+    ]);
+  });
+});
+
+describe('depositWindow', () => {
+  it('is a week either side for an e-Transfer, and from 3 days before to 14 after for a cheque', () => {
+    expect(depositWindow({ date: '2026-10-10', method: 'etransfer' })).toEqual({ from: '2026-10-03', to: '2026-10-17' });
+    expect(depositWindow({ date: '2026-10-10', method: 'cheque' })).toEqual({ from: '2026-10-07', to: '2026-10-24' });
+  });
+});
+
+describe('nameMatchesClient', () => {
+  it('matches the printed words to the client’s, in any order, initials included', () => {
+    expect(nameMatchesClient(['RYAN', 'X'], 'Ryan Xu')).toBe(true);
+    expect(nameMatchesClient(['XU', 'RYAN'], 'Ryan Xu')).toBe(true);
+    expect(nameMatchesClient(['ACME', 'CORP'], 'Acme Corporation')).toBe(true);
+    expect(nameMatchesClient(['ACME', 'INC'], 'Acme')).toBe(true);
+    expect(nameMatchesClient(['ACME'], 'ACME Design Ltd.')).toBe(true);
+    expect(nameMatchesClient(['ZOE'], 'Zoë Tremblay')).toBe(true);
+  });
+
+  it('needs every printed word, and one full word', () => {
+    expect(nameMatchesClient(['JOHN', 'SMITH'], 'Ryan Smith')).toBe(false);
+    expect(nameMatchesClient(['R', 'X'], 'Ryan Xu')).toBe(false);
+    expect(nameMatchesClient(['RYAN', 'RYAN'], 'Ryan Xu')).toBe(false);
+    expect(nameMatchesClient([], 'Ryan Xu')).toBe(false);
+  });
+});
+
+describe('payerNameId', () => {
+  it('is one per business and name', () => {
+    expect(payerNameId('acme', ['RYAN', 'X'])).toBe('acme--ryan-x');
+    expect(payerNameId('other', ['RYAN', 'X'])).not.toBe(payerNameId('acme', ['RYAN', 'X']));
+  });
+});
+
+describe('isBusinessDeposit', () => {
+  const byId = new Map(categories.map((c) => [c.id, c]));
+  const is = (t: Transaction) => isBusinessDeposit(t, 'acme', accountsById, businesses, byId);
+
+  it('takes the business’s money in, uncategorized or on an income line, in its accounts or set on a personal row', () => {
+    expect(is(tx('a', '2026-10-01', 500))).toBe(true);
+    expect(is(tx('a', '2026-10-01', 500, 'x', { categoryId: 'biz-sales' }))).toBe(true);
+    expect(is(tx('a', '2026-10-01', 500, 'x', { accountId: 'chq', businessId: 'acme' }))).toBe(true);
+  });
+
+  it('leaves out money out, other owners, transfers, splits, refunds of costs and dismissed rows', () => {
+    expect(is(tx('a', '2026-10-01', -500))).toBe(false);
+    expect(is(tx('a', '2026-10-01', 500, 'x', { accountId: 'chq' }))).toBe(false);
+    expect(is(tx('a', '2026-10-01', 500, 'x', { accountId: 'other-chq' }))).toBe(false);
+    expect(is(tx('a', '2026-10-01', 500, 'x', { businessId: null }))).toBe(false);
+    expect(is(tx('a', '2026-10-01', 500, 'x', { transferId: 'b' }))).toBe(false);
+    expect(is(tx('a', '2026-10-01', 500, 'x', { categoryId: 'transfer' }))).toBe(false);
+    expect(is(tx('a', '2026-10-01', 500, 'x', { categoryId: 'biz-licences' }))).toBe(false);
+    expect(is(tx('a', '2026-10-01', 500, 'x', { notInvoicePayment: true }))).toBe(false);
+    const splits = [
+      { amountCents: 300, categoryId: 'biz-sales' },
+      { amountCents: 200, categoryId: null },
+    ];
+    expect(is(tx('a', '2026-10-01', 500, 'x', { splits }))).toBe(false);
+  });
+});
+
+describe('reviewInvoices: e-Transfers', () => {
+  const invoices = [inv('inv1', 113000, { status: 'paid' })];
+
+  it('suggests a deposit of the same amount from the client’s name, within a week', () => {
+    const payments = [pay('p1', 'inv1', 113000, '2026-10-10')];
+    const deposit = tx('d1', '2026-10-12', 113000, 'INTERAC E-TRANSFER RECEIVED RYAN X CA7Y2');
+    const r = review({ invoices, payments, transactions: [deposit] });
+    expect(r.suggestions).toEqual([{ deposit, payments, reason: 'name', days: 2 }]);
+    expect([r.paidNoDeposit, r.waiting, r.depositUnpaid, r.unmatchedDeposits]).toEqual([[], [], [], []]);
+  });
+
+  it('doesn’t suggest another amount, another sender, or a deposit more than a week off', () => {
+    const payments = [pay('p1', 'inv1', 113000, '2026-10-10')];
+    for (const deposit of [
+      tx('d', '2026-10-12', 113001, 'E-TRANSFER RECEIVED RYAN X'),
+      tx('d', '2026-10-12', 113000, 'E-TRANSFER RECEIVED JOHN SMITH'),
+      tx('d', '2026-10-18', 113000, 'E-TRANSFER RECEIVED RYAN X'),
+      tx('d', '2026-10-12', 113000, 'DEPOSIT'),
+    ]) {
+      expect(review({ invoices, payments, transactions: [deposit] }).suggestions).toEqual([]);
+    }
+  });
+
+  it('uses a sender name learned for the client, and not one learned for another client', () => {
+    const payments = [pay('p1', 'inv1', 113000, '2026-10-10')];
+    const deposit = tx('d1', '2026-10-10', 113000, 'E-TRANSFER RECEIVED J SMITH');
+    const name = (clientId: string): PayerName => ({ id: payerNameId('acme', ['J', 'SMITH']), businessId: 'acme', name: 'J SMITH', clientId, createdAt: 0 });
+    expect(review({ invoices, payments, transactions: [deposit], payerNames: [name('c-ryan')] }).suggestions.map((s) => s.reason)).toEqual(['learned-name']);
+    expect(review({ invoices, payments, transactions: [deposit], payerNames: [name('c-other')] }).suggestions).toEqual([]);
+    // Another business's name doesn't count.
+    expect(review({ invoices, payments, transactions: [deposit], payerNames: [{ ...name('c-ryan'), businessId: 'other' }] }).suggestions).toEqual([]);
+    // Learned for another client, it isn't this one's even when the name looks like it.
+    const ryan = tx('d2', '2026-10-10', 113000, 'E-TRANSFER RECEIVED RYAN X');
+    expect(review({ invoices, payments, transactions: [ryan], payerNames: [{ ...name('c-other'), name: 'RYAN X' }] }).suggestions).toEqual([]);
+  });
+
+  it('pairs one to one: the surer reason first, then the closest day', () => {
+    const two = [inv('inv1', 50000), inv('inv2', 50000)];
+    const payments = [pay('p1', 'inv1', 50000, '2026-10-10'), pay('p2', 'inv2', 50000, '2026-10-12')];
+    const d1 = tx('d1', '2026-10-10', 50000, 'E-TRANSFER RECEIVED RYAN X');
+    const d2 = tx('d2', '2026-10-12', 50000, 'E-TRANSFER RECEIVED RYAN X');
+    const r = review({ invoices: two, payments, transactions: [d1, d2] });
+    expect(r.suggestions.map((s) => [s.deposit.id, s.payments[0].id]).sort()).toEqual([
+      ['d1', 'p1'],
+      ['d2', 'p2'],
+    ]);
+  });
+
+  it('skips a pair the user dismissed, and a deposit in another currency', () => {
+    const payments = [pay('p1', 'inv1', 113000, '2026-10-10')];
+    const dismissed = tx('d1', '2026-10-10', 113000, 'E-TRANSFER RECEIVED RYAN X', { notInvoiceMatch: ['payment:p1'] });
+    expect(review({ invoices, payments, transactions: [dismissed] }).suggestions).toEqual([]);
+    const usd = tx('d1', '2026-10-10', 113000, 'E-TRANSFER RECEIVED RYAN X', { accountId: 'biz-usd' });
+    expect(review({ invoices, payments, transactions: [usd] }).suggestions).toEqual([]);
+  });
+
+  it('suggests first, whatever the day, a deposit the user said pays that invoice', () => {
+    const payments = [pay('p1', 'inv1', 113000, '2026-10-20')];
+    const told = tx('d1', '2026-09-20', 113000, 'DEPOSIT', { invoiceIds: ['inv1'] });
+    const named = tx('d2', '2026-10-20', 113000, 'E-TRANSFER RECEIVED RYAN X');
+    const r = review({ invoices, payments, transactions: [told, named] });
+    expect(r.suggestions.map((s) => [s.deposit.id, s.reason])).toEqual([['d1', 'confirmed-invoice']]);
+    expect(ids(r.unmatchedDeposits)).toEqual(['d2']);
+  });
+});
+
+describe('reviewInvoices: cheques', () => {
+  it('suggests a deposit of the same amount from 3 days before to 14 after, but not an e-Transfer', () => {
+    const invoices = [inv('inv1', 80000, { status: 'paid' })];
+    const payments = [pay('p1', 'inv1', 80000, '2026-10-01', 'cheque')];
+    expect(review({ invoices, payments, transactions: [tx('d', '2026-10-15', 80000, 'MOBILE DEPOSIT')] }).suggestions.map((s) => s.reason)).toEqual(['cheque']);
+    expect(review({ invoices, payments, transactions: [tx('d', '2026-09-28', 80000, 'MOBILE DEPOSIT')] }).suggestions).toHaveLength(1);
+    expect(review({ invoices, payments, transactions: [tx('d', '2026-10-16', 80000, 'MOBILE DEPOSIT')] }).suggestions).toEqual([]);
+    expect(review({ invoices, payments, transactions: [tx('d', '2026-09-27', 80000, 'MOBILE DEPOSIT')] }).suggestions).toEqual([]);
+    expect(review({ invoices, payments, transactions: [tx('d', '2026-10-02', 80000, 'E-TRANSFER RECEIVED RYAN X')] }).suggestions).toEqual([]);
+  });
+
+  it('finds several cheques deposited together, recorded within 5 days of each other', () => {
+    const invoices = [inv('inv1', 30000), inv('inv2', 20000), inv('inv3', 45000)];
+    const payments = [pay('p1', 'inv1', 30000, '2026-10-01', 'cheque'), pay('p2', 'inv2', 20000, '2026-10-03', 'cheque'), pay('p3', 'inv3', 45000, '2026-10-04', 'cheque')];
+    const deposit = tx('d', '2026-10-06', 50000, 'BRANCH DEPOSIT');
+    const r = review({ invoices, payments, transactions: [deposit] });
+    expect(r.suggestions).toEqual([{ deposit, payments: [payments[0], payments[1]], reason: 'cheques', days: 5 }]);
+    expect(ids(r.waiting)).toEqual(['p3']);
+  });
+
+  it('takes the fewest cheques that add up, and none recorded too far apart', () => {
+    const invoices = [inv('inv1', 100), inv('inv2', 200), inv('inv3', 300), inv('inv4', 300)];
+    const close = [pay('a', 'inv1', 100, '2026-10-01', 'cheque'), pay('b', 'inv2', 200, '2026-10-01', 'cheque'), pay('c', 'inv3', 300, '2026-10-02', 'cheque'), pay('e', 'inv4', 300, '2026-10-02', 'cheque')];
+    // 300 + 300 (two cheques) beats 100 + 200 + 300.
+    const r = review({ invoices, payments: close, transactions: [tx('d', '2026-10-05', 600)] });
+    expect(r.suggestions.map((s) => ids(s.payments))).toEqual([['c', 'e']]);
+    const apart = [pay('a', 'inv1', 100, '2026-10-01', 'cheque'), pay('b', 'inv2', 200, '2026-10-07', 'cheque')];
+    expect(review({ invoices, payments: apart, transactions: [tx('d', '2026-10-08', 300)] }).suggestions).toEqual([]);
+  });
+
+  it('prefers one cheque of the amount to several that add up to it', () => {
+    const invoices = [inv('inv1', 100), inv('inv2', 200), inv('inv3', 300)];
+    const payments = [pay('a', 'inv1', 100, '2026-10-01', 'cheque'), pay('b', 'inv2', 200, '2026-10-01', 'cheque'), pay('c', 'inv3', 300, '2026-10-01', 'cheque')];
+    const r = review({ invoices, payments, transactions: [tx('d', '2026-10-02', 300)] });
+    expect(r.suggestions.map((s) => [s.reason, ids(s.payments)])).toEqual([['cheque', ['c']]]);
+  });
+});
+
+describe('reviewInvoices: what’s checked both ways', () => {
+  it('shows confirmed matches, and doesn’t suggest their deposit or payments again', () => {
+    const invoices = [inv('inv1', 30000, { status: 'paid' }), inv('inv2', 20000, { status: 'paid' })];
+    const payments = [pay('p1', 'inv1', 30000, '2026-10-01', 'cheque'), pay('p2', 'inv2', 20000, '2026-10-01', 'cheque')];
+    const deposit = tx('d', '2026-10-03', 50000, 'DEPOSIT', { invoicePaymentIds: ['p1', 'p2', 'gone'] });
+    const r = review({ invoices, payments, transactions: [deposit, tx('d2', '2026-10-03', 30000)] });
+    expect(r.matched).toEqual([{ deposit, payments }]);
+    expect(r.suggestions).toEqual([]);
+    expect([r.paidNoDeposit, r.waiting]).toEqual([[], []]);
+  });
+
+  it('flags a payment with no deposit once its days are over and a statement covers them', () => {
+    const invoices = [inv('inv1', 113000, { status: 'paid' })];
+    const payments = [pay('p1', 'inv1', 113000, '2026-10-01')];
+    const later = tx('other', '2026-10-20', -500, 'BANK FEE');
+    const r = review({ invoices, payments, transactions: [later] });
+    expect(r.paidNoDeposit).toEqual([{ payment: payments[0], invoice: invoices[0], candidates: [] }]);
+    // The statement stops before the window's end: it may be on the next one.
+    expect(ids(review({ invoices, payments, transactions: [{ ...later, date: '2026-10-07' }] }).waiting)).toEqual(['p1']);
+    // Its days aren't over yet.
+    expect(ids(review({ invoices, payments, transactions: [later], today: '2026-10-08' }).waiting)).toEqual(['p1']);
+    // Dismissed: neither.
+    const dismissed = review({ invoices, payments, transactions: [later], dismissedPayments: ['p1'] });
+    expect([dismissed.paidNoDeposit, dismissed.waiting]).toEqual([[], []]);
+  });
+
+  it('offers deposits of the same amount that weren’t suggested, such as an e-Transfer from another name', () => {
+    const invoices = [inv('inv1', 113000, { status: 'paid' })];
+    const payments = [pay('p1', 'inv1', 113000, '2026-10-01')];
+    const deposit = tx('d1', '2026-10-02', 113000, 'E-TRANSFER RECEIVED J SMITH');
+    const r = review({ invoices, payments, transactions: [deposit, tx('fee', '2026-10-20', -100)] });
+    expect(r.paidNoDeposit.map((x) => ids(x.candidates))).toEqual([['d1']]);
+    // Offered there, so not listed again as another deposit.
+    expect([r.depositUnpaid, r.unmatchedDeposits]).toEqual([[], []]);
+  });
+
+  it('flags a deposit of an open invoice’s balance that no payment matches, and tells it from other deposits', () => {
+    const invoices = [inv('inv1', 113000), inv('inv2', 50000, { status: 'partial' }), inv('inv3', 70000, { status: 'paid' }), inv('inv4', 90000, { issueDate: '2026-10-20' })];
+    const payments = [pay('p0', 'inv2', 20000, '2026-09-15', 'cash')];
+    const r = review({
+      invoices,
+      payments,
+      transactions: [
+        tx('full', '2026-10-05', 113000),
+        tx('rest', '2026-10-06', 30000),
+        tx('paid', '2026-10-07', 70000),
+        tx('early', '2026-10-08', 90000),
+        tx('old', '2026-08-01', 5000),
+      ],
+    });
+    expect(r.depositUnpaid.map((d) => [d.deposit.id, d.invoices.map((b) => b.invoice.id)])).toEqual([
+      ['rest', ['inv2']],
+      ['full', ['inv1']],
+    ]);
+    // A paid invoice's amount, before an invoice was issued, and before the first invoice: not invoice money as far as we can tell.
+    expect(ids(r.unmatchedDeposits)).toEqual(['early', 'paid']);
+    expect(r.cash).toEqual({ count: 1, cents: 20000 });
+  });
+
+  it('leaves out invoices the user said a deposit isn’t for, and holds a deposit tied to an invoice until its payment is recorded', () => {
+    const invoices = [inv('inv1', 113000), inv('inv2', 113000)];
+    const notFor = tx('d1', '2026-10-05', 113000, 'DEPOSIT', { notInvoiceMatch: ['invoice:inv1'] });
+    const told = tx('d2', '2026-10-06', 113000, 'DEPOSIT', { invoiceIds: ['inv2'] });
+    const r = review({ invoices, transactions: [notFor, told] });
+    // inv2 is claimed by d2, and d1 isn't for inv1: nothing left for d1.
+    expect(r.depositUnpaid).toEqual([]);
+    expect(r.awaitingRecord).toEqual([{ deposit: told, invoices: [invoices[1]] }]);
+    expect(ids(r.unmatchedDeposits)).toEqual(['d1']);
+  });
+
+  it('only looks at this business’s invoices, payments and deposits', () => {
+    const r = review({
+      invoices: [inv('inv1', 100, { businessId: 'other' })],
+      payments: [pay('p1', 'inv1', 100, '2026-10-01', 'cheque', { businessId: 'other' })],
+      transactions: [tx('d', '2026-10-02', 100, 'DEPOSIT', { accountId: 'other-chq' })],
+    });
+    expect([r.invoices, r.suggestions, r.waiting, r.unmatchedDeposits, r.depositUnpaid]).toEqual([[], [], [], [], []]);
+  });
+
+  it('takes a payment whose invoice hasn’t arrived to be in CAD, matched by amount as a cheque', () => {
+    const r = review({ payments: [pay('p1', 'missing', 2500, '2026-10-01', 'cheque')], transactions: [tx('d', '2026-10-02', 2500)] });
+    expect(r.suggestions.map((s) => s.reason)).toEqual(['cheque']);
+  });
+});
+
+describe('invoice sync set-up', () => {
+  it('makes a 64-character hex secret from 32 random bytes', () => {
+    const secret = newWebhookSecret({ getRandomValues: <T extends ArrayBufferView | null>(bytes: T) => (bytes instanceof Uint8Array ? bytes.fill(171) : bytes) as T });
+    expect(secret).toBe('ab'.repeat(32));
+    expect(WEBHOOK_SECRET.test(newWebhookSecret())).toBe(true);
+    expect(newWebhookSecret()).not.toBe(newWebhookSecret());
+  });
+
+  it('refuses where there are no secure random numbers', () => {
+    expect(() => newWebhookSecret(null)).toThrow('secure secret');
+  });
+
+  it('builds the function’s address for the user and business', () => {
+    expect(webhookUrl('mekhov-budget', 'uid 1', 'b1', 'northamerica-northeast2')).toBe(
+      'https://northamerica-northeast2-mekhov-budget.cloudfunctions.net/invoiceWebhook?u=uid%201&b=b1'
+    );
+  });
+
+  it('reports what’s come in for a business', () => {
+    expect(syncStatus([inv('a', 1, { updatedAt: 5 }), inv('b', 1, { updatedAt: 9 }), inv('c', 1, { businessId: 'other', updatedAt: 20 })], 'acme')).toEqual({ count: 2, latestUpdatedAt: 9 });
+    expect(syncStatus([], 'acme')).toEqual({ count: 0, latestUpdatedAt: null });
+  });
+});

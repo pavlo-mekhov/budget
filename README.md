@@ -57,6 +57,98 @@ The function runs in `northamerica-northeast2`, next to the database. In demo mo
 
 Sign-up is open and every read is a paid call on your API key, so only users with a `receiptReaders/{uid}` document can read receipts: the app shows "Read a receipt" only to them, Storage rules let only them upload, and the function reads only for them (anyone else gets "Reading receipts isn't turned on for this account"). The app can't write those documents; changing the list needs no deploy. On top of that, each receipt is read once (the function claims it, `pending` to `reading`, before calling Claude; it links a transaction's first receipt at the claim, and a replacement only in the same write that saves it as `read`, so a refused or failed replacement leaves the earlier receipt linked, and an earlier receipt that finishes reading after its replacement doesn't take the transaction back), each user gets at most 30 reads per UTC day (counted in `users/{uid}/meta/receiptReads`, which the app can't write), and at most 3 instances run at once.
 
+### Invoice sync (for the invoicing platform)
+
+Your invoicing platform pushes each business's invoices, and the payments you record on them, to an HTTPS Cloud Function, `invoiceWebhook` (`functions/src/index.ts`; the checks are in `functions/src/invoice-webhook.ts`). The app stores them under `users/{uid}/invoices` and `users/{uid}/invoicePayments` (only the function writes those) and matches them to bank deposits on the Invoices screen (Business tab → Open invoices). Revenue is still counted from deposits for now.
+
+**Set-up, per business:** Settings → Invoice sync → Set up. The browser makes a 32-byte random secret, stores it in `users/{uid}/webhookSecrets/{businessId}` (the rules let the app write it but never read it), and shows it once with the URL. "New secret" replaces it, and the old one stops working at once. Deleting the business deletes its secret, and the function also refuses a business that's no longer in the profile. In demo mode there's no sync.
+
+**URL** (one per business):
+
+```
+POST https://northamerica-northeast2-mekhov-budget.cloudfunctions.net/invoiceWebhook?u=<uid>&b=<businessId>
+```
+
+The app builds it from the project ID and the region. That's the `cloudfunctions.net` form Firebase's docs show. A 2nd-gen function also gets a Cloud Run URL (`https://invoicewebhook-<hash>-pd.a.run.app`), and we believe both work, but this hasn't been checked on this project yet. If `firebase deploy` prints a different URL for `invoiceWebhook`, use that one with the same `?u=…&b=…`. `u` and `b` only say whose secret to check, so they aren't secrets themselves.
+
+**Headers and signature:**
+
+- `Content-Type: application/json`
+- `X-Timestamp`: the current time in unix seconds. A request more than 5 minutes off the server's clock is refused.
+- `X-Signature: sha256=<hex>`: HMAC-SHA256 of `<X-Timestamp>.<raw body>`, keyed with the secret as it's shown (the 64-character hex string, used as UTF-8 text, not decoded to bytes). Sign the exact bytes you send.
+
+```js
+import { createHmac } from 'node:crypto';
+
+async function send(url, secret, event) {
+  const body = JSON.stringify(event);
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const signature = createHmac('sha256', secret).update(`${timestamp}.${body}`).digest('hex');
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Timestamp': timestamp, 'X-Signature': `sha256=${signature}` },
+    body,
+  });
+  return res.status; // 2xx: done. 4xx: fix the request, don't retry. 5xx or no answer: retry.
+}
+```
+
+**Events.** The body is one event, at most 64 KB. Money is integer cents and days are `YYYY-MM-DD`. Fields not listed here are ignored, not stored.
+
+```json
+{
+  "type": "invoice.upserted",
+  "invoice": {
+    "id": "inv_1024",
+    "number": "1024",
+    "client": { "id": "cli_7", "name": "Acme Ltd." },
+    "issueDate": "2026-10-01",
+    "dueDate": "2026-10-31",
+    "currency": "CAD",
+    "subtotalCents": 100000,
+    "taxCents": 13000,
+    "totalCents": 113000,
+    "status": "sent",
+    "url": "https://invoices.example.com/i/1024",
+    "updatedAt": "2026-10-24T15:04:05Z"
+  }
+}
+```
+
+- IDs (`id`, `client.id`) are 1–128 letters, digits, `_` or `-`. `number` is up to 64 characters, `client.name` up to 200.
+- `currency` is `CAD` or `USD`, and `status` is `sent`, `partial`, `paid` or `void`. Amounts are whole, non-negative cents, and `totalCents` must equal `subtotalCents + taxCents`.
+- `dueDate` and `url` may be `null`. `url` must be `https://`.
+- `updatedAt` is an RFC 3339 timestamp of the invoice's last change. Send the whole invoice every time. An event older than the stored one is acknowledged and ignored, so order doesn't matter, and resending the same update changes nothing.
+
+```json
+{
+  "type": "payment.recorded",
+  "payment": { "id": "pay_9", "invoiceId": "inv_1024", "amountCents": 113000, "date": "2026-10-20", "method": "etransfer", "reference": "CA7Y2" }
+}
+```
+
+- `method` is `etransfer`, `cheque` or `cash`, and `amountCents` is more than 0. `reference` is up to 200 characters, or `null`.
+- `date` is the day you recorded it as paid. e-Transfers are matched to deposits up to 7 days either side of it. Cheques are matched from 3 days before to 14 days after, including several cheques in one deposit. Cash isn't expected in the bank.
+- A payment is stored once, by its ID. Sending it again is acknowledged and changes nothing. There's no way yet to change or delete a payment once it's sent, so get it right on the platform first.
+- An invoice or payment ID already stored for another of your businesses is refused (409).
+
+**Responses and retries:**
+
+| Status | Meaning | Platform should |
+|---|---|---|
+| 200 `{"result":"stored"}` | Saved | Stop |
+| 200 `{"result":"stale"}` / `{"result":"duplicate"}` | Already had it, or a newer version | Stop |
+| 400 / 409 / 413 | Bad URL, body, field (`error` names it), conflict, or too big | Stop and fix. Retrying won't help |
+| 401 | Bad or old signature, unknown secret or business. Deliberately not more specific, and nothing about it is logged beyond the reason | Check the secret and clock, then resend with a fresh timestamp |
+| 405 | Not POST | Use POST |
+| 5xx, timeout | Storing failed | Retry with backoff (e.g. 1 min, 5 min, 30 min, 2 h, then daily), with a **new timestamp and signature** each try |
+
+At most 2 instances run at once, so send the backfill one event at a time, retrying any 429 or 5xx with backoff.
+
+**One-time backfill:** after setting up the secret, send `invoice.upserted` for every invoice of the current year (and last year's still unpaid), then `payment.recorded` for each of their payments. A payment that arrives before its invoice is still stored. Run it again any time: it's idempotent.
+
+Deploy the function with `firebase deploy --only functions:invoiceWebhook,firestore:rules` (the rules add the new collections). It needs no secret of its own.
+
 ### Deploys
 
 Merging a PR into `main` deploys automatically ([.github/workflows/deploy.yml](.github/workflows/deploy.yml)). The workflow builds the web app, publishes it to <https://mekhov-budget.web.app>, and deploys the Firestore rules and indexes. Every PR runs lint, typecheck, tests and a web build first.
