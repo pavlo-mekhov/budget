@@ -27,7 +27,7 @@ import { ruleId } from '@/lib/business';
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import { accountRestore, importRecord } from '@/lib/imports';
-import { parseReceiptResult } from '@/lib/receipts';
+import { parseReceiptResult, parseSavedReceipt, receiptErrorMessage } from '@/lib/receipts';
 import { assertRowId } from '@/lib/splits';
 import type { Account, Category, DateRange, ImportBatch, Profile, Rule, Transaction } from '@/lib/types';
 
@@ -268,16 +268,19 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
         // Awaited: the function reads it from the server.
         await setDoc(doc(col('receipts'), receiptId), { transactionId, path, contentType: file.contentType, status: 'pending', createdAt: Date.now() });
         inBackground(updateDoc(doc(col('transactions'), transactionId), { receiptId }));
-        const { data } = await httpsCallable(getFunctions(app, FUNCTIONS_REGION), 'readReceipt')({ receiptId });
+        // Longer than the function's own 120 s limit, so the app doesn't give up on a read that's still going.
+        const { data } = await httpsCallable(getFunctions(app, FUNCTIONS_REGION), 'readReceipt', { timeout: 130_000 })({ receiptId });
         const result = parseReceiptResult((data as { result?: unknown } | null)?.result);
         if (!result) throw new Error('The receipt couldn’t be read. Try a clearer photo.');
         return { receiptId, result };
       } catch (e) {
-        // The function's own messages (HttpsError) are written for people; the SDK's codes aren't.
-        if ((e as { code?: string })?.code === 'unavailable' || (e as { code?: string })?.code === 'storage/retry-limit-exceeded')
-          throw new Error('Can’t reach the server, so the receipt wasn’t read. Check your connection and try again.');
-        throw e;
+        throw new Error(receiptErrorMessage(e));
       }
+    },
+    async getReceipt(receiptId) {
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(receiptId)) return null;
+      const snap = await getDoc(doc(col('receipts'), receiptId));
+      return snap.exists() ? parseSavedReceipt(snap.data()) : null;
     },
     async receiptUrl(receiptId) {
       if (!app) return null;

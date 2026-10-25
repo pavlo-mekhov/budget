@@ -1,5 +1,5 @@
 import * as DocumentPicker from 'expo-document-picker';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Linking, Platform, View } from 'react-native';
 
 import { Spacing } from '@/constants/theme';
@@ -8,7 +8,7 @@ import { rulesFor, toBusinessCategories } from '@/lib/business';
 import { categorize } from '@/lib/categorize';
 import { formatDay } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
-import { receiptParts, type ReceiptResult } from '@/lib/receipts';
+import { receiptParts, STILL_READING, type ReceiptResult } from '@/lib/receipts';
 import { ownNamesOf, type Split, type Transaction } from '@/lib/types';
 
 import { ThemedText } from './themed-text';
@@ -57,11 +57,36 @@ export function ReceiptSection({ transaction, owner, amountCents, onSplit }: { t
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ReceiptResult | null>(null);
   const [receiptId, setReceiptId] = useState(transaction.receiptId ?? null);
+  /** About the receipt saved earlier: still being read, or why it couldn't be. */
+  const [note, setNote] = useState<string | null>(null);
+  const picked = useRef(false);
+
+  // A receipt read earlier, or one still reading when the app stopped waiting (the function saves its result).
+  const savedId = transaction.receiptId;
+  useEffect(() => {
+    if (!savedId) return;
+    let live = true;
+    store.getReceipt(savedId).then(
+      (saved) => {
+        if (!live || picked.current || !saved) return;
+        setReceiptId(savedId);
+        setResult(saved.result);
+        setNote(saved.result ? null : saved.status === 'failed' ? saved.error : STILL_READING);
+      },
+      () => undefined
+    );
+    return () => {
+      live = false;
+    };
+  }, [store, savedId]);
 
   async function pick() {
     setError(null);
     const res = await DocumentPicker.getDocumentAsync({ type: ['image/*', 'application/pdf'], copyToCacheDirectory: true, multiple: false });
     if (res.canceled) return;
+    picked.current = true;
+    setNote(null);
+    setResult(null);
     setReading(true);
     try {
       const file = await prepare(res.assets[0]);
@@ -111,6 +136,11 @@ export function ReceiptSection({ transaction, owner, amountCents, onSplit }: { t
       ) : typeof parts === 'string' ? (
         <ThemedText type="small" themeColor="textSecondary">
           {parts}
+        </ThemedText>
+      ) : null}
+      {note && !reading ? (
+        <ThemedText type="small" themeColor="textSecondary">
+          {note}
         </ThemedText>
       ) : null}
       <InlineError message={error} />

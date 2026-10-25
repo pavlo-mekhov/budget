@@ -80,7 +80,11 @@ service cloud.firestore {
         allow read, write: if isOwner(uid);
       }
 
-      // A receipt's file and what was read off it. The readReceipt function writes the result.
+      // users/{uid}/meta/* (the readReceipt function's daily count) has no rule on purpose: only the
+      // function, with admin access, reads or writes it. The rule above covers the users/{uid} document only.
+
+      // A receipt's file and what was read off it. The readReceipt function writes the status and result:
+      // the app can't update a receipt, so it can't set one back to 'pending' to have it read again.
       match /receipts/{receiptId} {
         allow read, delete: if isOwner(uid);
         allow create: if isOwner(uid)

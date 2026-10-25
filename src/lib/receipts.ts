@@ -48,6 +48,50 @@ export function parseReceiptResult(value: unknown): ReceiptResult | null {
   };
 }
 
+/** A receipt's document as saved (users/{uid}/receipts/{id}): the function sets status, result and error. */
+export interface SavedReceipt {
+  /** 'pending' until the function claims it, 'reading' while it does, then 'read' or 'failed'. */
+  status: 'pending' | 'reading' | 'read' | 'failed';
+  result: ReceiptResult | null;
+  error: string | null;
+}
+
+/** The saved receipt from its document's data; a 'read' one whose result doesn't check out counts as failed. */
+export function parseSavedReceipt(data: unknown): SavedReceipt | null {
+  if (!data || typeof data !== 'object') return null;
+  const d = data as Record<string, unknown>;
+  const status = d.status === 'pending' || d.status === 'reading' || d.status === 'read' || d.status === 'failed' ? d.status : null;
+  if (!status) return null;
+  const error = text(d.error);
+  if (status !== 'read') return { status, result: null, error: status === 'failed' ? (error ?? 'The receipt couldn’t be read.') : null };
+  const result = parseReceiptResult(d.result);
+  return result ? { status, result, error: null } : { status: 'failed', result: null, error: 'The receipt couldn’t be read. Try a clearer photo.' };
+}
+
+/** Shown when the read may still be going on the server: the result is saved there when it's done. */
+export const STILL_READING = 'The receipt is still being read. Reopen this transaction in a minute to see it.';
+
+/**
+ * What to tell the person when reading a receipt fails. Callable errors come as `functions/<code>` with the
+ * function's own message (written for people) plus " [<HTTP status>]"; without one, the message is just the
+ * code or "Backend error status: …". A timeout or a lost connection doesn't mean the function stopped, so
+ * those say the read may still finish.
+ */
+export function receiptErrorMessage(e: unknown): string {
+  const code = (e as { code?: unknown } | null)?.code;
+  const message = e instanceof Error ? e.message : '';
+  const status = /\[(\d+)\]$/.exec(message)?.[1];
+  const raw = message.replace(/\s*\[\d+\]$/, '');
+  if (code === 'storage/retry-limit-exceeded' || code === 'unavailable') return 'Can’t reach the server, so the receipt wasn’t read. Check your connection and try again.';
+  if (typeof code !== 'string' || !code.startsWith('functions/')) return raw || 'The receipt couldn’t be read.';
+  const own = raw && raw.toLowerCase() !== code.slice('functions/'.length) && !raw.startsWith('Backend error status') ? raw : null;
+  if (code === 'functions/deadline-exceeded') return STILL_READING;
+  // No answer at all (status 0: the connection dropped), or the service rather than the function said it's unavailable.
+  if (status === '0' || (code === 'functions/unavailable' && !own)) return STILL_READING;
+  if (code === 'functions/resource-exhausted' && !own) return 'Too many receipts at once. Try again in a minute.';
+  return own ?? 'The receipt couldn’t be read.';
+}
+
 /** A receipt total this close to the transaction's counts as the same purchase (rounding, a tip typed later). */
 const TOLERANCE_CENTS = 5;
 

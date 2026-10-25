@@ -1,4 +1,4 @@
-import { parseReceiptResult, receiptParts, type ReceiptResult } from '../receipts';
+import { parseReceiptResult, parseSavedReceipt, receiptErrorMessage, receiptParts, STILL_READING, type ReceiptResult } from '../receipts';
 import { splitProblem } from '../splits';
 
 // A Costco receipt: $90 of food, $40 of household, $20 of printer paper for the business, 13% HST on the non-food.
@@ -30,6 +30,42 @@ describe('parseReceiptResult', () => {
     });
     expect(parseReceiptResult(null)).toBeNull();
     expect(parseReceiptResult('text')).toBeNull();
+  });
+});
+
+describe('parseSavedReceipt', () => {
+  it('gives the result once read, and says what’s left otherwise', () => {
+    expect(parseSavedReceipt({ status: 'read', result: receipt, path: 'x' })).toEqual({ status: 'read', result: receipt, error: null });
+    expect(parseSavedReceipt({ status: 'reading', readingAt: 1 })).toEqual({ status: 'reading', result: null, error: null });
+    expect(parseSavedReceipt({ status: 'failed', error: 'That receipt is over 10 MB.' })).toEqual({ status: 'failed', result: null, error: 'That receipt is over 10 MB.' });
+    expect(parseSavedReceipt({ status: 'read', result: 'junk' })?.status).toBe('failed');
+    expect(parseSavedReceipt({ status: 'odd' })).toBeNull();
+    expect(parseSavedReceipt(undefined)).toBeNull();
+  });
+});
+
+describe('receiptErrorMessage', () => {
+  // As the Firebase SDK makes them: code "functions/<code>", message "<message> [<HTTP status>]".
+  const fnError = (code: string, message: string) => Object.assign(new Error(message), { code: `functions/${code}` });
+
+  it('keeps the function’s own message, without the HTTP status', () => {
+    expect(receiptErrorMessage(fnError('invalid-argument', 'That receipt is over 10 MB. [400]'))).toBe('That receipt is over 10 MB.');
+    expect(receiptErrorMessage(fnError('permission-denied', 'Reading receipts isn’t turned on for this account. [403]'))).toBe('Reading receipts isn’t turned on for this account.');
+    expect(receiptErrorMessage(fnError('unavailable', 'The receipt reader isn’t available right now. Try again later. [503]'))).toBe('The receipt reader isn’t available right now. Try again later.');
+  });
+
+  it('says a read that timed out or lost its connection may still finish', () => {
+    expect(receiptErrorMessage(fnError('deadline-exceeded', 'deadline-exceeded'))).toBe(STILL_READING);
+    expect(receiptErrorMessage(fnError('internal', 'internal [0]'))).toBe(STILL_READING);
+    expect(receiptErrorMessage(fnError('unavailable', 'unavailable [503]'))).toBe(STILL_READING);
+    expect(receiptErrorMessage(fnError('unavailable', 'Backend error status: UNAVAILABLE [503]'))).toBe(STILL_READING);
+  });
+
+  it('words the SDK’s bare codes for people', () => {
+    expect(receiptErrorMessage(fnError('internal', 'INTERNAL [500]'))).toBe('The receipt couldn’t be read.');
+    expect(receiptErrorMessage(fnError('resource-exhausted', 'resource-exhausted [429]'))).toBe('Too many receipts at once. Try again in a minute.');
+    expect(receiptErrorMessage(Object.assign(new Error('x'), { code: 'storage/retry-limit-exceeded' }))).toMatch(/^Can’t reach the server/);
+    expect(receiptErrorMessage(new Error('That file is over 10 MB.'))).toBe('That file is over 10 MB.');
   });
 });
 

@@ -16,7 +16,7 @@ export const RECEIPT_PROMPT = `Read this receipt or invoice and report what it s
 
 Use null for anything that isn't on the receipt. Don't guess.`;
 
-const nullable = (type: 'string' | 'integer') => ({ type: [type, 'null'] });
+const nullable = (type: 'string' | 'integer') => ({ anyOf: [{ type }, { type: 'null' }] });
 
 export const RECEIPT_SCHEMA = {
   type: 'object',

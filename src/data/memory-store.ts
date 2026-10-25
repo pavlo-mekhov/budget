@@ -184,6 +184,9 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
     async readReceipt() {
       throw new Error('Reading receipts needs a signed-in account. It isn’t available in the demo.');
     },
+    async getReceipt() {
+      return null;
+    },
     async receiptUrl() {
       return null;
     },

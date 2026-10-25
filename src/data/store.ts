@@ -1,4 +1,4 @@
-import type { ReceiptResult } from '@/lib/receipts';
+import type { ReceiptResult, SavedReceipt } from '@/lib/receipts';
 import type { Account, Category, DateRange, ImportBatch, NewImportBatch, NewTransaction, Profile, Rule, RuleSide, Transaction } from '@/lib/types';
 
 export type Unsubscribe = () => void;
@@ -68,6 +68,11 @@ export interface FinanceStore {
    * totals, tax and lines. Needs a signed-in account and a connection; the demo can't.
    */
   readReceipt(transactionId: string, file: { blob: Blob; contentType: string }): Promise<{ receiptId: string; result: ReceiptResult }>;
+  /**
+   * What's saved for an attached receipt: its status ('pending' and 'reading' until the function is done,
+   * then 'read' or 'failed'), the result once read, and the reason it failed. Null where there is none.
+   */
+  getReceipt(receiptId: string): Promise<SavedReceipt | null>;
   /** A link to view an attached receipt's file, or null where there is none. */
   receiptUrl(receiptId: string): Promise<string | null>;
 }

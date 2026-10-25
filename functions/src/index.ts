@@ -1,9 +1,9 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { initializeApp } from 'firebase-admin/app';
-import { getFirestore } from 'firebase-admin/firestore';
+import { getFirestore, type DocumentReference } from 'firebase-admin/firestore';
 import { getStorage } from 'firebase-admin/storage';
 import { HttpsError, onCall } from 'firebase-functions/https';
-import { defineSecret } from 'firebase-functions/params';
+import { defineSecret, defineString } from 'firebase-functions/params';
 
 import { mediaTypeOf, RECEIPT_PROMPT, RECEIPT_SCHEMA } from './receipt';
 
@@ -17,33 +17,76 @@ const REGION = 'northamerica-northeast2';
 const MAX_BYTES = 10 * 1024 * 1024;
 
 /**
+ * Who may read receipts: user IDs separated by commas. Sign-up is open and each read is a paid call on the
+ * owner's key, so nobody else can. Asked for on deploy and kept in functions/.env.<projectId>.
+ */
+const readerUids = defineString('RECEIPT_READER_UIDS', {
+  label: 'Receipt readers',
+  description: 'Firebase Auth user IDs allowed to read receipts with Claude, separated by commas (each read is a paid API call).',
+});
+
+/** Reads per user per UTC day, counted in users/{uid}/meta/receiptReads (which only this function writes). */
+const DAILY_READS = 30;
+
+type MediaType = NonNullable<ReturnType<typeof mediaTypeOf>>;
+
+/**
  * Read a receipt the signed-in user uploaded: users/{uid}/receipts/{receiptId} names the file in Storage.
  * Claude reads it into JSON (merchant, date, totals, tax, lines), which is saved on that document and returned.
+ * Each receipt is read once: it's claimed ('pending' to 'reading') before Claude is called.
  */
-export const readReceipt = onCall({ region: REGION, secrets: [anthropicKey], memory: '512MiB', timeoutSeconds: 120 }, async (request) => {
+export const readReceipt = onCall({ region: REGION, secrets: [anthropicKey], memory: '512MiB', timeoutSeconds: 120, maxInstances: 3 }, async (request) => {
   const uid = request.auth?.uid;
   if (!uid) throw new HttpsError('unauthenticated', 'Sign in to read receipts.');
+  const readers = readerUids
+    .value()
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!readers.includes(uid)) throw new HttpsError('permission-denied', 'Reading receipts isn’t turned on for this account.');
   const receiptId: unknown = request.data?.receiptId;
   if (typeof receiptId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(receiptId)) throw new HttpsError('invalid-argument', 'No receipt given.');
 
-  const doc = getFirestore().doc(`users/${uid}/receipts/${receiptId}`);
-  const snap = await doc.get();
-  const path: unknown = snap.get('path');
-  const mediaType = mediaTypeOf(String(snap.get('contentType') ?? ''));
-  // Only the user's own folder: the path is theirs to write, so it's checked, not trusted.
-  if (!snap.exists || typeof path !== 'string' || !path.startsWith(`users/${uid}/receipts/`)) throw new HttpsError('not-found', 'That receipt isn’t there.');
-  if (!mediaType) throw new HttpsError('invalid-argument', 'Receipts can be JPEG, PNG or WebP photos, or PDFs.');
+  const db = getFirestore();
+  const doc = db.doc(`users/${uid}/receipts/${receiptId}`);
+  const counter = db.doc(`users/${uid}/meta/receiptReads`);
+  const { path, mediaType } = await db.runTransaction(async (tx) => {
+    const [snap, reads] = await tx.getAll(doc, counter);
+    const path: unknown = snap.get('path');
+    const mediaType = mediaTypeOf(String(snap.get('contentType') ?? ''));
+    // Only the user's own folder: the path is theirs to write, so it's checked, not trusted.
+    if (!snap.exists || typeof path !== 'string' || !path.startsWith(`users/${uid}/receipts/`)) throw new HttpsError('not-found', 'That receipt isn’t there.');
+    if (!mediaType) throw new HttpsError('invalid-argument', 'Receipts can be JPEG, PNG or WebP photos, or PDFs.');
+    if (snap.get('status') !== 'pending') throw new HttpsError('failed-precondition', 'That receipt has already been read.');
+    const day = new Date().toISOString().slice(0, 10);
+    const count = reads.get('day') === day ? Number(reads.get('count')) || 0 : 0;
+    if (count >= DAILY_READS) throw new HttpsError('resource-exhausted', `That’s ${DAILY_READS} receipts read today, the most for a day. Try again tomorrow.`);
+    tx.set(counter, { day, count: count + 1 });
+    tx.update(doc, { status: 'reading', readingAt: Date.now() });
+    return { path, mediaType };
+  });
 
-  const file = getStorage().bucket().file(path);
-  const [metadata] = await file.getMetadata();
-  if (Number(metadata.size) > MAX_BYTES) throw new HttpsError('invalid-argument', 'That receipt is over 10 MB.');
-  const [bytes] = await file.download();
-  const data = bytes.toString('base64');
+  try {
+    return await readClaimed(doc, path, mediaType);
+  } catch (e) {
+    // The known failures are marked already; anything else is too, so the receipt doesn't stay 'reading'.
+    if (!(e instanceof HttpsError)) await doc.update({ status: 'failed', error: 'The receipt couldn’t be read.' }).catch(() => undefined);
+    throw e;
+  }
+});
 
+/** Read a claimed receipt's file with Claude and save the result on its document. */
+async function readClaimed(doc: DocumentReference, path: string, mediaType: MediaType): Promise<{ result: unknown }> {
   const failed = async (message: string) => {
     await doc.update({ status: 'failed', error: message });
     return message;
   };
+
+  const file = getStorage().bucket().file(path);
+  const [metadata] = await file.getMetadata();
+  if (Number(metadata.size) > MAX_BYTES) throw new HttpsError('invalid-argument', await failed('That receipt is over 10 MB.'));
+  const [bytes] = await file.download();
+  const data = bytes.toString('base64');
 
   const client = new Anthropic({ apiKey: anthropicKey.value() });
   let response: Anthropic.Beta.BetaMessage;
@@ -84,4 +127,4 @@ export const readReceipt = onCall({ region: REGION, secrets: [anthropicKey], mem
   }
   await doc.update({ status: 'read', result, readAt: Date.now() });
   return { result };
-});
+}
