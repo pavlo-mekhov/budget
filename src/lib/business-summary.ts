@@ -1,0 +1,126 @@
+import { businessOf } from './business';
+import type { Account, Business, Category, T2125Line, Transaction } from './types';
+
+/**
+ * A business's year, cash basis: money counted on the day it moved, as a sole proprietor reports it until
+ * invoices are synced. Amounts include any GST/HST collected or paid; separating it comes later.
+ */
+
+export interface LineTotal {
+  line: string;
+  kind: T2125Line['kind'];
+  /** The categories filed on this line, by name. */
+  names: string[];
+  /** Money on the line: income in, or expenses out (refunds subtract). */
+  amountCents: number;
+  /** The part that's deductible (meals: 50%). Same as amountCents for income and capital. */
+  deductibleCents: number;
+  count: number;
+}
+
+export interface BusinessSummary {
+  revenueCents: number;
+  /** Expenses paid, in full. */
+  expensesCents: number;
+  /** Expenses as deducted: meals and entertainment at 50%. */
+  deductibleCents: number;
+  /** Revenue less deductible expenses. Capital purchases aren't deducted: they're claimed as CCA. */
+  netIncomeCents: number;
+  /** Equipment and vehicles bought (line 9936 starts from these). */
+  capitalCents: number;
+  /** By T2125 line number. */
+  lines: LineTotal[];
+  /** Owner's money put into the business, and taken out (draws). Neither is income or an expense. */
+  contributionsCents: number;
+  drawsCents: number;
+  uncategorized: { count: number; inCents: number; outCents: number };
+  /** The business's rows still on personal categories (from before its account was the business's): to re-file. */
+  onPersonalCategories: Transaction[];
+  /** Revenue and deductible expenses by month, "YYYY-MM". */
+  months: { month: string; revenueCents: number; deductibleCents: number }[];
+}
+
+/**
+ * Sum the business's transactions dated in `year`. A transfer between the business and the owner is a
+ * contribution or a draw; one between two of the business's own accounts (paying its card) is neither.
+ * `transactions` should cover the year; the other side of a linked transfer is looked up among them.
+ */
+export function summarizeBusiness(
+  transactions: Transaction[],
+  categories: Category[],
+  accountsById: Map<string, Pick<Account, 'businessId'>>,
+  businesses: Pick<Business, 'id'>[],
+  businessId: string,
+  year: string
+): BusinessSummary {
+  const categoriesById = new Map(categories.map((c) => [c.id, c]));
+  const byId = new Map(transactions.map((t) => [t.id, t]));
+  const owner = (t: Transaction) => businessOf(t, accountsById, businesses);
+  const lines = new Map<string, LineTotal>();
+  const months = new Map<string, { month: string; revenueCents: number; deductibleCents: number }>();
+  const s: BusinessSummary = {
+    revenueCents: 0,
+    expensesCents: 0,
+    deductibleCents: 0,
+    netIncomeCents: 0,
+    capitalCents: 0,
+    lines: [],
+    contributionsCents: 0,
+    drawsCents: 0,
+    uncategorized: { count: 0, inCents: 0, outCents: 0 },
+    onPersonalCategories: [],
+    months: [],
+  };
+
+  for (const t of transactions) {
+    if (t.date.slice(0, 4) !== year || owner(t) !== businessId) continue;
+    const category = t.categoryId ? categoriesById.get(t.categoryId) : undefined;
+    if (!category) {
+      s.uncategorized.count++;
+      if (t.amountCents > 0) s.uncategorized.inCents += t.amountCents;
+      else s.uncategorized.outCents -= t.amountCents;
+      continue;
+    }
+    if (category.group === 'transfer') {
+      // Linked: the other side says whose it is. Unlinked: a card payment stays inside the business; other
+      // transfers are the owner's, as the business's money only moves between its own accounts or to them.
+      const other = t.transferId ? byId.get(t.transferId) : undefined;
+      const internal = other ? owner(other) === businessId : category.id === 'cc-payment';
+      if (internal) continue;
+      if (t.amountCents > 0) s.contributionsCents += t.amountCents;
+      else s.drawsCents -= t.amountCents;
+      continue;
+    }
+    if (category.group !== 'business') {
+      s.onPersonalCategories.push(t);
+      continue;
+    }
+    const line = category.t2125 ?? { line: '9270', kind: 'expense' as const };
+    const amount = line.kind === 'income' ? t.amountCents : -t.amountCents;
+    const deductible = line.kind === 'expense' ? Math.round((amount * (line.deductiblePercent ?? 100)) / 100) : amount;
+    const total = lines.get(line.line) ?? { line: line.line, kind: line.kind, names: [], amountCents: 0, deductibleCents: 0, count: 0 };
+    if (!total.names.includes(category.name)) total.names.push(category.name);
+    total.amountCents += amount;
+    total.deductibleCents += deductible;
+    total.count++;
+    lines.set(line.line, total);
+
+    const month = months.get(t.date.slice(0, 7)) ?? { month: t.date.slice(0, 7), revenueCents: 0, deductibleCents: 0 };
+    if (line.kind === 'income') {
+      s.revenueCents += amount;
+      month.revenueCents += amount;
+    } else if (line.kind === 'expense') {
+      s.expensesCents += amount;
+      s.deductibleCents += deductible;
+      month.deductibleCents += deductible;
+    } else {
+      s.capitalCents += amount;
+    }
+    months.set(month.month, month);
+  }
+
+  s.netIncomeCents = s.revenueCents - s.deductibleCents;
+  s.lines = [...lines.values()].sort((a, b) => a.line.localeCompare(b.line));
+  s.months = [...months.values()].sort((a, b) => a.month.localeCompare(b.month));
+  return s;
+}
