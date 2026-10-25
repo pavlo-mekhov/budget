@@ -5,7 +5,7 @@ import { Spacing, type Theme } from '@/constants/theme';
 import { useFinance } from '@/data/finance';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
-import { editedBalanceUpdatedAt } from '@/lib/balances';
+import { editedBalanceCents, editedBalanceUpdatedAt } from '@/lib/balances';
 import { matchesPattern, normalizePattern, rulePatternFor } from '@/lib/categorize';
 import { addMonths, formatDay, formatMonth, monthKey, parseDate, todayISO } from '@/lib/dates';
 import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
@@ -362,7 +362,7 @@ function AccountForm({ visible, account, onClose, onSaved }: AccountEditorProps)
     if (!name.trim()) return setError('Give the account a name.');
     const cents = balance.trim() ? parseUserMoney(balance) : 0;
     if (cents == null) return setError('Balance should be a number, like 1250.00.');
-    const balanceCents = balanceNegative && !liability ? -cents || 0 : cents; // no -0 for a $0 balance
+    const balanceCents = editedBalanceCents(cents, balanceNegative);
     setSaving(true);
     try {
       const id = await store.saveAccount({
@@ -412,7 +412,7 @@ function AccountForm({ visible, account, onClose, onSaved }: AccountEditorProps)
         onChange={setCurrency}
       />
       <TextField
-        label={liability ? 'Amount owed' : 'Current balance'}
+        label={liability ? (balanceNegative ? 'Amount in credit' : 'Amount owed') : 'Current balance'}
         prefix="$"
         value={balance}
         onChangeText={setBalance}
@@ -420,14 +420,12 @@ function AccountForm({ visible, account, onClose, onSaved }: AccountEditorProps)
         placeholder="0.00"
         hint="Update this whenever you check your bank. Automatic balances come with bank linking."
       />
-      {!liability ? (
-        <ChipGroup
-          multiple
-          options={[{ value: 'neg', label: 'Balance is overdrawn (negative)' }]}
-          value={balanceNegative ? ['neg'] : []}
-          onChange={() => setBalanceNegative((v) => !v)}
-        />
-      ) : null}
+      <ChipGroup
+        multiple
+        options={[{ value: 'neg', label: liability ? 'In credit (the bank owes you)' : 'Balance is overdrawn (negative)' }]}
+        value={balanceNegative ? ['neg'] : []}
+        onChange={() => setBalanceNegative((v) => !v)}
+      />
       {currency === 'USD' ? (
         <ThemedText type="small" themeColor="textSecondary">
           USD accounts are tracked separately and don’t count toward your CAD budget (no currency conversion yet).

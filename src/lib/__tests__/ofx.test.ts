@@ -1,10 +1,11 @@
 import { readFileSync } from 'fs';
 import { join } from 'path';
 
-import { anchorPatch, editedBalanceUpdatedAt, storedBalanceCents } from '../balances';
+import { anchorPatch, editedBalanceCents, editedBalanceUpdatedAt, storedBalanceCents } from '../balances';
 import { defaultCategories } from '../defaults';
 import { stableHash } from '../hash';
 import { findCrossFormatRows } from '../imports';
+import { centsToInput, parseUserMoney } from '../money';
 import { accountFor, accountLast4, buildOfxTransactions, decodeBankFile, looksLikeOfx, parseOfx, parseOfxDate, type OfxStatement } from '../ofx';
 import type { NewTransaction, Transaction } from '../types';
 
@@ -222,6 +223,22 @@ describe('statement balances', () => {
     expect(renamed.balanceUpdatedAt).toBe(imported.balanceUpdatedAt);
     expect(anchorPatch(renamed, { cents: 99000, date: '2026-10-15', source: 'ofx' })?.balanceCents).toBe(99000);
     expect(editedBalanceUpdatedAt(imported, 100000, true, now)).toBe(now);
+  });
+
+  it('keeps a card in credit in credit when the account editor saves it unchanged', () => {
+    const now = new Date(2026, 9, 24, 18).getTime();
+    // A refund left the Visa $25 in credit: the statement says +25.00.
+    const anchor = { cents: storedBalanceCents(2500, 'credit', false), date: '2026-10-24', source: 'ofx' as const };
+    const imported = { balanceCents: 0, balanceUpdatedAt: null, ...anchorPatch({ balanceCents: 0, balanceUpdatedAt: null }, anchor) };
+    expect(imported.balanceCents).toBe(-2500);
+    // The editor shows the amount with its tick set from the sign; a rename saves the same balance.
+    const saved = editedBalanceCents(parseUserMoney(centsToInput(imported.balanceCents))!, imported.balanceCents < 0);
+    expect(saved).toBe(-2500);
+    const renamed = { ...imported, balanceCents: saved, balanceUpdatedAt: editedBalanceUpdatedAt(imported, saved, true, now) };
+    expect(renamed.balanceUpdatedAt).toBe(imported.balanceUpdatedAt);
+    // So a later download from the same day still corrects it.
+    expect(anchorPatch(renamed, { ...anchor, cents: -1000 })?.balanceCents).toBe(-1000);
+    expect(Object.is(editedBalanceCents(0, true), -0)).toBe(false);
   });
 });
 

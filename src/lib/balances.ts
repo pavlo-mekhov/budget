@@ -14,6 +14,14 @@ export function storedBalanceCents(bankCents: number, type: Account['type'], inv
 }
 
 /**
+ * balanceCents for a save from the account editor, from the amount typed and its "negative" tick: an
+ * overdrawn asset, or a card or loan in credit (storedBalanceCents keeps a credit as negative owed).
+ */
+export function editedBalanceCents(cents: number, negative: boolean): number {
+  return negative ? -cents || 0 : cents; // no -0 for a $0 balance
+}
+
+/**
  * balanceUpdatedAt for a save from the account editor: `now` when the balance changed, or was typed for a
  * new account; otherwise what it was. A rename isn't entering a balance, and anchorPatch reads it as one.
  */

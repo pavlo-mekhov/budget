@@ -420,7 +420,10 @@ export default function ImportScreen() {
           ) : null}
           {anchor ? (
             <ThemedText type="small" themeColor="textSecondary">
-              {account.type === 'credit' || account.type === 'loan' ? 'Owing' : 'Balance'} {formatMoney(anchor.cents, { currency: account.currency })} on{' '}
+              {account.type === 'credit' || account.type === 'loan'
+                ? `${anchor.cents < 0 ? 'In credit' : 'Owing'} ${formatMoney(Math.abs(anchor.cents), { currency: account.currency })}`
+                : `Balance ${formatMoney(anchor.cents, { currency: account.currency })}`}{' '}
+              on{' '}
               {formatDay(anchor.date)}
               {locked ? '.' : anchorPatch(account, anchor)?.balanceCents != null ? `. Importing updates ${account.name}’s balance to this.` : `. ${account.name}’s balance was entered later, so it stays.`}
             </ThemedText>
