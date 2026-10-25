@@ -20,7 +20,8 @@ import {
 
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
-import type { Account, Category, DateRange, Profile, Rule, Transaction } from '@/lib/types';
+import { importRecord } from '@/lib/imports';
+import type { Account, Category, DateRange, ImportBatch, Profile, Rule, Transaction } from '@/lib/types';
 
 import type { FinanceStore } from './store';
 
@@ -67,7 +68,7 @@ const UNSYNCED_AFTER_MS = 3000;
  */
 export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: () => void): FinanceStore {
   const userRef = doc(db, 'users', uid);
-  const col = (name: 'accounts' | 'categories' | 'rules' | 'transactions') => collection(db, 'users', uid, name);
+  const col = (name: 'accounts' | 'categories' | 'rules' | 'transactions' | 'imports') => collection(db, 'users', uid, name);
   let unsyncedNoticed = false;
 
   /**
@@ -125,6 +126,9 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
     watchRules(cb) {
       return onSnapshot(col('rules'), (s) => cb(s.docs.map((d) => fromDoc<Rule>(d))));
     },
+    watchImports(cb) {
+      return onSnapshot(query(col('imports'), orderBy('createdAt', 'desc')), (s) => cb(s.docs.map((d) => fromDoc<ImportBatch>(d))));
+    },
     watchTransactions(range: DateRange, cb) {
       const q = query(col('transactions'), where('date', '>=', range.from), where('date', '<=', range.to), orderBy('date', 'desc'));
       return onSnapshot(q, (s) => cb(s.docs.map((d) => fromDoc<Transaction>(d))));
@@ -145,9 +149,16 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
       inBackground(id ? updateDoc(ref, clean(data)) : setDoc(ref, { ...data, createdAt: Date.now() }));
       return accountId;
     },
+    async updateAccount(id, patch) {
+      // updateDoc, not a merging setDoc: that would bring back an account deleted meanwhile, holding only this patch.
+      inBackground(updateDoc(doc(col('accounts'), id), clean(patch)));
+    },
     async deleteAccount(id) {
-      const txs = await getDocsOnline(query(col('transactions'), where('accountId', '==', id)));
-      await commitInChunks(txs.docs.map((d) => (b) => b.delete(d.ref)));
+      const [txs, imports] = await Promise.all([
+        getDocsOnline(query(col('transactions'), where('accountId', '==', id))),
+        getDocsOnline(query(col('imports'), where('accountId', '==', id))),
+      ]);
+      await commitInChunks([...txs.docs, ...imports.docs].map((d) => (b) => b.delete(d.ref)));
       await deleteDoc(doc(col('accounts'), id));
     },
 
@@ -177,8 +188,8 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
       inBackground(deleteDoc(doc(col('rules'), id)));
     },
 
-    async addTransactions(transactions) {
-      if (transactions.length === 0) return { added: 0, skipped: 0 };
+    async addTransactions(transactions, batch) {
+      if (transactions.length === 0) return { added: 0, skipped: 0, importId: null };
       // Look the IDs up directly. A query on the file's date range would miss one whose date
       // the user has since edited, and set() would then wipe its category and notes. Manual IDs are
       // random and need no lookup, so adding one by hand still works offline.
@@ -187,16 +198,27 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
       const existingIds = new Set(existing.flatMap((s) => s.docs.map((d) => d.id)));
       const fresh = transactions.filter((t) => !existingIds.has(t.id));
       const now = Date.now();
-      const commit = commitInChunks(
-        fresh.map((t) => (b) => {
-          const { id, ...data } = t;
-          b.set(doc(col('transactions'), id), clean({ ...data, createdAt: now }));
-        })
-      );
+      const record = batch ? importRecord(batch, fresh, randomId(), now) : null;
+      const ops = fresh.map((t) => (b: ReturnType<typeof writeBatch>) => {
+        const { id, ...data } = t;
+        b.set(doc(col('transactions'), id), clean({ ...data, importId: record?.id, createdAt: now }));
+      });
+      if (record) {
+        const { id, ...data } = record;
+        // In the first chunk: if a later one fails, the rows already written can still be undone.
+        ops.unshift((b) => b.set(doc(col('imports'), id), data));
+      }
+      const commit = commitInChunks(ops);
       // An import already needs the server, and waits for it so a rejected batch shows. A manual add is a pure write.
       if (ids.length) await commit;
       else inBackground(commit);
-      return { added: fresh.length, skipped: transactions.length - fresh.length };
+      return { added: fresh.length, skipped: transactions.length - fresh.length, importId: record?.id ?? null };
+    },
+    async undoImport(id) {
+      // Read online, like deleteAccount: the cache holds only the rows this device has loaded.
+      const txs = await getDocsOnline(query(col('transactions'), where('importId', '==', id)));
+      await commitInChunks(txs.docs.map((d) => (b) => b.delete(d.ref)));
+      await deleteDoc(doc(col('imports'), id));
     },
     async updateTransaction(id, patch) {
       inBackground(updateDoc(doc(col('transactions'), id), clean(patch)));

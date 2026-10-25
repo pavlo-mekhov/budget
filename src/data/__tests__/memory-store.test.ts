@@ -1,0 +1,82 @@
+import type { Account, ImportBatch, NewTransaction, Transaction } from '@/lib/types';
+
+import { createMemoryStore } from '../memory-store';
+
+const account: Account = { id: 'chq', name: 'Chequing', institution: '', type: 'chequing', currency: 'CAD', balanceCents: 0, balanceUpdatedAt: null, createdAt: 0 };
+const tx = (id: string, date = '2026-09-02', accountId = 'chq'): NewTransaction => ({
+  id,
+  accountId,
+  date,
+  amountCents: -100,
+  description: id,
+  categoryId: null,
+  notes: '',
+  source: 'csv',
+});
+const batch = (fileName: string, accountId = 'chq') => ({ accountId, format: 'csv' as const, fileName });
+
+// The demo store notifies on a microtask, like a Firestore snapshot.
+function latest<T>(watch: (cb: (value: T) => void) => () => void): Promise<T> {
+  return new Promise((resolve) => {
+    const unsubscribe = watch((value) => {
+      unsubscribe();
+      resolve(value);
+    });
+  });
+}
+
+async function setup() {
+  const store = createMemoryStore(() => ({ accounts: [account, { ...account, id: 'visa', createdAt: 1 }], categories: [], rules: [], transactions: [] }));
+  await store.ensureSetup('Test');
+  const transactions = () => latest<Transaction[]>((cb) => store.watchTransactions({ from: '2026-01-01', to: '2026-12-31' }, cb));
+  const imports = () => latest<ImportBatch[]>(store.watchImports);
+  return { store, transactions, imports };
+}
+
+describe('memory store imports', () => {
+  it('records an import of the rows it added, and stamps them with its ID', async () => {
+    const { store, transactions, imports } = await setup();
+    await store.addTransactions([tx('a')]);
+    const res = await store.addTransactions([tx('a'), tx('b', '2026-09-05'), tx('c', '2026-09-20')], batch('sep.csv'));
+    expect(res).toEqual({ added: 2, skipped: 1, importId: expect.any(String) });
+    expect(await imports()).toEqual([expect.objectContaining({ id: res.importId, count: 2, from: '2026-09-05', to: '2026-09-20', fileName: 'sep.csv' })]);
+    // The row that was already there stays with the import (here: none) that added it.
+    const stamps = (await transactions()).map((t) => [t.id, t.importId]).sort();
+    expect(stamps).toEqual([['a', undefined], ['b', res.importId], ['c', res.importId]]);
+  });
+
+  it('records nothing when every row was already there', async () => {
+    const { store, imports } = await setup();
+    await store.addTransactions([tx('a')], batch('one.csv'));
+    expect(await store.addTransactions([tx('a')], batch('again.csv'))).toEqual({ added: 0, skipped: 1, importId: null });
+    expect((await imports()).map((b) => b.fileName)).toEqual(['one.csv']);
+  });
+
+  it('undoes an import, edited rows included, and leaves the others', async () => {
+    const { store, transactions, imports } = await setup();
+    const first = await store.addTransactions([tx('a'), tx('b')], batch('first.csv'));
+    await store.addTransactions([tx('c')], batch('second.csv'));
+    await store.updateTransaction('b', { date: '2026-10-15', categoryId: 'groceries', notes: 'edited' });
+    await store.undoImport(first.importId!);
+    expect((await transactions()).map((t) => t.id)).toEqual(['c']);
+    expect((await imports()).map((b) => b.fileName)).toEqual(['second.csv']);
+  });
+
+  it('deletes an account’s import history with it', async () => {
+    const { store, imports } = await setup();
+    await store.addTransactions([tx('a')], batch('chq.csv'));
+    await store.addTransactions([tx('v', '2026-09-02', 'visa')], batch('visa.csv', 'visa'));
+    await store.deleteAccount('chq');
+    expect((await imports()).map((b) => b.fileName)).toEqual(['visa.csv']);
+  });
+
+  it('updates only the account fields given, and never brings back a deleted account', async () => {
+    const { store } = await setup();
+    const mapping = { hasHeader: true, dateColumn: 0, dateFormat: 'YMD' as const, descriptionColumns: [1], amountMode: 'single' as const, amountColumn: 2, debitColumn: -1, creditColumn: -1, invertAmounts: false };
+    await store.updateAccount('chq', { importProfile: { signature: 'sig', mapping } });
+    await store.updateAccount('gone', { name: 'Ghost' });
+    const accounts = await latest<Account[]>(store.watchAccounts);
+    expect(accounts.map((a) => a.id)).toEqual(['chq', 'visa']);
+    expect(accounts[0]).toMatchObject({ name: 'Chequing', importProfile: { signature: 'sig', mapping } });
+  });
+});

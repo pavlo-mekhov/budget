@@ -45,9 +45,9 @@ export default function AccountsScreen() {
     const running = runningAccountJob(account.id);
     if (running) {
       return setError(
-        running === 'import'
-          ? `An import into ${account.name} is still running. Delete the account once it finishes.`
-          : `${account.name} is already being deleted.`
+        running === 'delete'
+          ? `${account.name} is already being deleted.`
+          : `An ${running === 'import' ? 'import into' : 'undo of an import into'} ${account.name} is still running. Delete the account once it finishes.`
       );
     }
     setError(null);

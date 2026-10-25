@@ -4,6 +4,8 @@
  * sort and range-query as plain strings.
  */
 
+import type { CsvMapping } from './csv';
+
 export type Currency = 'CAD' | 'USD';
 
 /** The 50/30/20 buckets, plus income and transfers which sit outside them. */
@@ -33,8 +35,37 @@ export interface Account {
   /** Balance the user last entered (or synced). Liabilities are stored as positive owed amounts. */
   balanceCents: number;
   balanceUpdatedAt: number | null;
+  /** Column settings of the last CSV imported into this account. */
+  importProfile?: ImportProfile;
   createdAt: number;
 }
+
+export interface ImportProfile {
+  /** importSignature() of that file: the same signature means the same export layout. */
+  signature: string;
+  mapping: CsvMapping;
+}
+
+export type ImportFormat = 'csv' | 'ofx' | 'pdf';
+
+/** One file imported into an account. Undoing it deletes the transactions it added. */
+export interface ImportBatch {
+  id: string;
+  accountId: string;
+  format: ImportFormat;
+  fileName: string;
+  /** Transactions this import added. Rows that were already there belong to the import that added them. */
+  count: number;
+  /** Dates of the first and last transaction it added, "YYYY-MM-DD". */
+  from: string;
+  to: string;
+  createdAt: number;
+}
+
+export type NewImportBatch = Pick<ImportBatch, 'accountId' | 'format' | 'fileName'>;
+
+/** firestore.rules rejects a longer file name. */
+export const MAX_FILE_NAME_LENGTH = 120;
 
 export interface Category {
   id: string;
@@ -58,6 +89,8 @@ export interface Transaction {
   source: 'manual' | 'csv' | 'demo';
   /** User confirmed this is not a duplicate charge. */
   notDuplicate?: boolean;
+  /** The ImportBatch that added it. Unset for rows added by hand, or imported before batches existed. */
+  importId?: string;
   createdAt: number;
 }
 

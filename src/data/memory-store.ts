@@ -1,6 +1,7 @@
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
-import type { Account, Category, DateRange, Profile, Rule, Transaction } from '@/lib/types';
+import { importRecord } from '@/lib/imports';
+import type { Account, Category, DateRange, ImportBatch, Profile, Rule, Transaction } from '@/lib/types';
 
 import type { FinanceStore } from './store';
 
@@ -10,6 +11,7 @@ interface State {
   categories: Category[];
   rules: Rule[];
   transactions: Transaction[];
+  imports: ImportBatch[];
 }
 
 const STORAGE_KEY = 'budget-demo-v1';
@@ -17,7 +19,8 @@ const STORAGE_KEY = 'budget-demo-v1';
 function load(): State | null {
   try {
     const raw = globalThis.localStorage?.getItem(STORAGE_KEY);
-    return raw ? (JSON.parse(raw) as State) : null;
+    // Demo data saved before import history existed has no imports.
+    return raw ? { imports: [], ...(JSON.parse(raw) as Omit<State, 'imports'>) } : null;
   } catch {
     return null;
   }
@@ -43,8 +46,8 @@ export function clearDemoData() {
  * In-browser store for demo mode. Same contract as the Firestore store, so
  * every screen can be exercised without a Firebase project.
  */
-export function createMemoryStore(seed: () => Omit<State, 'profile'>): FinanceStore {
-  let state: State = load() ?? { profile: null, accounts: [], categories: [], rules: [], transactions: [] };
+export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>): FinanceStore {
+  let state: State = load() ?? { profile: null, accounts: [], categories: [], rules: [], transactions: [], imports: [] };
   const listeners = new Set<() => void>();
 
   const commit = (next: State) => {
@@ -69,6 +72,7 @@ export function createMemoryStore(seed: () => Omit<State, 'profile'>): FinanceSt
       const seeded = seed();
       commit({
         profile: { displayName, monthlyIncomeCents: null, targets: DEFAULT_TARGETS, createdAt: Date.now() },
+        imports: [],
         ...seeded,
         categories: seeded.categories.length ? seeded.categories : defaultCategories(),
       });
@@ -78,6 +82,7 @@ export function createMemoryStore(seed: () => Omit<State, 'profile'>): FinanceSt
     watchAccounts: (cb) => watch(() => [...state.accounts].sort((a, b) => a.createdAt - b.createdAt), cb),
     watchCategories: (cb) => watch(() => [...state.categories].sort((a, b) => a.order - b.order), cb),
     watchRules: (cb) => watch(() => state.rules, cb),
+    watchImports: (cb) => watch(() => [...state.imports].sort((a, b) => b.createdAt - a.createdAt), cb),
     watchTransactions: (range: DateRange, cb) =>
       watch(
         () =>
@@ -104,11 +109,15 @@ export function createMemoryStore(seed: () => Omit<State, 'profile'>): FinanceSt
       commit({ ...state, accounts: [...state.accounts, account] });
       return account.id;
     },
+    async updateAccount(id, patch) {
+      commit({ ...state, accounts: state.accounts.map((a) => (a.id === id ? { ...a, ...patch } : a)) });
+    },
     async deleteAccount(id) {
       commit({
         ...state,
         accounts: state.accounts.filter((a) => a.id !== id),
         transactions: state.transactions.filter((t) => t.accountId !== id),
+        imports: state.imports.filter((b) => b.accountId !== id),
       });
     },
 
@@ -138,12 +147,20 @@ export function createMemoryStore(seed: () => Omit<State, 'profile'>): FinanceSt
       commit({ ...state, rules: state.rules.filter((r) => r.id !== id) });
     },
 
-    async addTransactions(transactions) {
+    async addTransactions(transactions, batch) {
       const existing = new Set(state.transactions.map((t) => t.id));
       const fresh = transactions.filter((t) => !existing.has(t.id));
       const now = Date.now();
-      commit({ ...state, transactions: [...state.transactions, ...fresh.map((t) => ({ ...t, createdAt: now }))] });
-      return { added: fresh.length, skipped: transactions.length - fresh.length };
+      const record = batch ? importRecord(batch, fresh, randomId(), now) : null;
+      commit({
+        ...state,
+        transactions: [...state.transactions, ...fresh.map((t) => ({ ...t, ...(record && { importId: record.id }), createdAt: now }))],
+        imports: record ? [...state.imports, record] : state.imports,
+      });
+      return { added: fresh.length, skipped: transactions.length - fresh.length, importId: record?.id ?? null };
+    },
+    async undoImport(id) {
+      commit({ ...state, transactions: state.transactions.filter((t) => t.importId !== id), imports: state.imports.filter((b) => b.id !== id) });
     },
     async updateTransaction(id, patch) {
       commit({ ...state, transactions: state.transactions.map((t) => (t.id === id ? { ...t, ...patch } : t)) });

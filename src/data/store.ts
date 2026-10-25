@@ -1,10 +1,11 @@
-import type { Account, Category, DateRange, NewTransaction, Profile, Rule, Transaction } from '@/lib/types';
+import type { Account, Category, DateRange, ImportBatch, NewImportBatch, NewTransaction, Profile, Rule, Transaction } from '@/lib/types';
 
 export type Unsubscribe = () => void;
 
 export type AccountInput = Omit<Account, 'id' | 'createdAt'> & { id?: string };
+export type AccountPatch = Partial<Omit<Account, 'id' | 'createdAt'>>;
 export type CategoryInput = Omit<Category, 'id'> & { id?: string };
-export type TransactionPatch = Partial<Omit<Transaction, 'id' | 'createdAt'>>;
+export type TransactionPatch = Partial<Omit<Transaction, 'id' | 'createdAt' | 'importId'>>;
 
 /**
  * Everything the UI needs from storage. Firestore implements it for real
@@ -14,7 +15,7 @@ export type TransactionPatch = Partial<Omit<Transaction, 'id' | 'createdAt'>>;
  *
  * Writes resolve once applied locally, without waiting for the server (which offline may be never),
  * so editors close at once. Those that read the server first (deleteAccount, deleteCategory,
- * addTransactions of imported rows) resolve once the server has the writes, and fail offline.
+ * addTransactions of imported rows, undoImport) resolve once the server has the writes, and fail offline.
  */
 export interface FinanceStore {
   /** Create the profile and starter categories on first sign-in. */
@@ -24,6 +25,8 @@ export interface FinanceStore {
   watchAccounts(cb: (accounts: Account[]) => void): Unsubscribe;
   watchCategories(cb: (categories: Category[]) => void): Unsubscribe;
   watchRules(cb: (rules: Rule[]) => void): Unsubscribe;
+  /** Every account's imports, newest first. */
+  watchImports(cb: (imports: ImportBatch[]) => void): Unsubscribe;
   watchTransactions(range: DateRange, cb: (transactions: Transaction[]) => void): Unsubscribe;
   /** One-off read of the transactions dated on any of these days, in every account. */
   getTransactionsOn(dates: string[]): Promise<Transaction[]>;
@@ -31,7 +34,9 @@ export interface FinanceStore {
   updateProfile(patch: Partial<Profile>): Promise<void>;
 
   saveAccount(input: AccountInput): Promise<string>;
-  /** Deletes the account and all of its transactions. */
+  /** Changes only the fields given, and never recreates a deleted account. */
+  updateAccount(id: string, patch: AccountPatch): Promise<void>;
+  /** Deletes the account, all of its transactions and its import history. */
   deleteAccount(id: string): Promise<void>;
 
   saveCategory(input: CategoryInput): Promise<string>;
@@ -41,8 +46,13 @@ export interface FinanceStore {
   saveRule(pattern: string, categoryId: string): Promise<void>;
   deleteRule(id: string): Promise<void>;
 
-  /** Insert transactions, skipping IDs that already exist. */
-  addTransactions(transactions: NewTransaction[]): Promise<{ added: number; skipped: number }>;
+  /**
+   * Insert transactions, skipping IDs that already exist. With `batch`, the ones added are recorded
+   * as one import (importId is its ID); none is recorded when every row was already there.
+   */
+  addTransactions(transactions: NewTransaction[], batch?: NewImportBatch): Promise<{ added: number; skipped: number; importId: string | null }>;
+  /** Deletes the transactions the import added, edited or not, then the import itself. */
+  undoImport(id: string): Promise<void>;
   updateTransaction(id: string, patch: TransactionPatch): Promise<void>;
   /** Set a category on many transactions at once (used when a new rule is learned). */
   recategorize(ids: string[], categoryId: string | null): Promise<void>;

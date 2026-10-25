@@ -66,6 +66,8 @@ Design rules the code sticks to:
 - **Numbers are computed in code.** A future AI layer explains them; it doesn't do the arithmetic.
 - **Storage is behind `FinanceStore`.** Bank sync (an aggregator now, Canada's open-banking APIs once live) only has to produce transactions; the screens don't change.
 - **Imports don't duplicate.** Each CSV row gets a deterministic ID, so re-importing an overlapping date range skips what's already there. The ID hashes the mapped values, so rows that look already imported with other column settings (flipped signs, other description columns) are skipped too, with a message. A re-import read in the other date order isn't caught: skipping a real transaction would be worse than a rare duplicate. Re-importing never corrects rows already imported.
+- **Imports can be undone.** Each import is recorded under `users/{uid}/imports` and stamps the rows it added with its `importId`. Undo (Import history on the Import screen) deletes those rows, edited or not.
+- **Column settings are remembered per account.** After an import, the account keeps the mapping with the file's layout signature (column count plus the header row, or what each column holds when there's no header, as in CIBC and TD exports). The next file with that signature starts from those settings; another account's are borrowed with "Flip signs" guessed again.
 
 ### Safe to spend
 
