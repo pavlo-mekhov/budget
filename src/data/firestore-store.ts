@@ -118,7 +118,10 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
     }
   }
 
-  /** Watch a collection the app only reads: a failure (the rules not deployed yet, say) shows as none. */
+  /**
+   * Watch a collection the app only reads: a failure (the rules not deployed yet, say) shows as none. An invoice's
+   * or payment's stored `id` (the platform's) replaces its document ID (`<businessId>:<id>`) in fromDoc.
+   */
   function watchAll<T>(name: 'invoices' | 'invoicePayments' | 'payerNames', cb: (rows: T[]) => void) {
     return onSnapshot(
       col(name),
@@ -349,6 +352,9 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
     async savePayerName(businessId, printed, clientId) {
       const name: Omit<PayerName, 'id'> = { businessId, name: printed.join(' '), clientId, createdAt: Date.now() };
       inBackground(setDoc(doc(col('payerNames'), payerNameId(businessId, printed)), name));
+    },
+    async deletePayerName(id) {
+      inBackground(deleteDoc(doc(col('payerNames'), id)));
     },
     invoiceWebhookUrl(businessId) {
       const projectId = db.app.options.projectId;

@@ -1,5 +1,6 @@
-import { router, useLocalSearchParams } from 'expo-router';
-import { useMemo, useState, type ReactNode } from 'react';
+import { router, useLocalSearchParams, useNavigation } from 'expo-router';
+import type { NavigationProp } from 'expo-router/react-navigation';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { StyleSheet, View } from 'react-native';
 
 import { formatTime, STATUS_LABELS } from '@/components/invoices';
@@ -21,7 +22,7 @@ import {
 import { eTransferName } from '@/lib/categorize';
 import { formatDay } from '@/lib/dates';
 import { CHEQUE_DAYS_AFTER, ETRANSFER_DAYS, type InvoiceBalance, type MatchSuggestion } from '@/lib/invoice-match';
-import { formatMoney } from '@/lib/money';
+import { formatMoney, formatTotals } from '@/lib/money';
 import type { Invoice, InvoicePayment, PaymentMethod, Transaction } from '@/lib/types';
 
 const SHOWN = 5;
@@ -38,13 +39,27 @@ export default function InvoicesScreen() {
   const { mode } = useAuth();
   const { profile, store } = useFinance();
   const params = useLocalSearchParams<{ b?: string }>();
+  const navigation = useNavigation<NavigationProp<{ invoices: { b?: string } }>>();
   const businesses = useMemo(() => profile?.businesses ?? [], [profile]);
   const [selected, setSelected] = useState<string | null>(typeof params.b === 'string' ? params.b : null);
+  // The Business tab's link can arrive while this screen is already mounted (as on the Transactions tab): a new
+  // ?b= picks that business, during render.
+  const [seenParam, setSeenParam] = useState(params.b);
+  if (seenParam !== params.b) {
+    setSeenParam(params.b);
+    if (typeof params.b === 'string' && params.b) setSelected(params.b);
+  }
+  // Cleared once read, so the same link after picking another business here still counts as a change.
+  useEffect(() => {
+    if (params.b) navigation.setParams({ b: undefined });
+  }, [params.b, navigation]);
   const business = businesses.find((b) => b.id === selected) ?? businesses[0];
   const result = useInvoiceReview(business?.id);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const invoicesById = useMemo(() => new Map((result?.data.invoices ?? []).map((i) => [i.id, i])), [result]);
+  // This business's only: another business can have an invoice with the same ID.
+  const invoicesById = useMemo(() => new Map((result?.review.invoices ?? []).map((b) => [b.invoice.id, b.invoice])), [result]);
+  const payerNames = result?.data.payerNames ?? [];
 
   if (!business) {
     return (
@@ -123,7 +138,7 @@ export default function InvoicesScreen() {
                         label="Confirm match"
                         loading={busy === `s|${s.deposit.id}`}
                         disabled={!!busy}
-                        onPress={() => run(`s|${s.deposit.id}`, () => confirmMatch(store, s.deposit, s.payments, invoicesById))}
+                        onPress={() => run(`s|${s.deposit.id}`, () => confirmMatch(store, s.deposit, s.payments, invoicesById, payerNames))}
                       />
                       <Button size="sm" variant="ghost" label="Not this one" disabled={!!busy} onPress={() => run(`s|${s.deposit.id}`, () => notThesePayments(store, s.deposit, s.payments))} />
                     </View>
@@ -159,7 +174,7 @@ export default function InvoicesScreen() {
                           label="This is it"
                           loading={busy === `c|${x.payment.id}|${t.id}`}
                           disabled={!!busy}
-                          onPress={() => run(`c|${x.payment.id}|${t.id}`, () => confirmMatch(store, t, [x.payment], invoicesById))}
+                          onPress={() => run(`c|${x.payment.id}|${t.id}`, () => confirmMatch(store, t, [x.payment], invoicesById, payerNames))}
                         />
                       </View>
                     ))}
@@ -268,10 +283,22 @@ export default function InvoicesScreen() {
                     <View style={styles.candidate}>
                       <ThemedText type="caption" style={{ flex: 1, minWidth: 200 }}>
                         {m.payments.length
-                          ? m.payments.map((p) => `#${invoicesById.get(p.invoiceId)?.number ?? '?'} · ${METHOD_LABELS[p.method]} ${formatMoney(p.amountCents)} on ${formatDay(p.date)}`).join('; ')
+                          ? m.payments
+                              .map((p) => {
+                                const invoice = invoicesById.get(p.invoiceId);
+                                return `#${invoice?.number ?? '?'} · ${METHOD_LABELS[p.method]} ${formatMoney(p.amountCents, { currency: invoice?.currency })} on ${formatDay(p.date)}`;
+                              })
+                              .join('; ')
                           : 'Its payments are no longer synced.'}
                       </ThemedText>
-                      <Button size="sm" variant="ghost" icon="undo" label="Unmatch" disabled={!!busy} onPress={() => run(`m|${m.deposit.id}`, () => unmatch(store, m.deposit))} />
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        icon="undo"
+                        label="Unmatch"
+                        disabled={!!busy}
+                        onPress={() => run(`m|${m.deposit.id}`, () => unmatch(store, m.deposit, m.payments, invoicesById, payerNames))}
+                      />
                     </View>
                   </>
                 )}
@@ -285,7 +312,7 @@ export default function InvoicesScreen() {
             </ShowMore>
             {review.cash.count ? (
               <ThemedText type="caption">
-                {review.cash.count} cash payment{review.cash.count === 1 ? '' : 's'} ({formatMoney(review.cash.cents)}) {review.cash.count === 1 ? 'isn’t' : 'aren’t'} expected in the bank,
+                {review.cash.count} cash payment{review.cash.count === 1 ? '' : 's'} ({formatTotals(review.cash.cents)}) {review.cash.count === 1 ? 'isn’t' : 'aren’t'} expected in the bank,
                 so {review.cash.count === 1 ? 'it isn’t' : 'they aren’t'} checked. Recording cash into a Cash account comes later.
               </ThemedText>
             ) : null}
@@ -318,6 +345,8 @@ function reasonText(s: MatchSuggestion, invoicesById: Map<string, Invoice>): str
       return `Same amount as the cheque, ${days}.`;
     case 'cheques':
       return `${s.payments.length} cheques that add up to this deposit, recorded within days of it.`;
+    case 'etransfers':
+      return `${s.payments.length} of ${client}’s e-Transfer payments that add up to this one from ${sender}, recorded within days of it.`;
   }
 }
 

@@ -12,7 +12,7 @@ import { useTheme } from '@/hooks/use-theme';
 import { formatDay, todayISO } from '@/lib/dates';
 import { invoiceBalances } from '@/lib/invoice-match';
 import { newWebhookSecret, syncStatus } from '@/lib/invoice-sync';
-import { formatMoney } from '@/lib/money';
+import { formatTotals, totalsByCurrency } from '@/lib/money';
 import type { Business, InvoiceStatus } from '@/lib/types';
 
 /** A day and year from a time in ms: "Oct 24, 2026". */
@@ -156,7 +156,7 @@ export function InvoicesSummaryCard({ business }: { business: Business }) {
   const data = useInvoiceData();
   const balances = data ? invoiceBalances(data.invoices.filter((i) => i.businessId === business.id), data.payments) : null;
   const open = balances?.filter((b) => b.balanceCents > 0) ?? [];
-  const owing = open.reduce((s, b) => s + b.balanceCents, 0);
+  const owing = formatTotals(totalsByCurrency(open, (b) => b.invoice.currency, (b) => b.balanceCents));
 
   return (
     <Card title="Invoices">
@@ -164,7 +164,7 @@ export function InvoicesSummaryCard({ business }: { business: Business }) {
         {!balances
           ? 'Loading…'
           : balances.length
-            ? `${balances.length} invoice${balances.length === 1 ? '' : 's'} synced · ${open.length} open, ${formatMoney(owing)} owing. Check them against your deposits.`
+            ? `${balances.length} invoice${balances.length === 1 ? '' : 's'} synced · ${open.length} open, ${owing} owing. Check them against your deposits.`
             : mode === 'demo'
               ? 'Invoice sync needs a signed-in account: the demo has no invoices.'
               : 'No invoices synced yet. Set up invoice sync in Settings so your invoicing platform sends them.'}{' '}

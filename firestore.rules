@@ -27,6 +27,8 @@ service cloud.firestore {
         && (data.get('notTransferWith', []) is list && data.get('notTransferWith', []).size() <= 100)
         && (data.get('noOtherSide', false) is bool)
         && (data.get('invoicePaymentIds', []) is list && data.get('invoicePaymentIds', []).size() <= 20)
+        && (data.get('learnedPayerNameId', null) == null
+          || (data.learnedPayerNameId is string && data.learnedPayerNameId.size() <= 200))
         && (data.get('invoiceIds', []) is list && data.get('invoiceIds', []).size() <= 20)
         && (data.get('notInvoicePayment', false) is bool)
         && (data.get('notInvoiceMatch', []) is list && data.get('notInvoiceMatch', []).size() <= 100);
@@ -152,12 +154,13 @@ service cloud.firestore {
       }
 
       // Invoice sync (Phase 8a). Invoices and the payments recorded on them come only from the invoiceWebhook
-      // function, with admin access: the app reads them and can't write or delete any.
-      match /invoices/{invoiceId} {
+      // function, with admin access: the app reads them and can't write or delete any. Keyed
+      // `<businessId>:<platform's ID>`, so a deleted business's left behind never block another's.
+      match /invoices/{storedId} {
         allow read: if isOwner(uid);
       }
 
-      match /invoicePayments/{paymentId} {
+      match /invoicePayments/{storedId} {
         allow read: if isOwner(uid);
       }
 
@@ -173,7 +176,8 @@ service cloud.firestore {
         allow delete: if isOwner(uid);
       }
 
-      // An e-Transfer sender name learned for a client when the user confirms a match (payerNameId).
+      // An e-Transfer sender name learned for a client when the user confirms a match (payerNameId). Deleted
+      // when that match is undone (the deposit's learnedPayerNameId).
       match /payerNames/{nameId} {
         allow read, delete: if isOwner(uid);
         allow create, update: if isOwner(uid)

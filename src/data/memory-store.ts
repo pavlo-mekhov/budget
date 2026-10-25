@@ -218,6 +218,9 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
       const name: PayerName = { id: payerNameId(businessId, printed), businessId, name: printed.join(' '), clientId, createdAt: Date.now() };
       commit({ ...state, payerNames: [...(state.payerNames ?? []).filter((n) => n.id !== name.id), name] });
     },
+    async deletePayerName(id) {
+      commit({ ...state, payerNames: (state.payerNames ?? []).filter((n) => n.id !== id) });
+    },
     // There's no function to post to in the demo.
     invoiceWebhookUrl: () => null,
     async setWebhookSecret() {

@@ -306,9 +306,12 @@ export function usePlan(horizonDays: number, withEveryday: boolean) {
   }, [found, today, horizonDays, withEveryday, savings]);
 }
 
-/** Every business's synced invoices, their payments, and the learned e-Transfer sender names; null while loading. */
+/**
+ * Every business's synced invoices, their payments, and the learned e-Transfer sender names; null while loading.
+ * Only the profile's businesses': a deleted business's stay stored (the app can't delete them) but aren't shown.
+ */
 export function useInvoiceData() {
-  const { store } = useFinance();
+  const { store, profile } = useFinance();
   const [invoices, setInvoices] = useState<Invoice[] | null>(null);
   const [payments, setPayments] = useState<InvoicePayment[] | null>(null);
   const [payerNames, setPayerNames] = useState<PayerName[] | null>(null);
@@ -316,7 +319,13 @@ export function useInvoiceData() {
     const subs = [store.watchInvoices(setInvoices), store.watchInvoicePayments(setPayments), store.watchPayerNames(setPayerNames)];
     return () => subs.forEach((unsub) => unsub());
   }, [store]);
-  return useMemo(() => (invoices && payments && payerNames ? { invoices, payments, payerNames } : null), [invoices, payments, payerNames]);
+  const businesses = profile?.businesses;
+  return useMemo(() => {
+    if (!invoices || !payments || !payerNames) return null;
+    const ids = new Set((businesses ?? []).map((b) => b.id));
+    const own = <T extends { businessId: string }>(rows: T[]) => rows.filter((r) => ids.has(r.businessId));
+    return { invoices: own(invoices), payments: own(payments), payerNames: own(payerNames) };
+  }, [invoices, payments, payerNames, businesses]);
 }
 
 /** How far back the Invoices screen loads deposits when there's nothing synced to start from. */

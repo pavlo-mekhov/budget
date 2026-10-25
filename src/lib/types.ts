@@ -137,9 +137,11 @@ export type PaymentMethod = 'etransfer' | 'cheque' | 'cash';
 
 /**
  * An invoice from the user's invoicing platform, written only by the invoiceWebhook function
- * (functions/src/invoice-webhook.ts checks it; keep the two in step). users/{uid}/invoices/{id}.
+ * (functions/src/invoice-webhook.ts checks it; keep the two in step). users/{uid}/invoices/{businessId}:{id}:
+ * keyed per business, so two businesses can have the same ID. Join to it on businessId and id.
  */
 export interface Invoice {
+  /** The platform's ID, stored in the document (its document ID is storedId's). */
   id: string;
   businessId: string;
   number: string;
@@ -159,10 +161,12 @@ export interface Invoice {
   receivedAt: number;
 }
 
-/** A payment recorded on an invoice in the platform, written once by the function. users/{uid}/invoicePayments/{id}. */
+/** A payment recorded on an invoice in the platform, written once by the function. users/{uid}/invoicePayments/{businessId}:{id}. */
 export interface InvoicePayment {
+  /** The platform's ID, as for Invoice. */
   id: string;
   businessId: string;
+  /** The platform's ID of the business's invoice it's on. */
   invoiceId: string;
   /** Positive: money received. In the invoice's currency. */
   amountCents: number;
@@ -234,8 +238,10 @@ export interface Transaction {
   notTransferWith?: string[];
   /** User marked this a transfer whose other side isn't tracked here, so it isn't listed for review again. */
   noOtherSide?: boolean;
-  /** For a deposit: the invoice payments (InvoicePayment IDs) the user confirmed it's the money for. */
+  /** For a deposit: the invoice payments (InvoicePayment IDs, of the deposit's business) the user confirmed it's the money for. */
   invoicePaymentIds?: string[];
+  /** The PayerName that confirming the match created (null or unset: none), so unmatching it can take it back. */
+  learnedPayerNameId?: string | null;
   /** For a deposit: invoices the user said it pays, before the invoicing platform recorded the payment. */
   invoiceIds?: string[];
   /** User said this deposit isn't an invoice payment, so it isn't listed on the Invoices screen. */

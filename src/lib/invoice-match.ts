@@ -1,15 +1,17 @@
 import { businessOf } from './business';
 import { eTransferName, normalizePattern } from './categorize';
 import { addDays, daysBetween } from './dates';
+import { totalsByCurrency, type CurrencyTotals } from './money';
 import { isSplit } from './splits';
 import type { Account, Business, Category, Currency, Invoice, InvoicePayment, PayerName, Transaction } from './types';
 
 /**
  * Invoices and the payments recorded on them in the user's invoicing platform, checked against the bank's
  * deposits. A payment by e-Transfer matches a deposit of the same amount from the client (by the sender's
- * name, or a name the user confirmed for that client before), a few days either side; a cheque matches a
- * deposit of the same amount, or with others deposited together, in the days after. Cash isn't expected in
- * the bank. Matches are only suggested: the user confirms them (Transaction.invoicePaymentIds).
+ * name, or a name the user confirmed for that client before), a few days either side, or with the client's
+ * other payments when one e-Transfer paid several invoices; a cheque matches a deposit of the same amount, or
+ * with others deposited together, in the days after. Cash isn't expected in the bank. Matches are only
+ * suggested: the user confirms them (Transaction.invoicePaymentIds).
  *
  * Revenue isn't affected yet: the Business tab still counts deposits (cash basis). Counting it by invoice
  * date, with matched deposits as payments rather than new revenue, is Phase 8b.
@@ -20,9 +22,9 @@ export const ETRANSFER_DAYS = 7;
 /** A cheque is deposited after it's recorded as received (or, recorded on the deposit day, a little before). */
 export const CHEQUE_DAYS_BEFORE = 3;
 export const CHEQUE_DAYS_AFTER = 14;
-/** Cheques deposited together: recorded at most this many days apart. */
-export const CHEQUE_GROUP_DAYS = 5;
-/** Cheques tried together for one deposit, closest first: every combination of 12 is 4,096 sums. */
+/** Cheques deposited together, or payments one e-Transfer made: recorded at most this many days apart. */
+export const GROUP_DAYS = 5;
+/** Payments tried together for one deposit, closest first: every combination of 12 is 4,096 sums. */
 const MAX_GROUP_CANDIDATES = 12;
 /** Deposits offered for a payment with no deposit found. */
 const MAX_CANDIDATES = 3;
@@ -40,11 +42,11 @@ export interface InvoiceBalance {
   balanceCents: number;
 }
 
-export type MatchReason = 'confirmed-invoice' | 'learned-name' | 'name' | 'cheque' | 'cheques';
+export type MatchReason = 'confirmed-invoice' | 'learned-name' | 'name' | 'cheque' | 'cheques' | 'etransfers';
 
 export interface MatchSuggestion {
   deposit: Transaction;
-  /** One payment, or several cheques deposited together. */
+  /** One payment, several cheques deposited together, or several of a client's payments one e-Transfer made. */
   payments: InvoicePayment[];
   reason: MatchReason;
   /** The most days between the deposit and a payment. */
@@ -80,8 +82,8 @@ export interface InvoiceReview {
   awaitingRecord: { deposit: Transaction; invoices: Invoice[] }[];
   /** The business's other deposits since its first invoice: none of the above. */
   unmatchedDeposits: Transaction[];
-  /** Cash payments, which aren't expected in the bank. */
-  cash: { count: number; cents: number };
+  /** Cash payments, which aren't expected in the bank: how many, and what they add up to in each currency. */
+  cash: { count: number; cents: CurrencyTotals };
 }
 
 export interface InvoiceReviewInput {
@@ -99,13 +101,15 @@ export interface InvoiceReviewInput {
   today: string;
 }
 
-/** Each invoice with what's been paid on it and what's owed, newest first. */
+/** Each invoice with what's been paid on it and what's owed, newest first. A payment is on its own business's invoice. */
 export function invoiceBalances(invoices: Invoice[], payments: InvoicePayment[]): InvoiceBalance[] {
+  // IDs are the platform's, so two businesses can share one: joined on both (neither has a newline).
+  const key = (businessId: string, id: string) => `${businessId}\n${id}`;
   const byInvoice = new Map<string, InvoicePayment[]>();
-  for (const p of payments) byInvoice.set(p.invoiceId, [...(byInvoice.get(p.invoiceId) ?? []), p]);
+  for (const p of payments) byInvoice.set(key(p.businessId, p.invoiceId), [...(byInvoice.get(key(p.businessId, p.invoiceId)) ?? []), p]);
   return invoices
     .map((invoice) => {
-      const paid = byInvoice.get(invoice.id) ?? [];
+      const paid = byInvoice.get(key(invoice.businessId, invoice.id)) ?? [];
       const paidCents = paid.reduce((s, p) => s + p.amountCents, 0);
       const closed = invoice.status === 'paid' || invoice.status === 'void';
       return { invoice, payments: paid, paidCents, balanceCents: closed ? 0 : Math.max(0, invoice.totalCents - paidCents) };
@@ -164,7 +168,7 @@ export function isBusinessDeposit(
   return !category || (category.group !== 'transfer' && !(category.group === 'business' && category.t2125?.kind !== 'income'));
 }
 
-const RANK: Record<MatchReason, number> = { 'confirmed-invoice': 0, 'learned-name': 1, name: 2, cheque: 3, cheques: 4 };
+const RANK: Record<MatchReason, number> = { 'confirmed-invoice': 0, 'learned-name': 1, name: 2, cheque: 3, cheques: 4, etransfers: 5 };
 
 /** Check a business's invoices and payments against its deposits. See InvoiceReview for what comes out. */
 export function reviewInvoices(input: InvoiceReviewInput): InvoiceReview {
@@ -203,17 +207,22 @@ export function reviewInvoices(input: InvoiceReviewInput): InvoiceReview {
     return t.date >= from && t.date <= to;
   };
 
+  /** Is the e-Transfer's sender the client of the payment's invoice? By a name learned for them, or theirs. */
+  function sender(printed: string[], p: InvoicePayment): 'learned-name' | 'name' | null {
+    const invoice = invoicesById.get(p.invoiceId);
+    if (!invoice) return null;
+    const client = learned.get(printed.join(' '));
+    // A name the user confirmed for another client isn't this one's.
+    if (client !== undefined) return client === invoice.client.id ? 'learned-name' : null;
+    return nameMatchesClient(printed, invoice.client.name) ? 'name' : null;
+  }
+
   function reason(t: Transaction, p: InvoicePayment): MatchReason | null {
     if (t.invoiceIds?.includes(p.invoiceId)) return 'confirmed-invoice';
     if (!inWindow(t, p)) return null;
     const printed = eTransferName(t.description);
     if (p.method === 'cheque') return printed ? null : 'cheque';
-    const invoice = invoicesById.get(p.invoiceId);
-    if (!printed || !invoice) return null;
-    const client = learned.get(printed.join(' '));
-    // A name the user confirmed for another client isn't this one's.
-    if (client !== undefined) return client === invoice.client.id ? 'learned-name' : null;
-    return nameMatchesClient(printed, invoice.client.name) ? 'name' : null;
+    return printed ? sender(printed, p) : null;
   }
 
   // One payment to one deposit: the surest reason first, then the closest dates.
@@ -237,15 +246,25 @@ export function reviewInvoices(input: InvoiceReviewInput): InvoiceReview {
   };
   for (const c of candidates) if (!usedDeposits.has(c.deposit.id) && !usedPayments.has(c.payments[0].id)) take(c);
 
-  // Several cheques in one deposit, from what's left.
+  // Several payments in one deposit, from what's left: cheques deposited together, or one e-Transfer that paid
+  // several of the sender's invoices (each invoice's payment is recorded on its own).
   for (const t of [...open].sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id))) {
-    if (usedDeposits.has(t.id) || eTransferName(t.description)) continue;
+    if (usedDeposits.has(t.id)) continue;
+    const printed = eTransferName(t.description);
     const fitting = pending
-      .filter((p) => p.method === 'cheque' && !usedPayments.has(p.id) && p.amountCents < t.amountCents && currencyOf(t) === currencyOfPayment(p) && inWindow(t, p) && !t.notInvoiceMatch?.includes(`payment:${p.id}`))
+      .filter(
+        (p) =>
+          (printed ? p.method === 'etransfer' && sender(printed, p) !== null : p.method === 'cheque') &&
+          !usedPayments.has(p.id) &&
+          p.amountCents < t.amountCents &&
+          currencyOf(t) === currencyOfPayment(p) &&
+          inWindow(t, p) &&
+          !t.notInvoiceMatch?.includes(`payment:${p.id}`)
+      )
       .sort((a, b) => Math.abs(daysBetween(a.date, t.date)) - Math.abs(daysBetween(b.date, t.date)) || a.id.localeCompare(b.id))
       .slice(0, MAX_GROUP_CANDIDATES);
-    const group = chequeGroup(fitting, t);
-    if (group) take({ deposit: t, payments: group, reason: 'cheques', days: Math.max(...group.map((p) => Math.abs(daysBetween(p.date, t.date)))) });
+    const group = paymentGroup(fitting, t);
+    if (group) take({ deposit: t, payments: group, reason: printed ? 'etransfers' : 'cheques', days: Math.max(...group.map((p) => Math.abs(daysBetween(p.date, t.date)))) });
   }
 
   // The rest of the payments: flagged once their days are over and a statement covers them.
@@ -297,21 +316,21 @@ export function reviewInvoices(input: InvoiceReviewInput): InvoiceReview {
     depositUnpaid,
     awaitingRecord,
     unmatchedDeposits,
-    cash: { count: cash.length, cents: cash.reduce((s, p) => s + p.amountCents, 0) },
+    cash: { count: cash.length, cents: totalsByCurrency(cash, currencyOfPayment, (p) => p.amountCents) },
   };
 }
 
 /**
- * The cheques (two or more) that add up to the deposit, recorded within CHEQUE_GROUP_DAYS of each other:
- * the fewest that do, then the closest to the deposit's day. Null if none do.
+ * The payments (two or more) that add up to the deposit, recorded within GROUP_DAYS of each other: the fewest
+ * that do, then the closest to the deposit's day. Null if none do.
  */
-function chequeGroup(cheques: InvoicePayment[], deposit: Transaction): InvoicePayment[] | null {
+function paymentGroup(payments: InvoicePayment[], deposit: Transaction): InvoicePayment[] | null {
   let best: { group: InvoicePayment[]; days: number } | null = null;
-  for (let mask = 1; mask < 1 << cheques.length; mask++) {
-    const group = cheques.filter((_, i) => mask & (1 << i));
+  for (let mask = 1; mask < 1 << payments.length; mask++) {
+    const group = payments.filter((_, i) => mask & (1 << i));
     if (group.length < 2 || group.reduce((s, p) => s + p.amountCents, 0) !== deposit.amountCents) continue;
     const dates = group.map((p) => p.date).sort();
-    if (daysBetween(dates[0], dates[dates.length - 1]) > CHEQUE_GROUP_DAYS) continue;
+    if (daysBetween(dates[0], dates[dates.length - 1]) > GROUP_DAYS) continue;
     const days = group.reduce((s, p) => s + Math.abs(daysBetween(p.date, deposit.date)), 0);
     if (!best || group.length < best.group.length || (group.length === best.group.length && days < best.days)) best = { group, days };
   }

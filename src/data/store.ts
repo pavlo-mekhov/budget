@@ -91,6 +91,8 @@ export interface FinanceStore {
   watchPayerNames(cb: (names: PayerName[]) => void): Unsubscribe;
   /** Learn that e-Transfers from this sender (eTransferName's words) pay for this client: one per business and name. */
   savePayerName(businessId: string, printed: string[], clientId: string): Promise<void>;
+  /** Forget a learned sender name (by its payerNameId), as unmatching the confirm that learned it does. */
+  deletePayerName(id: string): Promise<void>;
   /** Where the invoicing platform posts a business's invoices and payments; null where sync isn't available (the demo). */
   invoiceWebhookUrl(businessId: string): string | null;
   /**

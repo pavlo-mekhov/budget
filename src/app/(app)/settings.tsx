@@ -116,7 +116,8 @@ function BusinessesCard() {
         onClose={() => setEditing(null)}
         onSave={async (b) => {
           const exists = businesses.some((x) => x.id === b.id);
-          await store.updateProfile({ businesses: exists ? businesses.map((x) => (x.id === b.id ? b : x)) : [...businesses, b] });
+          // The edit onto the stored business: the form has only the name, and the rest (webhookSecretAt) stays.
+          await store.updateProfile({ businesses: exists ? businesses.map((x) => (x.id === b.id ? { ...x, ...b } : x)) : [...businesses, b] });
           // The T2125 categories come with the first business.
           for (const c of missingBusinessCategories(categories)) await store.saveCategory(c);
         }}

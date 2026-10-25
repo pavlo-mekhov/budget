@@ -18,6 +18,16 @@ export const UID = /^[A-Za-z0-9_-]{1,128}$/;
 /** The app's business IDs (randomId), and the platform's invoice, payment and client IDs. */
 export const ID = /^[A-Za-z0-9_-]{1,128}$/;
 
+/**
+ * A stored invoice's or payment's document ID (users/{uid}/invoices/{…}, invoicePayments/{…}): the business's ID
+ * and the platform's, joined by ':', which neither can contain. Per business, so a deleted business's invoices
+ * (left behind: the app can't delete them) never block the same IDs sent again for another business.
+ */
+export function storedId(businessId: string, platformId: string): string {
+  if (!ID.test(businessId) || !ID.test(platformId)) throw new Error('Not a business or platform ID.');
+  return `${businessId}:${platformId}`;
+}
+
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 /** RFC 3339, e.g. "2026-10-24T15:04:05Z" or "2026-10-24T11:04:05.123-04:00". */
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
@@ -173,12 +183,10 @@ function parsePayment(v: unknown): Parsed {
 }
 
 /**
- * What to do with an invoice event, given the stored document's businessId and updatedAt (null: none stored).
- * An older update than the stored one is stale (events can arrive out of order); the same one again is
- * written again, which changes nothing. An invoice ID stored for another business is a conflict, not overwritten.
+ * What to do with an invoice event, given the stored document's updatedAt (null: none stored; the document is
+ * the business's own, by storedId). An older update than the stored one is stale (events can arrive out of
+ * order); the same one again is written again, which changes nothing.
  */
-export function invoiceWrite(stored: { businessId: unknown; updatedAt: unknown } | null, businessId: string, updatedAt: number): 'write' | 'stale' | 'conflict' {
-  if (!stored) return 'write';
-  if (stored.businessId !== businessId) return 'conflict';
-  return typeof stored.updatedAt === 'number' && stored.updatedAt > updatedAt ? 'stale' : 'write';
+export function invoiceWrite(stored: { updatedAt: unknown } | null, updatedAt: number): 'write' | 'stale' {
+  return stored && typeof stored.updatedAt === 'number' && stored.updatedAt > updatedAt ? 'stale' : 'write';
 }

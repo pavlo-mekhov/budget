@@ -1,6 +1,6 @@
 import { eTransferName } from '@/lib/categorize';
-import { MAX_INVOICE_PAYMENT_IDS, MAX_NOT_INVOICE_MATCH } from '@/lib/invoice-match';
-import { MAX_DISMISSED_PAYMENT_CHECKS, type Invoice, type InvoicePayment, type Profile, type Transaction } from '@/lib/types';
+import { MAX_INVOICE_PAYMENT_IDS, MAX_NOT_INVOICE_MATCH, payerNameId } from '@/lib/invoice-match';
+import { MAX_DISMISSED_PAYMENT_CHECKS, type Invoice, type InvoicePayment, type PayerName, type Profile, type Transaction } from '@/lib/types';
 
 import type { FinanceStore } from './store';
 
@@ -12,22 +12,44 @@ import type { FinanceStore } from './store';
 /** Add to a capped list on a transaction, keeping the newest when it's full. */
 const appended = (list: string[] | undefined, add: string[], max: number) => [...new Set([...(list ?? []), ...add])].slice(-max);
 
+/** The one client all these payments' invoices are for, or undefined. invoicesById holds the payments' business's invoices only. */
+function clientOf(payments: InvoicePayment[], invoicesById: Map<string, Invoice>): string | undefined {
+  const clients = new Set(payments.map((p) => invoicesById.get(p.invoiceId)?.client.id));
+  const [clientId] = [...clients];
+  return clients.size === 1 ? clientId : undefined;
+}
+
 /**
  * The deposit is these payments' money. An e-Transfer's sender is learned for the client (when every payment
  * is one client's), so their next e-Transfer is suggested even when the bank's name for them isn't the client's.
+ * A name learned here (none was stored) is noted on the deposit, so unmatch can forget it again.
  */
-export async function confirmMatch(store: FinanceStore, deposit: Transaction, payments: InvoicePayment[], invoicesById: Map<string, Invoice>) {
+export async function confirmMatch(
+  store: FinanceStore,
+  deposit: Transaction,
+  payments: InvoicePayment[],
+  invoicesById: Map<string, Invoice>,
+  payerNames: Pick<PayerName, 'id'>[]
+) {
   const ids = appended(deposit.invoicePaymentIds, payments.map((p) => p.id), MAX_INVOICE_PAYMENT_IDS);
-  await store.updateTransaction(deposit.id, { invoicePaymentIds: ids });
   const printed = eTransferName(deposit.description);
-  const clients = new Set(payments.map((p) => invoicesById.get(p.invoiceId)?.client.id));
-  const [clientId] = [...clients];
-  if (printed && clients.size === 1 && clientId && payments[0]) await store.savePayerName(payments[0].businessId, printed, clientId);
+  const clientId = clientOf(payments, invoicesById);
+  const nameId = printed && clientId && payments[0] ? payerNameId(payments[0].businessId, printed) : null;
+  const created = nameId !== null && !payerNames.some((n) => n.id === nameId);
+  // A name this deposit learned before stays its to forget.
+  await store.updateTransaction(deposit.id, { invoicePaymentIds: ids, ...(created ? { learnedPayerNameId: nameId } : {}) });
+  if (printed && clientId && nameId) await store.savePayerName(payments[0].businessId, printed, clientId);
 }
 
-/** Undo a confirmed match: the deposit and its payments are checked again. */
-export async function unmatch(store: FinanceStore, deposit: Transaction) {
-  await store.updateTransaction(deposit.id, { invoicePaymentIds: [] });
+/**
+ * Undo a confirmed match: the deposit and its payments are checked again. A sender name the confirm learned is
+ * forgotten too, if it's still for the same client; one stored before the confirm stays.
+ */
+export async function unmatch(store: FinanceStore, deposit: Transaction, payments: InvoicePayment[], invoicesById: Map<string, Invoice>, payerNames: PayerName[]) {
+  const learned = deposit.learnedPayerNameId ? payerNames.find((n) => n.id === deposit.learnedPayerNameId) : undefined;
+  const clientId = clientOf(payments, invoicesById);
+  await store.updateTransaction(deposit.id, { invoicePaymentIds: [], learnedPayerNameId: null });
+  if (learned && clientId && learned.clientId === clientId) await store.deletePayerName(learned.id);
 }
 
 /** The deposit isn't these payments' money: never suggest them together again. */

@@ -90,6 +90,22 @@ export function formatMoney(
   return getFormatter(currency, compact, signed).format(cents / 100);
 }
 
+/** Cents kept apart by currency: amounts in CAD and USD don't add up. */
+export type CurrencyTotals = Partial<Record<Currency, number>>;
+
+/** Add each item's cents to its currency's total. */
+export function totalsByCurrency<T>(items: T[], currencyOf: (item: T) => Currency, centsOf: (item: T) => number): CurrencyTotals {
+  const totals: CurrencyTotals = {};
+  for (const item of items) totals[currencyOf(item)] = (totals[currencyOf(item)] ?? 0) + centsOf(item);
+  return totals;
+}
+
+/** Each currency's total, CAD first: "$1,000.00 + US$500.00". Zero in CAD when there are none. */
+export function formatTotals(totals: CurrencyTotals): string {
+  const shown = (['CAD', 'USD'] as const).filter((c) => totals[c]);
+  return shown.length ? shown.map((c) => formatMoney(totals[c] ?? 0, { currency: c })).join(' + ') : formatMoney(0);
+}
+
 /** Parse what a user typed into a money field. Always returns a non-negative value or null. */
 export function parseUserMoney(input: string): number | null {
   const cents = parseAmountToCents(input);

@@ -6,7 +6,7 @@ import { HttpsError, onCall, onRequest } from 'firebase-functions/https';
 import { logger } from 'firebase-functions/logger';
 import { defineSecret } from 'firebase-functions/params';
 
-import { ID as PLATFORM_ID, invoiceWrite, MAX_BODY_BYTES, parseWebhookEvent, signatureMatches, timestampFresh, UID } from './invoice-webhook';
+import { ID as PLATFORM_ID, invoiceWrite, MAX_BODY_BYTES, parseWebhookEvent, signatureMatches, storedId, timestampFresh, UID } from './invoice-webhook';
 import { mediaTypeOf, RECEIPT_PROMPT, RECEIPT_SCHEMA } from './receipt';
 
 initializeApp();
@@ -158,8 +158,13 @@ async function readClaimed(doc: DocumentReference, transaction: DocumentReferenc
  *
  * 2xx for anything stored or already there (a duplicate, or an update older than the stored one), so the platform
  * stops retrying; 4xx for a request that would fail again the same way; 5xx only when storing failed.
+ *
+ * The URL is public, and the Functions Framework reads and parses the whole body (up to Cloud Run's 32 MiB request limit)
+ * before this handler runs, so MAX_BODY_BYTES only stops a big body being stored, not being read. What a flood of
+ * big bodies can cost is bounded instead: at most 2 instances of 10 requests each (Cloud Run's default is 80), with
+ * room in memory for those 10 to be read at once.
  */
-export const invoiceWebhook = onRequest({ region: REGION, maxInstances: 2, timeoutSeconds: 30, memory: '256MiB', invoker: 'public' }, async (req, res) => {
+export const invoiceWebhook = onRequest({ region: REGION, maxInstances: 2, concurrency: 10, timeoutSeconds: 30, memory: '512MiB', invoker: 'public' }, async (req, res) => {
   const refuse = (status: number, error: string) => {
     res.status(status).json({ error });
   };
@@ -172,7 +177,7 @@ export const invoiceWebhook = onRequest({ region: REGION, maxInstances: 2, timeo
   if (typeof uid !== 'string' || !UID.test(uid) || typeof businessId !== 'string' || !PLATFORM_ID.test(businessId)) {
     return refuse(400, 'The URL needs ?u=<user>&b=<business>, as shown in the app.');
   }
-  // The raw bytes, as signed: the parsed body could re-serialize differently.
+  // The raw bytes, as signed: the parsed body could re-serialize differently. Already read in full by now (above).
   const raw = req.rawBody;
   if (!raw?.length) return refuse(400, 'The body is empty.');
   if (raw.length > MAX_BODY_BYTES) return refuse(413, `The body is over ${MAX_BODY_BYTES / 1024} KB.`);
@@ -210,30 +215,29 @@ export const invoiceWebhook = onRequest({ region: REGION, maxInstances: 2, timeo
 
   try {
     const receivedAt = Date.now();
+    // Stored per business (storedId), with the platform's ID kept in the document's `id`.
     if (event.type === 'invoice.upserted') {
-      const { id, ...invoice } = event.invoice;
-      const ref = db.doc(`users/${uid}/invoices/${id}`);
+      const invoice = event.invoice;
+      const ref = db.doc(`users/${uid}/invoices/${storedId(businessId, invoice.id)}`);
       // In a transaction: of two updates racing, the older can't land after the newer.
       const result = await db.runTransaction(async (tx) => {
         const snap = await tx.get(ref);
-        const action = invoiceWrite(snap.exists ? { businessId: snap.get('businessId'), updatedAt: snap.get('updatedAt') } : null, businessId, invoice.updatedAt);
+        const action = invoiceWrite(snap.exists ? { updatedAt: snap.get('updatedAt') } : null, invoice.updatedAt);
         if (action === 'write') tx.set(ref, { ...invoice, businessId, receivedAt });
         return action;
       });
-      if (result === 'conflict') return refuse(409, 'That invoice ID belongs to another business.');
       res.status(200).json({ result: result === 'write' ? 'stored' : 'stale' });
       return;
     }
-    const { id, ...payment } = event.payment;
-    const ref = db.doc(`users/${uid}/invoicePayments/${id}`);
+    const payment = event.payment;
+    const ref = db.doc(`users/${uid}/invoicePayments/${storedId(businessId, payment.id)}`);
     // A payment is stored once: the same ID again is a retry, and changes nothing.
     const result = await db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
-      if (snap.exists) return snap.get('businessId') === businessId ? 'duplicate' : 'conflict';
+      if (snap.exists) return 'duplicate';
       tx.set(ref, { ...payment, businessId, receivedAt });
       return 'stored';
     });
-    if (result === 'conflict') return refuse(409, 'That payment ID belongs to another business.');
     res.status(200).json({ result });
   } catch (e) {
     logger.error('invoiceWebhook couldn’t store an event', { type: event.type, message: e instanceof Error ? e.message : String(e) });

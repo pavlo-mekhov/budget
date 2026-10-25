@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 
-import { invoiceWrite, MAX_BODY_BYTES, parseWebhookEvent, signatureFor, signatureMatches, timestampFresh } from '../invoice-webhook';
+import { invoiceWrite, MAX_BODY_BYTES, parseWebhookEvent, signatureFor, signatureMatches, storedId, timestampFresh } from '../invoice-webhook';
 
 const secret = 'a'.repeat(64);
 const now = Date.UTC(2026, 9, 24, 15, 0, 0);
@@ -167,16 +167,29 @@ describe('parseWebhookEvent', () => {
 
 describe('invoiceWrite', () => {
   it('writes a new invoice, a newer update, and the same update again', () => {
-    expect(invoiceWrite(null, 'biz', 100)).toBe('write');
-    expect(invoiceWrite({ businessId: 'biz', updatedAt: 99 }, 'biz', 100)).toBe('write');
-    expect(invoiceWrite({ businessId: 'biz', updatedAt: 100 }, 'biz', 100)).toBe('write');
+    expect(invoiceWrite(null, 100)).toBe('write');
+    expect(invoiceWrite({ updatedAt: 99 }, 100)).toBe('write');
+    expect(invoiceWrite({ updatedAt: 100 }, 100)).toBe('write');
+    expect(invoiceWrite({ updatedAt: undefined }, 100)).toBe('write');
   });
 
   it('ignores an older update that arrived late', () => {
-    expect(invoiceWrite({ businessId: 'biz', updatedAt: 101 }, 'biz', 100)).toBe('stale');
+    expect(invoiceWrite({ updatedAt: 101 }, 100)).toBe('stale');
+  });
+});
+
+describe('storedId', () => {
+  it('keys a document by business and platform ID, so two businesses’ same IDs don’t collide', () => {
+    expect(storedId('biz', 'inv_1024')).toBe('biz:inv_1024');
+    expect(storedId('other', 'inv_1024')).not.toBe(storedId('biz', 'inv_1024'));
+    // Neither part can hold the separator, so no two pairs give the same ID.
+    expect(storedId('a_', '_b')).not.toBe(storedId('a', '__b'));
   });
 
-  it('won’t overwrite another business’s invoice with the same ID', () => {
-    expect(invoiceWrite({ businessId: 'other', updatedAt: 1 }, 'biz', 100)).toBe('conflict');
+  it('refuses an ID with the separator or any character outside the set', () => {
+    expect(() => storedId('a:b', 'c')).toThrow();
+    expect(() => storedId('a', 'b:c')).toThrow();
+    expect(() => storedId('a', 'b/c')).toThrow();
+    expect(() => storedId('', 'c')).toThrow();
   });
 });

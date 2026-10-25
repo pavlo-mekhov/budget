@@ -82,6 +82,14 @@ describe('invoiceBalances', () => {
       ['inv9', 0],
     ]);
   });
+
+  it('joins a payment to its own business’s invoice when another business has the same invoice ID', () => {
+    const b = invoiceBalances([inv('inv1', 1000), inv('inv1', 1000, { businessId: 'other' })], [pay('p1', 'inv1', 400, '2026-09-10', 'etransfer', { businessId: 'other' })]);
+    expect(b.map((x) => [x.invoice.businessId, x.paidCents]).sort()).toEqual([
+      ['acme', 0],
+      ['other', 400],
+    ]);
+  });
 });
 
 describe('depositWindow', () => {
@@ -199,6 +207,35 @@ describe('reviewInvoices: e-Transfers', () => {
     expect(review({ invoices, payments, transactions: [usd] }).suggestions).toEqual([]);
   });
 
+  it('finds one e-Transfer that paid several of the sender’s invoices', () => {
+    const three = [inv('inv1', 30000), inv('inv2', 20000), inv('inv3', 45000)];
+    const payments = [pay('p1', 'inv1', 30000, '2026-10-10'), pay('p2', 'inv2', 20000, '2026-10-10'), pay('p3', 'inv3', 45000, '2026-10-11')];
+    const deposit = tx('d', '2026-10-11', 50000, 'E-TRANSFER RECEIVED RYAN X');
+    const r = review({ invoices: three, payments, transactions: [deposit] });
+    expect(r.suggestions).toEqual([{ deposit, payments: [payments[0], payments[1]], reason: 'etransfers', days: 1 }]);
+    expect(ids(r.waiting)).toEqual(['p3']);
+  });
+
+  it('groups only payments on the sender’s invoices (by name or a learned name), in their days, and never cheques', () => {
+    const deposit = tx('d', '2026-10-11', 50000, 'E-TRANSFER RECEIVED J SMITH');
+    const invoices2 = [inv('inv1', 30000), inv('inv2', 20000, { client: { id: 'c-jane', name: 'Jane Smith' } })];
+    const payments = [pay('p1', 'inv1', 30000, '2026-10-10'), pay('p2', 'inv2', 20000, '2026-10-10')];
+    // inv1 is Ryan Xu's, and J SMITH isn't his name.
+    expect(review({ invoices: invoices2, payments, transactions: [deposit] }).suggestions).toEqual([]);
+    // Learned for Ryan: inv1 is his now, but inv2 is Jane's, so still none.
+    const learnedRyan: PayerName = { id: payerNameId('acme', ['J', 'SMITH']), businessId: 'acme', name: 'J SMITH', clientId: 'c-ryan', createdAt: 0 };
+    expect(review({ invoices: invoices2, payments, transactions: [deposit], payerNames: [learnedRyan] }).suggestions).toEqual([]);
+    // Both Ryan's, and the name is learned for him.
+    const ryans = [inv('inv1', 30000), inv('inv2', 20000)];
+    expect(review({ invoices: ryans, payments, transactions: [deposit], payerNames: [learnedRyan] }).suggestions.map((s) => [s.reason, ids(s.payments)])).toEqual([['etransfers', ['p1', 'p2']]]);
+    // A payment more than a week off isn't in the e-Transfer's days.
+    const late = [pay('p1', 'inv1', 30000, '2026-10-10'), pay('p2', 'inv2', 20000, '2026-10-19')];
+    expect(review({ invoices: ryans, payments: late, transactions: [{ ...deposit, description: 'E-TRANSFER RECEIVED RYAN X' }] }).suggestions).toEqual([]);
+    // Cheques don't go in an e-Transfer.
+    const cheques = [pay('p1', 'inv1', 30000, '2026-10-10', 'cheque'), pay('p2', 'inv2', 20000, '2026-10-10', 'cheque')];
+    expect(review({ invoices: ryans, payments: cheques, transactions: [{ ...deposit, description: 'E-TRANSFER RECEIVED RYAN X' }] }).suggestions).toEqual([]);
+  });
+
   it('suggests first, whatever the day, a deposit the user said pays that invoice', () => {
     const payments = [pay('p1', 'inv1', 113000, '2026-10-20')];
     const told = tx('d1', '2026-09-20', 113000, 'DEPOSIT', { invoiceIds: ['inv1'] });
@@ -303,7 +340,13 @@ describe('reviewInvoices: what’s checked both ways', () => {
     ]);
     // A paid invoice's amount, before an invoice was issued, and before the first invoice: not invoice money as far as we can tell.
     expect(ids(r.unmatchedDeposits)).toEqual(['early', 'paid']);
-    expect(r.cash).toEqual({ count: 1, cents: 20000 });
+    expect(r.cash).toEqual({ count: 1, cents: { CAD: 20000 } });
+  });
+
+  it('adds up cash payments by currency', () => {
+    const invoices = [inv('inv1', 100000), inv('inv2', 100000, { currency: 'USD' })];
+    const payments = [pay('p1', 'inv1', 1000, '2026-10-01', 'cash'), pay('p2', 'inv2', 500, '2026-10-01', 'cash'), pay('p3', 'inv1', 250, '2026-10-02', 'cash')];
+    expect(review({ invoices, payments }).cash).toEqual({ count: 3, cents: { CAD: 1250, USD: 500 } });
   });
 
   it('leaves out invoices the user said a deposit isn’t for, and holds a deposit tied to an invoice until its payment is recorded', () => {

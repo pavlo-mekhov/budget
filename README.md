@@ -59,9 +59,9 @@ Sign-up is open and every read is a paid call on your API key, so only users wit
 
 ### Invoice sync (for the invoicing platform)
 
-Your invoicing platform pushes each business's invoices, and the payments you record on them, to an HTTPS Cloud Function, `invoiceWebhook` (`functions/src/index.ts`; the checks are in `functions/src/invoice-webhook.ts`). The app stores them under `users/{uid}/invoices` and `users/{uid}/invoicePayments` (only the function writes those) and matches them to bank deposits on the Invoices screen (Business tab → Open invoices). Revenue is still counted from deposits for now.
+Your invoicing platform pushes each business's invoices, and the payments you record on them, to an HTTPS Cloud Function, `invoiceWebhook` (`functions/src/index.ts`; the checks are in `functions/src/invoice-webhook.ts`). The app stores them under `users/{uid}/invoices` and `users/{uid}/invoicePayments` (only the function writes those), one document per business and ID (`<businessId>:<id>`, with the platform's ID in the document's `id`), and matches them to bank deposits on the Invoices screen (Business tab → Open invoices). Revenue is still counted from deposits for now.
 
-**Set-up, per business:** Settings → Invoice sync → Set up. The browser makes a 32-byte random secret, stores it in `users/{uid}/webhookSecrets/{businessId}` (the rules let the app write it but never read it), and shows it once with the URL. "New secret" replaces it, and the old one stops working at once. Deleting the business deletes its secret, and the function also refuses a business that's no longer in the profile. In demo mode there's no sync.
+**Set-up, per business:** Settings → Invoice sync → Set up. The browser makes a 32-byte random secret, stores it in `users/{uid}/webhookSecrets/{businessId}` (the rules let the app write it but never read it), and shows it once with the URL. "New secret" replaces it, and the old one stops working at once. Deleting the business deletes its secret, and the function also refuses a business that's no longer in the profile. Its invoices and payments stay stored (the app can't delete them) but aren't shown, and they don't get in the way of a business added again: that one has a new ID, so the platform can send the same invoices and payments for it. In demo mode there's no sync.
 
 **URL** (one per business):
 
@@ -93,7 +93,7 @@ async function send(url, secret, event) {
 }
 ```
 
-**Events.** The body is one event, at most 64 KB. Money is integer cents and days are `YYYY-MM-DD`. Fields not listed here are ignored, not stored.
+**Events.** The body is one event, at most 64 KB: a bigger one is refused with 413, but only after it has been read (Cloud Functions reads the whole body before the function runs). Money is integer cents and days are `YYYY-MM-DD`. Fields not listed here are ignored, not stored.
 
 ```json
 {
@@ -128,9 +128,9 @@ async function send(url, secret, event) {
 ```
 
 - `method` is `etransfer`, `cheque` or `cash`, and `amountCents` is more than 0. `reference` is up to 200 characters, or `null`.
-- `date` is the day you recorded it as paid. e-Transfers are matched to deposits up to 7 days either side of it. Cheques are matched from 3 days before to 14 days after, including several cheques in one deposit. Cash isn't expected in the bank.
-- A payment is stored once, by its ID. Sending it again is acknowledged and changes nothing. There's no way yet to change or delete a payment once it's sent, so get it right on the platform first.
-- An invoice or payment ID already stored for another of your businesses is refused (409).
+- `date` is the day you recorded it as paid. e-Transfers are matched to deposits up to 7 days either side of it, including one e-Transfer that paid several of a client's invoices (send a payment for each invoice). Cheques are matched from 3 days before to 14 days after, including several cheques in one deposit. Cash isn't expected in the bank.
+- A payment is stored once, by its ID within the business. Sending it again is acknowledged and changes nothing. There's no way yet to change or delete a payment once it's sent, so get it right on the platform first.
+- IDs only need to be unique within a business: two businesses can use the same invoice or payment ID.
 
 **Responses and retries:**
 
@@ -138,12 +138,12 @@ async function send(url, secret, event) {
 |---|---|---|
 | 200 `{"result":"stored"}` | Saved | Stop |
 | 200 `{"result":"stale"}` / `{"result":"duplicate"}` | Already had it, or a newer version | Stop |
-| 400 / 409 / 413 | Bad URL, body, field (`error` names it), conflict, or too big | Stop and fix. Retrying won't help |
+| 400 / 413 | Bad URL, body or field (`error` names it), or too big | Stop and fix. Retrying won't help |
 | 401 | Bad or old signature, unknown secret or business. Deliberately not more specific, and nothing about it is logged beyond the reason | Check the secret and clock, then resend with a fresh timestamp |
 | 405 | Not POST | Use POST |
 | 5xx, timeout | Storing failed | Retry with backoff (e.g. 1 min, 5 min, 30 min, 2 h, then daily), with a **new timestamp and signature** each try |
 
-At most 2 instances run at once, so send the backfill one event at a time, retrying any 429 or 5xx with backoff.
+At most 2 instances run at once, each taking 10 requests at a time (a limit on what a flood of requests to the public URL can cost), so send the backfill one event at a time, retrying any 429 or 5xx with backoff.
 
 **One-time backfill:** after setting up the secret, send `invoice.upserted` for every invoice of the current year (and last year's still unpaid), then `payment.recorded` for each of their payments. A payment that arrives before its invoice is still stored. Run it again any time: it's idempotent.
 
