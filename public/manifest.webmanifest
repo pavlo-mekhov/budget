@@ -1,0 +1,57 @@
+{
+  "id": "/",
+  "name": "Budget",
+  "short_name": "Budget",
+  "description": "Personal and business budgeting: import bank statements, track spending and set aside tax.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "theme_color": "#f3f3f0",
+  "background_color": "#f3f3f0",
+  "icons": [
+    { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "share_target": {
+    "action": "/share",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": {
+      "title": "title",
+      "text": "text",
+      "files": [
+        {
+          "name": "files",
+          "accept": [
+            "image/*",
+            ".jpg",
+            ".jpeg",
+            ".png",
+            ".heic",
+            ".heif",
+            ".webp",
+            "application/pdf",
+            ".pdf",
+            "text/csv",
+            "text/comma-separated-values",
+            "application/csv",
+            "application/vnd.ms-excel",
+            ".csv",
+            "application/x-ofx",
+            "application/ofx",
+            ".ofx",
+            "application/vnd.intu.qfx",
+            "application/x-qfx",
+            ".qfx",
+            "application/vnd.intu.qbo",
+            "application/x-qbo",
+            ".qbo",
+            "application/octet-stream"
+          ]
+        }
+      ]
+    }
+  }
+}

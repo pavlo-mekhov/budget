@@ -70,6 +70,17 @@ npm run deploy:rules     # after editing firestore.rules or firestore.indexes.js
 npm run deploy:web       # build to dist/ and publish to https://mekhov-budget.web.app
 ```
 
+### Installable web app (PWA)
+
+The site installs to a phone's home screen (Settings → Install app; on iPhone, Share → Add to Home Screen). The pieces live in `public/`, which the export copies into `dist/`:
+
+- `public/index.html` is the HTML template (`web.output: "single"`): it links `manifest.webmanifest`, the iOS icon and the theme colours.
+- `public/sw.js` is the service worker. The app registers it in production builds only (`src/data/pwa.ts`). Pages are network-first with the last `index.html` kept for offline; hashed files under `/_expo/static/` and `/assets/` are cache-first; Firestore, Auth and anything on another origin are never touched. Bump `VERSION` in it when its caching changes.
+- After a deploy, the next load gets the new app. An open app checks for a newer build when it comes back to the foreground and offers **Reload**.
+- **Share to Budget (Android):** the manifest's `share_target` lets other apps share files to the installed app. Statements (CSV, OFX, QFX, QBO) open on the Import screen. A receipt photo waits until you open its transaction and tap “Read the shared receipt”. For a PDF, you pick whether it's a Neo statement or a receipt. iOS doesn't support sharing to web apps.
+- To retire the worker, deploy a `sw.js` that calls `self.registration.unregister()`. Deleting the file isn't enough, because installed copies keep running.
+- The icons in `public/icons/` were made from `assets/images/icon.png`. Remake them if the app icon changes.
+
 **iOS/Android:** sign-in persists through AsyncStorage (`src/data/firebase-auth.ts`). Google sign-in is web-only for now: it uses a popup, and native needs iOS/Android OAuth clients and a development build.
 
 ## How it works

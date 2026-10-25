@@ -7,6 +7,7 @@ import { APP_NAME } from '@/constants/app';
 import { Radius, Spacing } from '@/constants/theme';
 import { useAuth } from '@/data/auth';
 import { useFinance } from '@/data/finance';
+import { useOpenSharedFiles } from '@/data/pwa';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 
@@ -23,6 +24,8 @@ export function AppShell() {
   const { hasSidebar } = useBreakpoint();
   const variant = hasSidebar ? 'sidebar' : 'bar';
   const hasBusiness = !!useFinance().profile?.businesses?.length;
+  // Web: files shared to the app while signed out wait until now.
+  useOpenSharedFiles();
 
   return (
     <Tabs style={[styles.flex, { flexDirection: hasSidebar ? 'row' : 'column-reverse' }]}>

@@ -4,6 +4,7 @@ import { Linking, Platform, View } from 'react-native';
 
 import { Spacing } from '@/constants/theme';
 import { useFinance } from '@/data/finance';
+import { discardSharedReceipt, useSharedReceipt } from '@/data/pwa';
 import { rulesFor, toBusinessCategories } from '@/lib/business';
 import { categorize } from '@/lib/categorize';
 import { formatDay } from '@/lib/dates';
@@ -22,9 +23,7 @@ const MAX_BYTES = 10 * 1024 * 1024;
  * A photo as a JPEG at most MAX_SIDE px a side, on the web: phones' HEIC photos and huge originals become
  * something Claude reads. A PDF goes as it is.
  */
-async function prepare(asset: DocumentPicker.DocumentPickerAsset): Promise<{ blob: Blob; contentType: string }> {
-  const blob = asset.file ?? (await (await fetch(asset.uri)).blob());
-  const type = asset.mimeType ?? blob.type;
+async function prepare(blob: Blob, type: string): Promise<{ blob: Blob; contentType: string }> {
   if (type === 'application/pdf' || Platform.OS !== 'web') return { blob, contentType: type };
   const url = URL.createObjectURL(blob);
   try {
@@ -62,6 +61,7 @@ export function ReceiptSection({ transaction, owner, amountCents, onSplit }: { t
   const picked = useRef(false);
   /** Only accounts the owner turned it on for can read (and upload) receipts; others can still view a linked one. */
   const [canRead, setCanRead] = useState(false);
+  const shared = useSharedReceipt();
 
   useEffect(() => {
     let live = true;
@@ -97,15 +97,34 @@ export function ReceiptSection({ transaction, owner, amountCents, onSplit }: { t
     setError(null);
     const res = await DocumentPicker.getDocumentAsync({ type: ['image/*', 'application/pdf'], copyToCacheDirectory: true, multiple: false });
     if (res.canceled) return;
+    const asset = res.assets[0];
+    await read(async () => {
+      const blob = asset.file ?? (await (await fetch(asset.uri)).blob());
+      return { blob, type: asset.mimeType ?? blob.type };
+    });
+  }
+
+  // A receipt shared to the app (web, Android's share sheet), kept until it's used here. It's used up
+  // once tried, so a failed read isn't sent (and paid for) again by tapping twice; it can be shared again.
+  async function readShared() {
+    if (!shared) return;
+    await read(async () => ({ blob: shared.blob, type: shared.type || shared.blob.type }));
+    await discardSharedReceipt().catch(() => undefined);
+  }
+
+  async function read(source: () => Promise<{ blob: Blob; type: string }>) {
+    if (reading) return;
+    setError(null);
     picked.current = true;
     setNote(null);
     setReading(true);
     try {
-      const file = await prepare(res.assets[0]);
+      const { blob, type } = await source();
+      const file = await prepare(blob, type);
       if (file.blob.size > MAX_BYTES) throw new Error('That file is over 10 MB.');
-      const read = await store.readReceipt(transaction.id, file);
-      setReceiptId(read.receiptId);
-      setResult(read.result);
+      const done = await store.readReceipt(transaction.id, file);
+      setReceiptId(done.receiptId);
+      setResult(done.result);
     } catch (e) {
       // The function links a replacement only once it's read, so the earlier receipt (and its result) stays shown.
       const message = e instanceof Error ? e.message : 'The receipt couldn’t be read.';
@@ -138,6 +157,17 @@ export function ReceiptSection({ transaction, owner, amountCents, onSplit }: { t
         {canRead ? <Button size="sm" icon="import" label={receiptId ? 'Replace receipt' : 'Read a receipt'} onPress={pick} loading={reading} /> : null}
         {receiptId ? <Button size="sm" variant="ghost" label="View receipt" onPress={view} /> : null}
       </View>
+      {canRead && shared ? (
+        <View style={{ gap: Spacing.one }}>
+          <ThemedText type="small" themeColor="textSecondary" numberOfLines={2}>
+            Shared receipt ready: {shared.name}
+          </ThemedText>
+          <View style={{ flexDirection: 'row', gap: Spacing.two, flexWrap: 'wrap' }}>
+            <Button size="sm" variant="primary" label={receiptId ? 'Replace with the shared receipt' : 'Read the shared receipt'} onPress={readShared} disabled={reading} />
+            <Button size="sm" variant="ghost" label="Discard it" onPress={() => discardSharedReceipt().catch(() => undefined)} disabled={reading} />
+          </View>
+        </View>
+      ) : null}
       {result ? (
         <ThemedText type="small" themeColor="textSecondary">
           {[result.merchant, result.date ? formatDay(result.date) : null, result.totalCents != null ? formatMoney(result.totalCents) : null, `${result.lines.length} line${result.lines.length === 1 ? '' : 's'}`]

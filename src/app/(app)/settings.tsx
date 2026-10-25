@@ -4,6 +4,7 @@ import { Pressable, StyleSheet, View } from 'react-native';
 import { useSheetConfirm } from '@/components/confirm';
 import { groupColor, isLiability } from '@/components/finance';
 import { Icon } from '@/components/icon';
+import { InstallCard } from '@/components/pwa';
 import { ThemedText } from '@/components/themed-text';
 import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen, Sheet, TextField } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
@@ -31,6 +32,7 @@ export default function SettingsScreen() {
       {profile?.businesses?.length ? <TaxSetAsideCard key={`${profile.taxSetAsidePercent ?? ''}|${profile.taxSavingsAccountId ?? ''}`} /> : null}
       <CategoriesCard />
       <RulesCard />
+      <InstallCard />
 
       <Card title="Session">
         {mode === 'demo' ? <Badge status="info" label="Exiting demo deletes the sample data from this browser" /> : null}
