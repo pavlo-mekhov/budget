@@ -4,7 +4,7 @@ import { averageMonthlyIncome, computeSafeToSpend, summarizeMonth } from '@/lib/
 import { addMonths, monthKey, monthsRange, todayISO } from '@/lib/dates';
 import { generateInsights } from '@/lib/insights';
 import { detectRecurring, upcomingCharges } from '@/lib/recurring';
-import type { Account, Category, DateRange, Profile, Rule, Transaction } from '@/lib/types';
+import type { Account, Category, DateRange, ImportBatch, Profile, Rule, Transaction } from '@/lib/types';
 
 import { useAuth } from './auth';
 import type { FinanceStore } from './store';
@@ -95,15 +95,15 @@ export function useFinance() {
   return ctx;
 }
 
-type AccountJob = 'import' | 'delete';
+type AccountJob = 'import' | 'delete' | 'undo';
 
 /**
- * An import and a delete of the same account mustn't overlap: the delete reads the account's transactions
- * first, so rows the import writes after that read would outlive the account.
+ * An import, a delete and an undo of an import into the same account mustn't overlap: a delete or undo
+ * reads the rows to remove first, so rows an import writes after that read would outlive it.
  */
 const accountJobs = new Map<string, AccountJob>();
 
-/** The import or delete running on this account, if any. */
+/** The import, delete or undo running on this account, if any. */
 export function runningAccountJob(accountId: string): AccountJob | undefined {
   return accountJobs.get(accountId);
 }
@@ -114,6 +114,14 @@ export function startAccountJob(accountId: string, job: AccountJob): () => void 
   return () => {
     accountJobs.delete(accountId);
   };
+}
+
+/** Every account's imports, newest first; null while loading. */
+export function useImports() {
+  const { store } = useFinance();
+  const [imports, setImports] = useState<ImportBatch[] | null>(null);
+  useEffect(() => store.watchImports(setImports), [store]);
+  return imports;
 }
 
 export function useTransactions(range: DateRange) {

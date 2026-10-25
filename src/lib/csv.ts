@@ -4,7 +4,7 @@ import { categorize } from './categorize';
 import { detectDateFormat, parseDate, type DateFormat } from './dates';
 import { stableHash } from './hash';
 import { parseAmountToCents } from './money';
-import { MAX_DESCRIPTION_LENGTH, type NewTransaction, type Rule, type Transaction } from './types';
+import { MAX_DESCRIPTION_LENGTH, type Account, type NewTransaction, type Rule, type Transaction } from './types';
 
 /**
  * How the columns of a bank CSV map onto a transaction. Every Canadian bank
@@ -74,10 +74,16 @@ function findHeader(headers: string[], patterns: RegExp[], exclude: Set<number> 
   return -1;
 }
 
+/** A first row holding no date and no money amount is a header. */
+function looksLikeHeader(parsed: ParsedCsv): boolean {
+  const first = parsed.rows[0] ?? [];
+  return first.length > 0 && !first.some(looksLikeDate) && !first.some((c) => looksLikeAmount(c) && /[.,]\d{2}$/.test(c));
+}
+
 /** Guess the column mapping from the file's header row and contents. */
 export function detectMapping(parsed: ParsedCsv, accountType?: string): CsvMapping {
   const first = parsed.rows[0] ?? [];
-  const hasHeader = first.length > 0 && !first.some(looksLikeDate) && !first.some((c) => looksLikeAmount(c) && /[.,]\d{2}$/.test(c));
+  const hasHeader = looksLikeHeader(parsed);
   const rows = dataRows(parsed, hasHeader).slice(0, 200);
   const cols = Array.from({ length: parsed.columnCount }, (_, i) => i);
 
@@ -166,6 +172,43 @@ export function detectInvertAmounts(parsed: ParsedCsv, mapping: CsvMapping, acco
   const signs = rows.map((r) => parseAmountToCents(r[mapping.amountColumn] ?? '') ?? 0).filter((c) => c !== 0);
   const positive = signs.filter((c) => c > 0).length;
   return signs.length > 0 && positive / signs.length >= 0.6;
+}
+
+/**
+ * Identifies a bank's export layout, so the column settings last used on it apply to the next file.
+ * A header row names the columns. A file without one (CIBC, TD) is told apart only by what each column
+ * holds, so two banks can share a signature; the preview still shows what the settings make of the file.
+ */
+export function importSignature(parsed: ParsedCsv): string {
+  const cols = Array.from({ length: parsed.columnCount }, (_, i) => i);
+  if (looksLikeHeader(parsed)) {
+    const header = parsed.rows[0];
+    return `${parsed.columnCount}|header|${cols.map((i) => (header[i] ?? '').toLowerCase().replace(/[^a-z0-9$]+/g, ' ').trim()).join('|')}`;
+  }
+  const rows = parsed.rows.slice(0, 200);
+  // A debit or credit column can be empty all month, so an empty column counts as an amount column.
+  const kind = (i: number) => (share(rows, i, looksLikeDate) > 0.5 ? 'date' : share(rows, i, (s) => s === '' || looksLikeAmount(s)) > 0.95 ? 'amount' : 'text');
+  return `${parsed.columnCount}|columns|${cols.map(kind).join('|')}`;
+}
+
+/**
+ * The column settings for a file: the account's own from its last import of this layout; else another
+ * account's, with "Flip signs" guessed again for this account's type; else a fresh guess.
+ * `from` is the account whose saved settings were used, null for a fresh guess.
+ */
+export function chooseMapping(
+  parsed: ParsedCsv,
+  account: Pick<Account, 'id' | 'importProfile'> & { type?: Account['type'] },
+  accounts: Account[]
+): { mapping: CsvMapping; from: string | null } {
+  const signature = importSignature(parsed);
+  if (account.importProfile?.signature === signature) return { mapping: account.importProfile.mapping, from: account.id };
+  const other = accounts.find((a) => a.id !== account.id && a.importProfile?.signature === signature);
+  if (other?.importProfile) {
+    const { mapping } = other.importProfile;
+    return { mapping: { ...mapping, invertAmounts: detectInvertAmounts(parsed, mapping, account.type) }, from: other.id };
+  }
+  return { mapping: detectMapping(parsed, account.type), from: null };
 }
 
 export interface MappedRow {

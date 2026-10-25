@@ -123,14 +123,39 @@ export function matchesPattern(description: string, pattern: string): boolean {
   return containsPhrase(normalizeDescription(description), normalizePattern(pattern));
 }
 
+/** A pattern ending in one of these is too vague ("TRANSFER TO"). */
+const CONNECTING_WORDS = new Set(['TO', 'FROM', 'FOR', 'OF', 'AT', 'THE', 'AND', 'IN', 'ON']);
+
+/**
+ * What banks put before the other person's name in a normalized e-Transfer description:
+ * "INTERAC E TRANSFER SENT FROM" (Neo, money in), "E TRANSFER TO", "E TRANSFER AUTODEPOSIT", "SEND E TFR".
+ * The direction word (FROM/TO) is captured.
+ */
+const E_TRANSFER_PREFIX =
+  /^(?:INTERAC )?(?:SEND )?(?:E ?TRANSFER|E ?TFR|ETFR|ETRNSFR|E TRF)(?: (?:SENT|RECEIVED|REQUEST|REQUESTED|FULFILLED|AUTODEPOSIT|AUTO DEPOSIT|DEPOSIT|RECLAIM|CANCELLED|STOPPED))*(?: (FROM|TO))?(?= |$)/;
+
 /**
  * Suggested pattern when the user re-categorizes a transaction. Usually the
- * first two words ("TIM HORTONS TORONTO" → "TIM HORTONS"); e-transfers keep
- * the recipient name so one rule doesn't swallow every e-transfer.
- * The UI lets the user edit it before saving.
+ * first two words ("TIM HORTONS TORONTO" → "TIM HORTONS"). E-transfers keep
+ * only the other person's name, so the rule doesn't match every e-Transfer
+ * the bank words the same way. The UI lets the user edit it before saving.
  */
 export function rulePatternFor(description: string): string {
-  const words = normalizeDescription(description).split(' ').filter(Boolean);
-  const isTransfer = /^(E ?TRANSFER|ETFR|INTERAC|SEND E|E TFR)/.test(words.join(' '));
-  return words.slice(0, isTransfer ? 4 : 2).join(' ');
+  const normalized = normalizeDescription(description);
+  const words = normalized.split(' ').filter(Boolean);
+  const transfer = E_TRANSFER_PREFIX.exec(normalized);
+  if (transfer) {
+    // The name runs up to a reference code (letters and digits), and banks show 3 words at most.
+    const rest = normalized.slice(transfer[0].length).split(' ').filter(Boolean);
+    const end = rest.findIndex((w) => /\d/.test(w));
+    const name = rest.slice(0, end < 0 ? 3 : Math.min(end, 3));
+    if (name.length > 1) return name.join(' ');
+    // One word alone ("JOHN") would also match "JOHN S PIZZA", so it keeps the direction word, or the
+    // whole prefix when there's none (4 words would cut "INTERAC E TRANSFER AUTODEPOSIT JOHN" before the name).
+    if (name.length === 1) return transfer[1] ? `${transfer[1]} ${name[0]}` : `${transfer[0]} ${name[0]}`;
+  }
+  const isTransfer = /^(E ?TRANSFER|ETFR|INTERAC|SEND E|E TFR)/.test(normalized);
+  // "TRANSFER TO" (from Neo's "Transfer to Savings") would also match "E TRANSFER TO JANE DOE".
+  const length = isTransfer ? 4 : CONNECTING_WORDS.has(words[1]) ? 3 : 2;
+  return words.slice(0, length).join(' ');
 }

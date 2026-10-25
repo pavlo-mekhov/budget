@@ -16,7 +16,20 @@ service cloud.firestore {
         && data.amountCents is int
         && data.description is string
         && data.description.size() <= 500
-        && (data.get('categoryId', null) == null || data.categoryId is string);
+        && (data.get('categoryId', null) == null || data.categoryId is string)
+        && (data.get('importId', null) == null || data.importId is string);
+    }
+
+    function isValidImport(data) {
+      return data.keys().hasOnly(['accountId', 'format', 'fileName', 'count', 'from', 'to', 'createdAt'])
+        && data.accountId is string
+        && data.format in ['csv', 'ofx', 'pdf']
+        && data.fileName is string
+        && data.fileName.size() <= 120
+        && data.count is int
+        && data.from is string
+        && data.to is string
+        && data.createdAt is int;
     }
 
     match /users/{uid} {
@@ -37,6 +50,12 @@ service cloud.firestore {
 
       match /rules/{ruleId} {
         allow read, write: if isOwner(uid);
+      }
+
+      // Written once by an import, deleted by its undo (or the account's deletion).
+      match /imports/{importId} {
+        allow read, delete: if isOwner(uid);
+        allow create: if isOwner(uid) && isValidImport(request.resource.data);
       }
     }
   }

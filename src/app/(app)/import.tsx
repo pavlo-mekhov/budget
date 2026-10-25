@@ -4,18 +4,23 @@ import type { NavigationProp } from 'expo-router/react-navigation';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
+import { useConfirm } from '@/components/confirm';
 import { AccountEditor, groupColor } from '@/components/finance';
 import { ThemedText } from '@/components/themed-text';
 import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
-import { runningAccountJob, startAccountJob, useFinance } from '@/data/finance';
+import { runningAccountJob, startAccountJob, useFinance, useImports } from '@/data/finance';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
-import { applyMapping, buildTransactions, columnLabels, detectInvertAmounts, detectMapping, findRemappedRows, parseCsvText, remapLookupDates, type CsvMapping, type ParsedCsv } from '@/lib/csv';
+import { applyMapping, buildTransactions, chooseMapping, columnLabels, detectInvertAmounts, findRemappedRows, importSignature, parseCsvText, remapLookupDates, type CsvMapping, type ParsedCsv } from '@/lib/csv';
 import { detectDateFormat, formatDay, type DateFormat } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
+import type { ImportBatch } from '@/lib/types';
 
 const MAX_BYTES = 5 * 1024 * 1024;
+const HISTORY_SHOWN = 5;
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
 export default function ImportScreen() {
   const params = useLocalSearchParams<{ account?: string }>();
@@ -23,16 +28,23 @@ export default function ImportScreen() {
   const theme = useTheme();
   const { isCompact } = useBreakpoint();
   const { accounts, accountsById, categoriesById, rules, store } = useFinance();
+  const imports = useImports();
+  const [confirmDialog, confirm] = useConfirm();
   const [selectedAccountId, setAccountId] = useState<string | null>(params.account ?? accounts[0]?.id ?? null);
   const [creatingAccount, setCreatingAccount] = useState(false);
   const [fileName, setFileName] = useState<string | null>(null);
   const [parsed, setParsed] = useState<ParsedCsv | null>(null);
   const [mapping, setMapping] = useState<CsvMapping | null>(null);
+  // Set while the mapping is as chooseMapping left it: `from` is the account whose saved settings it used.
+  const [guess, setGuess] = useState<{ from: string | null } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
   // pickFile reads the file after awaiting the picker, so its `importing` can be stale by then.
   const importingRef = useRef(false);
-  const [result, setResult] = useState<{ added: number; skipped: number; remapped: number } | null>(null);
+  const [result, setResult] = useState<{ added: number; skipped: number; remapped: number; importId: string | null } | null>(null);
+  const [undoing, setUndoing] = useState<string | null>(null);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [showAllHistory, setShowAllHistory] = useState(false);
 
   // Tabs stay mounted, so the selection can outlive its account (deleted on the Accounts tab) or predate the accounts loading.
   const accountId = selectedAccountId && accountsById.has(selectedAccountId) ? selectedAccountId : (accounts[0]?.id ?? null);
@@ -52,8 +64,16 @@ export default function ImportScreen() {
     if (importing) return;
     setAccountId(id);
     if (id === accountId) return;
+    setShowAllHistory(false);
+    setHistoryError(null);
     // An imported file is final: its IDs include the account, so importing it again elsewhere would duplicate it.
     if (result) reset();
+    else if (parsed && guess) {
+      // Untouched: choose again, as the new account may have saved settings of its own.
+      const chosen = chooseMapping(parsed, accountsById.get(id) ?? { id, type }, accounts);
+      setMapping(chosen.mapping);
+      setGuess({ from: chosen.from });
+    }
     // Re-guess "Flip signs" for the new account, so a credit card's positive purchases get flipped.
     // The rest stays as the user set it (a date format they fixed, say).
     else if (parsed && mapping) setMapping({ ...mapping, invertAmounts: detectInvertAmounts(parsed, mapping, type) });
@@ -71,6 +91,7 @@ export default function ImportScreen() {
   }, [params.account, navigation]);
 
   async function pickFile() {
+    if (!account) return;
     setError(null);
     const res = await DocumentPicker.getDocumentAsync({
       type: ['text/csv', 'text/comma-separated-values', 'application/vnd.ms-excel', 'text/plain', '.csv'],
@@ -91,7 +112,9 @@ export default function ImportScreen() {
       setResult(null);
       setFileName(asset.name);
       setParsed(p);
-      setMapping(detectMapping(p, account?.type));
+      const chosen = chooseMapping(p, account, accounts);
+      setMapping(chosen.mapping);
+      setGuess({ from: chosen.from });
     } catch (e) {
       setError(e instanceof Error ? `Couldn’t read the file: ${e.message}` : 'Couldn’t read the file.');
     }
@@ -101,10 +124,12 @@ export default function ImportScreen() {
     setFileName(null);
     setParsed(null);
     setMapping(null);
+    setGuess(null);
     setResult(null);
     setError(null);
   }
 
+  const signature = useMemo(() => (parsed ? importSignature(parsed) : null), [parsed]);
   const labels = useMemo(() => (parsed && mapping ? columnLabels(parsed, mapping.hasHeader) : []), [parsed, mapping]);
   const mapped = useMemo(() => (parsed && mapping ? applyMapping(parsed, mapping) : []), [parsed, mapping]);
   const validCategoryIds = useMemo(() => new Set(categoriesById.keys()), [categoriesById]);
@@ -126,19 +151,28 @@ export default function ImportScreen() {
   // Mid-import too: runImport has taken its rows, and its result locks whatever is on screen when it ends.
   const frozen = locked || importing;
   const update = (patch: Partial<CsvMapping>) => {
-    if (!frozen) setMapping((m) => (m ? { ...m, ...patch } : m));
+    if (frozen) return;
+    setMapping((m) => (m ? { ...m, ...patch } : m));
+    setGuess(null);
   };
 
   async function runImport() {
-    if (!ready.length || !accountId) return;
-    if (runningAccountJob(accountId)) return setError('This account is being deleted, so nothing was imported.');
+    if (!ready.length || !accountId || !mapping || !signature) return;
+    const running = runningAccountJob(accountId);
+    if (running) return setError(`${running === 'delete' ? 'This account is being deleted' : 'An import into this account is being undone'}, so nothing was imported.`);
     const done = startAccountJob(accountId, 'import');
     importingRef.current = true;
     setImporting(true);
     setError(null);
     try {
       const remapped = findRemappedRows(ready, await store.getTransactionsOn(remapLookupDates(ready)));
-      setResult({ ...(await store.addTransactions(ready.filter((t) => !remapped.has(t.id)))), remapped: remapped.size });
+      const added = await store.addTransactions(
+        ready.filter((t) => !remapped.has(t.id)),
+        { accountId, format: 'csv', fileName: fileName ?? '' }
+      );
+      // The next file of this layout starts from these settings.
+      await store.updateAccount(accountId, { importProfile: { signature, mapping } });
+      setResult({ ...added, remapped: remapped.size });
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Import failed.');
     } finally {
@@ -153,6 +187,43 @@ export default function ImportScreen() {
     const short = sample.length > 16 ? `${sample.slice(0, 16)}…` : sample;
     return { value: i, label: mapping?.hasHeader ? label : `${label}${short ? ` (${short})` : ''}` };
   });
+
+  async function undoImport(batch: ImportBatch) {
+    const accountName = accountsById.get(batch.accountId)?.name ?? 'the account';
+    const ok = await confirm({
+      title: 'Undo this import?',
+      message:
+        `This deletes the ${plural(batch.count, 'transaction')} that ${batch.fileName} added to ${accountName}, including any you’ve ` +
+        'edited since (category, notes, date or amount). Transactions that were already there before this import stay. This can’t be undone.',
+      confirmLabel: `Delete ${plural(batch.count, 'transaction')}`,
+      destructive: true,
+    });
+    if (!ok) return;
+    const running = runningAccountJob(batch.accountId);
+    if (running) {
+      return setHistoryError(
+        running === 'delete'
+          ? `${accountName} is being deleted.`
+          : `An ${running === 'import' ? 'import into' : 'undo in'} ${accountName} is still running. Try again once it finishes.`
+      );
+    }
+    setHistoryError(null);
+    const done = startAccountJob(batch.accountId, 'undo');
+    setUndoing(batch.id);
+    try {
+      await store.undoImport(batch.id);
+      // The file on screen was the one undone: unlock it, so its settings can be fixed and it can be imported again.
+      setResult((r) => (r?.importId === batch.id ? null : r));
+    } catch (e) {
+      setHistoryError(e instanceof Error ? e.message : 'Could not undo the import.');
+    } finally {
+      done();
+      setUndoing(null);
+    }
+  }
+
+  const history = (imports ?? []).filter((b) => b.accountId === accountId);
+  const savedFrom = guess?.from ? (guess.from === accountId ? 'this account' : (accountsById.get(guess.from)?.name ?? 'another account')) : null;
 
   const dateRange = ready.length ? [ready.reduce((a, t) => (t.date < a ? t.date : a), ready[0].date), ready.reduce((a, t) => (t.date > a ? t.date : a), ready[0].date)] : null;
 
@@ -195,7 +266,11 @@ export default function ImportScreen() {
       {parsed && mapping ? (
         <Card title="3. Check the columns">
           <ThemedText type="small" themeColor="textSecondary">
-            {locked ? 'Imported with these columns.' :'We guessed the layout. If the preview below looks wrong, adjust it here.'}
+            {locked
+              ? 'Imported with these columns.'
+              : savedFrom
+                ? `Using the column settings from your last import into ${savedFrom}${guess?.from === accountId ? '' : ', with “Flip signs” guessed again for this account'}. If the preview below looks wrong, adjust them here.`
+                : 'We guessed the layout. If the preview below looks wrong, adjust it here.'}
           </ThemedText>
           <ChipGroup
             multiple
@@ -329,8 +404,8 @@ export default function ImportScreen() {
                 <ThemedText type="small" themeColor="textSecondary">
                   {result.remapped === 1 ? '1 row looks' : `${result.remapped} rows look`} already imported with different column settings
                   (signs or description), so {result.remapped === 1 ? 'it was' : 'they were'} skipped, not added twice. If
-                  that earlier import was wrong, delete its transactions (or the account on the Accounts tab, which deletes all of its
-                  transactions), then import this file again.
+                  that earlier import was wrong, undo it under Import history below (or delete its transactions), then import this
+                  file again.
                 </ThemedText>
               ) : null}
               <View style={styles.result}>
@@ -356,7 +431,57 @@ export default function ImportScreen() {
         </Card>
       ) : null}
 
+      {history.length ? (
+        <Card title="Import history" padded>
+          <ThemedText type="small" themeColor="textSecondary">
+            Undo deletes the transactions an import added, so you can fix the column settings and import the file again.
+          </ThemedText>
+          <InlineError message={historyError} />
+          <View style={[styles.preview, { borderColor: theme.border }]}>
+            {(showAllHistory ? history : history.slice(0, HISTORY_SHOWN)).map((b, i) => (
+              <View key={b.id}>
+                {i > 0 ? <Divider /> : null}
+                <View style={styles.historyRow}>
+                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                    <ThemedText type="smallBold" numberOfLines={1}>
+                      {b.fileName}
+                    </ThemedText>
+                    <ThemedText type="small" themeColor="textSecondary">
+                      {plural(b.count, 'transaction')} · {formatDay(b.from)}
+                      {b.to !== b.from ? ` – ${formatDay(b.to)}` : ''}, {b.to.slice(0, 4)}
+                    </ThemedText>
+                    <ThemedText type="caption">
+                      Imported {new Date(b.createdAt).toLocaleDateString('en-CA', { month: 'short', day: 'numeric', year: 'numeric' })}
+                    </ThemedText>
+                  </View>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    icon="undo"
+                    label="Undo"
+                    accessibilityLabel={`Undo the import of ${b.fileName}`}
+                    onPress={() => undoImport(b)}
+                    loading={undoing === b.id}
+                    disabled={importing || (undoing !== null && undoing !== b.id)}
+                  />
+                </View>
+              </View>
+            ))}
+          </View>
+          {history.length > HISTORY_SHOWN ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              label={showAllHistory ? 'Show fewer' : `Show all ${history.length}`}
+              onPress={() => setShowAllHistory((v) => !v)}
+              style={{ alignSelf: 'flex-start', paddingHorizontal: 8 }}
+            />
+          ) : null}
+        </Card>
+      ) : null}
+
       <AccountEditor visible={creatingAccount} account={null} onClose={() => setCreatingAccount(false)} onSaved={(id, type) => selectAccount(id, type)} />
+      {confirmDialog}
     </Screen>
   );
 }
@@ -368,4 +493,5 @@ const styles = StyleSheet.create({
   previewCategory: { flexDirection: 'row', alignItems: 'center', gap: 6, width: 160 },
   dot: { width: 8, height: 8, borderRadius: 4 },
   result: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, flexWrap: 'wrap' },
+  historyRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, paddingHorizontal: 12, paddingVertical: 10 },
 });

@@ -1,8 +1,19 @@
-import { categorize, normalizeDescription, rulePatternFor } from '../categorize';
-import { applyMapping, buildTransactions, detectInvertAmounts, detectMapping, findRemappedRows, parseCsvText, remapLookupDates, type CsvMapping } from '../csv';
+import { categorize, matchesPattern, normalizeDescription, rulePatternFor } from '../categorize';
+import {
+  applyMapping,
+  buildTransactions,
+  chooseMapping,
+  detectInvertAmounts,
+  detectMapping,
+  findRemappedRows,
+  importSignature,
+  parseCsvText,
+  remapLookupDates,
+  type CsvMapping,
+} from '../csv';
 import { monthRange } from '../dates';
 import { defaultCategories } from '../defaults';
-import type { NewTransaction, Rule, Transaction } from '../types';
+import type { Account, NewTransaction, Rule, Transaction } from '../types';
 
 const validIds = new Set(defaultCategories().map((c) => c.id));
 
@@ -69,7 +80,46 @@ describe('categorize', () => {
 describe('rulePatternFor', () => {
   it('suggests a short merchant pattern', () => {
     expect(rulePatternFor('TIM HORTONS #2231 TORONTO ON')).toBe('TIM HORTONS');
-    expect(rulePatternFor('E-TRANSFER SENT JOHN SMITH 9f8a')).toBe('E TRANSFER SENT JOHN');
+  });
+
+  it('keeps only the name of an e-Transfer’s other person', () => {
+    // Neo words incoming ones "sent from"; the old 4 words were "INTERAC E TRANSFER SENT", matching every one.
+    expect(rulePatternFor('Interac e-transfer sent from RYAN X')).toBe('RYAN X');
+    expect(rulePatternFor('e-Transfer to Jane Doe')).toBe('JANE DOE');
+    expect(rulePatternFor('INTERAC E-TRANSFER FROM: JANE Q PUBLIC')).toBe('JANE Q PUBLIC');
+    expect(rulePatternFor('e-Transfer - Autodeposit JOHN SMITH')).toBe('JOHN SMITH');
+    expect(rulePatternFor('INTERAC ETRNSFR SENT BOB JONES')).toBe('BOB JONES');
+    // Reference codes after the name, or a number before it, aren't part of it.
+    expect(rulePatternFor('E-TRANSFER SENT JOHN SMITH 9f8a')).toBe('JOHN SMITH');
+    expect(rulePatternFor('E-TRANSFER 104783920281 Jane Doe')).toBe('JANE DOE');
+  });
+
+  it('matches only that person’s e-Transfers', () => {
+    const pattern = rulePatternFor('Interac e-transfer sent from RYAN X');
+    expect(matchesPattern('Interac e-transfer sent from RYAN X', pattern)).toBe(true);
+    expect(matchesPattern('Interac e-transfer sent from MARIA LOPEZ', pattern)).toBe(false);
+    expect(matchesPattern('e-Transfer to Ryan X', pattern)).toBe(true);
+  });
+
+  it('keeps more than a lone first name, which would match unrelated merchants', () => {
+    expect(rulePatternFor('e-Transfer to John')).toBe('TO JOHN');
+    expect(matchesPattern("JOHN'S PIZZA", rulePatternFor('e-Transfer to John'))).toBe(false);
+    expect(rulePatternFor('E-TRANSFER AUTODEPOSIT JOHN')).toBe('E TRANSFER AUTODEPOSIT JOHN');
+    // A prefix of 4 words or more still keeps the name, or the rule would match every such e-Transfer.
+    expect(rulePatternFor('INTERAC E-TRANSFER AUTODEPOSIT JOHN')).toBe('INTERAC E TRANSFER AUTODEPOSIT JOHN');
+    expect(rulePatternFor('INTERAC E-TRANSFER SENT JOHN 4F8A')).toBe('INTERAC E TRANSFER SENT JOHN');
+    expect(rulePatternFor('INTERAC E-TRANSFER RECEIVED RYAN')).toBe('INTERAC E TRANSFER RECEIVED RYAN');
+    expect(rulePatternFor('E-TRANSFER REQUEST FULFILLED JOHN')).toBe('E TRANSFER REQUEST FULFILLED JOHN');
+    expect(matchesPattern('INTERAC E-TRANSFER AUTODEPOSIT MARIA', rulePatternFor('INTERAC E-TRANSFER AUTODEPOSIT JOHN'))).toBe(false);
+    // Nothing but a reference code: the old pattern.
+    expect(rulePatternFor('SEND E-TFR ***9KQ')).toBe('SEND E TFR 9KQ');
+  });
+
+  it('doesn’t stop at a connecting word', () => {
+    // "TRANSFER TO" would also match every "e-Transfer to <name>".
+    expect(rulePatternFor('Transfer to Savings')).toBe('TRANSFER TO SAVINGS');
+    expect(matchesPattern('e-Transfer to Jane Doe', rulePatternFor('Transfer to Savings'))).toBe(false);
+    expect(rulePatternFor('Transfer from Savings')).toBe('TRANSFER FROM SAVINGS');
   });
 });
 
@@ -313,5 +363,62 @@ describe('findRemappedRows', () => {
 
   it('looks up each date in the file once, and no day/month swaps', () => {
     expect(remapLookupDates(build(['2026-03-04,A,-1.00', '2026-03-14,B,-1.00', '2026-03-04,C,-1.00']))).toEqual(['2026-03-04', '2026-03-14']);
+  });
+});
+
+describe('saved column settings', () => {
+  // CIBC exports have no header: date, description, debit, credit (and the card number on credit cards).
+  const cibcSeptember = parseCsvText(['2026-09-02,LOBLAWS #1029,86.12,', '2026-09-05,PAYROLL ACME,,2450.00', '2026-09-09,NETFLIX.COM,16.49,'].join('\n'));
+  // A month with no deposits leaves the credit column empty throughout.
+  const cibcOctober = parseCsvText(['2026-10-01,RENT,1850.00,', '2026-10-03,TIM HORTONS,2.10,'].join('\n'));
+  const rbc = (lines: string[]) =>
+    parseCsvText(['"Account Type","Account Number","Transaction Date","Cheque Number","Description 1","Description 2","CAD$","USD$"', ...lines].join('\n'));
+  const account = (id: string, patch: Partial<Account> = {}): Account => ({
+    id,
+    name: id,
+    institution: '',
+    type: 'chequing',
+    currency: 'CAD',
+    balanceCents: 0,
+    balanceUpdatedAt: null,
+    createdAt: 0,
+    ...patch,
+  });
+
+  it('gives every export of a layout the same signature, and other layouts another', () => {
+    expect(importSignature(cibcOctober)).toBe(importSignature(cibcSeptember));
+    const september = rbc(['Chequing,01234-5678901,9/3/2026,,"TIM HORTONS","TORONTO ON",-2.45,']);
+    const october = rbc(['Chequing,01234-5678901,10/14/2026,,"PAYROLL","ACME CORP",2450.00,', 'Chequing,01234-5678901,10/15/2026,,"SHELL","",-60.00,']);
+    expect(importSignature(october)).toBe(importSignature(september));
+    expect(importSignature(september)).not.toBe(importSignature(cibcSeptember));
+    // The header is compared loosely (case, spacing), but its names count.
+    expect(importSignature(parseCsvText('Date,Description,Amount\n2026-10-02,A,-1.00'))).toBe(importSignature(parseCsvText('DATE , description,AMOUNT\n2026-11-02,B,-2.00')));
+    expect(importSignature(parseCsvText('Date,Description,Amount\n2026-10-02,A,-1.00'))).not.toBe(importSignature(parseCsvText('Date,Payee,Amount\n2026-10-02,A,-1.00')));
+    // Same column count, but the 5th holds a card number, not a balance.
+    const td = parseCsvText('10/01/2026,RENT,1850.00,,4210.55');
+    const cibcVisa = parseCsvText('2026-10-02,NETFLIX.COM,16.49,,4500********1234');
+    expect(importSignature(td)).not.toBe(importSignature(cibcVisa));
+  });
+
+  it('uses the account’s own settings for a layout it has imported before', () => {
+    const fixed: CsvMapping = { ...detectMapping(cibcSeptember), dateFormat: 'DMY', debitColumn: 3, creditColumn: 2 };
+    const chequing = account('chq', { importProfile: { signature: importSignature(cibcSeptember), mapping: fixed } });
+    expect(chooseMapping(cibcOctober, chequing, [chequing])).toEqual({ mapping: fixed, from: 'chq' });
+  });
+
+  it('borrows another account’s settings for the layout, guessing "Flip signs" again', () => {
+    const csv = (d: string) => parseCsvText(['Date,Description,Amount', `${d},NETFLIX.COM,16.49`, `${d},AMAZON.CA,42.10`, `${d},PAYMENT THANK YOU,-500.00`].join('\n'));
+    const saved: CsvMapping = { ...detectMapping(csv('03/04/2026'), 'chequing'), dateFormat: 'DMY' };
+    const chequing = account('chq', { importProfile: { signature: importSignature(csv('03/04/2026')), mapping: saved } });
+    const visa = account('visa', { type: 'credit' });
+    expect(chooseMapping(csv('05/04/2026'), visa, [chequing, visa])).toEqual({ mapping: { ...saved, invertAmounts: true }, from: 'chq' });
+    // A new account, not listed yet, borrows too.
+    expect(chooseMapping(csv('05/04/2026'), { id: 'new', type: 'chequing' }, [chequing]).from).toBe('chq');
+  });
+
+  it('guesses afresh when no account has imported the layout', () => {
+    const chequing = account('chq', { importProfile: { signature: importSignature(cibcSeptember), mapping: detectMapping(cibcSeptember) } });
+    const file = rbc(['Chequing,01234-5678901,10/14/2026,,"PAYROLL","ACME CORP",2450.00,']);
+    expect(chooseMapping(file, chequing, [chequing])).toEqual({ mapping: detectMapping(file, 'chequing'), from: null });
   });
 });
