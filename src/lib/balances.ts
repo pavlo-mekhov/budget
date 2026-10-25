@@ -27,19 +27,26 @@ export function editedBalanceUpdatedAt(
   return balanceCents === account.balanceCents ? account.balanceUpdatedAt : now;
 }
 
+// Noon local time, so "as of" shows the statement's day in any time zone near this one.
+function anchoredAt(date: string): number {
+  const [y, m, d] = date.split('-').map(Number);
+  return new Date(y, m - 1, d, 12).getTime();
+}
+
 /**
  * The account fields to save for a statement's balance: always the anchor, unless a later one is stored;
  * and the balance itself only when the statement is from a later day than the balance last entered.
+ * A balance saved from the stored anchor wasn't entered, so a statement from its day replaces it too.
  * Null when there's nothing to change.
  */
 export function anchorPatch(
-  account: Pick<Account, 'balanceAnchor' | 'balanceUpdatedAt'>,
+  account: Pick<Account, 'balanceAnchor' | 'balanceCents' | 'balanceUpdatedAt'>,
   anchor: BalanceAnchor
 ): Partial<Pick<Account, 'balanceAnchor' | 'balanceCents' | 'balanceUpdatedAt'>> | null {
-  if (account.balanceAnchor && account.balanceAnchor.date > anchor.date) return null;
-  const enteredOn = account.balanceUpdatedAt == null ? null : todayISO(new Date(account.balanceUpdatedAt));
+  const stored = account.balanceAnchor;
+  if (stored && stored.date > anchor.date) return null;
+  const fromAnchor = !!stored && account.balanceCents === stored.cents && account.balanceUpdatedAt === anchoredAt(stored.date);
+  const enteredOn = account.balanceUpdatedAt == null || fromAnchor ? null : todayISO(new Date(account.balanceUpdatedAt));
   if (enteredOn != null && enteredOn >= anchor.date) return { balanceAnchor: anchor };
-  const [y, m, d] = anchor.date.split('-').map(Number);
-  // Noon local time, so "as of" shows the statement's day in any time zone near this one.
-  return { balanceAnchor: anchor, balanceCents: anchor.cents, balanceUpdatedAt: new Date(y, m - 1, d, 12).getTime() };
+  return { balanceAnchor: anchor, balanceCents: anchor.cents, balanceUpdatedAt: anchoredAt(anchor.date) };
 }

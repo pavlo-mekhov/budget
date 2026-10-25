@@ -91,6 +91,21 @@ export function decodeBankFile(bytes: ArrayBuffer | Uint8Array): string {
 }
 
 /**
+ * A file that isn't valid UTF-8 as `.text()` read it before decodeBankFile: as UTF-8 regardless, each
+ * broken sequence becoming U+FFFD. CSV rows imported then hashed that text into their IDs. Null for
+ * valid UTF-8, which both read the same.
+ */
+export function lossyUtf8Text(bytes: ArrayBuffer | Uint8Array): string | null {
+  const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(data);
+    return null;
+  } catch {
+    return new TextDecoder('utf-8').decode(data);
+  }
+}
+
+/**
  * Build a tree from either version. A tag followed by text is a value; a tag followed by another tag
  * opens an aggregate. A closing tag pops back to its aggregate, or is a value's own close (XML), which
  * is skipped. An SGML value that's empty ("<MEMO>" then the next tag) opens a stray aggregate, so the

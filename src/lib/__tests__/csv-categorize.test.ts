@@ -13,6 +13,7 @@ import {
 } from '../csv';
 import { monthRange } from '../dates';
 import { defaultCategories } from '../defaults';
+import { decodeBankFile, lossyUtf8Text } from '../ofx';
 import type { Account, NewTransaction, Rule, Transaction } from '../types';
 
 const validIds = new Set(defaultCategories().map((c) => c.id));
@@ -220,6 +221,33 @@ describe('CSV import', () => {
     expect(again.map((t) => t.id)).toEqual(first.map((t) => t.id));
     expect(buildTransactions(rows, 'acct2', [], validIds)[0].id).not.toBe(first[0].id);
     expect(first.map((t) => t.categoryId)).toEqual(['coffee', 'coffee', 'groceries']);
+  });
+
+  it('keeps the IDs a Windows-1252 file’s rows got when it was read as UTF-8', () => {
+    const csv = ['Date,Description,Amount', '2026-10-01,LOBLAWS,-86.12', '2026-10-01,DEPANNEUR ÉCONOMIQUE,-12.50', '2026-10-02,CAFÉ,-3.00', '2026-10-02,CAFÈ,-3.00'].join('\n');
+    const bytes = Buffer.from(csv, 'latin1');
+    // What `.text()` gave before: each byte that isn't UTF-8 became U+FFFD, so both cafés read the same.
+    const before = new TextDecoder('utf-8').decode(bytes);
+    expect(lossyUtf8Text(bytes)).toBe(before);
+    expect(before).toContain('DEPANNEUR �CONOMIQUE');
+    const parsed = parseCsvText(decodeBankFile(bytes));
+    const mapping = detectMapping(parsed);
+    const then = buildTransactions(applyMapping(parseCsvText(before), mapping), 'acct1', [], validIds);
+    const now = buildTransactions(applyMapping(parsed, mapping), 'acct1', [], validIds, applyMapping(parseCsvText(lossyUtf8Text(bytes)!), mapping));
+    expect(now.map((t) => t.id)).toEqual(then.map((t) => t.id));
+    expect(now.map((t) => t.description)).toEqual(['LOBLAWS', 'DEPANNEUR ÉCONOMIQUE', 'CAFÉ', 'CAFÈ']);
+    // Valid UTF-8 reads the same both ways.
+    expect(lossyUtf8Text(Buffer.from(csv, 'utf8'))).toBeNull();
+  });
+
+  it('gives a row that didn’t read as UTF-8 an ID of its own', () => {
+    const row = (description: string, error: string | null = null) => ({ rowIndex: 1, date: '2026-10-02', description, amountCents: -300, error });
+    const lossy = [row('CAF�', 'Missing amount'), row('CAF�')];
+    const ids = buildTransactions([row('CAFE'), row('CAFÉ')], 'acct1', [], validIds, lossy).map((t) => t.id);
+    expect(ids[1]).toBe(buildTransactions([lossy[1]], 'acct1', [], validIds)[0].id);
+    expect(ids[0]).toBe(buildTransactions([row('CAFE')], 'acct1', [], validIds)[0].id);
+    // Rows that don't line up (another row count) keep their own IDs.
+    expect(buildTransactions([row('CAFÉ')], 'acct1', [], validIds, lossy)[0].id).toBe(buildTransactions([row('CAFÉ')], 'acct1', [], validIds)[0].id);
   });
 });
 

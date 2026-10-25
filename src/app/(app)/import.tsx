@@ -17,7 +17,7 @@ import { anchorPatch, storedBalanceCents } from '@/lib/balances';
 import { detectDateFormat, formatDay, type DateFormat } from '@/lib/dates';
 import { accountChange, findCrossFormatRows } from '@/lib/imports';
 import { formatMoney } from '@/lib/money';
-import { accountFor, accountLast4, buildOfxTransactions, decodeBankFile, looksLikeOfx, parseOfx, type OfxStatement } from '@/lib/ofx';
+import { accountFor, accountLast4, buildOfxTransactions, decodeBankFile, looksLikeOfx, lossyUtf8Text, parseOfx, type OfxStatement } from '@/lib/ofx';
 import type { ImportBatch } from '@/lib/types';
 
 const MAX_BYTES = 5 * 1024 * 1024;
@@ -37,6 +37,8 @@ export default function ImportScreen() {
   const [creatingAccount, setCreatingAccount] = useState(false);
   const [fileName, setFileName] = useState<string | null>(null);
   const [parsed, setParsed] = useState<ParsedCsv | null>(null);
+  // A CSV that isn't valid UTF-8, read as it was before files were read as Windows-1252: its rows keep their IDs.
+  const [lossy, setLossy] = useState<ParsedCsv | null>(null);
   const [mapping, setMapping] = useState<CsvMapping | null>(null);
   // Set while the mapping is as chooseMapping left it: `from` is the account whose saved settings it used.
   const [guess, setGuess] = useState<{ from: string | null } | null>(null);
@@ -132,7 +134,8 @@ export default function ImportScreen() {
     if (size && size > MAX_BYTES) return setError('That file is over 5 MB. Export a shorter date range.');
     try {
       // Bytes, not .text(): that's always UTF-8, and many bank files are Windows-1252.
-      const text = decodeBankFile(await read());
+      const bytes = await read();
+      const text = decodeBankFile(bytes);
       if (importingRef.current) return; // Import was tapped mid-read: leave the file it's importing on screen.
       if (looksLikeOfx(text)) {
         const statements = parseOfx(text);
@@ -143,6 +146,7 @@ export default function ImportScreen() {
         setResult(null);
         setFileName(name);
         setParsed(null);
+        setLossy(null);
         setMapping(null);
         setGuess(null);
         setOfx({ statements, index, invert: false });
@@ -162,6 +166,8 @@ export default function ImportScreen() {
       setOfx(null);
       setAutoPicked(null);
       setParsed(p);
+      const lossyText = lossyUtf8Text(bytes);
+      setLossy(lossyText == null ? null : parseCsvText(lossyText));
       const chosen = chooseMapping(p, account, accounts);
       setMapping(chosen.mapping);
       setGuess({ from: chosen.from });
@@ -213,6 +219,7 @@ export default function ImportScreen() {
   function reset() {
     setFileName(null);
     setParsed(null);
+    setLossy(null);
     setMapping(null);
     setGuess(null);
     setOfx(null);
@@ -224,6 +231,7 @@ export default function ImportScreen() {
   const signature = useMemo(() => (parsed ? importSignature(parsed) : null), [parsed]);
   const labels = useMemo(() => (parsed && mapping ? columnLabels(parsed, mapping.hasHeader) : []), [parsed, mapping]);
   const mapped = useMemo(() => (parsed && mapping ? applyMapping(parsed, mapping) : []), [parsed, mapping]);
+  const lossyMapped = useMemo(() => (lossy && mapping ? applyMapping(lossy, mapping) : null), [lossy, mapping]);
   const validCategoryIds = useMemo(() => new Set(categoriesById.keys()), [categoriesById]);
   const statement = ofx ? ofx.statements[ofx.index] : null;
   const fromOfx = useMemo(
@@ -231,8 +239,8 @@ export default function ImportScreen() {
     [statement, ofx, accountId, rules, validCategoryIds]
   );
   const fromCsv = useMemo(
-    () => (accountId && !fromOfx ? buildTransactions(mapped, accountId, rules, validCategoryIds) : []),
-    [mapped, accountId, rules, validCategoryIds, fromOfx]
+    () => (accountId && !fromOfx ? buildTransactions(mapped, accountId, rules, validCategoryIds, lossyMapped) : []),
+    [mapped, accountId, rules, validCategoryIds, fromOfx, lossyMapped]
   );
   const ready = fromOfx ? fromOfx.transactions : fromCsv;
   const errors = fromOfx ? fromOfx.errors.map((e) => ({ rowIndex: e.index, error: e.error })) : mapped.filter((r) => r.error);

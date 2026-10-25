@@ -188,13 +188,25 @@ describe('statement balances', () => {
   it('updates the balance only from a statement newer than the one entered', () => {
     const anchor = { cents: 128430, date: '2026-09-30', source: 'ofx' as const };
     const enteredOn = (y: number, m: number, d: number) => new Date(y, m - 1, d, 18).getTime();
-    expect(anchorPatch({ balanceUpdatedAt: null }, anchor)).toEqual({ balanceAnchor: anchor, balanceCents: 128430, balanceUpdatedAt: new Date(2026, 8, 30, 12).getTime() });
-    expect(anchorPatch({ balanceUpdatedAt: enteredOn(2026, 9, 15) }, anchor)?.balanceCents).toBe(128430);
+    expect(anchorPatch({ balanceCents: 0, balanceUpdatedAt: null }, anchor)).toEqual({ balanceAnchor: anchor, balanceCents: 128430, balanceUpdatedAt: new Date(2026, 8, 30, 12).getTime() });
+    expect(anchorPatch({ balanceCents: 0, balanceUpdatedAt: enteredOn(2026, 9, 15) }, anchor)?.balanceCents).toBe(128430);
     // Typed on the statement's day or after: the typed balance stays, the anchor is still saved.
-    expect(anchorPatch({ balanceUpdatedAt: enteredOn(2026, 9, 30) }, anchor)).toEqual({ balanceAnchor: anchor });
-    expect(anchorPatch({ balanceUpdatedAt: enteredOn(2026, 10, 3) }, anchor)).toEqual({ balanceAnchor: anchor });
+    expect(anchorPatch({ balanceCents: 0, balanceUpdatedAt: enteredOn(2026, 9, 30) }, anchor)).toEqual({ balanceAnchor: anchor });
+    expect(anchorPatch({ balanceCents: 0, balanceUpdatedAt: enteredOn(2026, 10, 3) }, anchor)).toEqual({ balanceAnchor: anchor });
     // An older statement imported late changes nothing.
-    expect(anchorPatch({ balanceUpdatedAt: null, balanceAnchor: { ...anchor, date: '2026-10-31' } }, anchor)).toBeNull();
+    expect(anchorPatch({ balanceCents: 0, balanceUpdatedAt: null, balanceAnchor: { ...anchor, date: '2026-10-31' } }, anchor)).toBeNull();
+  });
+
+  it('replaces a balance saved from the last statement with a newer download from the same day', () => {
+    const morning = { cents: 100000, date: '2026-10-24', source: 'ofx' as const };
+    const evening = { ...morning, cents: 95000 };
+    const imported = { balanceCents: 0, balanceUpdatedAt: null, ...anchorPatch({ balanceCents: 0, balanceUpdatedAt: null }, morning) };
+    expect(imported).toMatchObject({ balanceCents: 100000, balanceAnchor: morning });
+    expect(anchorPatch(imported, evening)).toEqual({ balanceAnchor: evening, balanceCents: 95000, balanceUpdatedAt: imported.balanceUpdatedAt });
+    // Typed since, even to the statement's figure on its day: it stays.
+    const typed = { ...imported, balanceUpdatedAt: new Date(2026, 9, 24, 18).getTime() };
+    expect(anchorPatch(typed, evening)).toEqual({ balanceAnchor: evening });
+    expect(anchorPatch({ ...imported, balanceCents: 99000 }, evening)).toEqual({ balanceAnchor: evening });
   });
 
   it('counts only a changed balance as entered, so a rename doesn’t keep a statement’s balance out', () => {
@@ -202,10 +214,10 @@ describe('statement balances', () => {
     // A new account with the balance left blank has none entered: the first statement sets it.
     const blank = editedBalanceUpdatedAt(null, 0, false, now);
     expect(blank).toBeNull();
-    expect(anchorPatch({ balanceUpdatedAt: blank }, { cents: 5000, date: '2026-09-30', source: 'ofx' })?.balanceCents).toBe(5000);
+    expect(anchorPatch({ balanceCents: 0, balanceUpdatedAt: blank }, { cents: 5000, date: '2026-09-30', source: 'ofx' })?.balanceCents).toBe(5000);
     expect(editedBalanceUpdatedAt(null, 0, true, now)).toBe(now);
     // Imported as of Sep 30, renamed Oct 20, then a statement ending Oct 15 still updates it.
-    const imported = { balanceCents: 128430, balanceUpdatedAt: anchorPatch({ balanceUpdatedAt: null }, { cents: 128430, date: '2026-09-30', source: 'ofx' })!.balanceUpdatedAt! };
+    const imported = { balanceCents: 128430, balanceUpdatedAt: anchorPatch({ balanceCents: 0, balanceUpdatedAt: null }, { cents: 128430, date: '2026-09-30', source: 'ofx' })!.balanceUpdatedAt! };
     const renamed = { ...imported, balanceUpdatedAt: editedBalanceUpdatedAt(imported, 128430, true, now) };
     expect(renamed.balanceUpdatedAt).toBe(imported.balanceUpdatedAt);
     expect(anchorPatch(renamed, { cents: 99000, date: '2026-10-15', source: 'ofx' })?.balanceCents).toBe(99000);

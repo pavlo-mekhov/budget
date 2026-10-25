@@ -68,6 +68,18 @@ describe('undoing what an import changed on the account', () => {
     expect(accountRestore(later, change)).toBeNull();
   });
 
+  it('undoes a second download from the same day back to the first one’s balance', () => {
+    const first = { ...card, ...anchorPatch(card, { ...wrongSign, cents: 100000 }) };
+    expect(first.balanceCents).toBe(100000);
+    const second = anchorPatch(first, { ...wrongSign, cents: 95000 })!;
+    const change = accountChange(first, second)!;
+    expect(change.after).toEqual({ balanceAnchor: second.balanceAnchor, balanceCents: 95000 });
+    const now = { ...first, ...second };
+    expect(now.balanceCents).toBe(95000);
+    const restore = accountRestore(now, change)!;
+    expect({ ...now, ...restore.set }).toEqual(first);
+  });
+
   it('compares a stored anchor field by field, and does nothing for records without a change', () => {
     const change = accountChange(card, patch)!;
     const reordered = { ...imported, balanceAnchor: { source: 'ofx' as const, date: wrongSign.date, cents: wrongSign.cents } };
