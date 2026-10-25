@@ -7,9 +7,11 @@ import type { PdfTextItem } from './neo-pdf';
  * a statement of a few pages takes well under a second.
  */
 export async function readPdfText(data: ArrayBuffer): Promise<PdfTextItem[][]> {
-  const pdfjs = await import('pdfjs-dist');
+  // The legacy build bundles polyfills (Uint8Array.prototype.toHex and others) that the modern build
+  // assumes, and which iOS Safari before 18.2 lacks.
+  const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
   // Sets globalThis.pdfjsWorker, which pdf.js uses instead of starting a worker.
-  await import('pdfjs-dist/build/pdf.worker.mjs');
+  await import('pdfjs-dist/legacy/build/pdf.worker.mjs');
   const task = pdfjs.getDocument({ data: new Uint8Array(data), verbosity: 0 });
   const doc = await task.promise;
   try {
