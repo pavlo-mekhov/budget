@@ -35,7 +35,7 @@
         "headers": [{ "key": "Cache-Control", "value": "no-cache" }]
       },
       {
-        "regex": "^/(index\\.html)?$",
+        "source": "!/@(_expo|assets|icons)/**",
         "headers": [{ "key": "Cache-Control", "value": "no-cache" }]
       },
       {
