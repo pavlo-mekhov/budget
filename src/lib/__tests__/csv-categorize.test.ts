@@ -105,6 +105,12 @@ describe('rulePatternFor', () => {
     expect(rulePatternFor('e-Transfer to John')).toBe('TO JOHN');
     expect(matchesPattern("JOHN'S PIZZA", rulePatternFor('e-Transfer to John'))).toBe(false);
     expect(rulePatternFor('E-TRANSFER AUTODEPOSIT JOHN')).toBe('E TRANSFER AUTODEPOSIT JOHN');
+    // A prefix of 4 words or more still keeps the name, or the rule would match every such e-Transfer.
+    expect(rulePatternFor('INTERAC E-TRANSFER AUTODEPOSIT JOHN')).toBe('INTERAC E TRANSFER AUTODEPOSIT JOHN');
+    expect(rulePatternFor('INTERAC E-TRANSFER SENT JOHN 4F8A')).toBe('INTERAC E TRANSFER SENT JOHN');
+    expect(rulePatternFor('INTERAC E-TRANSFER RECEIVED RYAN')).toBe('INTERAC E TRANSFER RECEIVED RYAN');
+    expect(rulePatternFor('E-TRANSFER REQUEST FULFILLED JOHN')).toBe('E TRANSFER REQUEST FULFILLED JOHN');
+    expect(matchesPattern('INTERAC E-TRANSFER AUTODEPOSIT MARIA', rulePatternFor('INTERAC E-TRANSFER AUTODEPOSIT JOHN'))).toBe(false);
     // Nothing but a reference code: the old pattern.
     expect(rulePatternFor('SEND E-TFR ***9KQ')).toBe('SEND E TFR 9KQ');
   });

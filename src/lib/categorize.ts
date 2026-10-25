@@ -151,8 +151,8 @@ export function rulePatternFor(description: string): string {
     const name = rest.slice(0, end < 0 ? 3 : Math.min(end, 3));
     if (name.length > 1) return name.join(' ');
     // One word alone ("JOHN") would also match "JOHN S PIZZA", so it keeps the direction word, or the
-    // whole prefix below when there's none.
-    if (name.length === 1 && transfer[1]) return `${transfer[1]} ${name[0]}`;
+    // whole prefix when there's none (4 words would cut "INTERAC E TRANSFER AUTODEPOSIT JOHN" before the name).
+    if (name.length === 1) return transfer[1] ? `${transfer[1]} ${name[0]}` : `${transfer[0]} ${name[0]}`;
   }
   const isTransfer = /^(E ?TRANSFER|ETFR|INTERAC|SEND E|E TFR)/.test(normalized);
   // "TRANSFER TO" (from Neo's "Transfer to Savings") would also match "E TRANSFER TO JANE DOE".
