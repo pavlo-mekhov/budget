@@ -36,11 +36,19 @@ describe('parseReceiptResult', () => {
 describe('parseSavedReceipt', () => {
   it('gives the result once read, and says what’s left otherwise', () => {
     expect(parseSavedReceipt({ status: 'read', result: receipt, path: 'x' })).toEqual({ status: 'read', result: receipt, error: null });
-    expect(parseSavedReceipt({ status: 'reading', readingAt: 1 })).toEqual({ status: 'reading', result: null, error: null });
+    expect(parseSavedReceipt({ status: 'reading', readingAt: 1000 }, 1000 + 60_000)).toEqual({ status: 'reading', result: null, error: null });
     expect(parseSavedReceipt({ status: 'failed', error: 'That receipt is over 10 MB.' })).toEqual({ status: 'failed', result: null, error: 'That receipt is over 10 MB.' });
     expect(parseSavedReceipt({ status: 'read', result: 'junk' })?.status).toBe('failed');
     expect(parseSavedReceipt({ status: 'odd' })).toBeNull();
     expect(parseSavedReceipt(undefined)).toBeNull();
+  });
+
+  it('counts a receipt still reading after the function would have stopped as failed', () => {
+    expect(parseSavedReceipt({ status: 'reading', readingAt: 1000 }, 1000 + 11 * 60_000)).toEqual({
+      status: 'failed',
+      result: null,
+      error: 'The receipt couldn’t be read. Replace it to try again.',
+    });
   });
 });
 

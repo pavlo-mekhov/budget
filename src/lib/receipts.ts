@@ -56,12 +56,24 @@ export interface SavedReceipt {
   error: string | null;
 }
 
-/** The saved receipt from its document's data; a 'read' one whose result doesn't check out counts as failed. */
-export function parseSavedReceipt(data: unknown): SavedReceipt | null {
+/**
+ * The function gives up on Claude well inside its 300 s limit and marks the receipt failed; one still 'reading'
+ * this long after it was claimed was left so by a function that crashed or was stopped.
+ */
+const READING_GIVEN_UP_MS = 10 * 60 * 1000;
+
+/**
+ * The saved receipt from its document's data; a 'read' one whose result doesn't check out counts as failed,
+ * and so does one 'reading' for longer than the function can run.
+ */
+export function parseSavedReceipt(data: unknown, now = Date.now()): SavedReceipt | null {
   if (!data || typeof data !== 'object') return null;
   const d = data as Record<string, unknown>;
   const status = d.status === 'pending' || d.status === 'reading' || d.status === 'read' || d.status === 'failed' ? d.status : null;
   if (!status) return null;
+  if (status === 'reading' && typeof d.readingAt === 'number' && now - d.readingAt > READING_GIVEN_UP_MS) {
+    return { status: 'failed', result: null, error: 'The receipt couldn’t be read. Replace it to try again.' };
+  }
   const error = text(d.error);
   if (status !== 'read') return { status, result: null, error: status === 'failed' ? (error ?? 'The receipt couldn’t be read.') : null };
   const result = parseReceiptResult(d.result);

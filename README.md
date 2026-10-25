@@ -54,7 +54,7 @@ firebase deploy --only functions,storage
 
 The function runs in `northamerica-northeast2`, next to the database. In demo mode, receipts can't be read.
 
-Sign-up is open and every read is a paid call on your API key, so the function only reads for the user IDs in `RECEIPT_READER_UIDS` (anyone else gets "Reading receipts isn't turned on for this account"). To change the list, edit `functions/.env.mekhov-budget` and deploy the function again. On top of that, each receipt is read once (the function claims it, `pending` to `reading`, before calling Claude), each user gets at most 30 reads per UTC day (counted in `users/{uid}/meta/receiptReads`, which the app can't write), and at most 3 instances run at once.
+Sign-up is open and every read is a paid call on your API key, so the function only reads for the user IDs in `RECEIPT_READER_UIDS` (anyone else gets "Reading receipts isn't turned on for this account"). To change the list, edit `functions/.env.mekhov-budget` and deploy the function again. On top of that, each receipt is read once (the function claims it, `pending` to `reading`, and links it to its transaction before calling Claude, so a refused read leaves the earlier receipt linked), each user gets at most 30 reads per UTC day (counted in `users/{uid}/meta/receiptReads`, which the app can't write), and at most 3 instances run at once.
 
 ### Deploys
 
