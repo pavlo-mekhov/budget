@@ -13,8 +13,9 @@ import type { Account, AccountType, Business, Category, Currency, Invoice, Invoi
  * with others deposited together, in the days after. Cash isn't expected in the bank. Matches are only
  * suggested: the user confirms them (Transaction.invoicePaymentIds).
  *
- * Revenue isn't affected yet: the Business tab still counts deposits (cash basis). Counting it by invoice
- * date, with matched deposits as payments rather than new revenue, is Phase 8b.
+ * A business on the 'invoices' revenue basis counts its revenue from these invoices, by issue date, and its
+ * deposits confirmed here as payments aren't counted again (revenue-basis.ts); on the cash basis, the
+ * default, the Business tab counts deposits.
  */
 
 /** An e-Transfer lands within minutes, but the payment can be recorded by hand a few days off either way. */

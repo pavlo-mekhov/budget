@@ -1,13 +1,15 @@
 import { businessOf } from './business';
 import { summarizeBusiness, type BusinessSummary } from './business-summary';
 import { hstPeriods, hstReturn, hstRows, type HstLines, type HstRows, type ReceiptTaxes } from './hst';
+import { invoiceBasisIds, invoiceRowId, invoicesIn, isInvoicePayment, revenueBasisOf } from './revenue-basis';
 import { partOf, rowIdOf } from './splits';
-import type { Account, Business, Category, HstRegistration, Transaction } from './types';
+import type { Account, Business, Category, HstRegistration, Invoice, Transaction } from './types';
 
 /**
  * The year-end pack: one CSV for the accountant with the year's T2125 summary for each business, the
  * GST/HST return (and its quarters for a quarterly filer), the expenses with no receipt read, the rows
- * still to file, and every business transaction. One file with sections rather than several: a browser
+ * still to file, the invoices of any business counting revenue from them, and every business transaction.
+ * One file with sections rather than several: a browser
  * may block a page downloading several files in a row, and one file is one thing to send. Each section
  * starts with its title on a row of its own and its column names on the next, with a blank row between.
  *
@@ -72,6 +74,8 @@ export interface YearEndInput {
   registration: HstRegistration | undefined;
   /** The read receipts' tax, by receipt ID (useReceiptTaxes): a receipt not in it hasn't been read. */
   receipts: ReceiptTaxes;
+  /** The synced invoices (useInvoiceData), for the businesses on the 'invoices' basis. */
+  invoices?: Invoice[];
 }
 
 interface Built {
@@ -83,14 +87,17 @@ interface Built {
   rows: { t: Transaction; businessId: string }[];
   /** How many parts each split row has, by its stored ID. */
   partCounts: Map<string, number>;
+  /** The businesses on the 'invoices' basis. */
+  onInvoices: Set<string>;
 }
 
 function build(input: YearEndInput): Built {
   const { year, businesses, parts, categories, accountsById, registration, receipts } = input;
-  const hst = registration?.registered ? hstRows(parts, categories, accountsById, businesses, registration, year, receipts) : null;
+  const invoices = input.invoices ?? [];
+  const hst = registration?.registered ? hstRows(parts, categories, accountsById, businesses, registration, year, receipts, invoices) : null;
   const summaries = businesses.map((business) => ({
     business,
-    summary: summarizeBusiness(parts, categories, accountsById, businesses, business.id, year, { hst: hst ?? undefined }),
+    summary: summarizeBusiness(parts, categories, accountsById, businesses, business.id, year, { hst: hst ?? undefined, invoices }),
   }));
   const order = new Map(businesses.map((b, i) => [b.id, i]));
   const rows = parts
@@ -104,8 +111,11 @@ function build(input: YearEndInput): Built {
     const part = partOf(p.id);
     if (part) partCounts.set(part.rowId, (partCounts.get(part.rowId) ?? 0) + 1);
   }
-  return { input, hst, summaries, categoriesById: new Map(categories.map((c) => [c.id, c])), rows, partCounts };
+  return { input, hst, summaries, categoriesById: new Map(categories.map((c) => [c.id, c])), rows, partCounts, onInvoices: invoiceBasisIds(businesses) };
 }
+
+/** Is this row money for invoices of a business on the 'invoices' basis, so not counted as revenue? */
+const paysInvoices = (b: Built, t: Transaction, businessId: string) => b.onInvoices.has(businessId) && isInvoicePayment(t);
 
 const nameOf = (b: Built, businessId: string) => b.input.businesses.find((x) => x.id === businessId)?.name ?? '';
 const accountName = (b: Built, t: Transaction) => b.input.accountsById.get(t.accountId)?.name ?? '(deleted account)';
@@ -135,7 +145,15 @@ function headerSection(b: Built): Field[][] {
     ['Prepared', today],
     ['Businesses', b.input.businesses.map((x) => x.name).join('; ')],
     ['GST/HST', hst],
-    ['Basis', 'Cash basis: money counted on the day it moved. Amounts in CAD; rows in other currencies are listed but not counted.'],
+    ...b.input.businesses.map((x) => [
+      'Basis',
+      `${x.name}: ${
+        revenueBasisOf(x) === 'invoices'
+          ? 'revenue from invoices, on the invoice date (accrual); deposits paying them are not counted again; other money on the day it moved'
+          : 'cash basis, money counted on the day it moved'
+      }`,
+    ]),
+    ['Note', 'Amounts in CAD; rows and invoices in other currencies are listed but not counted.'],
     [
       'Note',
       registration?.registered
@@ -197,10 +215,20 @@ function hstSection(b: Built): Field[][] {
       if (r.registeredFrom) notes.push(`Registered from ${r.registeredFrom}: rows before then are not counted.`);
       if (r.unfiledCount) notes.push(`${r.unfiledCount} business rows not filed on a T2125 line are not counted (see Needs attention).`);
       for (const c of r.otherCurrencies) notes.push(`${c.count} rows in ${c.currency} accounts are not counted: no currency conversion yet.`);
+      for (const c of r.otherCurrencyInvoices) {
+        notes.push(`${c.count} invoice${c.count === 1 ? '' : 's'} in ${c.currency} ${c.count === 1 ? 'is' : 'are'} not counted: no currency conversion yet.`);
+      }
     }
   }
   rows.push(['Line 101: sales and other revenue' + (registration.method === 'quick' ? ', with HST (Quick Method)' : ', without HST')]);
-  rows.push(['Line 103: GST/HST collected' + (registration.method === 'quick' ? ' (Quick Method: the remittance at the flat rate, less the 1% credit)' : ', 13/113 of taxable deposits')]);
+  // Sales are each business's invoices or its taxable deposits, by its revenue basis.
+  const sales = !b.onInvoices.size ? 'deposits' : b.onInvoices.size === businesses.length ? 'invoices' : 'invoices for a business counting revenue from them, else deposits';
+  rows.push([
+    'Line 103: GST/HST collected' +
+      (registration.method === 'quick'
+        ? ` (Quick Method: the remittance at the flat rate on HST-included sales, less the 1% credit), sales from ${sales}`
+        : `, ${sales === 'deposits' ? '13/113 of taxable deposits' : sales === 'invoices' ? 'the tax on each invoice' : 'the tax on each invoice for a business counting revenue from them, else 13/113 of taxable deposits'}`),
+  ]);
   rows.push(['Line 106: input tax credits (meals at 50%)' + (registration.method === 'quick' ? '; Quick Method: capital purchases only' : '')]);
   rows.push(['Line 109: net tax (positive owing, negative a refund)']);
   for (const n of notes) rows.push([n]);
@@ -241,13 +269,47 @@ function attentionSection(b: Built): Field[][] {
     const currency = currencyOf(b, t);
     let reason: string | null = null;
     if (currency !== 'CAD') reason = `In a ${currency} account: no currency conversion yet`;
-    else if (t.transferId || category?.group === 'transfer') continue;
+    else if (t.transferId || category?.group === 'transfer' || paysInvoices(b, t, businessId)) continue;
     else if (!category) reason = t.categoryId ? 'Category deleted' : 'No category';
     else if (category.group !== 'business') reason = `On a personal category (${category.name}): re-file it on a business one`;
     else if (!category.t2125) reason = `Business category with no T2125 line (${category.name})`;
     if (reason) rows.push([nameOf(b, businessId), t.date, accountName(b, t), t.description, money(t.amountCents), currency, reason]);
   }
   if (rows.length === 2) rows.push(['None']);
+  return rows;
+}
+
+/**
+ * The invoices of each business counting revenue from them, issued in the year: what each adds to revenue,
+ * or why it doesn't count (void, another currency).
+ */
+function invoicesSection(b: Built): Field[][] {
+  const rows: Field[][] = [
+    ['Invoices: revenue for businesses counting it from invoices, on the invoice date'],
+    ['Business', 'Number', 'Client', 'Date', 'Status', 'Currency', 'Subtotal', 'Tax', 'Total', 'Counted'],
+  ];
+  const { year, registration } = b.input;
+  for (const business of b.input.businesses) {
+    if (!b.onInvoices.has(business.id)) continue;
+    const own = (b.input.invoices ?? []).filter((i) => i.businessId === business.id && i.issueDate.slice(0, 4) === year);
+    const found = invoicesIn(own, business.id, `${year}-01-01`, `${year}-12-31`);
+    const counted = new Set(found.counted);
+    const all = [...own].sort((x, y) => x.issueDate.localeCompare(y.issueDate) || x.number.localeCompare(y.number, undefined, { numeric: true }));
+    for (const i of all) {
+      const how = counted.has(i)
+        ? b.hst?.byId.has(invoiceRowId(i))
+          ? registration?.method === 'quick'
+            ? 'Revenue (with HST, less the Quick Method remittance)'
+            : 'Revenue (subtotal; tax is GST/HST collected)'
+          : 'Revenue (total: not registered on its date)'
+        : i.status === 'void'
+          ? 'Void: not counted'
+          : `In ${i.currency}: not counted, no currency conversion yet`;
+      rows.push([business.name, i.number, i.client.name, i.issueDate, i.status, i.currency, money(i.subtotalCents), money(i.taxCents), money(i.totalCents), how]);
+    }
+    if (!all.length) rows.push([business.name, '', '', '', '', '', null, null, null, `No invoices synced for ${year}`]);
+  }
+  if (rows.length === 2) rows.push(['No business counts revenue from invoices: every one is on the cash basis.']);
   return rows;
 }
 
@@ -270,6 +332,7 @@ function transactionsSection(b: Built): Field[][] {
       'HST source',
       'Split part',
       'Receipt',
+      'Invoice payment',
     ],
   ];
   for (const { t, businessId } of b.rows) {
@@ -292,16 +355,18 @@ function transactionsSection(b: Built): Field[][] {
       hst?.taxFrom ?? '',
       partLabel(b, t),
       receipt === 'none' ? '' : receipt,
+      paysInvoices(b, t, businessId) ? 'Yes: not revenue, its invoices are' : '',
     ]);
   }
   rows.push(['HST amount: collected on a sale, or paid on a purchase (a refund negative). HST source: a read receipt, or estimated at 13/113.']);
+  if (b.onInvoices.size) rows.push(['Invoice payment: a deposit paying invoices of a business counting revenue from them, so not counted again (see Invoices).']);
   return rows;
 }
 
 /** The whole pack as one CSV, its sections in order: summary first, the long transaction list last. */
 export function yearEndCsv(input: YearEndInput): string {
   const b = build(input);
-  const sections = [headerSection(b), t2125Section(b), hstSection(b), missingReceiptsSection(b), attentionSection(b), transactionsSection(b)];
+  const sections = [headerSection(b), t2125Section(b), hstSection(b), missingReceiptsSection(b), attentionSection(b), invoicesSection(b), transactionsSection(b)];
   return toCsv(sections.flatMap((s, i) => (i > 0 ? [[], ...s] : s)));
 }
 

@@ -9,6 +9,7 @@ import type { ReceiptTaxes } from '@/lib/hst';
 import { generateInsights } from '@/lib/insights';
 import { CHEQUE_DAYS_BEFORE, ETRANSFER_DAYS, reviewInvoices } from '@/lib/invoice-match';
 import { detectRecurring, upcomingCharges } from '@/lib/recurring';
+import { revenueBasisOf } from '@/lib/revenue-basis';
 import { findRecurring, recurringTotals } from '@/lib/subscriptions';
 import { taxReserve, taxReserveYears, taxYears } from '@/lib/tax-reserve';
 import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
@@ -162,6 +163,7 @@ export function useTransactions(range: DateRange) {
 }
 
 const NO_RECEIPTS: ReceiptTaxes = new Map();
+const NO_INVOICES: Invoice[] = [];
 
 /**
  * The tax on the read receipts these rows have attached, for the GST/HST return. Watched, so a receipt
@@ -251,6 +253,9 @@ export function usePlan(horizonDays: number, withEveryday: boolean) {
   const household = useBudgetTransactions(transactions);
   const receipts = useReceiptTaxes(transactions);
   const balances = useAccountBalances();
+  // A business counting revenue from invoices needs them for the tax set-aside; the rest don't wait for them.
+  const invoiceData = useInvoiceData();
+  const invoices = businesses.some((b) => revenueBasisOf(b) === 'invoices') ? (invoiceData?.invoices ?? null) : NO_INVOICES;
 
   // The tax savings account counts while it's an asset in CAD, as on the Business tab; its money is kept
   // for tax, so it's out of the forecast's total and pays the tax first.
@@ -259,7 +264,7 @@ export function usePlan(horizonDays: number, withEveryday: boolean) {
   const dismissed = profile?.dismissedRecurring;
 
   const found = useMemo(() => {
-    if (!transactions || !household || !balances || (businesses.length && registration?.registered && !receipts)) return null;
+    if (!transactions || !household || !balances || !invoices || (businesses.length && registration?.registered && !receipts)) return null;
     const cashAccountIds = transferAccountIds(accounts, savings?.id);
     const common = { transactions, categories, accountsById, businesses, cashAccountIds, dismissed, today };
     const charges = findRecurring({ ...common, direction: 'out' });
@@ -268,7 +273,16 @@ export function usePlan(horizonDays: number, withEveryday: boolean) {
     const savingsCents = savings ? (now.get(savings.id) ?? savings.balanceCents) : null;
     const reserve = businesses.length
       ? taxReserve({
-          years: taxReserveYears({ years: taxYears(today), parts: expandSplits(transactions), categories, accountsById, businesses, registration, receipts: receipts ?? new Map() }),
+          years: taxReserveYears({
+            years: taxYears(today),
+            parts: expandSplits(transactions),
+            categories,
+            accountsById,
+            businesses,
+            registration,
+            receipts: receipts ?? new Map(),
+            invoices,
+          }),
           registration,
           businesses,
           today,
@@ -289,7 +303,7 @@ export function usePlan(horizonDays: number, withEveryday: boolean) {
       savingsCents,
       everyday,
     };
-  }, [transactions, household, balances, receipts, accounts, accountsById, categories, businesses, registration, dismissed, savings, profile?.taxSetAsidePercent, today]);
+  }, [transactions, household, balances, receipts, invoices, accounts, accountsById, categories, businesses, registration, dismissed, savings, profile?.taxSetAsidePercent, today]);
 
   return useMemo(() => {
     if (!found) return null;

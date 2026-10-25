@@ -15,6 +15,7 @@ import {
   type SmallSupplier,
 } from '@/lib/hst';
 import { formatMoney } from '@/lib/money';
+import { revenueBasisOf } from '@/lib/revenue-basis';
 import type { Business, HstRegistration } from '@/lib/types';
 
 const money = (cents: number) => formatMoney(cents);
@@ -23,8 +24,9 @@ const quarterLabel = (key: string) => `${key.slice(5)} ${key.slice(0, 4)}`;
 
 /**
  * The user's one GST/HST return for a period in the year, covering all their businesses, worked out from
- * the bank's rows (see hstRows), with each business's share and the one on screen picked out. Shown with
- * its key on the year and filing period, so the period chosen starts over.
+ * the bank's rows and, for a business counting revenue from invoices, its invoices (see hstRows), with each
+ * business's share and the one on screen picked out. Shown with its key on the year and filing period, so
+ * the period chosen starts over.
  */
 export function HstReturnCard({
   registration,
@@ -52,6 +54,11 @@ export function HstReturnCard({
   const rate = QUICK_RATE_PERMILLE[registration.quickRate ?? 'services'] / 10;
   const purchases = r.fromReceipts + r.estimated;
   const several = businesses.length > 1;
+  // Where each business's HST collected comes from: its invoices' own tax, or estimated from its deposits.
+  const fromInvoices = (b: Pick<Business, 'revenueBasis'>) => revenueBasisOf(b) === 'invoices';
+  const allInvoices = businesses.every(fromInvoices);
+  const someInvoices = businesses.some(fromInvoices);
+  const salesFrom = allInvoices ? 'From invoices' : someInvoices ? 'From invoices, or estimated from deposits (see each business)' : 'Estimated from deposits';
 
   const lines: { line: string; name: string; cents: number; note?: string }[] = [
     { line: '101', name: quick ? 'Sales and other revenue, with HST' : 'Sales and other revenue, without HST', cents: r.line101Cents },
@@ -59,7 +66,13 @@ export function HstReturnCard({
       line: '103',
       name: quick ? 'GST/HST to remit' : 'GST/HST collected',
       cents: r.line103Cents,
-      note: quick ? `${rate}% of taxable sales with HST (${money(r.collectedCents)}), less the 1% credit (${money(r.quickCreditCents)})` : '13/113 of taxable deposits',
+      note: quick
+        ? `${rate}% of taxable sales with HST (${money(r.collectedCents)}), less the 1% credit (${money(r.quickCreditCents)}). ${salesFrom}`
+        : allInvoices
+          ? 'From invoices: the tax on each'
+          : someInvoices
+            ? 'From invoices, or 13/113 of taxable deposits (see each business)'
+            : 'Estimated from deposits: 13/113 of taxable ones',
     },
     {
       line: '106',
@@ -107,7 +120,8 @@ export function HstReturnCard({
         <View style={{ gap: Spacing.one }}>
           <ThemedText type="smallBold">Each business’s share</ThemedText>
           {r.byBusiness.map((b) => {
-            const name = businesses.find((x) => x.id === b.businessId)?.name ?? '';
+            const share = businesses.find((x) => x.id === b.businessId);
+            const name = share?.name ?? '';
             const selected = b.businessId === selectedId;
             return (
               <View
@@ -122,6 +136,7 @@ export function HstReturnCard({
                   <ThemedText type="caption">
                     101 {money(b.line101Cents)} · 103 {money(b.line103Cents)} · 106 {money(b.line106Cents)}
                   </ThemedText>
+                  <ThemedText type="caption">{share && fromInvoices(share) ? 'Collected: from invoices' : 'Collected: estimated from deposits'}</ThemedText>
                 </View>
                 <ThemedText type="small" tabular style={{ fontWeight: 600 }}>
                   {money(b.line109Cents)}
@@ -147,6 +162,12 @@ export function HstReturnCard({
           {formatMoney(c.outCents, { currency: c.currency })} out) aren’t counted: there’s no currency conversion yet.
         </ThemedText>
       ))}
+      {r.otherCurrencyInvoices.map((c) => (
+        <ThemedText key={`invoices-${c.currency}`} type="small">
+          {c.count} invoice{c.count === 1 ? '' : 's'} in {c.currency} ({formatMoney(c.totalCents, { currency: c.currency })}) {c.count === 1 ? 'isn’t' : 'aren’t'}{' '}
+          counted: there’s no currency conversion yet.
+        </ThemedText>
+      ))}
       {r.unfiledCount ? (
         <ThemedText type="small">
           {r.unfiledCount} transaction{r.unfiledCount === 1 ? '' : 's'} not filed on a T2125 line {r.unfiledCount === 1 ? 'isn’t' : 'aren’t'} counted: categorize{' '}
@@ -160,8 +181,12 @@ export function HstReturnCard({
         </ThemedText>
       ) : null}
       <ThemedText type="caption">
-        An estimate, cash basis: there are no invoices yet, so each taxable deposit is taken to include 13% HST. Your registration covers all
-        your businesses, so this is one return.
+        {allInvoices
+          ? 'From invoices: the HST collected is the tax on each invoice, in the period of its date, and deposits paying them add nothing. '
+          : someInvoices
+            ? 'A business counting revenue from invoices collects the tax on each invoice, in the period of its date; for the others it’s an estimate, each taxable deposit taken to include 13% HST. '
+            : 'An estimate, cash basis: each taxable deposit is taken to include 13% HST. You can count revenue from synced invoices instead in Settings. '}
+        Your registration covers all your businesses, so this is one return.
         {quick ? ' The Quick Method rates are from the CRA’s tables and change with tax rates: check them each year.' : ''} Line numbers are the
         GST34 return’s; check them, and the tax treatment of each category (Settings), with your accountant before you file.
       </ThemedText>

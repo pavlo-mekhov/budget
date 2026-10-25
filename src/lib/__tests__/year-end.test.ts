@@ -4,7 +4,7 @@ import { missingBusinessCategories } from '../business';
 import { defaultCategories } from '../defaults';
 import type { ReceiptTaxes } from '../hst';
 import { expandSplits } from '../splits';
-import type { Business, HstRegistration, Transaction } from '../types';
+import type { Business, HstRegistration, Invoice, Transaction } from '../types';
 import { csvMoney, MISSING_RECEIPT_OVER_CENTS, toCsv, yearEndCsv, yearEndFileName, type YearEndInput } from '../year-end';
 
 const personal = defaultCategories();
@@ -202,5 +202,67 @@ describe('yearEndCsv', () => {
   it('says so when a list is empty', () => {
     const csv = yearEndCsv(input(undefined, { parts: [] }));
     expect(parse(csv).rows.filter((r) => r[0] === 'None')).toHaveLength(2);
+    expect(csv).toContain('No business counts revenue from invoices: every one is on the cash basis.');
+  });
+});
+
+describe('yearEndCsv, revenue from invoices', () => {
+  const invoice = (id: string, issueDate: string, subtotalCents: number, taxCents: number, patch: Partial<Invoice> = {}): Invoice => ({
+    id,
+    businessId: 'acme',
+    number: id,
+    client: { id: 'c1', name: 'Client, Inc.' },
+    issueDate,
+    dueDate: null,
+    currency: 'CAD',
+    subtotalCents,
+    taxCents,
+    totalCents: subtotalCents + taxCents,
+    status: 'sent',
+    url: null,
+    updatedAt: 0,
+    receivedAt: 0,
+    ...patch,
+  });
+  const invoices = [
+    invoice('INV-2', '2026-04-01', 20000, 2600, { status: 'void' }),
+    invoice('INV-1', '2026-03-01', 100000, 13000),
+    invoice('INV-3', '2026-05-01', 50000, 0, { currency: 'USD' }),
+    invoice('INV-0', '2025-12-01', 70000, 9100),
+    // Side's: it's on the cash basis.
+    invoice('S-1', '2026-03-01', 10000, 1300, { businessId: 'side' }),
+  ];
+  // INV-1's payment, never categorized: neither revenue nor a row to file.
+  const paid = tx('paid', 'acme-chq', '2026-03-05', 113000, null, { invoicePaymentIds: ['p1'] });
+  const onInvoices: Business[] = [{ ...businesses[0], revenueBasis: 'invoices' }, businesses[1]];
+  const csv = yearEndCsv(input({ registered: true }, { businesses: onInvoices, parts: expandSplits([...rows, paid]), invoices }));
+
+  it('says which basis each business is on', () => {
+    const basis = parse(csv).rows.filter((r) => r[0] === 'Basis').map((r) => r[1]);
+    expect(basis).toEqual([expect.stringMatching(/^Acme: revenue from invoices, on the invoice date/), 'Side: cash basis, money counted on the day it moved']);
+  });
+
+  it('lists the year’s invoices of a business counting revenue from them, and whether each counts', () => {
+    expect(section(csv, 'Invoices').map((r) => [r.Business, r.Number, r.Client, r.Date, r.Status, r.Currency, r.Subtotal, r.Tax, r.Total, r.Counted])).toEqual([
+      ['Acme', 'INV-1', 'Client, Inc.', '2026-03-01', 'sent', 'CAD', '1000.00', '130.00', '1130.00', 'Revenue (subtotal; tax is GST/HST collected)'],
+      ['Acme', 'INV-2', 'Client, Inc.', '2026-04-01', 'void', 'CAD', '200.00', '26.00', '226.00', 'Void: not counted'],
+      ['Acme', 'INV-3', 'Client, Inc.', '2026-05-01', 'sent', 'USD', '500.00', '0.00', '500.00', 'In USD: not counted, no currency conversion yet'],
+    ]);
+  });
+
+  it('counts the invoice on line 8000 and its tax on line 103, and not its payment again', () => {
+    const acme = section(csv, 'T2125 summary').find((r) => r.Business === 'Acme' && r.Line === '8000');
+    expect([acme?.Categories, acme?.Amount, acme?.Transactions]).toEqual(['Sales, fees & commissions; Invoices', '2000.00', '2']);
+    const year = section(csv, 'GST/HST return').find((r) => r.Period === '2026' && r.Business === 'Acme');
+    expect([year?.['Line 101'], year?.['Line 103']]).toEqual(['2000.00', '260.00']);
+    expect(csv).toContain('Line 103: GST/HST collected, the tax on each invoice for a business counting revenue from them, else 13/113 of taxable deposits');
+    expect(csv).toContain('1 invoice in USD is not counted: no currency conversion yet.');
+  });
+
+  it('marks the payment in the transaction list, and doesn’t ask for it to be filed', () => {
+    const tx = section(csv, 'Transactions');
+    expect(tx.find((r) => r.Description === 'paid')?.['Invoice payment']).toBe('Yes: not revenue, its invoices are');
+    expect(tx.find((r) => r.Date === '2026-02-01')?.['Invoice payment']).toBe('');
+    expect(section(csv, 'Needs attention').map((r) => r.Description)).not.toContain('paid');
   });
 });

@@ -1,11 +1,14 @@
 import { businessOf } from './business';
 import type { HstRows } from './hst';
-import type { Account, Business, Category, Currency, T2125Line, Transaction } from './types';
+import { INVOICE_SALES_LINE, invoiceRowId, invoicesIn, isInvoicePayment, revenueBasisOf } from './revenue-basis';
+import type { Account, Business, Category, Currency, Invoice, RevenueBasis, T2125Line, Transaction } from './types';
 
 /**
- * A business's year, cash basis: money counted on the day it moved, as a sole proprietor reports it until
- * invoices are synced. Amounts include any GST/HST collected or paid, unless the HST is passed (hstRows,
- * while the user is registered): then each row from the day registration took effect is counted without it.
+ * A business's year on its revenue basis (revenue-basis.ts). Cash: money counted on the day it moved.
+ * Invoices: its sales are its invoices, on their issue dates, and the deposits that pay them aren't counted
+ * again; everything else (expenses, other income) is still counted on the day it moved. Amounts include any
+ * GST/HST collected or paid, unless the HST is passed (hstRows, while the user is registered): then each row
+ * and invoice from the day registration took effect is counted without it.
  */
 
 export interface LineTotal {
@@ -48,6 +51,28 @@ export interface BusinessSummary {
   /** With `hst`: what came off revenue (the HST collected, or the Quick Method's remittance) and off costs (the ITCs). */
   hstOffRevenueCents: number;
   hstOffCostsCents: number;
+  basis: RevenueBasis;
+  /**
+   * 'invoices' basis: the year's invoices counted as revenue (not void, in CAD), on line 8000 as "Invoices":
+   * what they add to revenue (without the HST when registered), their tax and their totals. The void ones and
+   * those in other currencies aren't counted. Null on the cash basis.
+   */
+  invoices: {
+    list: Invoice[];
+    revenueCents: number;
+    taxCents: number;
+    totalCents: number;
+    voidCount: number;
+    otherCurrencies: { currency: Currency; count: number; totalCents: number }[];
+  } | null;
+  /** 'invoices' basis: the deposits in CAD accounts that pay invoices (isInvoicePayment), left out as their invoices are the revenue. */
+  invoicePayments: { count: number; cents: number };
+  /**
+   * 'invoices' basis: deposits on the sales line (8000) not tied to an invoice, which are counted as revenue
+   * as they land. One may be a payment on an invoice not matched yet (or on last year's invoice), which would
+   * then be counted twice. Not the ones the user said aren't invoice payments.
+   */
+  unmatchedSales: { count: number; cents: number };
 }
 
 /**
@@ -63,15 +88,20 @@ export interface BusinessSummary {
  * the CRA's T4002 guide (check with an accountant): sales are reported with their HST, less what's remitted
  * on them, which leaves the 1% credit and the flat rate's margin in income; expenses keep their HST, as no
  * ITC is claimed on them, and a capital purchase is counted less its ITC (its capital cost for CCA).
+ *
+ * On the 'invoices' basis (the business's revenueBasis), `invoices` are the synced ones (any business's;
+ * the business's own are picked out): see BusinessSummary.invoices. Without `hst`, or issued before
+ * registration took effect, an invoice counts at its total, as no HST was charged; with it, at its subtotal
+ * (Quick Method: its total less what's remitted on it, as for a deposit).
  */
 export function summarizeBusiness(
   transactions: Transaction[],
   categories: Category[],
   accountsById: Map<string, Pick<Account, 'businessId' | 'currency'>>,
-  businesses: Pick<Business, 'id'>[],
+  businesses: Pick<Business, 'id' | 'revenueBasis'>[],
   businessId: string,
   year: string,
-  options: { hst?: HstRows } = {}
+  options: { hst?: HstRows; invoices?: Invoice[] } = {}
 ): BusinessSummary {
   const categoriesById = new Map(categories.map((c) => [c.id, c]));
   const byId = new Map(transactions.map((t) => [t.id, t]));
@@ -95,11 +125,39 @@ export function summarizeBusiness(
     months: [],
     hstOffRevenueCents: 0,
     hstOffCostsCents: 0,
+    basis: revenueBasisOf(businesses.find((b) => b.id === businessId)),
+    invoices: null,
+    invoicePayments: { count: 0, cents: 0 },
+    unmatchedSales: { count: 0, cents: 0 },
+  };
+  const onInvoices = s.basis === 'invoices';
+
+  const addLine = (line: T2125Line, name: string, amount: number, deductible: number) => {
+    const total = lines.get(line.line) ?? { line: line.line, kind: line.kind, names: [], amountCents: 0, deductibleCents: 0, count: 0 };
+    if (!total.names.includes(name)) total.names.push(name);
+    total.amountCents += amount;
+    total.deductibleCents += deductible;
+    total.count++;
+    lines.set(line.line, total);
+  };
+  const monthOf = (date: string) => {
+    const month = months.get(date.slice(0, 7)) ?? { month: date.slice(0, 7), revenueCents: 0, deductibleCents: 0 };
+    months.set(month.month, month);
+    return month;
   };
 
   for (const t of transactions) {
     if (t.date.slice(0, 4) !== year || owner(t) !== businessId) continue;
     const currency = accountsById.get(t.accountId)?.currency ?? 'CAD';
+    // Money for invoices, whatever its category: the invoices are the revenue. One in another currency is
+    // left out without a word, as its invoice (in that currency too) is the one listed as not counted.
+    if (onInvoices && isInvoicePayment(t)) {
+      if (currency === 'CAD') {
+        s.invoicePayments.count++;
+        s.invoicePayments.cents += t.amountCents;
+      }
+      continue;
+    }
     if (currency !== 'CAD') {
       const total = otherCurrencies.get(currency) ?? { currency, count: 0, inCents: 0, outCents: 0 };
       total.count++;
@@ -147,14 +205,13 @@ export function summarizeBusiness(
     else s.hstOffCostsCents += off;
     const amount = (line.kind === 'income' ? t.amountCents : -t.amountCents) - off;
     const deductible = line.kind === 'expense' ? Math.round((amount * (line.deductiblePercent ?? 100)) / 100) : amount;
-    const total = lines.get(line.line) ?? { line: line.line, kind: line.kind, names: [], amountCents: 0, deductibleCents: 0, count: 0 };
-    if (!total.names.includes(category.name)) total.names.push(category.name);
-    total.amountCents += amount;
-    total.deductibleCents += deductible;
-    total.count++;
-    lines.set(line.line, total);
+    addLine(line, category.name, amount, deductible);
+    if (onInvoices && line.line === INVOICE_SALES_LINE && t.amountCents > 0 && !t.notInvoicePayment) {
+      s.unmatchedSales.count++;
+      s.unmatchedSales.cents += t.amountCents;
+    }
 
-    const month = months.get(t.date.slice(0, 7)) ?? { month: t.date.slice(0, 7), revenueCents: 0, deductibleCents: 0 };
+    const month = monthOf(t.date);
     if (line.kind === 'income') {
       s.revenueCents += amount;
       month.revenueCents += amount;
@@ -165,7 +222,32 @@ export function summarizeBusiness(
     } else {
       s.capitalCents += amount;
     }
-    months.set(month.month, month);
+  }
+
+  if (onInvoices) {
+    const found = invoicesIn(options.invoices ?? [], businessId, `${year}-01-01`, `${year}-12-31`);
+    const invoices: NonNullable<BusinessSummary['invoices']> = {
+      list: found.counted,
+      revenueCents: 0,
+      taxCents: 0,
+      totalCents: 0,
+      voidCount: found.void.length,
+      otherCurrencies: found.otherCurrencies,
+    };
+    for (const i of found.counted) {
+      // hstRows has it while registered on its date: regular method, its total less its own tax (its
+      // subtotal, as the webhook checks they add up); Quick Method, less the remittance on it.
+      const off = options.hst?.byId.get(invoiceRowId(i))?.offT2125Cents ?? 0;
+      const amount = i.totalCents - off;
+      s.hstOffRevenueCents += off;
+      addLine({ line: INVOICE_SALES_LINE, kind: 'income' }, 'Invoices', amount, amount);
+      s.revenueCents += amount;
+      monthOf(i.issueDate).revenueCents += amount;
+      invoices.revenueCents += amount;
+      invoices.taxCents += i.taxCents;
+      invoices.totalCents += i.totalCents;
+    }
+    s.invoices = invoices;
   }
 
   s.netIncomeCents = s.revenueCents - s.deductibleCents;

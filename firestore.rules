@@ -71,6 +71,32 @@ service cloud.firestore {
         || (data.dismissedPaymentChecks is list && data.dismissedPaymentChecks.size() <= 500);
     }
 
+    // The user's businesses (the profile's businesses): a list of at most 20 (MAX_BUSINESSES), each a map
+    // whose revenue basis, when set, is 'cash' or 'invoices'. Its other fields aren't checked (they never
+    // were). Rules can't loop over a list, so each place is checked by its index; past the end, there's none.
+    function isValidBusiness(b) {
+      return b is map && (b.get('revenueBasis', null) == null || b.revenueBasis in ['cash', 'invoices']);
+    }
+
+    function isValidBusinessAt(list, i) {
+      return list.size() <= i || isValidBusiness(list[i]);
+    }
+
+    function isValidBusinesses(data) {
+      return data.get('businesses', null) == null
+        || (data.businesses is list && data.businesses.size() <= 20
+          && isValidBusinessAt(data.businesses, 0) && isValidBusinessAt(data.businesses, 1)
+          && isValidBusinessAt(data.businesses, 2) && isValidBusinessAt(data.businesses, 3)
+          && isValidBusinessAt(data.businesses, 4) && isValidBusinessAt(data.businesses, 5)
+          && isValidBusinessAt(data.businesses, 6) && isValidBusinessAt(data.businesses, 7)
+          && isValidBusinessAt(data.businesses, 8) && isValidBusinessAt(data.businesses, 9)
+          && isValidBusinessAt(data.businesses, 10) && isValidBusinessAt(data.businesses, 11)
+          && isValidBusinessAt(data.businesses, 12) && isValidBusinessAt(data.businesses, 13)
+          && isValidBusinessAt(data.businesses, 14) && isValidBusinessAt(data.businesses, 15)
+          && isValidBusinessAt(data.businesses, 16) && isValidBusinessAt(data.businesses, 17)
+          && isValidBusinessAt(data.businesses, 18) && isValidBusinessAt(data.businesses, 19));
+    }
+
     // The account fields an import changed, as they were or as it wrote them (null: unset).
     function isValidAccountFields(m) {
       return m is map
@@ -112,13 +138,14 @@ service cloud.firestore {
 
     match /users/{uid} {
       // The profile's other fields aren't checked (they never were); its GST/HST registration, tax set-aside,
-      // dismissed recurring merchants and dismissed payment checks are.
+      // dismissed recurring merchants, dismissed payment checks and businesses' revenue basis are.
       allow read, delete: if isOwner(uid);
       allow create, update: if isOwner(uid)
         && (request.resource.data.get('hst', null) == null || isValidHst(request.resource.data.hst))
         && isValidTaxSetAside(request.resource.data)
         && isValidDismissedRecurring(request.resource.data)
-        && isValidDismissedPaymentChecks(request.resource.data);
+        && isValidDismissedPaymentChecks(request.resource.data)
+        && isValidBusinesses(request.resource.data);
 
       match /transactions/{transactionId} {
         allow read, delete: if isOwner(uid);

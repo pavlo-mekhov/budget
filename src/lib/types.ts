@@ -130,7 +130,15 @@ export interface Business {
   name: string;
   /** When invoice sync's secret was last made (ms). The secret itself can't be read back. Unset: never set up. */
   webhookSecretAt?: number;
+  /** How its revenue is counted: from deposits on the day they land, or from its synced invoices on their dates (see revenue-basis.ts). Unset: cash. */
+  revenueBasis?: RevenueBasis;
 }
+
+/** firestore.rules rejects a longer list of businesses: it checks each one by its index, as rules can't loop. */
+export const MAX_BUSINESSES = 20;
+
+/** 'cash': revenue is the business's deposits. 'invoices': its synced invoices, by issue date (accrual), with the deposits that pay them left out. */
+export type RevenueBasis = 'cash' | 'invoices';
 
 export type InvoiceStatus = 'sent' | 'paid' | 'partial' | 'void';
 export type PaymentMethod = 'etransfer' | 'cheque' | 'cash';

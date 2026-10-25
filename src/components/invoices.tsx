@@ -4,7 +4,7 @@ import { Platform, StyleSheet, View } from 'react-native';
 
 import { useConfirm } from '@/components/confirm';
 import { ThemedText } from '@/components/themed-text';
-import { Badge, Button, Card, Divider, InlineError, type Status } from '@/components/ui';
+import { Badge, Button, Card, ChipGroup, Divider, InlineError, type Status } from '@/components/ui';
 import { Radius, Spacing } from '@/constants/theme';
 import { useAuth } from '@/data/auth';
 import { useFinance, useInvoiceData } from '@/data/finance';
@@ -12,8 +12,9 @@ import { useTheme } from '@/hooks/use-theme';
 import { formatDay, todayISO } from '@/lib/dates';
 import { invoiceBalances } from '@/lib/invoice-match';
 import { newWebhookSecret, syncStatus } from '@/lib/invoice-sync';
-import { formatTotals, totalsByCurrency } from '@/lib/money';
-import type { Business, InvoiceStatus } from '@/lib/types';
+import { formatMoney, formatTotals, totalsByCurrency } from '@/lib/money';
+import { revenueBasisOf } from '@/lib/revenue-basis';
+import type { Business, InvoiceStatus, RevenueBasis } from '@/lib/types';
 
 /** A day and year from a time in ms: "Oct 24, 2026". */
 export const formatTime = (ms: number) => {
@@ -107,8 +108,54 @@ export function InvoiceSyncCard() {
         })
       )}
       <InlineError message={error} />
+      <RevenueBasisChoice businesses={businesses} counted={(id) => (data ? syncStatus(data.invoices, id).count : 0)} />
       {confirmDialog}
     </Card>
+  );
+}
+
+const BASIS_OPTIONS: { value: RevenueBasis; label: string }[] = [
+  { value: 'cash', label: 'Deposits (cash basis)' },
+  { value: 'invoices', label: 'Invoices (accrual)' },
+];
+
+/**
+ * Settings, under Invoice sync: for each business sync has brought invoices in for (or already counting
+ * from them), whether its revenue is counted from deposits or from its invoices (revenue-basis.ts). Saved
+ * as it's picked. In the demo too, where invoices can only be put in by hand.
+ */
+function RevenueBasisChoice({ businesses, counted }: { businesses: Business[]; counted: (businessId: string) => number }) {
+  const { store } = useFinance();
+  const [error, setError] = useState<string | null>(null);
+  const shown = businesses.filter((b) => revenueBasisOf(b) === 'invoices' || counted(b.id) > 0);
+  if (!shown.length) return null;
+
+  function choose(b: Business, basis: RevenueBasis) {
+    if (basis === revenueBasisOf(b)) return;
+    setError(null);
+    store
+      .updateProfile({ businesses: businesses.map((x) => (x.id === b.id ? { ...x, revenueBasis: basis } : x)) })
+      .catch((e) => setError(e instanceof Error ? e.message : 'Could not save.'));
+  }
+
+  return (
+    <View style={{ gap: Spacing.two }}>
+      <Divider />
+      <ThemedText type="smallBold">Count revenue from</ThemedText>
+      <ThemedText type="small" themeColor="textSecondary">
+        Invoices: each invoice is revenue on its date, and the deposits that pay it aren’t counted again. That’s the accrual method, which as
+        we understand the CRA’s guide a sole proprietor generally uses for the T2125: the cash method is generally only for farmers and
+        fishers. Confirm with your accountant before you switch.
+      </ThemedText>
+      {shown.map((b) => (
+        <ChipGroup key={b.id} label={b.name} options={BASIS_OPTIONS} value={revenueBasisOf(b)} onChange={(v) => choose(b, v)} />
+      ))}
+      <ThemedText type="caption">
+        From invoices, the GST/HST collected is each invoice’s own tax, in the period of its date, instead of estimated from deposits. Other
+        deposits on income categories (interest, other income) still count when they land, and expenses always do.
+      </ThemedText>
+      <InlineError message={error} />
+    </View>
   );
 }
 
@@ -150,13 +197,27 @@ function SecretShown({ secret, url, onDone }: { secret: string; url: string; onD
   );
 }
 
-/** Business tab: the business's invoices in short, and the way to the Invoices screen. */
-export function InvoicesSummaryCard({ business }: { business: Business }) {
+/**
+ * Business tab: the business's invoices in short, how they're counted (its revenue basis), and the way to
+ * the Invoices screen. `invoicePayments`: the year's deposits paying them (summarizeBusiness), left out of
+ * revenue on the 'invoices' basis.
+ */
+export function InvoicesSummaryCard({ business, invoicePayments }: { business: Business; invoicePayments: { count: number; cents: number } }) {
   const { mode } = useAuth();
   const data = useInvoiceData();
   const balances = data ? invoiceBalances(data.invoices.filter((i) => i.businessId === business.id), data.payments) : null;
   const open = balances?.filter((b) => b.balanceCents > 0) ?? [];
   const owing = formatTotals(totalsByCurrency(open, (b) => b.invoice.currency, (b) => b.balanceCents));
+  const onInvoices = revenueBasisOf(business) === 'invoices';
+  const basis = onInvoices
+    ? `Revenue above is counted from these invoices, on their dates${
+        invoicePayments.count
+          ? `: the ${invoicePayments.count} deposit${invoicePayments.count === 1 ? '' : 's'} paying them (${formatMoney(invoicePayments.cents)}) ${invoicePayments.count === 1 ? 'isn’t' : 'aren’t'} counted again`
+          : ''
+      }.`
+    : balances?.length
+      ? 'Revenue above is still counted from deposits: you can count it from invoices instead in Settings, under Invoice sync.'
+      : 'Revenue above is counted from deposits.';
 
   return (
     <Card title="Invoices">
@@ -168,7 +229,7 @@ export function InvoicesSummaryCard({ business }: { business: Business }) {
             : mode === 'demo'
               ? 'Invoice sync needs a signed-in account: the demo has no invoices.'
               : 'No invoices synced yet. Set up invoice sync in Settings so your invoicing platform sends them.'}{' '}
-        Revenue above is still counted from deposits.
+        {basis}
       </ThemedText>
       <View style={styles.actions}>
         <Button size="sm" variant={balances?.length ? 'primary' : 'secondary'} label="Open invoices" onPress={() => router.navigate({ pathname: '/invoices', params: { b: business.id } })} />

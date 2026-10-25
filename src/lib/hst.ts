@@ -1,15 +1,18 @@
 import { businessOf } from './business';
 import { BUSINESS_CATEGORIES } from './defaults';
 import type { ReceiptResult } from './receipts';
+import { invoiceBasisIds, invoiceRowId, invoicesIn, isInvoicePayment } from './revenue-basis';
 import { partOf } from './splits';
-import type { Account, Business, Category, Currency, HstRegistration, HstTreatment, Transaction } from './types';
+import type { Account, Business, Category, Currency, HstRegistration, HstTreatment, Invoice, Transaction } from './types';
 
 /**
- * GST/HST for a sole proprietor in Ontario, cash basis like the Business tab: money counted on the day it
- * moved. Registration is the person's, not a business's, so all of the user's businesses share it and file
- * one return; each business's share is broken out. There are no invoices yet, so a taxable deposit is taken
- * to include the 13% HST, and the HST collected is 13/113 of it. A purchase's tax is its receipt's when one
- * was read, else 13/113 too. That estimate is wrong for a vendor who charged 5% GST (another province),
+ * GST/HST for a sole proprietor in Ontario. Registration is the person's, not a business's, so all of the
+ * user's businesses share it and file one return; each business's share is broken out. A business on the
+ * cash basis (revenue-basis.ts) has no invoices to go by, so a taxable deposit is taken to include the 13%
+ * HST, and the HST collected is 13/113 of it, on the day it landed. A business on the 'invoices' basis
+ * collects each invoice's own tax, exactly, in the period of its issue date (when we believe the tax
+ * generally becomes collectible: see revenue-basis.ts), and the deposits paying its invoices add nothing.
+ * A purchase's tax is its receipt's when one was read, else 13/113 too. That estimate is wrong for a vendor who charged 5% GST (another province),
  * another province's HST, or none (many foreign ones), which is why a receipt's tax wins.
  *
  * Each row's tax is rounded to the cent, half away from zero (Math.round, as the rest of the app, on the
@@ -22,8 +25,8 @@ import type { Account, Business, Category, Currency, HstRegistration, HstTreatme
  * hand when registration took effect; the change-in-use rules for capital used partly for personal use;
  * input tax on a vehicle over the prescribed cost; the place-of-supply rules for customers outside Ontario
  * (they'd be charged 5% GST or their own province's HST); the instalments a quarterly or large annual filer
- * may owe; separate returns for a division (ETA s. 239); and the accrual basis the CRA expects for anything
- * invoiced.
+ * may owe; separate returns for a division (ETA s. 239); and, for a business on the cash basis, the
+ * accrual timing the CRA expects for anything invoiced.
  */
 
 /** Ontario's HST, as a percentage: the 5% federal GST plus 8% provincial. */
@@ -130,18 +133,23 @@ export interface RowHst {
   /** Quick Method, on a taxable sale: the remittance at the flat rate, and the part of the 1% credit it earns. */
   quickCents: number;
   quickCreditCents: number;
-  /** Where a taxable purchase's tax came from: the receipt read for this row, or 13/113 of the amount. */
-  taxFrom: 'receipt' | 'estimate' | null;
+  /**
+   * Where the tax came from: on a taxable purchase, the receipt read for this row or 13/113 of the amount;
+   * on a sale, the invoice's own tax ('invoice', an 'invoices' business's invoice). A sale deposit's: null.
+   */
+  taxFrom: 'receipt' | 'estimate' | 'invoice' | null;
   /** What comes off the T2125 amount: the HST collected (Quick Method: the remittance less the credit), or the ITC. */
   offT2125Cents: number;
 }
 
 export interface HstRows {
-  /** Every business's rows, in date order (then by ID). */
+  /** Every business's rows, and the 'invoices' businesses' invoices (by invoiceRowId), in date order (then by ID). */
   rows: RowHst[];
   byId: Map<string, RowHst>;
   /** The businesses' rows while registered, in non-CAD accounts: left out, as there's no FX conversion yet. */
   otherCurrencies: { id: string; date: string; businessId: string; currency: Currency; amountCents: number }[];
+  /** The 'invoices' businesses' invoices while registered, not void, in another currency: left out too. */
+  otherCurrencyInvoices: { id: string; date: string; businessId: string; currency: Currency; totalCents: number }[];
   /** Their rows while registered with no category, one with no T2125 line, or a personal one: left out until filed. */
   unfiled: { id: string; date: string; businessId: string }[];
 }
@@ -152,24 +160,34 @@ export interface HstRows {
  * category's treatment, and never its row's receipt, whose tax is for the whole purchase. Transfers (draws,
  * contributions, card payments) are never part of it. Pass the result to summarizeBusiness to take the HST
  * out of a business's T2125 amounts, and to hstReturn for a period's return.
+ *
+ * A business on the 'invoices' basis (revenue-basis.ts) collects HST on its `invoices` instead: each one
+ * issued in the year while registered, not void and in CAD, is a sale of its total with its own tax (none:
+ * zero-rated, as far as we can tell; an exempt supply can't be told apart, and isn't expected on an
+ * invoice). Its deposits that pay invoices are left out altogether; its other deposits count as above.
  */
 export function hstRows(
   transactions: Transaction[],
   categories: Category[],
   accountsById: Map<string, Pick<Account, 'businessId' | 'currency'>>,
-  businesses: Pick<Business, 'id'>[],
+  businesses: Pick<Business, 'id' | 'revenueBasis'>[],
   registration: HstRegistration | undefined,
   year: string,
-  receipts: ReceiptTaxes = new Map()
+  receipts: ReceiptTaxes = new Map(),
+  invoices: Invoice[] = []
 ): HstRows {
   const categoriesById = new Map(categories.map((c) => [c.id, c]));
   const quick = registration?.method === 'quick';
+  const quickPermille = QUICK_RATE_PERMILLE[registration?.quickRate ?? 'services'];
+  const onInvoices = invoiceBasisIds(businesses);
   const rows: RowHst[] = [];
-  const result: HstRows = { rows, byId: new Map(), otherCurrencies: [], unfiled: [] };
+  const result: HstRows = { rows, byId: new Map(), otherCurrencies: [], otherCurrencyInvoices: [], unfiled: [] };
 
   for (const t of transactions) {
     const businessId = businessOf(t, accountsById, businesses);
     if (t.date.slice(0, 4) !== year || !businessId || !registeredOn(registration, t.date)) continue;
+    // A payment on an invoice: the invoice has the tax.
+    if (onInvoices.has(businessId) && isInvoicePayment(t)) continue;
     const currency = accountsById.get(t.accountId)?.currency ?? 'CAD';
     if (currency !== 'CAD') {
       result.otherCurrencies.push({ id: t.id, date: t.date, businessId, currency, amountCents: t.amountCents });
@@ -202,7 +220,7 @@ export function hstRows(
     if (treatment === 'taxable') {
       if (kind === 'sale') {
         row.taxCents = hstIn(gross);
-        if (quick) row.quickCents = share(gross, QUICK_RATE_PERMILLE[registration?.quickRate ?? 'services'], 1000);
+        if (quick) row.quickCents = share(gross, quickPermille, 1000);
       } else {
         const receipt = t.receiptId && !partOf(t.id) ? receipts.get(t.receiptId) : undefined;
         // A receipt in another currency, or with more tax than the purchase, isn't this row's HST.
@@ -215,6 +233,33 @@ export function hstRows(
       }
     }
     rows.push(row);
+  }
+
+  for (const businessId of onInvoices) {
+    const found = invoicesIn(invoices, businessId, `${year}-01-01`, `${year}-12-31`);
+    for (const i of found.counted) {
+      if (!registeredOn(registration, i.issueDate)) continue;
+      // Quick Method: the flat rate is on the HST-included total, as for a deposit. A zero-rated sale has none.
+      const treatment: HstTreatment = i.taxCents > 0 ? 'taxable' : 'zero-rated';
+      rows.push({
+        id: invoiceRowId(i),
+        date: i.issueDate,
+        businessId,
+        kind: 'sale',
+        treatment,
+        grossCents: i.totalCents,
+        taxCents: i.taxCents,
+        itcCents: 0,
+        quickCents: quick && treatment === 'taxable' ? share(i.totalCents, quickPermille, 1000) : 0,
+        quickCreditCents: 0,
+        taxFrom: 'invoice',
+        offT2125Cents: 0,
+      });
+    }
+    for (const i of invoices) {
+      if (i.businessId !== businessId || i.status === 'void' || i.currency === 'CAD' || i.issueDate.slice(0, 4) !== year || !registeredOn(registration, i.issueDate)) continue;
+      result.otherCurrencyInvoices.push({ id: invoiceRowId(i), date: i.issueDate, businessId, currency: i.currency, totalCents: i.totalCents });
+    }
   }
 
   rows.sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
@@ -255,6 +300,8 @@ export interface HstLines {
   /** Taxable purchases whose claimed tax came from a read receipt, and those estimated at 13/113 (Quick Method: capital ones only). */
   fromReceipts: number;
   estimated: number;
+  /** Sales from invoices (an 'invoices' business's), whose tax is the invoice's own. */
+  invoices: number;
 }
 
 export interface HstReturn extends HstLines {
@@ -264,6 +311,8 @@ export interface HstReturn extends HstLines {
   byBusiness: (HstLines & { businessId: string })[];
   /** Left out: the businesses' rows in non-CAD accounts, by currency, and their rows not filed on a T2125 line. */
   otherCurrencies: { currency: Currency; count: number; inCents: number; outCents: number }[];
+  /** Left out too: the 'invoices' businesses' invoices in another currency, by currency. */
+  otherCurrencyInvoices: { currency: Currency; count: number; totalCents: number }[];
   unfiledCount: number;
   /** When registration took effect inside the period: rows before that day aren't counted. */
   registeredFrom: string | null;
@@ -278,6 +327,7 @@ const noLines = (): HstLines => ({
   quickCreditCents: 0,
   fromReceipts: 0,
   estimated: 0,
+  invoices: 0,
 });
 
 function addRow(lines: HstLines, row: RowHst, quick: boolean) {
@@ -285,6 +335,7 @@ function addRow(lines: HstLines, row: RowHst, quick: boolean) {
     lines.line101Cents += quick ? row.grossCents : row.grossCents - row.taxCents;
     lines.collectedCents += quick ? row.quickCents : row.taxCents;
     lines.quickCreditCents += row.quickCreditCents;
+    if (row.taxFrom === 'invoice') lines.invoices++;
   } else {
     lines.line106Cents += row.itcCents;
     // Quick Method: only capital purchases' tax is claimed, so only theirs matters.
@@ -311,6 +362,7 @@ export function hstReturn(hst: HstRows, registration: HstRegistration | undefine
     method: quick ? 'quick' : 'regular',
     byBusiness: [],
     otherCurrencies: [],
+    otherCurrencyInvoices: [],
     unfiledCount: hst.unfiled.filter(within).length,
     registeredFrom: from && from > period.from && from <= period.to ? from : null,
   };
@@ -331,6 +383,14 @@ export function hstReturn(hst: HstRows, registration: HstRegistration | undefine
     other.set(row.currency, total);
   }
   r.otherCurrencies = [...other.values()].sort((a, b) => a.currency.localeCompare(b.currency));
+  const otherInvoices = new Map<Currency, HstReturn['otherCurrencyInvoices'][number]>();
+  for (const i of hst.otherCurrencyInvoices.filter(within)) {
+    const total = otherInvoices.get(i.currency) ?? { currency: i.currency, count: 0, totalCents: 0 };
+    total.count++;
+    total.totalCents += i.totalCents;
+    otherInvoices.set(i.currency, total);
+  }
+  r.otherCurrencyInvoices = [...otherInvoices.values()].sort((a, b) => a.currency.localeCompare(b.currency));
   return r;
 }
 
@@ -351,16 +411,19 @@ export interface SmallSupplier {
  * so a sole proprietor's businesses count together. Their taxable sales in CAD accounts (no FX conversion
  * yet) by calendar quarter, over each run of four ending in `year` (up to today's quarter). A sale made
  * while registered counts without its HST. `transactions` should run from April 1 of the year before (the
- * first run starts there), with split rows as their parts.
+ * first run starts there), with split rows as their parts. A business on the 'invoices' basis counts its
+ * `invoices` instead (not void, in CAD; their totals, as no HST is charged before registering), on their
+ * issue dates, and not the deposits that pay them.
  */
 export function smallSupplier(
   transactions: Transaction[],
   categories: Category[],
   accountsById: Map<string, Pick<Account, 'businessId' | 'currency'>>,
-  businesses: Pick<Business, 'id'>[],
+  businesses: Pick<Business, 'id' | 'revenueBasis'>[],
   registration: HstRegistration | undefined,
   year: string,
-  today: string
+  today: string,
+  invoices: Invoice[] = []
 ): SmallSupplier {
   const categoriesById = new Map(categories.map((c) => [c.id, c]));
   const last = today.slice(0, 4) === year ? quarterOf(today) : `${year}-Q4`;
@@ -372,16 +435,27 @@ export function smallSupplier(
     }
   }
   const totals = new Map(keys.map((k) => [k, 0]));
+  const onInvoices = invoiceBasisIds(businesses);
 
   for (const t of transactions) {
     const quarter = quarterOf(t.date);
     if (!totals.has(quarter) || t.transferId || (accountsById.get(t.accountId)?.currency ?? 'CAD') !== 'CAD') continue;
     const category = t.categoryId ? categoriesById.get(t.categoryId) : undefined;
-    if (!businessOf(t, accountsById, businesses) || category?.group !== 'business' || category.t2125?.kind !== 'income') continue;
+    const businessId = businessOf(t, accountsById, businesses);
+    if (!businessId || category?.group !== 'business' || category.t2125?.kind !== 'income') continue;
+    if (onInvoices.has(businessId) && isInvoicePayment(t)) continue;
     const treatment = hstTreatment(category);
     if (treatment === 'exempt') continue;
     const tax = treatment === 'taxable' && registeredOn(registration, t.date) ? hstIn(t.amountCents) : 0;
     totals.set(quarter, totals.get(quarter)! + t.amountCents - tax);
+  }
+  for (const businessId of onInvoices) {
+    for (const i of invoicesIn(invoices, businessId, `${Number(year) - 1}-04-01`, `${year}-12-31`).counted) {
+      const quarter = quarterOf(i.issueDate);
+      if (!totals.has(quarter)) continue;
+      // Without any HST charged: an invoice issued while registered counts at its subtotal.
+      totals.set(quarter, totals.get(quarter)! + (registeredOn(registration, i.issueDate) ? i.subtotalCents : i.totalCents));
+    }
   }
 
   const quarters = keys.map((quarter) => ({ quarter, cents: totals.get(quarter)! }));

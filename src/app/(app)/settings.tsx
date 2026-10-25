@@ -18,7 +18,7 @@ import { BUSINESS_CATEGORIES, GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import { defaultHstFor, QUICK_RATE_PERMILLE } from '@/lib/hst';
 import { DEFAULT_TAX_SET_ASIDE_PERCENT, setAsidePercent } from '@/lib/tax-reserve';
-import type { Business, Category, CategoryGroup, HstRegistration, HstTreatment } from '@/lib/types';
+import { MAX_BUSINESSES, type Business, type Category, type CategoryGroup, type HstRegistration, type HstTreatment } from '@/lib/types';
 
 export default function SettingsScreen() {
   const { mode, signOut } = useAuth();
@@ -91,7 +91,9 @@ function BusinessesCard() {
   const businesses = profile?.businesses ?? [];
 
   return (
-    <Card title="Businesses" action={<Button size="sm" icon="add" label="Add" onPress={() => setEditing('new')} />}>
+    <Card
+      title="Businesses"
+      action={<Button size="sm" icon="add" label="Add" disabled={businesses.length >= MAX_BUSINESSES} onPress={() => setEditing('new')} />}>
       <ThemedText type="small" themeColor="textSecondary">
         If you run a business as a sole proprietor, add it here, then mark its accounts as the business’s on the Accounts tab.
         Its money stays out of your personal budget and is filed on the lines of the CRA’s T2125 form.
