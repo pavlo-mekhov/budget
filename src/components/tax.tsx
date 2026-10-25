@@ -13,46 +13,36 @@ import { MISSING_RECEIPT_OVER_CENTS, yearEndFileName } from '@/lib/year-end';
 const money = (cents: number) => formatMoney(cents);
 
 /**
- * What to keep aside for tax on all the businesses' money (see taxReserve): the GST/HST still to pay and a
- * flat share of net income for income tax and CPP, against the tax savings account picked in Settings.
+ * What to keep aside for tax on all the businesses' money as of today (see taxReserve), whatever year the
+ * tab shows: each GST/HST period and year of income tax and CPP not yet due, against the tax savings
+ * account picked in Settings.
  */
 export function TaxSetAsideCard({
   reserve,
-  year,
   today,
   several,
-  quarterly,
   savingsName,
 }: {
   reserve: TaxReserve;
-  year: string;
   today: string;
   several: boolean;
-  quarterly: boolean;
   /** The tax savings account's name, when one is picked. */
   savingsName: string | null;
 }) {
-  const { hst, savings } = reserve;
-  const sofar = today.slice(0, 4) === year;
-  const lines: { name: string; note: string; cents: number }[] = [
-    ...(hst
-      ? [
-          {
-            name: 'GST/HST owing',
-            note:
-              hst.netTaxCents < 0
-                ? `A ${money(-hst.netTaxCents)} refund for ${hst.period.label}${sofar ? ' so far' : ''}: nothing to set aside`
-                : `Net tax for ${hst.period.label}${sofar ? ` so far, to ${formatDay(hst.period.to)}` : ''}`,
-            cents: hst.owingCents,
-          },
-        ]
-      : []),
-    {
-      name: 'Income tax and CPP',
-      note: `${reserve.percent}% of ${money(reserve.netIncomeCents)} net business income${several ? ', all businesses' : ''}`,
-      cents: reserve.incomeTaxCents,
-    },
-  ];
+  const { savings } = reserve;
+  const due = (date: string) => `due ${formatDay(date)}${date.slice(0, 4) === today.slice(0, 4) ? '' : `, ${date.slice(0, 4)}`}`;
+  const lines = reserve.items.map((item) => {
+    const name = `${item.period.label} ${item.kind === 'hst' ? 'GST/HST' : 'income tax and CPP'}${item.open ? ' so far' : ''}`;
+    const net = item.netTaxCents ?? 0;
+    const note =
+      item.kind === 'income'
+        ? `${reserve.percent}% of ${money(item.netIncomeCents ?? 0)} net business income${several ? ', all businesses' : ''}, ${due(item.dueDate)}`
+        : net < 0
+          ? `A ${money(-net)} refund: nothing to set aside`
+          : `Net tax${item.open ? ` to ${formatDay(item.period.to)}` : ''}, ${due(item.dueDate)}`;
+    return { key: `${item.kind}|${item.period.label}`, name, note, cents: item.cents };
+  });
+  const hst = reserve.items.some((i) => i.kind === 'hst');
 
   return (
     <Card title={several ? 'Tax set-aside, all businesses' : 'Tax set-aside'}>
@@ -60,13 +50,13 @@ export function TaxSetAsideCard({
         <ThemedText type="label">Keep aside</ThemedText>
         <Money cents={reserve.totalCents} type="hero" />
         <ThemedText type="small" themeColor="textSecondary">
-          {sofar ? `${year} so far` : year}
+          As of today, {formatDay(today)}: everything not yet due, whatever year is shown above
         </ThemedText>
       </View>
 
       <View>
         {lines.map((l, i) => (
-          <View key={l.name}>
+          <View key={l.key}>
             {i > 0 ? <Divider /> : null}
             <View style={styles.line}>
               <View style={{ flex: 1, minWidth: 0 }}>
@@ -119,12 +109,8 @@ export function TaxSetAsideCard({
       <ThemedText type="caption">
         A rough reserve, not a tax calculation: a flat {reserve.percent}% of net business income (set it in Settings), before CCA. What you’ll
         really owe depends on your other income, your tax brackets and credits, CPP’s limits and RRSP deductions.{' '}
-        {hst
-          ? quarterly
-            ? 'GST/HST for earlier quarters is taken as filed and paid. '
-            : `Nothing is taken as paid toward ${year}’s GST/HST yet. `
-          : ''}
-        Once you owe more than $3,000 a year, the CRA may ask for instalments.
+        Each amount counts until its due date and is taken as paid after it: payments to the CRA aren’t recorded yet, so one you make early
+        still counts until then{hst ? ', and GST/HST instalments aren’t taken off' : ''}. Once you owe more than $3,000 a year, the CRA may ask for instalments.
       </ThemedText>
     </Card>
   );

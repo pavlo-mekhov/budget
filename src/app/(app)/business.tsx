@@ -16,7 +16,7 @@ import { hstRows, smallSupplier } from '@/lib/hst';
 import { categoryWrites, expandSplits } from '@/lib/splits';
 import { formatDay, formatMonth, todayISO } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
-import { taxReserve } from '@/lib/tax-reserve';
+import { taxReserve, taxYears } from '@/lib/tax-reserve';
 import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
 import { yearEndCsv } from '@/lib/year-end';
 
@@ -33,15 +33,21 @@ export default function BusinessScreen() {
   const registered = !!registration?.registered;
   const [selected, setSelected] = useState<string | null>(null);
   const business = businesses.find((b) => b.id === selected) ?? businesses[0];
-  const thisYear = todayISO().slice(0, 4);
+  const today = todayISO();
+  const thisYear = today.slice(0, 4);
   const [year, setYear] = useState(thisYear);
+  // The tax set-aside is as of today, whatever year is shown: these years' tax may still be due.
+  const reserveYears = useMemo(() => taxYears(today), [today]);
   // From April 1 of the year before, for the small-supplier test's four quarters ending in Q1 (which also
   // covers MAX_TRANSFER_DAYS before Jan 1), to MAX_TRANSFER_DAYS after the year, so a transfer linked
-  // across Jan 1 finds its other side.
+  // across Jan 1 finds its other side. One range covers the set-aside's years too, so it starts
+  // MAX_TRANSFER_DAYS before the first of them (all of last year until its tax is due April 30) and ends
+  // after this year, also for a past year shown.
   const range = useMemo(() => {
-    const day = (month: number, d: number) => new Date(Date.UTC(Number(year), month, d)).toISOString().slice(0, 10);
-    return { from: `${Number(year) - 1}-04-01`, to: day(11, 31 + MAX_TRANSFER_DAYS) };
-  }, [year]);
+    const day = (y: string, month: number, d: number) => new Date(Date.UTC(Number(y), month, d)).toISOString().slice(0, 10);
+    const from = [`${Number(year) - 1}-04-01`, day(reserveYears[0], 0, 1 - MAX_TRANSFER_DAYS)].sort()[0];
+    return { from, to: day(thisYear, 11, 31 + MAX_TRANSFER_DAYS) };
+  }, [year, reserveYears, thisYear]);
   const transactions = useTransactions(range);
   const parts = useMemo(() => (transactions ? expandSplits(transactions) : null), [transactions]);
   const receipts = useReceiptTaxes(transactions);
@@ -74,13 +80,16 @@ export default function BusinessScreen() {
   const savingsAccount = savingsId ? accountsById.get(savingsId) : undefined;
   const savings = savingsAccount && savingsAccount.currency === 'CAD' && !isLiability(savingsAccount) ? savingsAccount : undefined;
   const savingsCents = savings ? (balances?.get(savings.id)?.now?.cents ?? savings.balanceCents) : null;
-  const today = todayISO();
   const percent = profile?.taxSetAsidePercent;
   const reserve = useMemo(() => {
-    if (!parts || (registered && !hst)) return null;
-    const netIncomeCents = businesses.map((b) => summarizeBusiness(parts, categories, accountsById, businesses, b.id, year, { hst: hst ?? undefined }).netIncomeCents);
-    return taxReserve({ netIncomeCents, hst, registration, businesses, year, today, percent, savingsCents });
-  }, [parts, registered, hst, registration, businesses, categories, accountsById, year, today, percent, savingsCents]);
+    if (!parts || (registered && !receipts)) return null;
+    const years = reserveYears.map((y) => {
+      const rows = !registered || !receipts ? null : y === year && hst ? hst : hstRows(parts, categories, accountsById, businesses, registration, y, receipts);
+      const netIncomeCents = businesses.map((b) => summarizeBusiness(parts, categories, accountsById, businesses, b.id, y, { hst: rows ?? undefined }).netIncomeCents);
+      return { year: y, netIncomeCents, hst: rows };
+    });
+    return taxReserve({ years, registration, businesses, today, percent, savingsCents });
+  }, [parts, registered, receipts, hst, registration, businesses, categories, accountsById, year, reserveYears, today, percent, savingsCents]);
   const buildPack =
     parts && receipts
       ? () => yearEndCsv({ year, today, name: profile?.displayName, businesses, parts, categories, accountsById, registration, receipts })
@@ -256,10 +265,8 @@ export default function BusinessScreen() {
           {reserve ? (
             <TaxSetAsideCard
               reserve={reserve}
-              year={year}
               today={today}
               several={businesses.length > 1}
-              quarterly={registration?.period === 'quarterly'}
               savingsName={savings?.name ?? null}
             />
           ) : null}

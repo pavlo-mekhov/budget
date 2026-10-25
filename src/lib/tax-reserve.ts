@@ -2,16 +2,21 @@ import { hstPeriods, hstReturn, type HstPeriod, type HstRows } from './hst';
 import type { Business, HstRegistration } from './types';
 
 /**
- * What to keep aside for tax on the businesses' money, the person's across all of them (a sole
+ * What to keep aside for tax on the businesses' money as of today, the person's across all of them (a sole
  * proprietor's business income is on their own return, and one GST/HST registration covers every
- * business). Two parts:
+ * business). It's everything whose payment isn't due yet, whatever year the Business tab shows, as the tax
+ * savings account it's compared with holds today's money for all of it. Each amount counts until its due
+ * date (TAX_DUE) and is taken as paid after: the app doesn't record payments to the CRA yet, so one made
+ * early, before its due date, still counts until that date passes (and a yearly filer's GST/HST instalments
+ * aren't taken off). Two kinds of amount:
  *
- * - The GST/HST still to pay: the net tax of the return under way (see hstReturnDue). Nothing is taken
- *   as remitted for it, as the app doesn't record payments to the CRA yet; a refund sets nothing aside.
- * - Income tax and CPP: a flat share of the combined net business income, at a rate the user sets. It's
- *   a rough reserve, not a tax calculation: the real figure depends on the rest of the person's income,
- *   their brackets and credits, the CPP's floor and ceiling, RRSP deductions and CCA, none of which is
- *   modelled. A loss in one business does offset the other's income, as both are on the one return.
+ * - GST/HST: each period's net tax, from the day registration took effect. A refund sets nothing aside.
+ * - Income tax and CPP: a flat share of the year's combined net business income, at a rate the user sets.
+ *   It's a rough reserve, not a tax calculation: the real figure depends on the rest of the person's
+ *   income, their brackets and credits, the CPP's floor and ceiling, RRSP deductions and CCA, none of which
+ *   is modelled. A loss in one business does offset the other's income, as both are on the one return.
+ *
+ * A period still under way counts as it accrues, to today.
  */
 
 /** The share of net business income set aside for income tax and CPP unless the user picked one. */
@@ -22,61 +27,112 @@ export function setAsidePercent(stored: number | null | undefined): number {
   return stored != null && Number.isFinite(stored) && stored >= 0 && stored <= 100 ? stored : DEFAULT_TAX_SET_ASIDE_PERCENT;
 }
 
+/** A payment date: the month and day, in the period's year or the next. */
+interface Due {
+  monthDay: string;
+  nextYear: boolean;
+}
+
 /**
- * The GST/HST period whose net tax is still to pay, `today` in mind: a yearly filer's year so far (or the
- * whole year, once it's over); a quarterly filer's quarter under way, or the year's last once it's over.
- * A quarterly filer's earlier quarters are taken as filed and paid: their returns are due a month after
- * each quarter ends. Null for a year that hasn't started.
+ * When a sole proprietor pays each amount, as we understand the CRA's dates (a December 31 year end):
+ * - Income tax and CPP: April 30 of the next year. The return is due June 15, but the balance April 30.
+ * - GST/HST, yearly filer: April 30 of the next year too. The return is due June 15, the payment April 30.
+ * - GST/HST, quarterly filer: a month after the quarter ends. We're not fully sure Q4's is January 31 for a
+ *   sole proprietor rather than April 30, as for a yearly filer; January 31 is used, so from February 1 a
+ *   Q4 that's still unpaid is no longer counted. Check with the CRA or an accountant.
  */
-export function hstPeriodDue(registration: Pick<HstRegistration, 'period'> | undefined, year: string, today: string): HstPeriod | null {
-  const periods = hstPeriods(registration, year);
-  if (today < periods[0].from) return null;
-  const period = periods.find((p) => today >= p.from && today <= p.to) ?? periods[periods.length - 1];
-  return { ...period, to: today < period.to ? today : period.to };
+export const TAX_DUE: { incomeTax: Due; hstYearly: Due; hstQuarterly: readonly [Due, Due, Due, Due] } = {
+  incomeTax: { monthDay: '04-30', nextYear: true },
+  hstYearly: { monthDay: '04-30', nextYear: true },
+  hstQuarterly: [
+    { monthDay: '04-30', nextYear: false },
+    { monthDay: '07-31', nextYear: false },
+    { monthDay: '10-31', nextYear: false },
+    { monthDay: '01-31', nextYear: true },
+  ],
+};
+
+const dueIn = (due: Due, year: string) => `${due.nextYear ? Number(year) + 1 : year}-${due.monthDay}`;
+
+/**
+ * The years with tax that may still be due on `today`, earliest first: the year before until the last of
+ * its due dates, and today's. Pass each one's net income and hstRows to taxReserve.
+ */
+export function taxYears(today: string): string[] {
+  const year = today.slice(0, 4);
+  const before = String(Number(year) - 1);
+  const last = [TAX_DUE.incomeTax, TAX_DUE.hstYearly, ...TAX_DUE.hstQuarterly].map((d) => dueIn(d, before)).sort().pop()!;
+  return today <= last ? [before, year] : [year];
+}
+
+export interface TaxReserveItem {
+  kind: 'income' | 'hst';
+  /** The year for income tax and CPP, the GST/HST period for HST: "2026", or "Q3 2026". To today while it's under way. */
+  period: HstPeriod;
+  /** Still under way on `today`, so it's still growing. */
+  open: boolean;
+  /** "YYYY-MM-DD": the day it's due (TAX_DUE). */
+  dueDate: string;
+  /** Income tax and CPP: all the businesses' net income for the year (T2125, without the HST when registered). */
+  netIncomeCents?: number;
+  /** GST/HST: the period's net tax (line 109; negative: a refund due). */
+  netTaxCents?: number;
+  /** What to keep aside for it: percent of the net income, rounded to the cent (none on a loss), or the net tax owing (none on a refund). */
+  cents: number;
 }
 
 export interface TaxReserve {
-  /** While registered: the period still to pay, and its net tax (line 109; negative: a refund due). */
-  hst: { period: HstPeriod; netTaxCents: number; owingCents: number } | null;
-  /** All the businesses' net income for the year (T2125, without the HST when registered). */
-  netIncomeCents: number;
+  /** Each amount not yet due, the earliest due first. */
+  items: TaxReserveItem[];
   percent: number;
-  /** percent of the net income (none on a loss), rounded to the cent. */
-  incomeTaxCents: number;
-  /** The GST/HST owing plus the income tax and CPP reserve. */
   totalCents: number;
   /** With a tax savings account: its balance and how far it is over (positive) or short of (negative) the total. */
   savings: { balanceCents: number; differenceCents: number } | null;
 }
 
 /**
- * The set-aside for `year`, as of `today`. `netIncomeCents` is each business's summarizeBusiness net
- * income for the year, `hst` the year's hstRows (null when not registered), and `savingsCents` the tax
- * savings account's balance now (null without one).
+ * The set-aside on `today` ("YYYY-MM-DD", the user's local date). `years` is taxYears(today), each with
+ * every business's summarizeBusiness net income for that year and the year's hstRows (null when not
+ * registered); a year missing from it counts nothing. `savingsCents` is the tax savings account's balance
+ * now (null without one).
  */
 export function taxReserve(input: {
-  netIncomeCents: number[];
-  hst: HstRows | null;
+  years: { year: string; netIncomeCents: number[]; hst: HstRows | null }[];
   registration: HstRegistration | undefined;
   businesses: Pick<Business, 'id'>[];
-  year: string;
   today: string;
   percent: number | null | undefined;
   savingsCents: number | null;
 }): TaxReserve {
-  const { registration, year, today } = input;
-  const period = input.hst && registration?.registered ? hstPeriodDue(registration, year, today) : null;
-  const netTax = period && input.hst ? hstReturn(input.hst, registration, period, input.businesses).line109Cents : 0;
-  const hst = period ? { period, netTaxCents: netTax, owingCents: Math.max(netTax, 0) } : null;
-  const netIncomeCents = input.netIncomeCents.reduce((s, c) => s + c, 0);
+  const { registration, today } = input;
   const percent = setAsidePercent(input.percent);
-  const incomeTaxCents = Math.max(Math.round((netIncomeCents * percent) / 100), 0);
-  const totalCents = (hst?.owingCents ?? 0) + incomeTaxCents;
+  const items: TaxReserveItem[] = [];
+  // Started by today, not yet due; `to` cut to today while it's under way.
+  const owing = (period: HstPeriod, dueDate: string) =>
+    period.from <= today && today <= dueDate ? { period: { ...period, to: today < period.to ? today : period.to }, open: today < period.to, dueDate } : null;
+
+  for (const { year, netIncomeCents, hst } of input.years) {
+    const income = owing(hstPeriods(undefined, year)[0], dueIn(TAX_DUE.incomeTax, year));
+    if (income) {
+      const net = netIncomeCents.reduce((s, c) => s + c, 0);
+      items.push({ kind: 'income', ...income, netIncomeCents: net, cents: Math.max(Math.round((net * percent) / 100), 0) });
+    }
+    if (!hst || !registration?.registered) continue;
+    const quarterly = registration.period === 'quarterly';
+    hstPeriods(registration, year).forEach((p, i) => {
+      const period = owing(p, dueIn(quarterly ? TAX_DUE.hstQuarterly[i] : TAX_DUE.hstYearly, year));
+      // A period wholly before registration took effect has no return.
+      if (!period || (registration.registeredFrom && period.period.to < registration.registeredFrom)) return;
+      const netTax = hstReturn(hst, registration, period.period, input.businesses).line109Cents;
+      items.push({ kind: 'hst', ...period, netTaxCents: netTax, cents: Math.max(netTax, 0) });
+    });
+  }
+
+  items.sort((a, b) => a.dueDate.localeCompare(b.dueDate) || a.period.from.localeCompare(b.period.from) || (a.kind === b.kind ? 0 : a.kind === 'hst' ? -1 : 1));
+  const totalCents = items.reduce((s, i) => s + i.cents, 0);
   return {
-    hst,
-    netIncomeCents,
+    items,
     percent,
-    incomeTaxCents,
     totalCents,
     savings: input.savingsCents == null ? null : { balanceCents: input.savingsCents, differenceCents: input.savingsCents - totalCents },
   };
