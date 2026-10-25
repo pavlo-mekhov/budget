@@ -3,6 +3,7 @@ import { Pressable, StyleSheet, View } from 'react-native';
 
 import { Spacing, type Theme } from '@/constants/theme';
 import { useFinance } from '@/data/finance';
+import { isCreatedSide, unlink } from '@/data/transfer-actions';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 import { editedBalanceCents, editedBalanceUpdatedAt } from '@/lib/balances';
@@ -184,7 +185,7 @@ export function TransactionEditor(props: TransactionEditorProps) {
 }
 
 function TransactionForm({ visible, transaction, onClose, defaultAccountId, siblings = [] }: TransactionEditorProps) {
-  const { store, accounts } = useFinance();
+  const { store, accounts, categories } = useFinance();
   const [confirmFooter, confirm] = useSheetConfirm();
   const [description, setDescription] = useState(transaction?.description ?? '');
   const [amount, setAmount] = useState(transaction ? centsToInput(transaction.amountCents) : '');
@@ -262,7 +263,30 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
       destructive: true,
     });
     if (!ok) return;
-    await store.deleteTransaction(transaction.id);
+    try {
+      // Free the other side of a transfer, then delete only this one: an added other side stays, as it may
+      // stand in for a row its account's statement skipped.
+      await unlink(store, transaction, categories);
+      await store.deleteTransaction(transaction.id);
+      onClose();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not delete.');
+    }
+  }
+
+  async function unlinkTransfer() {
+    if (!transaction) return;
+    try {
+      await unlink(store, transaction, categories);
+      onClose();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not unlink.');
+    }
+  }
+
+  async function suggestTransferAgain() {
+    if (!transaction) return;
+    await store.updateTransaction(transaction.id, { notTransfer: false });
     onClose();
   }
 
@@ -325,6 +349,26 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
         </View>
       ) : null}
       <TextField label="Notes" value={notes} onChangeText={setNotes} multiline placeholder="Optional" />
+      {transaction?.transferId ? (
+        <View style={styles.rememberBox}>
+          <ThemedText type="small" themeColor="textSecondary">
+            {isCreatedSide(transaction.id)
+              ? 'Added as the other side of a transfer. Unlinking keeps it here as a transaction of its own.'
+              : isCreatedSide(transaction.transferId)
+                ? 'A transfer: its other side was added to the other account by hand. Unlinking or deleting this one keeps that side.'
+                : 'A transfer between two of your accounts, linked to its other side.'}
+          </ThemedText>
+          <Button size="sm" label="Unlink" onPress={unlinkTransfer} style={{ alignSelf: 'flex-start' }} />
+        </View>
+      ) : null}
+      {transaction?.notTransfer ? (
+        <View style={styles.rememberBox}>
+          <ThemedText type="small" themeColor="textSecondary">
+            You said this isn’t a transfer, so it’s never suggested as one.
+          </ThemedText>
+          <Button size="sm" label="Suggest it as a transfer again" onPress={suggestTransferAgain} style={{ alignSelf: 'flex-start' }} />
+        </View>
+      ) : null}
       <InlineError message={error} />
     </Sheet>
   );

@@ -275,7 +275,8 @@ export function buildTransactions(
   accountId: string,
   rules: Rule[],
   validCategoryIds: Set<string>,
-  lossy?: MappedRow[] | null
+  lossy?: MappedRow[] | null,
+  ownNames: string[] = []
 ): NewTransaction[] {
   const seen = new Map<string, number>();
   const idOf = (row: MappedRow) => {
@@ -301,7 +302,7 @@ export function buildTransactions(
       date: row.date,
       amountCents: row.amountCents,
       description: row.description,
-      categoryId: categorize(row.description, row.amountCents, rules, validCategoryIds).categoryId,
+      categoryId: categorize(row.description, row.amountCents, rules, validCategoryIds, ownNames).categoryId,
       notes: '',
       source: 'csv',
     });

@@ -17,7 +17,12 @@ service cloud.firestore {
         && data.description is string
         && data.description.size() <= 500
         && (data.get('categoryId', null) == null || data.categoryId is string)
-        && (data.get('importId', null) == null || data.importId is string);
+        && (data.get('importId', null) == null || data.importId is string)
+        && (data.get('transferId', null) == null || data.transferId is string)
+        && (data.get('categoryBeforeTransfer', null) == null || data.categoryBeforeTransfer is string)
+        && (data.get('notTransfer', false) is bool)
+        && (data.get('notTransferWith', []) is list && data.get('notTransferWith', []).size() <= 100)
+        && (data.get('noOtherSide', false) is bool);
     }
 
     // The account fields an import changed, as they were or as it wrote them (null: unset).

@@ -20,7 +20,7 @@ import { formatMoney } from '@/lib/money';
 import { buildPdfTransactions, looksLikePdf, NeoStatementError, parseNeoStatement, type NeoStatement } from '@/lib/neo-pdf';
 import { accountFor, accountLast4, buildOfxTransactions, decodeBankFile, looksLikeOfx, lossyUtf8Text, parseOfx, type OfxStatement } from '@/lib/ofx';
 import { readPdfText } from '@/lib/pdf-text';
-import type { BalanceAnchor, ImportBatch } from '@/lib/types';
+import { ownNamesOf, type BalanceAnchor, type ImportBatch } from '@/lib/types';
 
 const MAX_BYTES = 5 * 1024 * 1024;
 const HISTORY_SHOWN = 5;
@@ -32,7 +32,8 @@ export default function ImportScreen() {
   const navigation = useNavigation<NavigationProp<{ import: { account?: string } }>>();
   const theme = useTheme();
   const { isCompact } = useBreakpoint();
-  const { accounts, accountsById, categoriesById, rules, store } = useFinance();
+  const { accounts, accountsById, categoriesById, profile, rules, store } = useFinance();
+  const ownNames = useMemo(() => ownNamesOf(profile), [profile]);
   const imports = useImports();
   const [confirmDialog, confirm] = useConfirm();
   const [selectedAccountId, setAccountId] = useState<string | null>(params.account ?? accounts[0]?.id ?? null);
@@ -260,13 +261,13 @@ export default function ImportScreen() {
   const validCategoryIds = useMemo(() => new Set(categoriesById.keys()), [categoriesById]);
   const statement = ofx ? ofx.statements[ofx.index] : null;
   const fromOfx = useMemo(
-    () => (statement && ofx && accountId ? buildOfxTransactions(statement, accountId, rules, validCategoryIds, ofx.invert) : null),
-    [statement, ofx, accountId, rules, validCategoryIds]
+    () => (statement && ofx && accountId ? buildOfxTransactions(statement, accountId, rules, validCategoryIds, ofx.invert, ownNames) : null),
+    [statement, ofx, accountId, rules, validCategoryIds, ownNames]
   );
-  const fromPdf = useMemo(() => (neo && accountId ? buildPdfTransactions(neo, accountId, rules, validCategoryIds) : null), [neo, accountId, rules, validCategoryIds]);
+  const fromPdf = useMemo(() => (neo && accountId ? buildPdfTransactions(neo, accountId, rules, validCategoryIds, ownNames) : null), [neo, accountId, rules, validCategoryIds, ownNames]);
   const fromCsv = useMemo(
-    () => (accountId && !fromOfx && !fromPdf ? buildTransactions(mapped, accountId, rules, validCategoryIds, lossyMapped) : []),
-    [mapped, accountId, rules, validCategoryIds, fromOfx, fromPdf, lossyMapped]
+    () => (accountId && !fromOfx && !fromPdf ? buildTransactions(mapped, accountId, rules, validCategoryIds, lossyMapped, ownNames) : []),
+    [mapped, accountId, rules, validCategoryIds, fromOfx, fromPdf, lossyMapped, ownNames]
   );
   const ready = fromOfx ? fromOfx.transactions : (fromPdf ?? fromCsv);
   const errors = fromOfx ? fromOfx.errors.map((e) => ({ rowIndex: e.index, error: e.error })) : fromPdf ? [] : mapped.filter((r) => r.error);

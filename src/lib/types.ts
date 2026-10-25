@@ -107,11 +107,25 @@ export interface Transaction {
   description: string;
   categoryId: string | null;
   notes: string;
-  source: 'manual' | 'demo' | ImportFormat;
+  /** 'transfer': created as the other side of a transfer, in an account with no statement for it. */
+  source: 'manual' | 'demo' | 'transfer' | ImportFormat;
   /** User confirmed this is not a duplicate charge. */
   notDuplicate?: boolean;
   /** The ImportBatch that added it. Unset for rows added by hand, or imported before batches existed. */
   importId?: string;
+  /** The other side of this transfer between the user's own accounts. */
+  transferId?: string | null;
+  /**
+   * Its category before linking filed it as a transfer (null: uncategorized), put back on unlinking.
+   * Written by every link; unset on links made before it existed.
+   */
+  categoryBeforeTransfer?: string | null;
+  /** User said this isn't a transfer, so it's never suggested as one. */
+  notTransfer?: boolean;
+  /** Transactions the user said aren't this one's other side, so they're never suggested as a pair with it. */
+  notTransferWith?: string[];
+  /** User marked this a transfer whose other side isn't tracked here, so it isn't listed for review again. */
+  noOtherSide?: boolean;
   createdAt: number;
 }
 
@@ -140,7 +154,14 @@ export interface Profile {
   /** Expected monthly take-home pay. Null = use actual income for the month. */
   monthlyIncomeCents: number | null;
   targets: BudgetTargets;
+  /** Other names the user's bank shows for them (legal name, business name), beside displayName. */
+  ownNames?: string[];
   createdAt: number;
+}
+
+/** The names an e-Transfer to or from the user can show: the display name and any others they gave. */
+export function ownNamesOf(profile: Pick<Profile, 'displayName' | 'ownNames'> | null): string[] {
+  return profile ? [profile.displayName, ...(profile.ownNames ?? [])].filter((n) => n.trim()) : [];
 }
 
 export interface DateRange {

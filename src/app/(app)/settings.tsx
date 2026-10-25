@@ -19,7 +19,7 @@ export default function SettingsScreen() {
 
   return (
     <Screen title="Settings">
-      <ProfileCard key={profile?.displayName ?? ''} />
+      <ProfileCard key={`${profile?.displayName ?? ''}|${(profile?.ownNames ?? []).join('|')}`} />
 
       <CategoriesCard />
       <RulesCard />
@@ -36,6 +36,7 @@ function ProfileCard() {
   const { user, mode } = useAuth();
   const { profile, store } = useFinance();
   const [name, setName] = useState(profile?.displayName ?? '');
+  const [otherNames, setOtherNames] = useState((profile?.ownNames ?? []).join(', '));
 
   return (
     <Card title="Profile">
@@ -47,12 +48,29 @@ function ProfileCard() {
           onPress={() => store.updateProfile({ displayName: name.trim() })}
         />
       </View>
+      <View style={styles.inline}>
+        <TextField
+          label="Other names your bank shows for you"
+          value={otherNames}
+          onChangeText={setOtherNames}
+          placeholder="e.g. your legal name, a business name"
+          hint="Separate them with commas. An e-Transfer to or from any of your names counts as a transfer, not income or spending."
+          style={{ flexGrow: 1, flexBasis: 220 }}
+        />
+        <Button
+          label="Save"
+          disabled={splitNames(otherNames).join('|') === (profile?.ownNames ?? []).join('|')}
+          onPress={() => store.updateProfile({ ownNames: splitNames(otherNames) })}
+        />
+      </View>
       <ThemedText type="small" themeColor="textSecondary">
         {mode === 'demo' ? 'Demo mode: sample data saved in this browser only.' : `Signed in as ${user?.email ?? user?.displayName}`}
       </ThemedText>
     </Card>
   );
 }
+
+const splitNames = (s: string) => s.split(',').map((n) => n.trim()).filter(Boolean);
 
 function CategoriesCard() {
   const theme = useTheme();

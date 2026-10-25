@@ -79,7 +79,8 @@ export function accountRestore(
   return Object.keys(set).length || unset.length ? { set, unset } : null;
 }
 
-const IMPORTED: ReadonlySet<Transaction['source']> = new Set(['csv', 'ofx', 'pdf']);
+// 'transfer': the other side of a transfer, added before its account had a statement; that statement's row is the same money.
+const IMPORTED: ReadonlySet<Transaction['source']> = new Set(['csv', 'ofx', 'pdf', 'transfer']);
 
 /**
  * IDs of incoming rows already imported into the account from another kind of file. Each format hashes
