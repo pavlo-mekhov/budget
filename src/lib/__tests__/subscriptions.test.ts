@@ -6,6 +6,8 @@ import {
   nextExpectedDate,
   priceChange,
   recurringTotals,
+  UNLINKED_TRANSFER_DAYS,
+  unlinkedTransfers,
   withDismissed,
   type RecurringItem,
 } from '../subscriptions';
@@ -279,6 +281,49 @@ describe('recurringTotals', () => {
         { businessId: 'side', monthlyCents: 1000 },
       ],
     });
+  });
+});
+
+describe('unlinkedTransfers', () => {
+  it('counts the transfers the forecast leaves out: unlinked, in its accounts, in the last 90 days', () => {
+    const rows = [
+      tx('chq', '2026-10-20', -100000, 'INTERNET TRANSFER 000000123456', 'transfer'),
+      tx('chq', '2026-09-01', -50000, 'PAYMENT TO MORTGAGE', 'transfer'),
+      tx('visa', '2026-10-02', 20000, 'PAYMENT THANK YOU', 'cc-payment'),
+      // The first day of the 90, and the day before it.
+      tx('chq', '2026-07-28', -100, 'TRANSFER', 'transfer'),
+      tx('chq', '2026-07-27', -100, 'TRANSFER', 'transfer'),
+    ];
+    expect(unlinkedTransfers(rows, categories, cashAccountIds, today)).toEqual({ count: 4, outCents: 150100, inCents: 20000, latestDate: '2026-10-20' });
+    expect(UNLINKED_TRANSFER_DAYS).toBe(90);
+  });
+
+  it('leaves out linked ones, ones with no other side here, splits, other categories, other accounts and the future', () => {
+    const rows = [
+      tx('chq', '2026-10-20', -100000, 'TRANSFER', 'transfer', { transferId: 'x' }),
+      tx('chq', '2026-10-20', -25000, 'Transfer to Savings', 'transfer', { noOtherSide: true }),
+      tx('chq', '2026-10-20', -1000, 'TRANSFER', 'transfer', {
+        splits: [
+          { amountCents: -600, categoryId: 'transfer' },
+          { amountCents: -400, categoryId: 'groceries' },
+        ],
+      }),
+      tx('chq', '2026-10-20', -1000, 'LOBLAWS', 'groceries'),
+      tx('chq', '2026-10-20', -1000, 'TRANSFER', null),
+      tx('tfsa', '2026-10-20', 50000, 'CONTRIBUTION', 'transfer'),
+      tx('chq', '2026-10-26', -1000, 'TRANSFER', 'transfer'),
+    ];
+    expect(unlinkedTransfers(rows, categories, cashAccountIds, today)).toEqual({ count: 0, outCents: 0, inCents: 0, latestDate: null });
+  });
+
+  it('are the rows findRecurring doesn’t see: a monthly one is found once marked as having no other side', () => {
+    const monthly = (extra: Partial<Transaction>) =>
+      ['2026-08-15', '2026-09-15', '2026-10-15'].map((date) => tx('chq', date, -120000, 'MORTGAGE PMT', 'transfer', extra));
+    const find = (rows: Transaction[]) => findRecurring({ transactions: rows, categories, accountsById, businesses, cashAccountIds, direction: 'out', today });
+    expect(find(monthly({}))).toEqual([]);
+    expect(unlinkedTransfers(monthly({}), categories, cashAccountIds, today).count).toBe(3);
+    expect(find(monthly({ noOtherSide: true }))).toHaveLength(1);
+    expect(unlinkedTransfers(monthly({ noOtherSide: true }), categories, cashAccountIds, today).count).toBe(0);
   });
 });
 

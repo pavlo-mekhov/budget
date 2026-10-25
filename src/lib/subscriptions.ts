@@ -1,7 +1,7 @@
 import { businessOf } from './business';
-import { addMonths, daysBetween, daysInMonth, monthKey } from './dates';
+import { addDays, addMonths, daysBetween, daysInMonth, monthKey } from './dates';
 import { detectRecurring, type RecurringCharge } from './recurring';
-import { expandSplits } from './splits';
+import { expandSplits, isSplit } from './splits';
 import { MAX_DISMISSED_RECURRING, type Account, type Business, type Category, type Transaction } from './types';
 
 /**
@@ -149,6 +149,45 @@ export function ownedRows<T extends Transaction>(
     }
   }
   return result;
+}
+
+/** How far back the Plan tab looks for the transfers ownedRows leaves out (unlinkedTransfers). */
+export const UNLINKED_TRANSFER_DAYS = 90;
+
+export interface UnlinkedTransfers {
+  count: number;
+  /** Money out of the accounts, as a positive amount, and money into them. */
+  outCents: number;
+  inCents: number;
+  /** The latest one's date, to review them from; null when there are none. */
+  latestDate: string | null;
+}
+
+/**
+ * The rows ownedRows leaves out for being in a transfer category with no other side: neither linked to it
+ * (transferId) nor marked as having none here (noOtherSide). Without the other side the forecast can't tell
+ * a card payment, which changes nothing, from a payment into a loan or a TFSA, which is money out, so it
+ * counts neither, even monthly. The ones in `accountIds` (the forecast's accounts), dated in the
+ * UNLINKED_TRANSFER_DAYS up to `today`. Split rows aren't counted: they can't be linked.
+ */
+export function unlinkedTransfers(
+  transactions: Pick<Transaction, 'accountId' | 'date' | 'amountCents' | 'categoryId' | 'transferId' | 'noOtherSide' | 'splits'>[],
+  categories: Pick<Category, 'id' | 'group'>[],
+  accountIds: Set<string>,
+  today: string
+): UnlinkedTransfers {
+  const transferIds = new Set(categories.filter((c) => c.group === 'transfer').map((c) => c.id));
+  const from = addDays(today, -(UNLINKED_TRANSFER_DAYS - 1));
+  const found: UnlinkedTransfers = { count: 0, outCents: 0, inCents: 0, latestDate: null };
+  for (const t of transactions) {
+    if (!accountIds.has(t.accountId) || t.date < from || t.date > today) continue;
+    if (t.transferId || t.noOtherSide || isSplit(t) || t.amountCents === 0 || !t.categoryId || !transferIds.has(t.categoryId)) continue;
+    found.count++;
+    if (t.amountCents < 0) found.outCents -= t.amountCents;
+    else found.inCents += t.amountCents;
+    if (!found.latestDate || t.date > found.latestDate) found.latestDate = t.date;
+  }
+  return found;
 }
 
 /**

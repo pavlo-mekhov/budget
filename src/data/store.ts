@@ -16,7 +16,8 @@ export type TransactionPatch = Partial<Omit<Transaction, 'id' | 'createdAt' | 'i
  * has to produce `NewTransaction`s — the UI doesn't change.
  *
  * Writes resolve once applied locally, without waiting for the server (which offline may be never),
- * so editors close at once. Those that read the server first (deleteAccount, deleteCategory,
+ * so editors close at once. One the server later turns down is undone, and said so by the Firestore
+ * store's onRejected (WriteNotices), not by its promise. Those that read the server first (deleteAccount, deleteCategory,
  * addTransactions of imported rows, undoImport) resolve once the server has the writes, and fail offline.
  */
 export interface FinanceStore {

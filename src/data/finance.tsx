@@ -10,7 +10,7 @@ import { generateInsights } from '@/lib/insights';
 import { CHEQUE_DAYS_BEFORE, ETRANSFER_DAYS, reviewInvoices } from '@/lib/invoice-match';
 import { detectRecurring, upcomingCharges } from '@/lib/recurring';
 import { revenueBasisOf } from '@/lib/revenue-basis';
-import { findRecurring, recurringTotals } from '@/lib/subscriptions';
+import { findRecurring, recurringTotals, unlinkedTransfers } from '@/lib/subscriptions';
 import { taxReserve, taxReserveYears, taxYears } from '@/lib/tax-reserve';
 import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
 import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
@@ -237,7 +237,8 @@ const PLAN_HISTORY_MONTHS = 6;
  * Everything the Plan tab shows: the monthly charges and deposits (findRecurring, personal and business),
  * their totals, and the cash-flow forecast for `horizonDays` from today's balances, with everyday spending
  * or without. With a business, the tax set-aside's amounts due within it count too: it loads from the first
- * of taxYears (as the Business tab does), else PLAN_HISTORY_MONTHS. Null while loading.
+ * of taxYears (as the Business tab does), else PLAN_HISTORY_MONTHS. And the recent transfers it leaves out
+ * for having no other side (unlinkedTransfers), so the tab can say so. Null while loading.
  */
 export function usePlan(horizonDays: number, withEveryday: boolean) {
   const { accounts, accountsById, categories, profile } = useFinance();
@@ -303,6 +304,7 @@ export function usePlan(horizonDays: number, withEveryday: boolean) {
       reserve,
       savingsCents,
       everyday,
+      unlinked: unlinkedTransfers(transactions, categories, accountIds, today),
     };
   }, [transactions, household, balances, receipts, invoices, accounts, accountsById, categories, businesses, registration, dismissed, savings, profile?.taxSetAsidePercent, today]);
 
