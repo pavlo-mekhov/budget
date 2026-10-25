@@ -1,6 +1,6 @@
 import { anchorPatch } from '../balances';
 import { importRecord } from '../imports';
-import { buildPdfTransactions, parseNeoStatement, statementBalanceDate, type PdfTextItem } from '../neo-pdf';
+import { buildPdfTransactions, parseNeoStatement, statementBalanceDate, type NeoStatement, type PdfTextItem } from '../neo-pdf';
 import { balanceDelta, balancesFrom, computedBalance, netWorth, reconcileStatements } from '../reconcile';
 
 import statementText from './fixtures/neo-statement.json';
@@ -9,7 +9,7 @@ const noon = (date: string) => {
   const [y, m, d] = date.split('-').map(Number);
   return new Date(y, m - 1, d, 12).getTime();
 };
-const tx = (accountId: string, date: string, amountCents: number, postedDate?: string) => ({ accountId, date, amountCents, ...(postedDate && { postedDate }) });
+const tx = (accountId: string, date: string, amountCents: number) => ({ accountId, date, amountCents });
 
 describe('computedBalance', () => {
   it('adds the transactions after the balance’s day, not the ones on or before it', () => {
@@ -23,12 +23,6 @@ describe('computedBalance', () => {
     const now = computedBalance(visa, [tx('visa', '2026-10-05', -2500), tx('visa', '2026-10-20', 50000)]);
     expect(now).toEqual({ cents: 50000 + 2500 - 50000, from: '2026-10-01', since: 2, basis: 'statement' });
     expect(balanceDelta({ amountCents: 0 }, 'credit')).toBe(0);
-  });
-
-  it('goes by the day a row posted: one bought before the balance’s day but posted after is added', () => {
-    const chq = { id: 'chq', type: 'chequing' as const, balanceCents: 100000, balanceUpdatedAt: noon('2026-10-03') };
-    const rows = [tx('chq', '2026-10-02', -5000, '2026-10-04'), tx('chq', '2026-10-01', -2000, '2026-10-03')];
-    expect(computedBalance(chq, rows)).toMatchObject({ cents: 95000, since: 1 });
   });
 
   it('is a PDF statement’s closing balance right after importing it, rows posted after its period included', () => {
@@ -61,12 +55,45 @@ describe('reconcileStatements', () => {
     expect(reconcileStatements({ id: 'other', type: 'chequing' }, imports, rows).checked).toBe(0);
   });
 
-  it('puts a row in the statement it posted in, not the one its transaction date falls in', () => {
+  describe('consecutive PDF statements', () => {
     const neo = { id: 'neo', type: 'chequing' as const };
-    // Bought Oct 31, posted Nov 2: on the November statement, not October's.
-    const rows = [tx('neo', '2026-10-31', -5000, '2026-11-02'), tx('neo', '2026-11-10', -1000)];
-    const imports = [statement('2026-10-31', 100000), statement('2026-11-30', 94000)];
-    expect(reconcileStatements(neo, imports, rows)).toEqual({ checked: 1, mismatches: [] });
+    const row = (date: string, postedDate: string, amountCents: number, balanceCents: number) => ({ date, postedDate, description: `ROW ${date}`, amountCents, balanceCents, page: 2 });
+    const pdf = (from: string, to: string, openingCents: number, rows: NeoStatement['rows']): NeoStatement => {
+      const closingCents = rows[rows.length - 1].balanceCents;
+      return { from, to, openingCents, closingCents, totalCreditsCents: 0, totalDebitsCents: 0, rows };
+    };
+    // A ends with a row from Jan 14 posted Jan 15; B starts with one from Jan 15, posted the same day.
+    const a = pdf('2026-12-15', '2027-01-14', 80130, [row('2027-01-14', '2027-01-15', -210, 79920)]);
+    const b = pdf('2027-01-15', '2027-02-14', 79920, [row('2027-01-15', '2027-01-15', -330, 79590), row('2027-02-01', '2027-02-02', -1000, 78590)]);
+    const imported = (s: NeoStatement, createdAt: number, opening = true) =>
+      importRecord(
+        { accountId: 'neo', format: 'pdf', fileName: `${s.to}.pdf`, statementBalance: { cents: s.closingCents, date: statementBalanceDate(s), ...(opening && { openingCents: s.openingCents }) } },
+        s.rows,
+        s.to,
+        createdAt
+      )!;
+    const rows = [...buildPdfTransactions(a, 'neo', [], new Set()), ...buildPdfTransactions(b, 'neo', [], new Set())];
+
+    it('dates a balance by the rows’ transaction dates, so the next statement’s first rows come after it', () => {
+      expect(statementBalanceDate(a)).toBe('2027-01-14');
+      expect(reconcileStatements(neo, [imported(a, 1), imported(b, 2)], rows)).toEqual({ checked: 1, mismatches: [] });
+      // Without opening balances, the rows dated between add up too.
+      expect(reconcileStatements(neo, [imported(a, 1, false), imported(b, 2, false)], rows)).toEqual({ checked: 1, mismatches: [] });
+      // A's balance plus B's rows is B's closing balance.
+      const account = { id: 'neo', type: 'chequing' as const, balanceCents: 0, balanceUpdatedAt: null };
+      const patch = anchorPatch(account, { cents: a.closingCents, date: statementBalanceDate(a), source: 'pdf' });
+      expect(computedBalance({ ...account, ...patch }, rows)).toMatchObject({ cents: 78590, since: 2 });
+    });
+
+    it('checks one’s opening balance against the closing balance before it, and finds a gap', () => {
+      // A statement between them is missing: B opens at $800.00, not A's $799.20.
+      const rowsFrom800 = b.rows.map((r) => ({ ...r, balanceCents: r.balanceCents + 80 }));
+      const later = pdf(b.from, b.to, 80000, rowsFrom800);
+      expect(reconcileStatements(neo, [imported(a, 1), imported(later, 2)], rows)).toEqual({
+        checked: 1,
+        mismatches: [{ from: '2027-01-14', to: '2027-02-14', expectedCents: 79920, statedCents: 80000 }],
+      });
+    });
   });
 
   it('keeps the most recent import of a day’s statement, whatever order they come in', () => {
@@ -84,8 +111,8 @@ describe('reconcileStatements', () => {
 });
 
 describe('balancesFrom and netWorth', () => {
-  it('loads from a month before the earliest balance or statement day, for rows posted after it but dated before', () => {
-    expect(balancesFrom([{ balanceUpdatedAt: noon('2026-10-03') }, { balanceUpdatedAt: null }], [{ statementBalance: { cents: 1, date: '2026-09-30' } }, {}])).toBe('2026-08-01');
+  it('loads from the earliest balance or statement day', () => {
+    expect(balancesFrom([{ balanceUpdatedAt: noon('2026-10-03') }, { balanceUpdatedAt: null }], [{ statementBalance: { cents: 1, date: '2026-09-30' } }, {}])).toBe('2026-09-30');
     expect(balancesFrom([{ balanceUpdatedAt: null }], [])).toBeNull();
   });
 

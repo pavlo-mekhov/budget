@@ -139,6 +139,7 @@ export default function AccountsScreen() {
       <AccountEditor
         visible={creating || editing !== null}
         account={editing}
+        balanceNowCents={editing ? balances?.get(editing.id)?.now?.cents : undefined}
         onClose={() => {
           setCreating(false);
           setEditing(null);

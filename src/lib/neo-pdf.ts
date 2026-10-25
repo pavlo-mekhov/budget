@@ -228,11 +228,14 @@ function capDescription(s: string): string {
 }
 
 /**
- * The day the closing balance is as of: the period's end, or a later posted date if a row printed has one.
- * The balance covers every row printed, so the rows posted after this day are the ones it doesn't include.
+ * The day the closing balance is as of: the period's end, or a later transaction date if a row printed has
+ * one. Neo seems to put rows on a statement by transaction date (a row from the period's last day, posted
+ * the day after, is on it), so the rows dated after this day are taken as the ones the balance doesn't
+ * include. That's to be checked against real statements; consecutive PDFs are checked by their opening
+ * balance instead (reconcileStatements), which doesn't depend on it.
  */
 export function statementBalanceDate(statement: Pick<NeoStatement, 'to' | 'rows'>): string {
-  return statement.rows.reduce((latest, r) => (r.postedDate > latest ? r.postedDate : latest), statement.to);
+  return statement.rows.reduce((latest, r) => (r.date > latest ? r.date : latest), statement.to);
 }
 
 /**
@@ -251,7 +254,6 @@ export function buildPdfTransactions(
     id: `pdf-${stableHash(`${accountId}|${r.date}|${r.amountCents}|${r.description.toUpperCase()}|${r.balanceCents}`)}`,
     accountId,
     date: r.date,
-    ...(r.postedDate !== r.date && { postedDate: r.postedDate }),
     amountCents: r.amountCents,
     description: r.description || 'Neo transaction',
     categoryId: categorize(r.description, r.amountCents, rules, validCategoryIds, ownNames).categoryId,

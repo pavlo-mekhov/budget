@@ -75,8 +75,11 @@ export interface ImportBatch {
   createdAt: number;
   /** The account fields this import changed, so undoing it can put them back. Absent when it changed none, and on older records. */
   accountChange?: AccountChange;
-  /** The balance the statement stated (OFX LEDGERBAL, a PDF's closing balance), stored like balanceCents. */
-  statementBalance?: { cents: number; date: string };
+  /**
+   * The balance the statement stated (OFX LEDGERBAL, a PDF's closing balance), stored like balanceCents.
+   * A PDF's opening balance too, stored the same way, to check it against the statement before.
+   */
+  statementBalance?: { cents: number; date: string; openingCents?: number };
 }
 
 export type ImportedAccountField = 'balanceCents' | 'balanceUpdatedAt' | 'balanceAnchor' | 'accountNumberLast4';
@@ -125,8 +128,6 @@ export interface Transaction {
   accountId: string;
   /** "YYYY-MM-DD" */
   date: string;
-  /** "YYYY-MM-DD" it posted to the account, when the statement prints a day other than `date` (PDF rows). */
-  postedDate?: string;
   /** Negative = money out, positive = money in. */
   amountCents: number;
   description: string;

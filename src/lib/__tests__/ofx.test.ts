@@ -1,7 +1,7 @@
 import { readFileSync } from 'fs';
 import { join } from 'path';
 
-import { anchorPatch, editedBalanceCents, editedBalanceUpdatedAt, storedBalanceCents } from '../balances';
+import { anchorPatch, editedBalanceCents, editedBalanceToSave, editedBalanceUpdatedAt, storedBalanceCents } from '../balances';
 import { defaultCategories } from '../defaults';
 import { stableHash } from '../hash';
 import { findCrossFormatRows } from '../imports';
@@ -223,6 +223,25 @@ describe('statement balances', () => {
     expect(renamed.balanceUpdatedAt).toBe(imported.balanceUpdatedAt);
     expect(anchorPatch(renamed, { cents: 99000, date: '2026-10-15', source: 'ofx' })?.balanceCents).toBe(99000);
     expect(editedBalanceUpdatedAt(imported, 100000, true, now)).toBe(now);
+  });
+
+  it('counts a balance typed over the balance now as entered, and leaves an untouched one as stored', () => {
+    const now = new Date(2026, 9, 24, 18).getTime();
+    const stored = { balanceCents: 100000, balanceUpdatedAt: new Date(2026, 9, 1, 12).getTime() };
+    // The editor shows the balance now, $950 (a $50 purchase since). A rename leaves the field untouched: the
+    // stored $1,000 and its day are saved as they were, so rows imported later for earlier days still count.
+    expect(editedBalanceToSave(stored, 95000, false)).toBe(100000);
+    expect(editedBalanceUpdatedAt(stored, 100000, true, now, false, 95000)).toBe(stored.balanceUpdatedAt);
+    // The bank says $1,000, the stored figure, so it's typed back: entered today.
+    expect(editedBalanceToSave(stored, 100000, true)).toBe(100000);
+    expect(editedBalanceUpdatedAt(stored, 100000, true, now, true, 95000)).toBe(now);
+    // Retyping the $950 shown confirms it: entered today too.
+    expect(editedBalanceUpdatedAt(stored, 95000, true, now, true, 95000)).toBe(now);
+    // Retyped, but the balance now is the stored one and unchanged: it keeps its day.
+    expect(editedBalanceUpdatedAt(stored, 100000, true, now, true, 100000)).toBe(stored.balanceUpdatedAt);
+    // A new account goes by whether a balance was typed.
+    expect(editedBalanceToSave(null, 5000, false)).toBe(5000);
+    expect(editedBalanceUpdatedAt(null, 5000, true, now, false)).toBe(now);
   });
 
   it('keeps a card in credit in credit when the account editor saves it unchanged', () => {

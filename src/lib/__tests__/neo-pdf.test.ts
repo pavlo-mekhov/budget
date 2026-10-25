@@ -86,18 +86,20 @@ describe('buildPdfTransactions', () => {
     expect(txs.find((t) => t.description === 'TIM HORTONS #2231')?.categoryId).toBe('coffee');
   });
 
-  it('keeps the posted date only where it isn’t the transaction date', () => {
+  it('dates a row by its transaction date', () => {
     const txs = buildPdfTransactions(parseNeoStatement(pages), 'neo', [], validIds);
-    expect(txs.find((t) => t.description === 'TIM HORTONS #2231')).toMatchObject({ date: '2027-01-14', postedDate: '2027-01-15' });
-    expect(txs.find((t) => t.description === 'Transfer from Savings')).not.toHaveProperty('postedDate');
+    expect(txs.find((t) => t.description === 'TIM HORTONS #2231')).toMatchObject({ date: '2027-01-14' });
+    expect(txs.find((t) => t.description === 'TIM HORTONS #2231')).not.toHaveProperty('postedDate');
   });
 });
 
 describe('statementBalanceDate', () => {
-  it('is the period’s end, or the latest posted date printed after it', () => {
+  it('is the period’s end, or the latest transaction date printed after it', () => {
     const s = parseNeoStatement(pages);
-    // The fixture prints a row posted Jan 20, after the period ends on Jan 14: the closing balance includes it.
+    // The fixture prints a row from Jan 20, after the period ends on Jan 14: the closing balance includes it.
     expect(statementBalanceDate(s)).toBe('2027-01-20');
     expect(statementBalanceDate({ ...s, rows: s.rows.slice(0, 6) })).toBe('2027-01-14');
+    // A row from Jan 14 posted Jan 15 doesn't move it: rows on the next statement from Jan 15 are after it.
+    expect(statementBalanceDate({ ...s, rows: s.rows.slice(0, 7) })).toBe('2027-01-14');
   });
 });

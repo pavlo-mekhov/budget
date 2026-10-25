@@ -337,8 +337,15 @@ export default function ImportScreen() {
           format: fromOfx ? 'ofx' : fromPdf ? 'pdf' : 'csv',
           fileName: fileName ?? '',
           ...(change && { accountChange: change }),
-          // Kept per import, so each statement can be checked against the one before (reconcile.ts).
-          ...(anchor && { statementBalance: { cents: anchor.cents, date: anchor.date } }),
+          // Kept per import, so each statement can be checked against the one before (reconcile.ts): a PDF's
+          // opening balance against the previous statement's closing one.
+          ...(anchor && {
+            statementBalance: {
+              cents: anchor.cents,
+              date: anchor.date,
+              ...(anchor.source === 'pdf' && neo && { openingCents: storedBalanceCents(neo.openingCents, account.type, false) }),
+            },
+          }),
         }
       );
       if (patch) {

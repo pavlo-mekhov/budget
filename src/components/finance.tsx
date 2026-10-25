@@ -6,7 +6,7 @@ import { useFinance } from '@/data/finance';
 import { isCreatedSide, unlink } from '@/data/transfer-actions';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
-import { editedBalanceCents, editedBalanceUpdatedAt } from '@/lib/balances';
+import { editedBalanceCents, editedBalanceToSave, editedBalanceUpdatedAt } from '@/lib/balances';
 import { normalizePattern, rulePatternFor } from '@/lib/categorize';
 import { addMonths, formatDay, formatMonth, monthKey, parseDate, todayISO } from '@/lib/dates';
 import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
@@ -413,6 +413,8 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
 interface AccountEditorProps {
   visible: boolean;
   account: Account | null;
+  /** The account's balance now (stored plus the transactions since), shown instead of the stored one. */
+  balanceNowCents?: number;
   onClose: () => void;
   /** Gets the type too: a listener on accounts may not have seen the new one yet. */
   onSaved?: (id: string, type: Account['type']) => void;
@@ -423,7 +425,7 @@ export function AccountEditor(props: AccountEditorProps) {
   return <AccountForm key={props.account?.id ?? 'new'} {...props} />;
 }
 
-function AccountForm({ visible, account, onClose, onSaved }: AccountEditorProps) {
+function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: AccountEditorProps) {
   const { store, profile } = useFinance();
   const businesses = profile?.businesses ?? [];
   const [name, setName] = useState(account?.name ?? '');
@@ -432,8 +434,12 @@ function AccountForm({ visible, account, onClose, onSaved }: AccountEditorProps)
   const [businessId, setBusinessId] = useState(account?.businessId && businesses.some((b) => b.id === account.businessId) ? account.businessId : '');
   const [type, setType] = useState<Account['type']>(account?.type ?? 'chequing');
   const [currency, setCurrency] = useState<Account['currency']>(account?.currency ?? 'CAD');
-  const [balance, setBalance] = useState(account ? centsToInput(account.balanceCents) : '');
-  const [balanceNegative, setBalanceNegative] = useState(!!account && account.balanceCents < 0);
+  // The figure shown at first, and whether it was typed in or its sign flipped: untouched, the stored
+  // balance is saved as it was (editedBalanceUpdatedAt).
+  const [shownCents] = useState(account ? (balanceNowCents ?? account.balanceCents) : 0);
+  const [balance, setBalance] = useState(account ? centsToInput(shownCents) : '');
+  const [balanceNegative, setBalanceNegative] = useState(shownCents < 0);
+  const [balanceTouched, setBalanceTouched] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -443,7 +449,7 @@ function AccountForm({ visible, account, onClose, onSaved }: AccountEditorProps)
     if (!name.trim()) return setError('Give the account a name.');
     const cents = balance.trim() ? parseUserMoney(balance) : 0;
     if (cents == null) return setError('Balance should be a number, like 1250.00.');
-    const balanceCents = editedBalanceCents(cents, balanceNegative);
+    const balanceCents = editedBalanceToSave(account, editedBalanceCents(cents, balanceNegative), balanceTouched);
     setSaving(true);
     try {
       const id = await store.saveAccount({
@@ -453,7 +459,7 @@ function AccountForm({ visible, account, onClose, onSaved }: AccountEditorProps)
         type,
         currency,
         balanceCents,
-        balanceUpdatedAt: editedBalanceUpdatedAt(account, balanceCents, !!balance.trim(), Date.now()),
+        balanceUpdatedAt: editedBalanceUpdatedAt(account, balanceCents, !!balance.trim(), Date.now(), balanceTouched, shownCents),
         businessId: businessId || null,
       });
       onSaved?.(id, type);
@@ -505,7 +511,10 @@ function AccountForm({ visible, account, onClose, onSaved }: AccountEditorProps)
         label={liability ? (balanceNegative ? 'Amount in credit' : 'Amount owed') : 'Current balance'}
         prefix="$"
         value={balance}
-        onChangeText={setBalance}
+        onChangeText={(text) => {
+          setBalance(text);
+          setBalanceTouched(true);
+        }}
         inputMode="decimal"
         placeholder="0.00"
         hint="Update this whenever you check your bank. Automatic balances come with bank linking."
@@ -514,7 +523,10 @@ function AccountForm({ visible, account, onClose, onSaved }: AccountEditorProps)
         multiple
         options={[{ value: 'neg', label: liability ? 'In credit (the bank owes you)' : 'Balance is overdrawn (negative)' }]}
         value={balanceNegative ? ['neg'] : []}
-        onChange={() => setBalanceNegative((v) => !v)}
+        onChange={() => {
+          setBalanceNegative((v) => !v);
+          setBalanceTouched(true);
+        }}
       />
       {currency === 'USD' ? (
         <ThemedText type="small" themeColor="textSecondary">
