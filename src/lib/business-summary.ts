@@ -1,7 +1,7 @@
 import { businessOf } from './business';
 import type { HstRows } from './hst';
-import { INVOICE_SALES_LINE, invoiceRowId, invoicesIn, isInvoicePayment, revenueBasisOf } from './revenue-basis';
-import type { Account, Business, Category, Currency, Invoice, RevenueBasis, T2125Line, Transaction } from './types';
+import { INVOICE_SALES_LINE, invoiceBasis, invoiceBasisIds, invoiceRowId, invoicesIn, isInvoicePayment } from './revenue-basis';
+import type { Account, Business, Category, Currency, Invoice, InvoicePayment, RevenueBasis, T2125Line, Transaction } from './types';
 
 /**
  * A business's year on its revenue basis (revenue-basis.ts). Cash: money counted on the day it moved.
@@ -69,8 +69,9 @@ export interface BusinessSummary {
   invoicePayments: { count: number; cents: number };
   /**
    * 'invoices' basis: deposits on the sales line (8000) not tied to an invoice, which are counted as revenue
-   * as they land. One may be a payment on an invoice not matched yet (or on last year's invoice), which would
-   * then be counted twice. Not the ones the user said aren't invoice payments.
+   * as they land. One may be a payment on an invoice from the switch on not matched yet, which would then be
+   * counted twice (one paying an invoice from before it rightly counts). Not the ones the user said aren't
+   * invoice payments. A year before the switch is on the cash basis, so has none.
    */
   unmatchedSales: { count: number; cents: number };
 }
@@ -89,8 +90,10 @@ export interface BusinessSummary {
  * on them, which leaves the 1% credit and the flat rate's margin in income; expenses keep their HST, as no
  * ITC is claimed on them, and a capital purchase is counted less its ITC (its capital cost for CCA).
  *
- * On the 'invoices' basis (the business's revenueBasis), `invoices` are the synced ones (any business's;
- * the business's own are picked out): see BusinessSummary.invoices. Without `hst`, or issued before
+ * On the 'invoices' basis (the business's revenueBasis, from the year in its revenueBasisFrom on), `invoices`
+ * are the synced ones (any business's; the business's own are picked out): see BusinessSummary.invoices.
+ * `payments` are the ones recorded on them, which say which invoice a matched deposit pays (isInvoicePayment).
+ * Without `hst`, or issued before
  * registration took effect, an invoice counts at its total, as no HST was charged; with it, at its subtotal
  * (Quick Method: its total less what's remitted on it, as for a deposit).
  */
@@ -98,11 +101,12 @@ export function summarizeBusiness(
   transactions: Transaction[],
   categories: Category[],
   accountsById: Map<string, Pick<Account, 'businessId' | 'currency'>>,
-  businesses: Pick<Business, 'id' | 'revenueBasis'>[],
+  businesses: Pick<Business, 'id' | 'revenueBasis' | 'revenueBasisFrom'>[],
   businessId: string,
   year: string,
-  options: { hst?: HstRows; invoices?: Invoice[] } = {}
+  options: { hst?: HstRows; invoices?: Invoice[]; payments?: InvoicePayment[] } = {}
 ): BusinessSummary {
+  const basis = invoiceBasis(businesses, options.invoices, options.payments);
   const categoriesById = new Map(categories.map((c) => [c.id, c]));
   const byId = new Map(transactions.map((t) => [t.id, t]));
   const owner = (t: Transaction) => businessOf(t, accountsById, businesses);
@@ -125,7 +129,7 @@ export function summarizeBusiness(
     months: [],
     hstOffRevenueCents: 0,
     hstOffCostsCents: 0,
-    basis: revenueBasisOf(businesses.find((b) => b.id === businessId)),
+    basis: invoiceBasisIds(basis, year).has(businessId) ? 'invoices' : 'cash',
     invoices: null,
     invoicePayments: { count: 0, cents: 0 },
     unmatchedSales: { count: 0, cents: 0 },
@@ -151,7 +155,7 @@ export function summarizeBusiness(
     const currency = accountsById.get(t.accountId)?.currency ?? 'CAD';
     // Money for invoices, whatever its category: the invoices are the revenue. One in another currency is
     // left out without a word, as its invoice (in that currency too) is the one listed as not counted.
-    if (onInvoices && isInvoicePayment(t)) {
+    if (isInvoicePayment(basis, t, businessId)) {
       if (currency === 'CAD') {
         s.invoicePayments.count++;
         s.invoicePayments.cents += t.amountCents;
@@ -206,7 +210,8 @@ export function summarizeBusiness(
     const amount = (line.kind === 'income' ? t.amountCents : -t.amountCents) - off;
     const deductible = line.kind === 'expense' ? Math.round((amount * (line.deductiblePercent ?? 100)) / 100) : amount;
     addLine(line, category.name, amount, deductible);
-    if (onInvoices && line.line === INVOICE_SALES_LINE && t.amountCents > 0 && !t.notInvoicePayment) {
+    // A deposit tied to an invoice from before the switch counts here, rightly, and isn't unmatched.
+    if (onInvoices && line.line === INVOICE_SALES_LINE && t.amountCents > 0 && !t.notInvoicePayment && !t.invoicePaymentIds?.length && !t.invoiceIds?.length) {
       s.unmatchedSales.count++;
       s.unmatchedSales.cents += t.amountCents;
     }

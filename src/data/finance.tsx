@@ -163,7 +163,7 @@ export function useTransactions(range: DateRange) {
 }
 
 const NO_RECEIPTS: ReceiptTaxes = new Map();
-const NO_INVOICES: Invoice[] = [];
+const NO_INVOICES: InvoiceData = { invoices: [], payments: [], failed: false };
 
 /**
  * The tax on the read receipts these rows have attached, for the GST/HST return. Watched, so a receipt
@@ -255,7 +255,7 @@ export function usePlan(horizonDays: number, withEveryday: boolean) {
   const balances = useAccountBalances();
   // A business counting revenue from invoices needs them for the tax set-aside; the rest don't wait for them.
   const invoiceData = useInvoiceData();
-  const invoices = businesses.some((b) => revenueBasisOf(b) === 'invoices') ? (invoiceData?.invoices ?? null) : NO_INVOICES;
+  const invoices = businesses.some((b) => revenueBasisOf(b) === 'invoices') ? invoiceData : NO_INVOICES;
 
   // The tax savings account counts while it's an asset in CAD, as on the Business tab; its money is kept
   // for tax, so it's out of the forecast's total and pays the tax first.
@@ -281,7 +281,8 @@ export function usePlan(horizonDays: number, withEveryday: boolean) {
             businesses,
             registration,
             receipts: receipts ?? new Map(),
-            invoices,
+            invoices: invoices.invoices,
+            payments: invoices.payments,
           }),
           registration,
           businesses,
@@ -320,25 +321,36 @@ export function usePlan(horizonDays: number, withEveryday: boolean) {
   }, [found, today, horizonDays, withEveryday, savings]);
 }
 
+export interface InvoiceData {
+  invoices: Invoice[];
+  payments: InvoicePayment[];
+  /** Watching either failed, so they show as none: revenue from invoices may be missing. */
+  failed: boolean;
+}
+
 /**
  * Every business's synced invoices and their payments; null while loading.
  * Only the profile's businesses': a deleted business's stay stored (the app can't delete them) but aren't shown.
  */
-export function useInvoiceData() {
+export function useInvoiceData(): InvoiceData | null {
   const { store, profile } = useFinance();
   const [invoices, setInvoices] = useState<Invoice[] | null>(null);
   const [payments, setPayments] = useState<InvoicePayment[] | null>(null);
+  // The store whose watch failed: a new one (signing in again) starts afresh.
+  const [failedStore, setFailedStore] = useState<FinanceStore | null>(null);
   useEffect(() => {
-    const subs = [store.watchInvoices(setInvoices), store.watchInvoicePayments(setPayments)];
+    const failed = () => setFailedStore(store);
+    const subs = [store.watchInvoices(setInvoices, failed), store.watchInvoicePayments(setPayments, failed)];
     return () => subs.forEach((unsub) => unsub());
   }, [store]);
   const businesses = profile?.businesses;
+  const failed = failedStore === store;
   return useMemo(() => {
     if (!invoices || !payments) return null;
     const ids = new Set((businesses ?? []).map((b) => b.id));
     const own = <T extends { businessId: string }>(rows: T[]) => rows.filter((r) => ids.has(r.businessId));
-    return { invoices: own(invoices), payments: own(payments) };
-  }, [invoices, payments, businesses]);
+    return { invoices: own(invoices), payments: own(payments), failed };
+  }, [invoices, payments, businesses, failed]);
 }
 
 /** How far back the Invoices screen loads deposits when there's nothing synced to start from. */

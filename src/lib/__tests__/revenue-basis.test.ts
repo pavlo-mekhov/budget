@@ -2,9 +2,9 @@ import { missingBusinessCategories } from '../business';
 import { summarizeBusiness } from '../business-summary';
 import { defaultCategories } from '../defaults';
 import { hstPeriods, hstReturn, hstRows, smallSupplier, type HstLines } from '../hst';
-import { invoiceBasisIds, invoiceRowId, invoicesIn, isInvoicePayment, revenueBasisOf } from '../revenue-basis';
+import { invoiceBasis, invoiceBasisFrom, invoiceBasisIds, invoiceRowId, invoicesIn, isInvoicePayment, revenueBasisIn, revenueBasisOf } from '../revenue-basis';
 import { taxReserve, taxReserveYears } from '../tax-reserve';
-import type { Business, HstRegistration, Invoice, Transaction } from '../types';
+import type { Business, HstRegistration, Invoice, InvoicePayment, Transaction } from '../types';
 
 const personal = defaultCategories();
 const categories = [...personal, ...missingBusinessCategories(personal)];
@@ -13,8 +13,8 @@ const accountsById = new Map<string, { businessId: string | null; currency: 'CAD
   ['acme-usd', { businessId: 'acme', currency: 'USD' }],
   ['side-chq', { businessId: 'side', currency: 'CAD' }],
 ]);
-// Acme counts revenue from its invoices; Side stays on the cash basis.
-const acme: Business = { id: 'acme', name: 'Acme', revenueBasis: 'invoices' };
+// Acme counts revenue from its invoices, from 2025 on; Side stays on the cash basis.
+const acme: Business = { id: 'acme', name: 'Acme', revenueBasis: 'invoices', revenueBasisFrom: '2025-01-01' };
 const side: Business = { id: 'side', name: 'Side' };
 const businesses = [acme, side];
 const allCash: Business[] = [{ id: 'acme', name: 'Acme' }, side];
@@ -55,14 +55,28 @@ const lines = (r: HstLines) => [r.line101Cents, r.line103Cents, r.line106Cents, 
 describe('revenue basis helpers', () => {
   it('is cash unless set to invoices', () => {
     expect([undefined, {}, { revenueBasis: 'cash' as const }, { revenueBasis: 'invoices' as const }].map(revenueBasisOf)).toEqual(['cash', 'cash', 'cash', 'invoices']);
-    expect([...invoiceBasisIds(businesses)]).toEqual(['acme']);
+    expect([...invoiceBasisIds(invoiceBasis(businesses), '2026')]).toEqual(['acme']);
+    expect([...invoiceBasisIds(invoiceBasis(businesses), '2024')]).toEqual([]);
+  });
+
+  it('starts the invoices basis on the first day of the year saved, else of this year', () => {
+    expect(invoiceBasisFrom(acme)).toBe('2025-01-01');
+    expect(invoiceBasisFrom({ revenueBasis: 'invoices' }, '2026-10-25')).toBe('2026-01-01');
+    expect(invoiceBasisFrom({ revenueBasis: 'invoices', revenueBasisFrom: null }, '2027-03-01')).toBe('2027-01-01');
+    expect(invoiceBasisFrom({ revenueBasis: 'cash', revenueBasisFrom: '2025-01-01' })).toBeNull();
+    expect(['2024', '2025', '2026'].map((y) => revenueBasisIn(acme, y))).toEqual(['cash', 'invoices', 'invoices']);
   });
 
   it('takes a deposit with payments or invoices tied to it as money for invoices', () => {
-    expect(isInvoicePayment({ amountCents: 100, invoicePaymentIds: ['p'] })).toBe(true);
-    expect(isInvoicePayment({ amountCents: 100, invoiceIds: ['i'] })).toBe(true);
-    expect(isInvoicePayment({ amountCents: 100, invoicePaymentIds: [], invoiceIds: [] })).toBe(false);
-    expect(isInvoicePayment({ amountCents: -100, invoicePaymentIds: ['p'] })).toBe(false);
+    const basis = invoiceBasis(businesses);
+    const paid = (t: Partial<Transaction>, businessId = 'acme') => isInvoicePayment(basis, { date: '2026-02-01', amountCents: 100, ...t }, businessId);
+    expect(paid({ invoicePaymentIds: ['p'] })).toBe(true);
+    expect(paid({ invoiceIds: ['i'] })).toBe(true);
+    expect(paid({ invoicePaymentIds: [], invoiceIds: [] })).toBe(false);
+    expect(paid({ amountCents: -100, invoicePaymentIds: ['p'] })).toBe(false);
+    // Before the basis starts, and for a business on the cash basis, it's revenue.
+    expect(paid({ date: '2024-12-31', invoicePaymentIds: ['p'] })).toBe(false);
+    expect(paid({ invoicePaymentIds: ['p'] }, 'side')).toBe(false);
   });
 
   it('sorts a period’s invoices into counted, void and other currencies', () => {
@@ -308,5 +322,101 @@ describe('smallSupplier with revenue from invoices', () => {
       smallSupplier([], categories, accountsById, businesses, registration, '2026', '2026-10-25', taxed).quarters.find((q) => q.quarter === '2026-Q1')!.cents;
     expect(run({ registered: true })).toBe(100000);
     expect(run(undefined)).toBe(113000);
+  });
+});
+
+describe('switching to invoices from a year on', () => {
+  // Switched in October 2026, from 2026: 2025 was filed on the cash basis.
+  const switched: Business = { id: 'acme', name: 'Acme', revenueBasis: 'invoices', revenueBasisFrom: '2026-01-01' };
+  const sw = [switched, side];
+  const pay = (id: string, invoiceId: string, amountCents: number, date: string): InvoicePayment => ({
+    id,
+    businessId: 'acme',
+    invoiceId,
+    amountCents,
+    date,
+    method: 'etransfer',
+    reference: null,
+    receivedAt: 0,
+  });
+  const invoices = [inv('EARLY', '2025-05-01', 20000, 2600), inv('OLD', '2025-12-15', 100000, 13000), inv('NEW', '2026-03-01', 50000, 6500)];
+  const payments = [pay('p-early', 'EARLY', 22600, '2025-06-01'), pay('p-old', 'OLD', 113000, '2026-11-10'), pay('p-new', 'NEW', 56500, '2026-03-20')];
+  const txs = [
+    tx('dep-early', 'acme-chq', '2025-06-01', 22600, 'biz-sales', { invoicePaymentIds: ['p-early'] }),
+    // The reviewer's case: last year's invoice, paid after the switch.
+    tx('dep-old', 'acme-chq', '2026-11-10', 113000, 'biz-sales', { invoicePaymentIds: ['p-old'] }),
+    tx('dep-new', 'acme-chq', '2026-03-20', 56500, 'biz-sales', { invoicePaymentIds: ['p-new'] }),
+  ];
+  const summary = (year: string, options: Parameters<typeof summarizeBusiness>[6] = { invoices, payments }, t = txs) =>
+    summarizeBusiness(t, categories, accountsById, sw, 'acme', year, options);
+
+  it('counts a deposit paying an invoice from before the switch as revenue when it lands, once', () => {
+    const s = summary('2026');
+    expect(s.basis).toBe('invoices');
+    // dep-old's money, and NEW (not dep-new, its payment).
+    expect(s.revenueCents).toBe(113000 + 56500);
+    expect(s.invoices?.list.map((i) => i.id)).toEqual(['NEW']);
+    expect(s.invoicePayments).toEqual({ count: 1, cents: 56500 });
+    // Tied to an invoice, so not flagged as a sale that may be counted twice.
+    expect(s.unmatchedSales).toEqual({ count: 0, cents: 0 });
+    // 2025 is on the cash basis: OLD isn't counted there, so dep-old in 2026 is its only count.
+    expect(summary('2025').invoices).toBeNull();
+    expect(summary('2025').revenueCents).toBe(22600);
+  });
+
+  it('does the same for a deposit the user tied to the invoice, before its payment was recorded', () => {
+    const said = [tx('dep-old', 'acme-chq', '2026-11-10', 113000, 'biz-sales', { invoiceIds: ['OLD'] })];
+    expect(summary('2026', { invoices, payments: [] }, said).revenueCents).toBe(113000 + 56500);
+    // One paying invoices from both sides of the switch counts in full.
+    const both = [tx('dep-both', 'acme-chq', '2026-11-10', 169500, 'biz-sales', { invoiceIds: ['OLD', 'NEW'] })];
+    expect(summary('2026', { invoices, payments: [] }, both).revenueCents).toBe(169500 + 56500);
+    // A payment not loaded is taken as one on an invoice from the switch on.
+    expect(summary('2026', { invoices, payments: [] }).revenueCents).toBe(56500);
+  });
+
+  it('keeps a year before the switch wholly on the cash basis', () => {
+    const s = summary('2025');
+    expect(s.basis).toBe('cash');
+    expect(s.invoicePayments).toEqual({ count: 0, cents: 0 });
+    expect(s.lines.map((l) => [l.line, l.names, l.amountCents])).toEqual([['8000', ['Sales, fees & commissions'], 22600]]);
+    const registration: HstRegistration = { registered: true };
+    const hst2025 = hstRows(txs, categories, accountsById, sw, registration, '2025', new Map(), invoices, payments);
+    expect(hst2025.rows.map((r) => [r.id, r.taxCents, r.taxFrom])).toEqual([['dep-early', 2600, null]]);
+  });
+
+  it('takes the HST on a pre-switch invoice’s payment from the deposit, and on a later invoice from the invoice', () => {
+    const registration: HstRegistration = { registered: true };
+    const hst = hstRows(txs, categories, accountsById, sw, registration, '2026', new Map(), invoices, payments);
+    expect(hst.rows.map((r) => [r.id, r.taxCents, r.taxFrom])).toEqual([
+      ['invoice:acme:NEW', 6500, 'invoice'],
+      ['dep-old', 13000, null],
+    ]);
+    const r = hstReturn(hst, registration, hstPeriods(undefined, '2026')[0], sw);
+    expect(lines(r)).toEqual([150000, 19500, 0, 19500]);
+    expect(summary('2026', { hst, invoices, payments }).revenueCents).toBe(150000);
+    const years = taxReserveYears({ years: ['2025', '2026'], parts: txs, categories, accountsById, businesses: sw, registration, receipts: new Map(), invoices, payments });
+    expect(years.map((y) => y.netIncomeCents[0])).toEqual([20000, 150000]);
+  });
+
+  it('uses each quarter’s own basis in a run of four that spans the switch', () => {
+    // A run of four ending in 2026-Q1 starts in 2025-Q2, on the cash basis.
+    const early = [
+      tx('dep-early', 'acme-chq', '2025-06-01', 22600, 'biz-sales', { invoicePaymentIds: ['p-early'] }),
+      tx('dep-q4', 'acme-chq', '2025-12-20', 10000, 'biz-sales'),
+      ...txs.slice(1),
+    ];
+    const test = smallSupplier(early, categories, accountsById, sw, undefined, '2026', '2026-12-31', invoices, payments);
+    expect(Object.fromEntries(test.quarters.map((q) => [q.quarter, q.cents]))).toEqual({
+      // Cash: the deposits, matched or not; EARLY and OLD themselves aren't counted.
+      '2025-Q2': 22600,
+      '2025-Q3': 0,
+      '2025-Q4': 10000,
+      // Invoices: NEW, not dep-new; dep-old pays OLD, from before the switch, so it counts as it lands.
+      '2026-Q1': 56500,
+      '2026-Q2': 0,
+      '2026-Q3': 0,
+      '2026-Q4': 113000,
+    });
+    expect(test.highest).toEqual({ from: '2026-Q1', to: '2026-Q4', cents: 169500 });
   });
 });

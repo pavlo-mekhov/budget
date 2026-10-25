@@ -83,10 +83,10 @@ export interface FinanceStore {
 
   /**
    * Every business's invoices and the payments recorded on them, as the invoicing platform sent them (only the
-   * invoiceWebhook function writes them; the app reads). Empty if watching fails, and in the demo.
+   * invoiceWebhook function writes them; the app reads). Empty if watching fails (onError then runs), and in the demo.
    */
-  watchInvoices(cb: (invoices: Invoice[]) => void): Unsubscribe;
-  watchInvoicePayments(cb: (payments: InvoicePayment[]) => void): Unsubscribe;
+  watchInvoices(cb: (invoices: Invoice[]) => void, onError?: () => void): Unsubscribe;
+  watchInvoicePayments(cb: (payments: InvoicePayment[]) => void, onError?: () => void): Unsubscribe;
   /** Where the invoicing platform posts a business's invoices and payments; null where sync isn't available (the demo). */
   invoiceWebhookUrl(businessId: string): string | null;
   /**

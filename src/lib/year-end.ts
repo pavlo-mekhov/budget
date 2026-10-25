@@ -1,9 +1,9 @@
 import { businessOf } from './business';
 import { summarizeBusiness, type BusinessSummary } from './business-summary';
 import { hstPeriods, hstReturn, hstRows, type HstLines, type HstRows, type ReceiptTaxes } from './hst';
-import { invoiceBasisIds, invoiceRowId, invoicesIn, isInvoicePayment, revenueBasisOf } from './revenue-basis';
+import { invoiceBasis, invoiceBasisIds, invoiceRowId, invoicesIn, isInvoicePayment, type InvoiceBasis } from './revenue-basis';
 import { partOf, rowIdOf } from './splits';
-import type { Account, Business, Category, HstRegistration, Invoice, Transaction } from './types';
+import type { Account, Business, Category, HstRegistration, Invoice, InvoicePayment, Transaction } from './types';
 
 /**
  * The year-end pack: one CSV for the accountant with the year's T2125 summary for each business, the
@@ -76,6 +76,8 @@ export interface YearEndInput {
   receipts: ReceiptTaxes;
   /** The synced invoices (useInvoiceData), for the businesses on the 'invoices' basis. */
   invoices?: Invoice[];
+  /** The payments recorded on them: which invoice a matched deposit pays. */
+  payments?: InvoicePayment[];
 }
 
 interface Built {
@@ -87,17 +89,20 @@ interface Built {
   rows: { t: Transaction; businessId: string }[];
   /** How many parts each split row has, by its stored ID. */
   partCounts: Map<string, number>;
-  /** The businesses on the 'invoices' basis. */
+  /** The businesses on the 'invoices' basis in the year, and what tells their invoice payments apart. */
   onInvoices: Set<string>;
+  basis: InvoiceBasis;
 }
 
 function build(input: YearEndInput): Built {
   const { year, businesses, parts, categories, accountsById, registration, receipts } = input;
   const invoices = input.invoices ?? [];
-  const hst = registration?.registered ? hstRows(parts, categories, accountsById, businesses, registration, year, receipts, invoices) : null;
+  const payments = input.payments ?? [];
+  const basis = invoiceBasis(businesses, invoices, payments);
+  const hst = registration?.registered ? hstRows(parts, categories, accountsById, businesses, registration, year, receipts, invoices, payments) : null;
   const summaries = businesses.map((business) => ({
     business,
-    summary: summarizeBusiness(parts, categories, accountsById, businesses, business.id, year, { hst: hst ?? undefined, invoices }),
+    summary: summarizeBusiness(parts, categories, accountsById, businesses, business.id, year, { hst: hst ?? undefined, invoices, payments }),
   }));
   const order = new Map(businesses.map((b, i) => [b.id, i]));
   const rows = parts
@@ -111,11 +116,11 @@ function build(input: YearEndInput): Built {
     const part = partOf(p.id);
     if (part) partCounts.set(part.rowId, (partCounts.get(part.rowId) ?? 0) + 1);
   }
-  return { input, hst, summaries, categoriesById: new Map(categories.map((c) => [c.id, c])), rows, partCounts, onInvoices: invoiceBasisIds(businesses) };
+  return { input, hst, summaries, categoriesById: new Map(categories.map((c) => [c.id, c])), rows, partCounts, onInvoices: invoiceBasisIds(basis, year), basis };
 }
 
-/** Is this row money for invoices of a business on the 'invoices' basis, so not counted as revenue? */
-const paysInvoices = (b: Built, t: Transaction, businessId: string) => b.onInvoices.has(businessId) && isInvoicePayment(t);
+/** Is this row money for invoices of a business on the 'invoices' basis, so not counted as revenue (isInvoicePayment)? */
+const paysInvoices = (b: Built, t: Transaction, businessId: string) => isInvoicePayment(b.basis, t, businessId);
 
 const nameOf = (b: Built, businessId: string) => b.input.businesses.find((x) => x.id === businessId)?.name ?? '';
 const accountName = (b: Built, t: Transaction) => b.input.accountsById.get(t.accountId)?.name ?? '(deleted account)';
@@ -148,9 +153,9 @@ function headerSection(b: Built): Field[][] {
     ...b.input.businesses.map((x) => [
       'Basis',
       `${x.name}: ${
-        revenueBasisOf(x) === 'invoices'
-          ? 'revenue from invoices, on the invoice date (accrual); deposits paying them are not counted again; other money on the day it moved'
-          : 'cash basis, money counted on the day it moved'
+        b.onInvoices.has(x.id)
+          ? `revenue from invoices, on the invoice date (accrual), from ${b.basis.from.get(x.id)!.slice(0, 4)}; deposits paying them are not counted again (those paying earlier invoices are); other money on the day it moved`
+          : `cash basis, money counted on the day it moved${b.basis.from.has(x.id) ? ` (revenue from invoices from ${b.basis.from.get(x.id)!.slice(0, 4)})` : ''}`
       }`,
     ]),
     ['Note', 'Amounts in CAD; rows and invoices in other currencies are listed but not counted.'],

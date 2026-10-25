@@ -132,6 +132,11 @@ export interface Business {
   webhookSecretAt?: number;
   /** How its revenue is counted: from deposits on the day they land, or from its synced invoices on their dates (see revenue-basis.ts). Unset: cash. */
   revenueBasis?: RevenueBasis;
+  /**
+   * On the 'invoices' basis: the first fiscal year on it, as its first day ("YYYY-01-01"). Earlier years stay
+   * on the cash basis, as they were filed. Unset (or null) on 'invoices': this year (see invoiceBasisFrom).
+   */
+  revenueBasisFrom?: string | null;
 }
 
 /** firestore.rules rejects a longer list of businesses: it checks each one by its index, as rules can't loop. */

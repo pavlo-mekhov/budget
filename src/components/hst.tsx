@@ -15,7 +15,7 @@ import {
   type SmallSupplier,
 } from '@/lib/hst';
 import { formatMoney } from '@/lib/money';
-import { revenueBasisOf } from '@/lib/revenue-basis';
+import { revenueBasisIn } from '@/lib/revenue-basis';
 import type { Business, HstRegistration } from '@/lib/types';
 
 const money = (cents: number) => formatMoney(cents);
@@ -55,7 +55,7 @@ export function HstReturnCard({
   const purchases = r.fromReceipts + r.estimated;
   const several = businesses.length > 1;
   // Where each business's HST collected comes from: its invoices' own tax, or estimated from its deposits.
-  const fromInvoices = (b: Pick<Business, 'revenueBasis'>) => revenueBasisOf(b) === 'invoices';
+  const fromInvoices = (b: Business) => revenueBasisIn(b, year) === 'invoices';
   const allInvoices = businesses.every(fromInvoices);
   const someInvoices = businesses.some(fromInvoices);
   const salesFrom = allInvoices ? 'From invoices' : someInvoices ? 'From invoices, or estimated from deposits (see each business)' : 'Estimated from deposits';

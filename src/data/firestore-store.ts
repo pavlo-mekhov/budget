@@ -118,16 +118,18 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
   }
 
   /**
-   * Watch a collection the app only reads: a failure (the rules not deployed yet, say) shows as none. An invoice's
-   * or payment's stored `id` (the platform's) replaces its document ID (`<businessId>:<id>`) in fromDoc.
+   * Watch a collection the app only reads: a failure (the rules not deployed yet, say) shows as none, and onError
+   * runs so a screen counting on them can say so. An invoice's or payment's stored `id` (the platform's) replaces
+   * its document ID (`<businessId>:<id>`) in fromDoc.
    */
-  function watchAll<T>(name: 'invoices' | 'invoicePayments', cb: (rows: T[]) => void) {
+  function watchAll<T>(name: 'invoices' | 'invoicePayments', cb: (rows: T[]) => void, onError?: () => void) {
     return onSnapshot(
       col(name),
       (s) => cb(s.docs.map((d) => fromDoc<T>(d))),
       (e) => {
         console.error(`Watching ${name} failed`, e);
         cb([]);
+        onError?.();
       }
     );
   }
@@ -345,8 +347,8 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
       inBackground(deleteDoc(doc(col('transactions'), id)));
     },
 
-    watchInvoices: (cb) => watchAll<Invoice>('invoices', cb),
-    watchInvoicePayments: (cb) => watchAll<InvoicePayment>('invoicePayments', cb),
+    watchInvoices: (cb, onError) => watchAll<Invoice>('invoices', cb, onError),
+    watchInvoicePayments: (cb, onError) => watchAll<InvoicePayment>('invoicePayments', cb, onError),
     invoiceWebhookUrl(businessId) {
       const projectId = db.app.options.projectId;
       return projectId ? webhookUrl(projectId, uid, businessId, FUNCTIONS_REGION) : null;

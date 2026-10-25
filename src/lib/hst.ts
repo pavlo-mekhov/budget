@@ -1,9 +1,9 @@
 import { businessOf } from './business';
 import { BUSINESS_CATEGORIES } from './defaults';
 import type { ReceiptResult } from './receipts';
-import { invoiceBasisIds, invoiceRowId, invoicesIn, isInvoicePayment } from './revenue-basis';
+import { invoiceBasis, invoiceBasisIds, invoiceRowId, invoicesIn, isInvoicePayment } from './revenue-basis';
 import { partOf } from './splits';
-import type { Account, Business, Category, Currency, HstRegistration, HstTreatment, Invoice, Transaction } from './types';
+import type { Account, Business, Category, Currency, HstRegistration, HstTreatment, Invoice, InvoicePayment, Transaction } from './types';
 
 /**
  * GST/HST for a sole proprietor in Ontario. Registration is the person's, not a business's, so all of the
@@ -161,25 +161,28 @@ export interface HstRows {
  * contributions, card payments) are never part of it. Pass the result to summarizeBusiness to take the HST
  * out of a business's T2125 amounts, and to hstReturn for a period's return.
  *
- * A business on the 'invoices' basis (revenue-basis.ts) collects HST on its `invoices` instead: each one
+ * A business on the 'invoices' basis in `year` (revenue-basis.ts) collects HST on its `invoices` instead: each one
  * issued in the year while registered, not void and in CAD, is a sale of its total with its own tax (none:
  * zero-rated, as far as we can tell; an exempt supply can't be told apart, and isn't expected on an
- * invoice). Its deposits that pay invoices are left out altogether; its other deposits count as above.
+ * invoice). Its deposits that pay those invoices are left out altogether (isInvoicePayment, with `payments`
+ * saying which invoice each pays); its other deposits count as above.
  */
 export function hstRows(
   transactions: Transaction[],
   categories: Category[],
   accountsById: Map<string, Pick<Account, 'businessId' | 'currency'>>,
-  businesses: Pick<Business, 'id' | 'revenueBasis'>[],
+  businesses: Pick<Business, 'id' | 'revenueBasis' | 'revenueBasisFrom'>[],
   registration: HstRegistration | undefined,
   year: string,
   receipts: ReceiptTaxes = new Map(),
-  invoices: Invoice[] = []
+  invoices: Invoice[] = [],
+  payments: InvoicePayment[] = []
 ): HstRows {
   const categoriesById = new Map(categories.map((c) => [c.id, c]));
   const quick = registration?.method === 'quick';
   const quickPermille = QUICK_RATE_PERMILLE[registration?.quickRate ?? 'services'];
-  const onInvoices = invoiceBasisIds(businesses);
+  const basis = invoiceBasis(businesses, invoices, payments);
+  const onInvoices = invoiceBasisIds(basis, year);
   const rows: RowHst[] = [];
   const result: HstRows = { rows, byId: new Map(), otherCurrencies: [], otherCurrencyInvoices: [], unfiled: [] };
 
@@ -187,7 +190,7 @@ export function hstRows(
     const businessId = businessOf(t, accountsById, businesses);
     if (t.date.slice(0, 4) !== year || !businessId || !registeredOn(registration, t.date)) continue;
     // A payment on an invoice: the invoice has the tax.
-    if (onInvoices.has(businessId) && isInvoicePayment(t)) continue;
+    if (isInvoicePayment(basis, t, businessId)) continue;
     const currency = accountsById.get(t.accountId)?.currency ?? 'CAD';
     if (currency !== 'CAD') {
       result.otherCurrencies.push({ id: t.id, date: t.date, businessId, currency, amountCents: t.amountCents });
@@ -413,17 +416,19 @@ export interface SmallSupplier {
  * while registered counts without its HST. `transactions` should run from April 1 of the year before (the
  * first run starts there), with split rows as their parts. A business on the 'invoices' basis counts its
  * `invoices` instead (not void, in CAD; their totals, as no HST is charged before registering), on their
- * issue dates, and not the deposits that pay them.
+ * issue dates, and not the deposits that pay them (`payments` say which invoice a deposit pays): in the
+ * quarters from its switch on, as a run of four can start before it, where its deposits count.
  */
 export function smallSupplier(
   transactions: Transaction[],
   categories: Category[],
   accountsById: Map<string, Pick<Account, 'businessId' | 'currency'>>,
-  businesses: Pick<Business, 'id' | 'revenueBasis'>[],
+  businesses: Pick<Business, 'id' | 'revenueBasis' | 'revenueBasisFrom'>[],
   registration: HstRegistration | undefined,
   year: string,
   today: string,
-  invoices: Invoice[] = []
+  invoices: Invoice[] = [],
+  payments: InvoicePayment[] = []
 ): SmallSupplier {
   const categoriesById = new Map(categories.map((c) => [c.id, c]));
   const last = today.slice(0, 4) === year ? quarterOf(today) : `${year}-Q4`;
@@ -435,7 +440,8 @@ export function smallSupplier(
     }
   }
   const totals = new Map(keys.map((k) => [k, 0]));
-  const onInvoices = invoiceBasisIds(businesses);
+  const basis = invoiceBasis(businesses, invoices, payments);
+  const onInvoices = invoiceBasisIds(basis, year);
 
   for (const t of transactions) {
     const quarter = quarterOf(t.date);
@@ -443,14 +449,15 @@ export function smallSupplier(
     const category = t.categoryId ? categoriesById.get(t.categoryId) : undefined;
     const businessId = businessOf(t, accountsById, businesses);
     if (!businessId || category?.group !== 'business' || category.t2125?.kind !== 'income') continue;
-    if (onInvoices.has(businessId) && isInvoicePayment(t)) continue;
+    if (isInvoicePayment(basis, t, businessId)) continue;
     const treatment = hstTreatment(category);
     if (treatment === 'exempt') continue;
     const tax = treatment === 'taxable' && registeredOn(registration, t.date) ? hstIn(t.amountCents) : 0;
     totals.set(quarter, totals.get(quarter)! + t.amountCents - tax);
   }
   for (const businessId of onInvoices) {
-    for (const i of invoicesIn(invoices, businessId, `${Number(year) - 1}-04-01`, `${year}-12-31`).counted) {
+    const from = [`${Number(year) - 1}-04-01`, basis.from.get(businessId)!].sort()[1];
+    for (const i of invoicesIn(invoices, businessId, from, `${year}-12-31`).counted) {
       const quarter = quarterOf(i.issueDate);
       if (!totals.has(quarter)) continue;
       // Without any HST charged: an invoice issued while registered counts at its subtotal.

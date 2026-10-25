@@ -13,7 +13,7 @@ import { formatDay, todayISO } from '@/lib/dates';
 import { invoiceBalances } from '@/lib/invoice-match';
 import { newWebhookSecret, syncStatus } from '@/lib/invoice-sync';
 import { formatMoney, formatTotals, totalsByCurrency } from '@/lib/money';
-import { revenueBasisOf } from '@/lib/revenue-basis';
+import { invoiceBasisFrom, revenueBasisIn, revenueBasisOf } from '@/lib/revenue-basis';
 import type { Business, InvoiceStatus, RevenueBasis } from '@/lib/types';
 
 /** A day and year from a time in ms: "Oct 24, 2026". */
@@ -121,22 +121,30 @@ const BASIS_OPTIONS: { value: RevenueBasis; label: string }[] = [
 
 /**
  * Settings, under Invoice sync: for each business sync has brought invoices in for (or already counting
- * from them), whether its revenue is counted from deposits or from its invoices (revenue-basis.ts). Saved
- * as it's picked. In the demo too, where invoices can only be put in by hand.
+ * from them), whether its revenue is counted from deposits or from its invoices (revenue-basis.ts), and from
+ * which fiscal year: this year when switched, or last year if the user picks it (one not filed yet, say).
+ * Saved as it's picked. In the demo too, where invoices can only be put in by hand.
  */
 function RevenueBasisChoice({ businesses, counted }: { businesses: Business[]; counted: (businessId: string) => number }) {
   const { store } = useFinance();
   const [error, setError] = useState<string | null>(null);
+  const thisYear = todayISO().slice(0, 4);
   const shown = businesses.filter((b) => revenueBasisOf(b) === 'invoices' || counted(b.id) > 0);
   if (!shown.length) return null;
 
-  function choose(b: Business, basis: RevenueBasis) {
-    if (basis === revenueBasisOf(b)) return;
+  function save(b: Business, patch: Pick<Business, 'revenueBasis' | 'revenueBasisFrom'>) {
     setError(null);
     store
-      .updateProfile({ businesses: businesses.map((x) => (x.id === b.id ? { ...x, revenueBasis: basis } : x)) })
+      .updateProfile({ businesses: businesses.map((x) => (x.id === b.id ? { ...x, ...patch } : x)) })
       .catch((e) => setError(e instanceof Error ? e.message : 'Could not save.'));
   }
+  function choose(b: Business, basis: RevenueBasis) {
+    if (basis === revenueBasisOf(b)) return;
+    save(b, { revenueBasis: basis, revenueBasisFrom: basis === 'invoices' ? `${thisYear}-01-01` : null });
+  }
+  // This year and last, and the year saved if it's another (switched in an earlier year).
+  const yearOptions = (from: string) =>
+    [...new Set([thisYear, String(Number(thisYear) - 1), from.slice(0, 4)])].sort().reverse().map((y) => ({ value: y, label: `${y} on` }));
 
   return (
     <View style={{ gap: Spacing.two }}>
@@ -147,12 +155,26 @@ function RevenueBasisChoice({ businesses, counted }: { businesses: Business[]; c
         we understand the CRA’s guide a sole proprietor generally uses for the T2125: the cash method is generally only for farmers and
         fishers. Confirm with your accountant before you switch.
       </ThemedText>
-      {shown.map((b) => (
-        <ChipGroup key={b.id} label={b.name} options={BASIS_OPTIONS} value={revenueBasisOf(b)} onChange={(v) => choose(b, v)} />
-      ))}
+      {shown.map((b) => {
+        const from = invoiceBasisFrom(b);
+        return (
+          <View key={b.id} style={{ gap: Spacing.two }}>
+            <ChipGroup label={b.name} options={BASIS_OPTIONS} value={revenueBasisOf(b)} onChange={(v) => choose(b, v)} />
+            {from ? (
+              <ChipGroup
+                label="Starting with the fiscal year"
+                options={yearOptions(from)}
+                value={from.slice(0, 4)}
+                onChange={(y) => save(b, { revenueBasisFrom: `${y}-01-01` })}
+              />
+            ) : null}
+          </View>
+        );
+      })}
       <ThemedText type="caption">
         From invoices, the GST/HST collected is each invoice’s own tax, in the period of its date, instead of estimated from deposits. Other
-        deposits on income categories (interest, other income) still count when they land, and expenses always do.
+        deposits on income categories (interest, other income) still count when they land, and expenses always do. Years before the one
+        you start with stay on the cash basis, as you filed them, and a deposit paying an invoice dated before it still counts when it lands.
       </ThemedText>
       <InlineError message={error} />
     </View>
@@ -198,26 +220,29 @@ function SecretShown({ secret, url, onDone }: { secret: string; url: string; onD
 }
 
 /**
- * Business tab: the business's invoices in short, how they're counted (its revenue basis), and the way to
- * the Invoices screen. `invoicePayments`: the year's deposits paying them (summarizeBusiness), left out of
- * revenue on the 'invoices' basis.
+ * Business tab: the business's invoices in short, how they're counted in `year` (its revenue basis), and the
+ * way to the Invoices screen. `invoicePayments`: the year's deposits paying them (summarizeBusiness), left
+ * out of revenue on the 'invoices' basis.
  */
-export function InvoicesSummaryCard({ business, invoicePayments }: { business: Business; invoicePayments: { count: number; cents: number } }) {
+export function InvoicesSummaryCard({ business, year, invoicePayments }: { business: Business; year: string; invoicePayments: { count: number; cents: number } }) {
   const { mode } = useAuth();
   const data = useInvoiceData();
   const balances = data ? invoiceBalances(data.invoices.filter((i) => i.businessId === business.id), data.payments) : null;
   const open = balances?.filter((b) => b.balanceCents > 0) ?? [];
   const owing = formatTotals(totalsByCurrency(open, (b) => b.invoice.currency, (b) => b.balanceCents));
-  const onInvoices = revenueBasisOf(business) === 'invoices';
+  const from = invoiceBasisFrom(business);
+  const onInvoices = revenueBasisIn(business, year) === 'invoices';
   const basis = onInvoices
     ? `Revenue above is counted from these invoices, on their dates${
         invoicePayments.count
           ? `: the ${invoicePayments.count} deposit${invoicePayments.count === 1 ? '' : 's'} paying them (${formatMoney(invoicePayments.cents)}) ${invoicePayments.count === 1 ? 'isn’t' : 'aren’t'} counted again`
           : ''
       }.`
-    : balances?.length
-      ? 'Revenue above is still counted from deposits: you can count it from invoices instead in Settings, under Invoice sync.'
-      : 'Revenue above is counted from deposits.';
+    : from
+      ? `Revenue for ${year} is counted from deposits: it counts from invoices from ${from.slice(0, 4)} on.`
+      : balances?.length
+        ? 'Revenue above is still counted from deposits: you can count it from invoices instead in Settings, under Invoice sync.'
+        : 'Revenue above is counted from deposits.';
 
   return (
     <Card title="Invoices">

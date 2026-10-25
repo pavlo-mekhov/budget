@@ -9,7 +9,7 @@ import { TaxSetAsideCard, YearEndPackCard } from '@/components/tax';
 import { ThemedText } from '@/components/themed-text';
 import { Button, Card, ChipGroup, Divider, EmptyState, Grid, InlineError, Money, Screen } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
-import { useAccountBalances, useFinance, useInvoiceData, useReceiptTaxes, useTransactions } from '@/data/finance';
+import { useAccountBalances, useFinance, useInvoiceData, useReceiptTaxes, useTransactions, type InvoiceData } from '@/data/finance';
 import { useTheme } from '@/hooks/use-theme';
 import { toBusinessCategories } from '@/lib/business';
 import { summarizeBusiness } from '@/lib/business-summary';
@@ -17,14 +17,13 @@ import { hstRows, smallSupplier } from '@/lib/hst';
 import { categoryWrites, expandSplits } from '@/lib/splits';
 import { formatDay, formatMonth, todayISO } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
-import { revenueBasisOf } from '@/lib/revenue-basis';
+import { invoiceBasisFrom, revenueBasisIn, revenueBasisOf } from '@/lib/revenue-basis';
 import { taxReserve, taxReserveYears, taxYears } from '@/lib/tax-reserve';
 import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
-import type { Invoice } from '@/lib/types';
 import { yearEndCsv } from '@/lib/year-end';
 
 /** No business counts revenue from invoices: nothing to wait for. */
-const NO_INVOICES: Invoice[] = [];
+const NO_INVOICES: InvoiceData = { invoices: [], payments: [], failed: false };
 
 /**
  * A business's year on the lines of the CRA's T2125: revenue, expenses, net income, on the business's
@@ -60,26 +59,28 @@ export default function BusinessScreen() {
   // Waited for only while a business counts revenue from invoices: the rest never need them.
   const invoiceData = useInvoiceData();
   const anyOnInvoices = businesses.some((b) => revenueBasisOf(b) === 'invoices');
-  const invoices = anyOnInvoices ? (invoiceData?.invoices ?? null) : NO_INVOICES;
+  const invoiceSet = anyOnInvoices ? invoiceData : NO_INVOICES;
+  const invoices = invoiceSet?.invoices ?? null;
+  const payments = invoiceSet?.payments ?? NO_INVOICES.payments;
   const [refiling, setRefiling] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // While registered, every business's GST/HST from the day registration took effect: one return, and
   // taken out of each business's T2125 amounts.
   const hst = useMemo(
-    () => (registered && parts && receipts && invoices ? hstRows(parts, categories, accountsById, businesses, registration, year, receipts, invoices) : null),
-    [registered, registration, parts, receipts, invoices, categories, accountsById, businesses, year]
+    () => (registered && parts && receipts && invoices ? hstRows(parts, categories, accountsById, businesses, registration, year, receipts, invoices, payments) : null),
+    [registered, registration, parts, receipts, invoices, payments, categories, accountsById, businesses, year]
   );
   const summary = useMemo(
     () =>
       business && parts && invoices && (!registered || hst)
-        ? summarizeBusiness(parts, categories, accountsById, businesses, business.id, year, { hst: hst ?? undefined, invoices })
+        ? summarizeBusiness(parts, categories, accountsById, businesses, business.id, year, { hst: hst ?? undefined, invoices, payments })
         : null,
-    [business, registered, parts, hst, invoices, categories, accountsById, businesses, year]
+    [business, registered, parts, hst, invoices, payments, categories, accountsById, businesses, year]
   );
   const supplier = useMemo(
-    () => (!registered && parts && invoices ? smallSupplier(parts, categories, accountsById, businesses, registration, year, todayISO(), invoices) : null),
-    [registered, registration, parts, invoices, categories, accountsById, businesses, year]
+    () => (!registered && parts && invoices ? smallSupplier(parts, categories, accountsById, businesses, registration, year, todayISO(), invoices, payments) : null),
+    [registered, registration, parts, invoices, payments, categories, accountsById, businesses, year]
   );
 
   // The set-aside is the person's, across every business. The tax savings account picked in Settings
@@ -102,13 +103,14 @@ export default function BusinessScreen() {
       registration,
       receipts: receipts ?? new Map(),
       invoices,
+      payments,
       known: hst ? { year, hst } : null,
     });
     return taxReserve({ years, registration, businesses, today, percent, savingsCents });
-  }, [parts, invoices, registered, receipts, hst, registration, businesses, categories, accountsById, year, reserveYears, today, percent, savingsCents]);
+  }, [parts, invoices, payments, registered, receipts, hst, registration, businesses, categories, accountsById, year, reserveYears, today, percent, savingsCents]);
   const buildPack =
     parts && receipts && invoices
-      ? () => yearEndCsv({ year, today, name: profile?.displayName, businesses, parts, categories, accountsById, registration, receipts, invoices })
+      ? () => yearEndCsv({ year, today, name: profile?.displayName, businesses, parts, categories, accountsById, registration, receipts, invoices, payments })
       : null;
 
   if (!business) {
@@ -142,7 +144,10 @@ export default function BusinessScreen() {
   }
 
   const money = (cents: number) => formatMoney(cents);
-  const onInvoices = revenueBasisOf(business) === 'invoices';
+  // The year shown is on the 'invoices' basis only from the year the business switched.
+  const basisFrom = invoiceBasisFrom(business);
+  const onInvoices = revenueBasisIn(business, year) === 'invoices';
+  const switchYear = basisFrom?.slice(0, 4);
 
   return (
     <Screen title="Business" subtitle={`${business.name} · ${onInvoices ? 'revenue from invoices' : 'cash basis'}${registered ? ' · GST/HST registered' : ''}`}>
@@ -156,6 +161,7 @@ export default function BusinessScreen() {
         </ThemedText>
         <Button icon="chevronRight" size="sm" onPress={() => setYear(String(Number(year) + 1))} disabled={year >= thisYear} accessibilityLabel="Next year" />
       </View>
+      <InlineError message={invoiceSet?.failed ? 'Invoices couldn’t be loaded; revenue from invoices may be missing.' : null} />
 
       {!summary ? (
         <ThemedText themeColor="textSecondary">Loading…</ThemedText>
@@ -183,8 +189,8 @@ export default function BusinessScreen() {
           </Grid>
           <ThemedText type="small" themeColor="textSecondary">
             {onInvoices
-              ? `Revenue from invoices: each counts on its date${summary.invoices ? ` (${summary.invoices.list.length} in ${year})` : ''}, and deposits matched to them aren’t counted again. Expenses and other income count on the day the money moved.`
-              : 'Cash basis: money counted on the day it moved.'}{' '}
+              ? `Revenue from invoices: each counts on its date${summary.invoices ? ` (${summary.invoices.list.length} in ${year})` : ''}, and deposits matched to them aren’t counted again${year === switchYear ? ` (one paying an invoice dated before ${year} still counts, as ${Number(year) - 1} was on the cash basis)` : ''}. Expenses and other income count on the day the money moved.`
+              : `Cash basis: money counted on the day it moved${switchYear ? ` (revenue counts from invoices from ${switchYear} on)` : ''}.`}{' '}
             {registered
               ? `Amounts leave out the GST/HST collected and the ITCs claimed${registration?.registeredFrom ? ` from ${formatDay(registration.registeredFrom)}, ${registration.registeredFrom.slice(0, 4)}` : ''}${registration?.method === 'quick' ? ' (Quick Method: sales count with their HST, less what’s remitted)' : ''}.`
               : 'Amounts include any GST/HST paid.'}{' '}
@@ -204,7 +210,8 @@ export default function BusinessScreen() {
                     {summary.unmatchedSales.count} deposit{summary.unmatchedSales.count === 1 ? '' : 's'} on Sales (line 8000),{' '}
                     {money(summary.unmatchedSales.cents)} in all, {summary.unmatchedSales.count === 1 ? 'isn’t' : 'aren’t'} matched to an invoice, so{' '}
                     {summary.unmatchedSales.count === 1 ? 'it counts' : 'they count'} as revenue on top of your invoices. If one is a payment on an
-                    invoice (this year’s or last year’s), match it on the Invoices screen so it isn’t counted twice.
+                    invoice{year === switchYear ? ` dated ${year}` : ' (this year’s or last year’s)'}, match it on the Invoices screen so it isn’t counted twice
+                    {year === switchYear ? '; one paying an invoice from before then rightly counts, as that year was on the cash basis' : ''}.
                   </ThemedText>
                   <Button size="sm" label="Open invoices" onPress={() => router.navigate({ pathname: '/invoices', params: { b: business.id } })} />
                 </View>
@@ -259,7 +266,7 @@ export default function BusinessScreen() {
             </Card>
           ) : null}
 
-          <InvoicesSummaryCard business={business} invoicePayments={summary.invoicePayments} />
+          <InvoicesSummaryCard business={business} year={year} invoicePayments={summary.invoicePayments} />
 
           <Card title="T2125 lines" padded={false}>
             {summary.lines.length === 0 ? (

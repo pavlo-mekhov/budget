@@ -1,10 +1,14 @@
-import type { Business, Currency, Invoice, RevenueBasis, Transaction } from './types';
+import { todayISO } from './dates';
+import type { Business, Currency, Invoice, InvoicePayment, RevenueBasis, Transaction } from './types';
 
 /**
  * How a business's revenue is counted (Business.revenueBasis). 'cash', the default: its deposits, on the day
  * they land. 'invoices': its synced invoices, on their issue date, and the deposits matched to them are
  * payments on those invoices, not new revenue, so nothing is counted twice. Its other deposits on income
- * categories (interest, other income, a sale never invoiced) still count as they land.
+ * categories (interest, other income, a sale never invoiced) still count as they land. 'invoices' applies
+ * from the fiscal year in Business.revenueBasisFrom on (invoiceBasisFrom): earlier years, filed on the cash
+ * basis, stay on it, and a deposit paying an invoice issued before the switch is still revenue when it
+ * lands, as that invoice never was.
  *
  * As we understand the CRA's T4002 guide, a sole proprietor generally reports business income on the
  * accrual basis (income when earned, so on the invoice date), and the cash method is generally limited to
@@ -21,24 +25,91 @@ import type { Business, Currency, Invoice, RevenueBasis, Transaction } from './t
 /** The T2125 line invoiced sales go on: sales, commissions and fees, where Sales, fees & commissions is. */
 export const INVOICE_SALES_LINE = '8000';
 
-/** The business's basis: unset (or a value from a newer version) is cash. */
+/** The business's basis setting: unset (or a value from a newer version) is cash. */
 export function revenueBasisOf(business: Pick<Business, 'revenueBasis'> | undefined): RevenueBasis {
   return business?.revenueBasis === 'invoices' ? 'invoices' : 'cash';
 }
 
-/** The IDs of the businesses on the 'invoices' basis. */
-export function invoiceBasisIds(businesses: Pick<Business, 'id' | 'revenueBasis'>[]): Set<string> {
-  return new Set(businesses.filter((b) => revenueBasisOf(b) === 'invoices').map((b) => b.id));
+type BasisFields = Pick<Business, 'revenueBasis' | 'revenueBasisFrom'>;
+
+/**
+ * The day the 'invoices' basis starts, "YYYY-01-01": the first day of the fiscal year in revenueBasisFrom,
+ * else of `today`'s year (a business switched before the year was stored). Null on the cash basis. A
+ * switch applies from a fiscal year's start, so each year is wholly on one basis or the other.
+ */
+export function invoiceBasisFrom(business: BasisFields | undefined, today = todayISO()): string | null {
+  if (revenueBasisOf(business) !== 'invoices') return null;
+  const from = business?.revenueBasisFrom;
+  return `${(typeof from === 'string' && /^\d{4}-/.test(from) ? from : today).slice(0, 4)}-01-01`;
+}
+
+/** The business's basis in `year`: 'invoices' only from the year it starts (invoiceBasisFrom). */
+export function revenueBasisIn(business: BasisFields | undefined, year: string, today?: string): RevenueBasis {
+  const from = invoiceBasisFrom(business, today);
+  return from && from <= `${year}-12-31` ? 'invoices' : 'cash';
 }
 
 /**
- * Is this deposit money for invoices: confirmed as the payments recorded on them (invoicePaymentIds), or
- * said by the user to pay them before the payment was recorded (invoiceIds)? On the 'invoices' basis it's
- * not revenue: the invoices are. A split row's parts carry its fields, so they're all left out together,
- * as the payments add up to the whole deposit.
+ * What isInvoicePayment needs: when each 'invoices' business's basis starts, and the issue date of each
+ * invoice its deposits can be tied to (directly, or through a payment recorded on it).
  */
-export function isInvoicePayment(t: Pick<Transaction, 'amountCents' | 'invoicePaymentIds' | 'invoiceIds'>): boolean {
-  return t.amountCents > 0 && !!(t.invoicePaymentIds?.length || t.invoiceIds?.length);
+export interface InvoiceBasis {
+  /** By business ID, the businesses on the 'invoices' basis: the day it starts (invoiceBasisFrom). */
+  from: Map<string, string>;
+  /** Issue dates, by "<businessId>:<invoice ID>". */
+  issued: Map<string, string>;
+  /** The invoice each payment is on, by "<businessId>:<payment ID>". */
+  paymentInvoice: Map<string, string>;
+}
+
+export function invoiceBasis(
+  businesses: (Pick<Business, 'id'> & BasisFields)[],
+  invoices: Pick<Invoice, 'businessId' | 'id' | 'issueDate'>[] = [],
+  payments: Pick<InvoicePayment, 'businessId' | 'id' | 'invoiceId'>[] = [],
+  today?: string
+): InvoiceBasis {
+  const from = new Map<string, string>();
+  for (const b of businesses) {
+    const day = invoiceBasisFrom(b, today);
+    if (day) from.set(b.id, day);
+  }
+  return {
+    from,
+    issued: new Map(invoices.map((i) => [`${i.businessId}:${i.id}`, i.issueDate])),
+    paymentInvoice: new Map(payments.map((p) => [`${p.businessId}:${p.id}`, p.invoiceId])),
+  };
+}
+
+/** The IDs of the businesses on the 'invoices' basis in `year`. */
+export function invoiceBasisIds(basis: InvoiceBasis, year: string): Set<string> {
+  return new Set([...basis.from].filter(([, from]) => from <= `${year}-12-31`).map(([id]) => id));
+}
+
+/**
+ * Is this deposit of the business's money for its invoices, so not revenue (the invoices are)? It must be
+ * tied to them, confirmed as the payments recorded on them (invoicePaymentIds) or said by the user to pay
+ * them before the payment was recorded (invoiceIds), and land once the business's 'invoices' basis has
+ * started. A deposit paying an invoice issued before that (counted on the cash basis, so never as revenue
+ * itself) is revenue when it lands, as it was before the switch. One paying invoices from both sides of
+ * the switch counts in full, the later invoice's part twice: rare, and over rather than under. An invoice
+ * or payment not found (not loaded) is taken to be from after the switch. A split row's parts carry its
+ * fields, so they're all left out together, as the payments add up to the whole deposit.
+ */
+export function isInvoicePayment(
+  basis: InvoiceBasis,
+  t: Pick<Transaction, 'date' | 'amountCents' | 'invoicePaymentIds' | 'invoiceIds'>,
+  businessId: string
+): boolean {
+  const from = basis.from.get(businessId);
+  if (!from || t.date < from || t.amountCents <= 0 || !(t.invoicePaymentIds?.length || t.invoiceIds?.length)) return false;
+  const invoiceIds = [
+    ...(t.invoicePaymentIds ?? []).map((id) => basis.paymentInvoice.get(`${businessId}:${id}`)),
+    ...(t.invoiceIds ?? []),
+  ];
+  return !invoiceIds.some((id) => {
+    const issued = id === undefined ? undefined : basis.issued.get(`${businessId}:${id}`);
+    return issued !== undefined && issued < from;
+  });
 }
 
 /** An invoice's ID among hstRows' rows: never a transaction's, as theirs have no colon. */

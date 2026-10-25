@@ -234,7 +234,7 @@ describe('yearEndCsv, revenue from invoices', () => {
   ];
   // INV-1's payment, never categorized: neither revenue nor a row to file.
   const paid = tx('paid', 'acme-chq', '2026-03-05', 113000, null, { invoicePaymentIds: ['p1'] });
-  const onInvoices: Business[] = [{ ...businesses[0], revenueBasis: 'invoices' }, businesses[1]];
+  const onInvoices: Business[] = [{ ...businesses[0], revenueBasis: 'invoices', revenueBasisFrom: '2026-01-01' }, businesses[1]];
   const csv = yearEndCsv(input({ registered: true }, { businesses: onInvoices, parts: expandSplits([...rows, paid]), invoices }));
 
   it('says which basis each business is on', () => {
@@ -264,5 +264,16 @@ describe('yearEndCsv, revenue from invoices', () => {
     expect(tx.find((r) => r.Description === 'paid')?.['Invoice payment']).toBe('Yes: not revenue, its invoices are');
     expect(tx.find((r) => r.Date === '2026-02-01')?.['Invoice payment']).toBe('');
     expect(section(csv, 'Needs attention').map((r) => r.Description)).not.toContain('paid');
+  });
+
+  it('counts a payment on an invoice from before the switch as it lands, and keeps earlier years on the cash basis', () => {
+    const old = tx('old-paid', 'acme-chq', '2026-01-10', 79100, 'biz-sales', { invoiceIds: ['INV-0'] });
+    const pack = yearEndCsv(input({ registered: true }, { businesses: onInvoices, parts: expandSplits([...rows, paid, old]), invoices }));
+    expect(section(pack, 'Transactions').find((r) => r.Description === 'old-paid')?.['Invoice payment']).toBe('');
+    const acme = section(pack, 'T2125 summary').find((r) => r.Business === 'Acme' && r.Line === '8000');
+    expect([acme?.Amount, acme?.Transactions]).toEqual(['2700.00', '3']);
+    const earlier = yearEndCsv(input(undefined, { year: '2025', businesses: onInvoices, invoices }));
+    expect(parse(earlier).rows.find((r) => r[0] === 'Basis')?.[1]).toBe('Acme: cash basis, money counted on the day it moved (revenue from invoices from 2026)');
+    expect(earlier).toContain('No business counts revenue from invoices: every one is on the cash basis.');
   });
 });

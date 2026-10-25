@@ -72,10 +72,13 @@ service cloud.firestore {
     }
 
     // The user's businesses (the profile's businesses): a list of at most 20 (MAX_BUSINESSES), each a map
-    // whose revenue basis, when set, is 'cash' or 'invoices'. Its other fields aren't checked (they never
-    // were). Rules can't loop over a list, so each place is checked by its index; past the end, there's none.
+    // whose revenue basis, when set, is 'cash' or 'invoices', and the first year on it, when set, a fiscal
+    // year's first day ("YYYY-01-01"). Its other fields aren't checked (they never were). Rules can't loop
+    // over a list, so each place is checked by its index; past the end, there's none.
     function isValidBusiness(b) {
-      return b is map && (b.get('revenueBasis', null) == null || b.revenueBasis in ['cash', 'invoices']);
+      return b is map && (b.get('revenueBasis', null) == null || b.revenueBasis in ['cash', 'invoices'])
+        && (b.get('revenueBasisFrom', null) == null
+          || (b.revenueBasisFrom is string && b.revenueBasisFrom.matches('^[0-9]{4}-01-01$')));
     }
 
     function isValidBusinessAt(list, i) {
