@@ -11,7 +11,7 @@ import { useAuth } from '@/data/auth';
 import { useFinance } from '@/data/finance';
 import { useTheme } from '@/hooks/use-theme';
 import { missingBusinessCategories } from '@/lib/business';
-import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
+import { BUSINESS_CATEGORIES, GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import type { Business, Category, CategoryGroup } from '@/lib/types';
 
@@ -240,11 +240,18 @@ function CategoryEditor(props: CategoryEditorProps) {
   return <CategoryForm key={props.category?.id ?? 'new'} {...props} />;
 }
 
+/**
+ * The T2125 lines a business category can go on: the built-in categories' (meals keep their 50%). The
+ * percent is always written, as Firestore merges nested fields: moving Meals to another line would keep its 50.
+ */
+const T2125_LINES = BUSINESS_CATEGORIES.flatMap((c) => (c.t2125 ? [{ t2125: { deductiblePercent: 100, ...c.t2125 }, name: c.name }] : []));
+
 function CategoryForm({ category, visible, nextOrder, onClose, onDelete }: CategoryEditorProps) {
   const { store } = useFinance();
   const [confirmFooter, confirm] = useSheetConfirm();
   const [name, setName] = useState(category?.name ?? '');
   const [group, setGroup] = useState<CategoryGroup>(category?.group ?? 'wants');
+  const [line, setLine] = useState<string | null>(category?.t2125?.line ?? null);
   const [error, setError] = useState<string | null>(null);
   // Each save of a new category creates a document, so a double tap mustn't save twice.
   const saving = useRef(false);
@@ -252,12 +259,16 @@ function CategoryForm({ category, visible, nextOrder, onClose, onDelete }: Categ
   async function save() {
     if (saving.current) return;
     if (!name.trim()) return setError('Give the category a name.');
+    const t2125 = group === 'business' ? T2125_LINES.find((l) => l.t2125.line === line)?.t2125 : undefined;
+    // Without a line, the Business tab can't tell income from an expense, so it leaves the money out.
+    if (group === 'business' && !t2125) return setError('Pick the T2125 line it goes on.');
     saving.current = true;
     try {
       await store.saveCategory({
         id: category?.id,
         name: name.trim(),
         group,
+        ...(t2125 ? { t2125 } : {}),
         monthlyLimitCents: category?.monthlyLimitCents ?? null,
         order: category?.order ?? nextOrder,
       });
@@ -301,6 +312,9 @@ function CategoryForm({ category, visible, nextOrder, onClose, onDelete }: Categ
       }>
       <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Pet care" autoFocus />
       <ChipGroup label="Group" options={GROUP_ORDER.map((g) => ({ value: g, label: GROUP_LABELS[g] }))} value={group} onChange={setGroup} />
+      {group === 'business' ? (
+        <ChipGroup label="T2125 line" options={T2125_LINES.map((l) => ({ value: l.t2125.line, label: `${l.t2125.line} · ${l.name}` }))} value={line} onChange={setLine} />
+      ) : null}
       <InlineError message={error} />
     </Sheet>
   );

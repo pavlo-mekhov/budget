@@ -111,7 +111,7 @@ export default function BusinessScreen() {
             accountant before you file.
           </ThemedText>
 
-          {summary.uncategorized.count || summary.onPersonalCategories.length || summary.otherCurrencies.length ? (
+          {summary.uncategorized.count || summary.noLine.count || summary.onPersonalCategories.length || summary.otherCurrencies.length ? (
             <Card title="Needs your attention">
               {summary.otherCurrencies.map((c) => (
                 <ThemedText key={c.currency} type="small">
@@ -123,9 +123,24 @@ export default function BusinessScreen() {
                 <View style={styles.attention}>
                   <ThemedText type="small" style={{ flex: 1 }}>
                     {summary.uncategorized.count} transaction{summary.uncategorized.count === 1 ? '' : 's'} with no category ({money(summary.uncategorized.inCents)}{' '}
-                    in, {money(summary.uncategorized.outCents)} out) aren’t counted above.
+                    in, {money(summary.uncategorized.outCents)} out) aren’t counted above
+                    {summary.uncategorized.months.length > 1 ? `, from ${formatMonth(summary.uncategorized.months[0])} on` : ''}.
                   </ThemedText>
-                  <Button size="sm" label="Categorize" onPress={() => router.navigate({ pathname: '/transactions', params: { filter: 'uncategorized' } })} />
+                  <Button
+                    size="sm"
+                    label={`Categorize ${formatMonth(summary.uncategorized.months[0], 'short')}`}
+                    onPress={() => router.navigate({ pathname: '/transactions', params: { filter: 'uncategorized', month: summary.uncategorized.months[0] } })}
+                  />
+                </View>
+              ) : null}
+              {summary.noLine.count ? (
+                <View style={styles.attention}>
+                  <ThemedText type="small" style={{ flex: 1 }}>
+                    {summary.noLine.count} transaction{summary.noLine.count === 1 ? '' : 's'} on {summary.noLine.names.join(', ')} ({money(summary.noLine.inCents)}{' '}
+                    in, {money(summary.noLine.outCents)} out) aren’t counted above: a business category needs its T2125 line. Edit the category in
+                    Settings to pick one.
+                  </ThemedText>
+                  <Button size="sm" label="Open Settings" onPress={() => router.navigate('/settings')} />
                 </View>
               ) : null}
               {summary.onPersonalCategories.length ? (

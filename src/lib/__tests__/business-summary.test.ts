@@ -83,9 +83,35 @@ describe('summarizeBusiness', () => {
 
   it('lists what isn’t counted: no category, or still on a personal one', () => {
     const s = year([tx('mystery', 'biz-chq', '2026-04-01', 12000, null), tx('cost', 'biz-visa', '2026-04-02', -3000, null), tx('old', 'biz-visa', '2026-04-03', -2500, 'dining')]);
-    expect(s.uncategorized).toEqual({ count: 2, inCents: 12000, outCents: 3000 });
+    expect(s.uncategorized).toEqual({ count: 2, inCents: 12000, outCents: 3000, months: ['2026-04'] });
     expect(s.onPersonalCategories.map((t) => t.id)).toEqual(['old']);
     expect(s.expensesCents).toBe(0);
+  });
+
+  it('lists the months with uncategorized rows, earliest first, so Categorize can open on one that has them', () => {
+    const s = year([
+      tx('jun', 'biz-chq', '2026-06-10', -1000, null),
+      tx('mar', 'biz-chq', '2026-03-02', -1000, null),
+      tx('mar2', 'biz-visa', '2026-03-20', 5000, null),
+      tx('filed', 'biz-chq', '2026-01-05', 5000, 'biz-sales'),
+    ]);
+    expect(s.uncategorized.months).toEqual(['2026-03', '2026-06']);
+  });
+
+  it('doesn’t guess a line for a business category without one: its money is listed, not counted', () => {
+    const consulting = { id: 'my-consulting', name: 'Consulting', group: 'business' as const, monthlyLimitCents: null, order: 99 };
+    const s = summarizeBusiness(
+      [tx('fee', 'biz-chq', '2026-07-01', 300000, 'my-consulting'), tx('refund', 'biz-chq', '2026-07-02', -5000, 'my-consulting')],
+      [...categories, consulting],
+      accountsById,
+      businesses,
+      'acme',
+      '2026'
+    );
+    expect([s.revenueCents, s.expensesCents, s.deductibleCents, s.netIncomeCents]).toEqual([0, 0, 0, 0]);
+    expect(s.lines).toEqual([]);
+    expect(s.months).toEqual([]);
+    expect(s.noLine).toEqual({ names: ['Consulting'], count: 2, inCents: 300000, outCents: 5000 });
   });
 
   it('keeps a USD account’s money out of the CAD totals, and lists it', () => {

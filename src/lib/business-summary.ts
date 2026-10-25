@@ -33,7 +33,10 @@ export interface BusinessSummary {
   /** Owner's money put into the business, and taken out (draws). Neither is income or an expense. */
   contributionsCents: number;
   drawsCents: number;
-  uncategorized: { count: number; inCents: number; outCents: number };
+  /** `months` ("YYYY-MM", sorted) holds the ones with any, so the Transactions tab can open on the first. */
+  uncategorized: { count: number; inCents: number; outCents: number; months: string[] };
+  /** Rows on a business category with no T2125 line (one the user made): not counted, as there's no line to file them on. */
+  noLine: { names: string[]; count: number; inCents: number; outCents: number };
   /** The business's rows in non-CAD accounts, by currency: not counted, as there's no FX conversion yet. */
   otherCurrencies: { currency: Currency; count: number; inCents: number; outCents: number }[];
   /** The business's rows still on personal categories (from before its account was the business's): to re-file. */
@@ -72,7 +75,8 @@ export function summarizeBusiness(
     lines: [],
     contributionsCents: 0,
     drawsCents: 0,
-    uncategorized: { count: 0, inCents: 0, outCents: 0 },
+    uncategorized: { count: 0, inCents: 0, outCents: 0, months: [] },
+    noLine: { names: [], count: 0, inCents: 0, outCents: 0 },
     otherCurrencies: [],
     onPersonalCategories: [],
     months: [],
@@ -107,13 +111,22 @@ export function summarizeBusiness(
       s.uncategorized.count++;
       if (t.amountCents > 0) s.uncategorized.inCents += t.amountCents;
       else s.uncategorized.outCents -= t.amountCents;
+      if (!s.uncategorized.months.includes(t.date.slice(0, 7))) s.uncategorized.months.push(t.date.slice(0, 7));
       continue;
     }
     if (category.group !== 'business') {
       s.onPersonalCategories.push(t);
       continue;
     }
-    const line = category.t2125 ?? { line: '9270', kind: 'expense' as const };
+    const line = category.t2125;
+    if (!line) {
+      // Guessing a line would turn income on it into a negative expense, or the reverse.
+      if (!s.noLine.names.includes(category.name)) s.noLine.names.push(category.name);
+      s.noLine.count++;
+      if (t.amountCents > 0) s.noLine.inCents += t.amountCents;
+      else s.noLine.outCents -= t.amountCents;
+      continue;
+    }
     const amount = line.kind === 'income' ? t.amountCents : -t.amountCents;
     const deductible = line.kind === 'expense' ? Math.round((amount * (line.deductiblePercent ?? 100)) / 100) : amount;
     const total = lines.get(line.line) ?? { line: line.line, kind: line.kind, names: [], amountCents: 0, deductibleCents: 0, count: 0 };
@@ -140,6 +153,7 @@ export function summarizeBusiness(
   s.netIncomeCents = s.revenueCents - s.deductibleCents;
   s.lines = [...lines.values()].sort((a, b) => a.line.localeCompare(b.line));
   s.months = [...months.values()].sort((a, b) => a.month.localeCompare(b.month));
+  s.uncategorized.months.sort();
   s.otherCurrencies = [...otherCurrencies.values()].sort((a, b) => a.currency.localeCompare(b.currency));
   return s;
 }
