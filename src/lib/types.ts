@@ -75,6 +75,8 @@ export interface ImportBatch {
   createdAt: number;
   /** The account fields this import changed, so undoing it can put them back. Absent when it changed none, and on older records. */
   accountChange?: AccountChange;
+  /** The balance the statement stated (OFX LEDGERBAL, a PDF's closing balance), stored like balanceCents. */
+  statementBalance?: { cents: number; date: string };
 }
 
 export type ImportedAccountField = 'balanceCents' | 'balanceUpdatedAt' | 'balanceAnchor' | 'accountNumberLast4';
@@ -85,7 +87,7 @@ export interface AccountChange {
   after: { [K in ImportedAccountField]?: Account[K] | null };
 }
 
-export type NewImportBatch = Pick<ImportBatch, 'accountId' | 'format' | 'fileName' | 'accountChange'>;
+export type NewImportBatch = Pick<ImportBatch, 'accountId' | 'format' | 'fileName' | 'accountChange' | 'statementBalance'>;
 
 /** firestore.rules rejects a longer file name. */
 export const MAX_FILE_NAME_LENGTH = 120;

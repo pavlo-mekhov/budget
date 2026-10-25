@@ -332,7 +332,14 @@ export default function ImportScreen() {
       const change = patch && accountChange(account, patch);
       const added = await store.addTransactions(
         ready.filter((t) => !remapped.has(t.id) && !crossFormat.has(t.id)),
-        { accountId, format: fromOfx ? 'ofx' : fromPdf ? 'pdf' : 'csv', fileName: fileName ?? '', ...(change && { accountChange: change }) }
+        {
+          accountId,
+          format: fromOfx ? 'ofx' : fromPdf ? 'pdf' : 'csv',
+          fileName: fileName ?? '',
+          ...(change && { accountChange: change }),
+          // Kept per import, so each statement can be checked against the one before (reconcile.ts).
+          ...(anchor && { statementBalance: { cents: anchor.cents, date: anchor.date } }),
+        }
       );
       if (patch) {
         if (Object.keys(patch).length) await store.updateAccount(accountId, patch);

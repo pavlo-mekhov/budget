@@ -31,6 +31,7 @@ export function importRecord(batch: NewImportBatch, added: Pick<NewTransaction, 
     to: dates[dates.length - 1],
     createdAt,
     ...(batch.accountChange && { accountChange: batch.accountChange }),
+    ...(batch.statementBalance && { statementBalance: batch.statementBalance }),
   };
 }
 

@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState, t
 
 import { averageMonthlyIncome, computeSafeToSpend, summarizeMonth } from '@/lib/budget';
 import { businessOf } from '@/lib/business';
+import { balancesFrom, computedBalance, reconcileStatements, type AccountBalanceInfo } from '@/lib/reconcile';
 import { addMonths, monthKey, monthsRange, todayISO } from '@/lib/dates';
 import { generateInsights } from '@/lib/insights';
 import { detectRecurring, upcomingCharges } from '@/lib/recurring';
@@ -123,6 +124,24 @@ export function useImports() {
   const [imports, setImports] = useState<ImportBatch[] | null>(null);
   useEffect(() => store.watchImports(setImports), [store]);
   return imports;
+}
+
+/**
+ * Each account's balance now (its last known balance plus the transactions since) and how its imported
+ * statements reconcile. Loads transactions from the earliest balance or statement day it needs.
+ */
+export function useAccountBalances() {
+  const { accounts } = useFinance();
+  const imports = useImports();
+  const from = useMemo(() => (imports ? balancesFrom(accounts, imports) : null), [accounts, imports]);
+  // Nothing to start from yet: an empty range far in the future rather than a hook called conditionally.
+  const transactions = useTransactions(from ? { from, to: '9999-12-31' } : { from: '9999-12-31', to: '9999-12-31' });
+  return useMemo(() => {
+    if (!imports || !transactions) return null;
+    return new Map<string, AccountBalanceInfo>(
+      accounts.map((a) => [a.id, { now: computedBalance(a, transactions), statements: reconcileStatements(a, imports, transactions) }])
+    );
+  }, [accounts, imports, transactions]);
 }
 
 export function useTransactions(range: DateRange) {

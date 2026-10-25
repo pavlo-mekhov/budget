@@ -37,7 +37,7 @@ service cloud.firestore {
     }
 
     function isValidImport(data) {
-      return data.keys().hasOnly(['accountId', 'format', 'fileName', 'count', 'from', 'to', 'createdAt', 'accountChange'])
+      return data.keys().hasOnly(['accountId', 'format', 'fileName', 'count', 'from', 'to', 'createdAt', 'accountChange', 'statementBalance'])
         && data.accountId is string
         && data.format in ['csv', 'ofx', 'pdf']
         && data.fileName is string
@@ -50,7 +50,11 @@ service cloud.firestore {
           && data.accountChange.keys().hasOnly(['before', 'after'])
           && data.accountChange.keys().hasAll(['before', 'after'])
           && isValidAccountFields(data.accountChange.before)
-          && isValidAccountFields(data.accountChange.after)));
+          && isValidAccountFields(data.accountChange.after)))
+        && (!('statementBalance' in data) || (data.statementBalance is map
+          && data.statementBalance.keys().hasOnly(['cents', 'date'])
+          && data.statementBalance.cents is int
+          && data.statementBalance.date is string));
     }
 
     match /users/{uid} {
