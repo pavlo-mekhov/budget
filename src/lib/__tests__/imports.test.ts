@@ -1,4 +1,5 @@
-import { importRecord } from '../imports';
+import { anchorPatch } from '../balances';
+import { accountChange, accountRestore, importRecord } from '../imports';
 
 describe('importRecord', () => {
   const batch = { accountId: 'chq', format: 'csv' as const, fileName: 'september.csv' };
@@ -24,5 +25,53 @@ describe('importRecord', () => {
   it('cuts a file name to the 120 characters firestore.rules allows, without splitting an emoji', () => {
     expect(importRecord({ ...batch, fileName: `${'x'.repeat(119)}😀.csv` }, [{ date: '2026-09-02' }], 'imp1', 5)?.fileName).toBe('x'.repeat(119));
     expect(importRecord({ ...batch, fileName: '  ' }, [{ date: '2026-09-02' }], 'imp1', 5)?.fileName).toBe('Untitled file');
+  });
+
+  it('keeps what the import changed on the account', () => {
+    const accountChange = { before: { accountNumberLast4: null }, after: { accountNumberLast4: '9876' } };
+    expect(importRecord({ ...batch, accountChange }, [{ date: '2026-09-02' }], 'imp1', 5)?.accountChange).toEqual(accountChange);
+    expect(importRecord(batch, [{ date: '2026-09-02' }], 'imp1', 5)).not.toHaveProperty('accountChange');
+  });
+});
+
+describe('undoing what an import changed on the account', () => {
+  const typedAt = new Date(2026, 9, 23, 18).getTime();
+  // A card owing $1,200, typed yesterday, without digits or a statement balance yet.
+  const card = { balanceCents: 120000, balanceUpdatedAt: typedAt, accountNumberLast4: undefined, balanceAnchor: undefined };
+  const wrongSign = { cents: -50000, date: '2026-10-24', source: 'ofx' as const };
+  const patch = { accountNumberLast4: '9876', ...anchorPatch(card, wrongSign) };
+  const imported = { ...card, ...patch };
+
+  it('records only the fields that change, with null for those that were unset', () => {
+    expect(accountChange(card, patch)).toEqual({
+      before: { accountNumberLast4: null, balanceAnchor: null, balanceCents: 120000, balanceUpdatedAt: typedAt },
+      after: patch,
+    });
+    expect(accountChange(imported, patch)).toBeNull();
+    expect(accountChange({ ...card, accountNumberLast4: '9876' }, { accountNumberLast4: '9876' })).toBeNull();
+  });
+
+  it('puts back the typed balance, so the corrected file can update it again', () => {
+    const restore = accountRestore(imported, accountChange(card, patch)!);
+    expect(restore).toEqual({ set: { balanceCents: 120000, balanceUpdatedAt: typedAt }, unset: ['balanceAnchor', 'accountNumberLast4'] });
+    const undone = { ...imported, ...restore!.set, balanceAnchor: undefined, accountNumberLast4: undefined };
+    expect(undone).toEqual(card);
+    expect(anchorPatch(undone, { ...wrongSign, cents: 50000 })?.balanceCents).toBe(50000);
+  });
+
+  it('leaves what changed since the import', () => {
+    const change = accountChange(card, patch)!;
+    // A balance typed since keeps the pair, the rest goes back.
+    expect(accountRestore({ ...imported, balanceCents: 90000, balanceUpdatedAt: typedAt + 1 }, change)).toEqual({ set: {}, unset: ['balanceAnchor', 'accountNumberLast4'] });
+    // A later statement replaced the balance and its anchor; the digits stay too when a later file set others.
+    const later = { ...imported, balanceCents: 70000, balanceUpdatedAt: typedAt + 2, balanceAnchor: { ...wrongSign, date: '2026-10-31' }, accountNumberLast4: '1111' };
+    expect(accountRestore(later, change)).toBeNull();
+  });
+
+  it('compares a stored anchor field by field, and does nothing for records without a change', () => {
+    const change = accountChange(card, patch)!;
+    const reordered = { ...imported, balanceAnchor: { source: 'ofx' as const, date: wrongSign.date, cents: wrongSign.cents } };
+    expect(accountRestore(reordered, change)?.unset).toContain('balanceAnchor');
+    expect(accountRestore(imported, undefined)).toBeNull();
   });
 });

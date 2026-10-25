@@ -1,6 +1,7 @@
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   documentId,
   getDoc,
@@ -20,7 +21,7 @@ import {
 
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
-import { importRecord } from '@/lib/imports';
+import { accountRestore, importRecord } from '@/lib/imports';
 import type { Account, Category, DateRange, ImportBatch, Profile, Rule, Transaction } from '@/lib/types';
 
 import type { FinanceStore } from './store';
@@ -216,8 +217,22 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
     },
     async undoImport(id) {
       // Read online, like deleteAccount: the cache holds only the rows this device has loaded.
-      const txs = await getDocsOnline(query(col('transactions'), where('importId', '==', id)));
+      const [txs, records] = await Promise.all([
+        getDocsOnline(query(col('transactions'), where('importId', '==', id))),
+        getDocsOnline(query(col('imports'), where(documentId(), '==', id))),
+      ]);
+      const record = records.docs[0] ? fromDoc<ImportBatch>(records.docs[0]) : null;
       await commitInChunks(txs.docs.map((d) => (b) => b.delete(d.ref)));
+      if (record?.accountChange) {
+        // Before the record goes, so a failed write leaves the undo to try again.
+        const accounts = await getDocsOnline(query(col('accounts'), where(documentId(), '==', record.accountId)));
+        const restore = accounts.docs[0] ? accountRestore(fromDoc<Account>(accounts.docs[0]), record.accountChange) : null;
+        if (restore) {
+          const unset = Object.fromEntries(restore.unset.map((k) => [k, deleteField()]));
+          // updateDoc, like updateAccount: an account deleted meanwhile stays deleted.
+          await updateDoc(doc(col('accounts'), record.accountId), { ...restore.set, ...unset });
+        }
+      }
       await deleteDoc(doc(col('imports'), id));
     },
     async updateTransaction(id, patch) {

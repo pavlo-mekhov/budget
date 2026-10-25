@@ -71,9 +71,19 @@ export interface ImportBatch {
   from: string;
   to: string;
   createdAt: number;
+  /** The account fields this import changed, so undoing it can put them back. Absent when it changed none, and on older records. */
+  accountChange?: AccountChange;
 }
 
-export type NewImportBatch = Pick<ImportBatch, 'accountId' | 'format' | 'fileName'>;
+export type ImportedAccountField = 'balanceCents' | 'balanceUpdatedAt' | 'balanceAnchor' | 'accountNumberLast4';
+
+/** Only the fields the import changed; null where one was unset (Firestore can't store undefined). */
+export interface AccountChange {
+  before: { [K in ImportedAccountField]?: Account[K] | null };
+  after: { [K in ImportedAccountField]?: Account[K] | null };
+}
+
+export type NewImportBatch = Pick<ImportBatch, 'accountId' | 'format' | 'fileName' | 'accountChange'>;
 
 /** firestore.rules rejects a longer file name. */
 export const MAX_FILE_NAME_LENGTH = 120;

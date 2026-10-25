@@ -15,7 +15,7 @@ import { useTheme } from '@/hooks/use-theme';
 import { applyMapping, buildTransactions, chooseMapping, columnLabels, detectInvertAmounts, findRemappedRows, importSignature, parseCsvText, remapLookupDates, type CsvMapping, type ParsedCsv } from '@/lib/csv';
 import { anchorPatch, storedBalanceCents } from '@/lib/balances';
 import { detectDateFormat, formatDay, type DateFormat } from '@/lib/dates';
-import { findCrossFormatRows } from '@/lib/imports';
+import { accountChange, findCrossFormatRows } from '@/lib/imports';
 import { formatMoney } from '@/lib/money';
 import { accountFor, accountLast4, buildOfxTransactions, looksLikeOfx, parseOfx, type OfxStatement } from '@/lib/ofx';
 import type { ImportBatch } from '@/lib/types';
@@ -273,13 +273,15 @@ export default function ImportScreen() {
       // Only CSV rows move with column settings; OFX IDs come from the bank.
       const remapped = fromOfx ? new Set<string>() : findRemappedRows(ready, stored);
       const crossFormat = findCrossFormatRows(ready.filter((t) => !remapped.has(t.id)), stored);
+      // The number picks this account for the next file; the balance is the statement's.
+      const patch = fromOfx ? { ...(last4 && { accountNumberLast4: last4 }), ...(anchor && anchorPatch(account, anchor)) } : null;
+      // Kept on the import's record, so undoing it puts the account back as well.
+      const change = patch && accountChange(account, patch);
       const added = await store.addTransactions(
         ready.filter((t) => !remapped.has(t.id) && !crossFormat.has(t.id)),
-        { accountId, format: fromOfx ? 'ofx' : 'csv', fileName: fileName ?? '' }
+        { accountId, format: fromOfx ? 'ofx' : 'csv', fileName: fileName ?? '', ...(change && { accountChange: change }) }
       );
-      if (fromOfx) {
-        // The number picks this account for the next file; the balance is the statement's.
-        const patch = { ...(last4 && { accountNumberLast4: last4 }), ...(anchor && anchorPatch(account, anchor)) };
+      if (patch) {
         if (Object.keys(patch).length) await store.updateAccount(accountId, patch);
       } else if (mapping && signature) {
         // The next file of this layout starts from these settings.
@@ -307,7 +309,9 @@ export default function ImportScreen() {
       title: 'Undo this import?',
       message:
         `This deletes the ${plural(batch.count, 'transaction')} that ${batch.fileName} added to ${accountName}, including any you’ve ` +
-        'edited since (category, notes, date or amount). Transactions that were already there before this import stay. This can’t be undone.',
+        'edited since (category, notes, date or amount). Transactions that were already there before this import stay. ' +
+        (batch.accountChange ? `It also puts back the balance or account number it changed on ${accountName}, unless they’ve changed since. ` : '') +
+        'This can’t be undone.',
       confirmLabel: `Delete ${plural(batch.count, 'transaction')}`,
       destructive: true,
     });
