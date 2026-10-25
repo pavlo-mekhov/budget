@@ -17,8 +17,10 @@ import { anchorPatch, storedBalanceCents } from '@/lib/balances';
 import { detectDateFormat, formatDay, type DateFormat } from '@/lib/dates';
 import { accountChange, findCrossFormatRows } from '@/lib/imports';
 import { formatMoney } from '@/lib/money';
+import { buildPdfTransactions, looksLikePdf, NeoStatementError, parseNeoStatement, type NeoStatement } from '@/lib/neo-pdf';
 import { accountFor, accountLast4, buildOfxTransactions, decodeBankFile, looksLikeOfx, lossyUtf8Text, parseOfx, type OfxStatement } from '@/lib/ofx';
-import type { ImportBatch } from '@/lib/types';
+import { readPdfText } from '@/lib/pdf-text';
+import type { BalanceAnchor, ImportBatch } from '@/lib/types';
 
 const MAX_BYTES = 5 * 1024 * 1024;
 const HISTORY_SHOWN = 5;
@@ -46,6 +48,8 @@ export default function ImportScreen() {
   const [importing, setImporting] = useState(false);
   // An OFX/QFX/QBO file instead of a CSV: its statements, the one shown, and "Flip signs".
   const [ofx, setOfx] = useState<{ statements: OfxStatement[]; index: number; invert: boolean } | null>(null);
+  // A Neo PDF statement, read and checked.
+  const [neo, setNeo] = useState<NeoStatement | null>(null);
   // The account the file's account number picked, to say so.
   const [autoPicked, setAutoPicked] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -117,6 +121,8 @@ export default function ImportScreen() {
         '.ofx',
         '.qfx',
         '.qbo',
+        'application/pdf',
+        '.pdf',
       ],
       // Without the copy Android returns a content:// URI, which fetch can't read (file:// works on iOS and Android).
       copyToCacheDirectory: true,
@@ -135,6 +141,20 @@ export default function ImportScreen() {
     try {
       // Bytes, not .text(): that's always UTF-8, and many bank files are Windows-1252.
       const bytes = await read();
+      if (looksLikePdf(bytes)) {
+        const statement = parseNeoStatement(await readPdfText(bytes));
+        if (importingRef.current) return;
+        setResult(null);
+        setFileName(name);
+        setParsed(null);
+        setLossy(null);
+        setMapping(null);
+        setGuess(null);
+        setOfx(null);
+        setAutoPicked(null);
+        setNeo(statement);
+        return;
+      }
       const text = decodeBankFile(bytes);
       if (importingRef.current) return; // Import was tapped mid-read: leave the file it's importing on screen.
       if (looksLikeOfx(text)) {
@@ -149,6 +169,7 @@ export default function ImportScreen() {
         setLossy(null);
         setMapping(null);
         setGuess(null);
+        setNeo(null);
         setOfx({ statements, index, invert: false });
         if (picked && picked !== account.id) {
           setAccountId(picked);
@@ -164,6 +185,7 @@ export default function ImportScreen() {
       setResult(null);
       setFileName(name);
       setOfx(null);
+      setNeo(null);
       setAutoPicked(null);
       setParsed(p);
       const lossyText = lossyUtf8Text(bytes);
@@ -172,7 +194,9 @@ export default function ImportScreen() {
       setMapping(chosen.mapping);
       setGuess({ from: chosen.from });
     } catch (e) {
-      setError(e instanceof Error ? `Couldn’t read the file: ${e.message}` : 'Couldn’t read the file.');
+      // A statement that doesn't add up names the row, as printed, so it can be checked against the PDF.
+      if (e instanceof NeoStatementError) setError(`${e.message}${e.row ? ` Row: “${e.row}”` : ''}`);
+      else setError(e instanceof Error ? `Couldn’t read the file: ${e.message}` : 'Couldn’t read the file.');
     }
   }
 
@@ -223,6 +247,7 @@ export default function ImportScreen() {
     setMapping(null);
     setGuess(null);
     setOfx(null);
+    setNeo(null);
     setAutoPicked(null);
     setResult(null);
     setError(null);
@@ -238,18 +263,21 @@ export default function ImportScreen() {
     () => (statement && ofx && accountId ? buildOfxTransactions(statement, accountId, rules, validCategoryIds, ofx.invert) : null),
     [statement, ofx, accountId, rules, validCategoryIds]
   );
+  const fromPdf = useMemo(() => (neo && accountId ? buildPdfTransactions(neo, accountId, rules, validCategoryIds) : null), [neo, accountId, rules, validCategoryIds]);
   const fromCsv = useMemo(
-    () => (accountId && !fromOfx ? buildTransactions(mapped, accountId, rules, validCategoryIds, lossyMapped) : []),
-    [mapped, accountId, rules, validCategoryIds, fromOfx, lossyMapped]
+    () => (accountId && !fromOfx && !fromPdf ? buildTransactions(mapped, accountId, rules, validCategoryIds, lossyMapped) : []),
+    [mapped, accountId, rules, validCategoryIds, fromOfx, fromPdf, lossyMapped]
   );
-  const ready = fromOfx ? fromOfx.transactions : fromCsv;
-  const errors = fromOfx ? fromOfx.errors.map((e) => ({ rowIndex: e.index, error: e.error })) : mapped.filter((r) => r.error);
-  const loaded = !!(fromOfx || (parsed && mapping));
+  const ready = fromOfx ? fromOfx.transactions : (fromPdf ?? fromCsv);
+  const errors = fromOfx ? fromOfx.errors.map((e) => ({ rowIndex: e.index, error: e.error })) : fromPdf ? [] : mapped.filter((r) => r.error);
+  const loaded = !!(fromOfx || fromPdf || (parsed && mapping));
   // The statement's balance as the account stores it, and what saving it would change.
-  const anchor =
+  const anchor: BalanceAnchor | null =
     statement?.ledgerBalance && account && ofx
-      ? { cents: storedBalanceCents(statement.ledgerBalance.cents, account.type, ofx.invert), date: statement.ledgerBalance.date, source: 'ofx' as const }
-      : null;
+      ? { cents: storedBalanceCents(statement.ledgerBalance.cents, account.type, ofx.invert), date: statement.ledgerBalance.date, source: 'ofx' }
+      : neo && account
+        ? { cents: storedBalanceCents(neo.closingCents, account.type, false), date: neo.to, source: 'pdf' }
+        : null;
   const last4 = statement ? accountLast4(statement.accountId) : null;
   const ambiguousDates = useMemo(() => {
     if (!parsed || !mapping) return false;
@@ -270,7 +298,7 @@ export default function ImportScreen() {
   };
 
   async function runImport() {
-    if (!ready.length || !accountId || !account || (!fromOfx && (!mapping || !signature))) return;
+    if (!ready.length || !accountId || !account || (!fromOfx && !fromPdf && (!mapping || !signature))) return;
     const running = runningAccountJob(accountId);
     if (running) return setError(`${running === 'delete' ? 'This account is being deleted' : 'An import into this account is being undone'}, so nothing was imported.`);
     const done = startAccountJob(accountId, 'import');
@@ -279,16 +307,20 @@ export default function ImportScreen() {
     setError(null);
     try {
       const stored = await store.getTransactionsOn(remapLookupDates(ready));
-      // Only CSV rows move with column settings; OFX IDs come from the bank.
-      const remapped = fromOfx ? new Set<string>() : findRemappedRows(ready, stored);
+      // Only CSV rows move with column settings; OFX IDs come from the bank, PDF ones from the printed rows.
+      const remapped = fromOfx || fromPdf ? new Set<string>() : findRemappedRows(ready, stored);
       const crossFormat = findCrossFormatRows(ready.filter((t) => !remapped.has(t.id)), stored);
       // The number picks this account for the next file; the balance is the statement's.
-      const patch = fromOfx ? { ...(last4 && { accountNumberLast4: last4 }), ...(anchor && anchorPatch(account, anchor)) } : null;
+      const patch = fromOfx
+        ? { ...(last4 && { accountNumberLast4: last4 }), ...(anchor && anchorPatch(account, anchor)) }
+        : fromPdf
+          ? { ...(anchor && anchorPatch(account, anchor)) }
+          : null;
       // Kept on the import's record, so undoing it puts the account back as well.
       const change = patch && accountChange(account, patch);
       const added = await store.addTransactions(
         ready.filter((t) => !remapped.has(t.id) && !crossFormat.has(t.id)),
-        { accountId, format: fromOfx ? 'ofx' : 'csv', fileName: fileName ?? '', ...(change && { accountChange: change }) }
+        { accountId, format: fromOfx ? 'ofx' : fromPdf ? 'pdf' : 'csv', fileName: fileName ?? '', ...(change && { accountChange: change }) }
       );
       if (patch) {
         if (Object.keys(patch).length) await store.updateAccount(accountId, patch);
@@ -353,8 +385,20 @@ export default function ImportScreen() {
 
   const dateRange = ready.length ? [ready.reduce((a, t) => (t.date < a ? t.date : a), ready[0].date), ready.reduce((a, t) => (t.date > a ? t.date : a), ready[0].date)] : null;
 
+  // A statement's balance, and whether importing changes the account's.
+  const anchorLine =
+    anchor && account ? (
+      <ThemedText type="small" themeColor="textSecondary">
+        {account.type === 'credit' || account.type === 'loan'
+          ? `${anchor.cents < 0 ? 'In credit' : 'Owing'} ${formatMoney(Math.abs(anchor.cents), { currency: account.currency })}`
+          : `Balance ${formatMoney(anchor.cents, { currency: account.currency })}`}{' '}
+        on {formatDay(anchor.date)}
+        {locked ? '.' : anchorPatch(account, anchor)?.balanceCents != null ? `. Importing updates ${account.name}’s balance to this.` : `. ${account.name}’s balance was entered later, so it stays.`}
+      </ThemedText>
+    ) : null;
+
   return (
-    <Screen title="Import transactions" subtitle="Bring in a CSV or OFX/QFX download from your bank or credit card.">
+    <Screen title="Import transactions" subtitle="Bring in a CSV or OFX/QFX download from your bank, or a Neo PDF statement.">
       <Card title="1. Which account is this for?">
         {accounts.length ? (
           <ChipGroup
@@ -372,8 +416,9 @@ export default function ImportScreen() {
       <Card title="2. Choose the file" style={dragging && { borderColor: theme.text, borderStyle: 'dashed' }}>
         <ThemedText type="small" themeColor="textSecondary">
           In your online banking, open the account, look for “Download transactions” (or “Export”), and choose OFX, QFX
-          (Quicken) or QBO if offered, or CSV. Overlapping date ranges are fine: transactions already imported are skipped.
-          Importing again doesn’t change them, so check the preview before you import.
+          (Quicken) or QBO if offered, or CSV. For Neo, which has no downloads, use the monthly PDF statement. Overlapping date
+          ranges are fine: transactions already imported are skipped. Importing again doesn’t change them, so check the preview
+          before you import.
         </ThemedText>
         {dragging ? <Badge status="good" label="Drop the file to read it" /> : null}
         <View style={styles.fileRow}>
@@ -418,16 +463,7 @@ export default function ImportScreen() {
           {statement.currency && statement.currency !== account.currency ? (
             <Badge status="warning" label={`This statement is in ${statement.currency}, but ${account.name} is a ${account.currency} account.`} />
           ) : null}
-          {anchor ? (
-            <ThemedText type="small" themeColor="textSecondary">
-              {account.type === 'credit' || account.type === 'loan'
-                ? `${anchor.cents < 0 ? 'In credit' : 'Owing'} ${formatMoney(Math.abs(anchor.cents), { currency: account.currency })}`
-                : `Balance ${formatMoney(anchor.cents, { currency: account.currency })}`}{' '}
-              on{' '}
-              {formatDay(anchor.date)}
-              {locked ? '.' : anchorPatch(account, anchor)?.balanceCents != null ? `. Importing updates ${account.name}’s balance to this.` : `. ${account.name}’s balance was entered later, so it stays.`}
-            </ThemedText>
-          ) : null}
+          {anchorLine}
           <ChipGroup
             multiple
             disabled={frozen}
@@ -437,6 +473,19 @@ export default function ImportScreen() {
               if (!frozen) setOfx({ ...ofx, invert: !ofx.invert });
             }}
           />
+        </Card>
+      ) : null}
+
+      {neo && account ? (
+        <Card title="3. Check the statement">
+          <ThemedText type="small" themeColor="textSecondary">
+            Neo statement for {formatDay(neo.from)}
+            {neo.from.slice(0, 4) !== neo.to.slice(0, 4) ? `, ${neo.from.slice(0, 4)}` : ''} – {formatDay(neo.to)}, {neo.to.slice(0, 4)}:{' '}
+            {plural(neo.rows.length, 'transaction')}, opening{' '}
+            {formatMoney(neo.openingCents, { currency: account.currency })}, closing {formatMoney(neo.closingCents, { currency: account.currency })}.
+          </ThemedText>
+          <Badge status="good" label="Every row’s running balance and the statement’s totals add up" />
+          {anchorLine}
         </Card>
       ) : null}
 
@@ -567,7 +616,8 @@ export default function ImportScreen() {
           {ready.length > 8 ? (
             <ThemedText type="caption">Showing 8 of {ready.length}.</ThemedText>
           ) : null}
-          {!locked ? (
+          {/* A PDF's signs are proven by its running balances. */}
+          {!locked && !fromPdf ? (
             <ThemedText type="small" themeColor="textSecondary">
               Money out should be negative, money in positive (green). If it’s backwards, use “Flip signs” above before you import: importing
               again later won’t fix it.
@@ -633,6 +683,7 @@ export default function ImportScreen() {
                     </ThemedText>
                     <ThemedText type="small" themeColor="textSecondary">
                       {plural(b.count, 'transaction')} · {formatDay(b.from)}
+                      {b.from.slice(0, 4) !== b.to.slice(0, 4) ? `, ${b.from.slice(0, 4)}` : ''}
                       {b.to !== b.from ? ` – ${formatDay(b.to)}` : ''}, {b.to.slice(0, 4)}
                     </ThemedText>
                     <ThemedText type="caption">
