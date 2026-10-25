@@ -1,0 +1,79 @@
+import { linkCategory, MAX_TRANSFER_DAYS, otherSide, type TransferPair } from '@/lib/transfers';
+import type { Account, Category, Transaction } from '@/lib/types';
+
+import type { FinanceStore } from './store';
+
+/** The other sides this app creates (otherSide) have IDs starting with this. */
+export const isCreatedSide = (id: string) => id.startsWith('xfer-');
+
+/** Link two transactions as the two sides of one transfer, and file each in a transfer category. */
+export async function linkPair(store: FinanceStore, pair: TransferPair, accountsById: Map<string, Account>, categories: Category[]) {
+  const outAccount = accountsById.get(pair.out.accountId);
+  const inAccount = accountsById.get(pair.in.accountId);
+  await Promise.all([
+    store.updateTransaction(pair.out.id, { transferId: pair.in.id, categoryId: linkCategory(pair.out, outAccount, inAccount, categories), categoryBeforeTransfer: pair.out.categoryId }),
+    store.updateTransaction(pair.in.id, { transferId: pair.out.id, categoryId: linkCategory(pair.in, inAccount, outAccount, categories), categoryBeforeTransfer: pair.in.categoryId }),
+  ]);
+}
+
+/** Never suggest these as transfers again. */
+export async function markNotTransfer(store: FinanceStore, transactions: Transaction[]) {
+  await Promise.all(transactions.map((t) => store.updateTransaction(t.id, { notTransfer: true })));
+}
+
+/** Never suggest these two as a pair again. Each can still pair with another transaction. */
+export async function markNotPair(store: FinanceStore, pair: TransferPair) {
+  await Promise.all([
+    store.updateTransaction(pair.out.id, { notTransferWith: [...(pair.out.notTransferWith ?? []), pair.in.id] }),
+    store.updateTransaction(pair.in.id, { notTransferWith: [...(pair.in.notTransferWith ?? []), pair.out.id] }),
+  ]);
+}
+
+/**
+ * File a transfer whose other side isn't tracked here the way linking would (outside a savings account,
+ * a savings category stays), and stop listing it for review.
+ */
+export async function markOneSided(store: FinanceStore, t: Transaction, accountsById: Map<string, Account>, categories: Category[]) {
+  await store.updateTransaction(t.id, { categoryId: linkCategory(t, accountsById.get(t.accountId), undefined, categories), noOtherSide: true });
+}
+
+/**
+ * Add the other side of a one-sided transfer to `target` (an account with no statement of its own, like
+ * Neo Savings) and link the two. Adding needs the server, as imports do.
+ */
+export async function addOtherSide(store: FinanceStore, t: Transaction, target: Account, accountsById: Map<string, Account>, categories: Category[]) {
+  const own = accountsById.get(t.accountId);
+  // The new side starts from the original's category, so a savings one carries over when the new side is
+  // the one outside the savings account (a TFSA statement's deposit gets a chequing side counted as saved).
+  const side = otherSide(t, target, own?.name ?? 'another account', 'transfer');
+  side.categoryId = linkCategory({ ...side, categoryId: t.categoryId, createdAt: 0 }, target, own, categories);
+  await store.addTransactions([side]);
+  await store.updateTransaction(t.id, { transferId: side.id, categoryId: linkCategory(t, own, target, categories), categoryBeforeTransfer: t.categoryId });
+}
+
+/** The dates a linked side's other side can be on: linked pairs post at most MAX_TRANSFER_DAYS apart. */
+function datesAround(date: string): string[] {
+  return Array.from({ length: 2 * MAX_TRANSFER_DAYS + 1 }, (_, i) => new Date(Date.parse(`${date}T00:00:00Z`) + (i - MAX_TRANSFER_DAYS) * 86_400_000).toISOString().slice(0, 10));
+}
+
+/**
+ * Undo a link, before deleting a side or when the user unlinks it. Both sides are freed, never deleted: a
+ * side this app created may since stand in for a statement's row (that import skipped the row as its twin),
+ * so it stays as a row of its own. Each side gets back the category it had before the link if it's still
+ * filed as a transfer (a category the user chose since stays). A created side had none before, so it keeps
+ * its transfer category and stays out of the budget, which counts the money once, through the original's
+ * category. Reading the other side needs the server, as imports do.
+ */
+export async function unlink(store: FinanceStore, t: Transaction, categories: Category[]) {
+  const otherId = t.transferId;
+  if (!otherId) return;
+  // Not found if its date was edited since: it's freed all the same, keeping its category.
+  const other = (await store.getTransactionsOn(datesAround(t.date))).find((o) => o.id === otherId);
+  const transferIds = new Set(categories.filter((c) => c.group === 'transfer').map((c) => c.id));
+  const free = (id: string, row: Transaction | undefined) => {
+    const before = row?.categoryBeforeTransfer;
+    const restore = before !== undefined && !!row?.categoryId && transferIds.has(row.categoryId);
+    return store.updateTransaction(id, restore ? { transferId: null, categoryId: before } : { transferId: null });
+  };
+  await Promise.all([free(t.id, t), free(otherId, other)]);
+}

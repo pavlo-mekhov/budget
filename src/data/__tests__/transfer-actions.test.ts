@@ -1,0 +1,227 @@
+import { summarizeMonth } from '@/lib/budget';
+import { categorize } from '@/lib/categorize';
+import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
+import { findCrossFormatRows } from '@/lib/imports';
+import { findOneSidedTransfers, findTransferPairs } from '@/lib/transfers';
+import type { Account, NewTransaction, Transaction } from '@/lib/types';
+
+import { createMemoryStore } from '../memory-store';
+import { addOtherSide, linkPair, markNotPair, markNotTransfer, markOneSided, unlink } from '../transfer-actions';
+
+const account = (id: string, type: Account['type']): Account => ({ id, name: id, institution: '', type, currency: 'CAD', balanceCents: 0, balanceUpdatedAt: null, createdAt: 0 });
+const accounts = [account('chq', 'chequing'), account('visa', 'credit'), account('sav', 'savings'), account('tfsa', 'tfsa')];
+const accountsById = new Map(accounts.map((a) => [a.id, a]));
+const categories = defaultCategories();
+const tx = (id: string, accountId: string, amountCents: number, description = id): NewTransaction => ({
+  id,
+  accountId,
+  date: '2026-10-01',
+  amountCents,
+  description,
+  categoryId: null,
+  notes: '',
+  source: 'csv',
+});
+
+function latest(store: ReturnType<typeof createMemoryStore>): Promise<Transaction[]> {
+  return new Promise((resolve) => {
+    const unsubscribe = store.watchTransactions({ from: '2026-01-01', to: '2026-12-31' }, (value) => {
+      unsubscribe();
+      resolve(value);
+    });
+  });
+}
+
+async function setup(rows: NewTransaction[]) {
+  const store = createMemoryStore(() => ({ accounts, categories, rules: [], transactions: [] }));
+  await store.ensureSetup('Test');
+  await store.addTransactions(rows);
+  const byId = async () => new Map((await latest(store)).map((t) => [t.id, t]));
+  return { store, byId };
+}
+
+describe('transfer actions', () => {
+  it('links a card payment, filing both sides as one, and unlinks it putting the categories back', async () => {
+    const { store, byId } = await setup([tx('pay', 'chq', -50000, 'VISA PAYMENT'), tx('rcv', 'visa', 50000, 'PAYMENT THANK YOU')]);
+    const [pair] = findTransferPairs([...(await byId()).values()]);
+    await linkPair(store, pair, accountsById, categories);
+    let rows = await byId();
+    expect([rows.get('pay'), rows.get('rcv')].map((t) => [t?.transferId, t?.categoryId])).toEqual([
+      ['rcv', 'cc-payment'],
+      ['pay', 'cc-payment'],
+    ]);
+    await unlink(store, rows.get('pay')!, categories);
+    rows = await byId();
+    expect([rows.get('pay'), rows.get('rcv')].map((t) => [t?.transferId, t?.categoryId])).toEqual([
+      [null, null],
+      [null, null],
+    ]);
+  });
+
+  it('puts a wrongly linked purchase back in the budget when unlinked and dismissed', async () => {
+    const { store, byId } = await setup([
+      { ...tx('loblaws', 'chq', -5000, 'LOBLAWS'), categoryId: 'groceries' },
+      { ...tx('refund', 'visa', 5000, 'AMAZON REFUND'), date: '2026-10-03' },
+    ]);
+    await linkPair(store, findTransferPairs([...(await byId()).values()])[0], accountsById, categories);
+    let rows = await byId();
+    expect(rows.get('loblaws')?.categoryId).toBe('cc-payment');
+    // From the other side, as deleting or unlinking the refund would.
+    await unlink(store, rows.get('refund')!, categories);
+    const [again] = findTransferPairs([...(await byId()).values()]);
+    await markNotPair(store, again);
+    rows = await byId();
+    expect([rows.get('loblaws'), rows.get('refund')].map((t) => [t?.transferId, t?.categoryId])).toEqual([
+      [null, 'groceries'],
+      [null, null],
+    ]);
+    expect(findTransferPairs([...rows.values()])).toEqual([]);
+  });
+
+  it('keeps a category chosen after linking', async () => {
+    const { store, byId } = await setup([{ ...tx('a', 'chq', -5000), categoryId: 'groceries' }, { ...tx('b', 'sav', 5000), categoryId: 'dining' }]);
+    await linkPair(store, findTransferPairs([...(await byId()).values()])[0], accountsById, categories);
+    await store.updateTransaction('b', { categoryId: 'gifts' });
+    await unlink(store, (await byId()).get('a')!, categories);
+    const rows = await byId();
+    expect([rows.get('a'), rows.get('b')].map((t) => [t?.transferId, t?.categoryId])).toEqual([
+      [null, 'groceries'],
+      [null, 'gifts'],
+    ]);
+  });
+
+  it('unlinks a link made before the category was saved, keeping the categories', async () => {
+    const { store, byId } = await setup([
+      { ...tx('a', 'chq', -5000), categoryId: 'transfer', transferId: 'b' },
+      { ...tx('b', 'sav', 5000), categoryId: 'transfer', transferId: 'a' },
+    ]);
+    await unlink(store, (await byId()).get('a')!, categories);
+    const rows = await byId();
+    expect([rows.get('a'), rows.get('b')].map((t) => [t?.transferId, t?.categoryId])).toEqual([
+      [null, 'transfer'],
+      [null, 'transfer'],
+    ]);
+  });
+
+  it('adds the other side to an account with no statement, and unlinking frees both, keeping it', async () => {
+    const { store, byId } = await setup([{ ...tx('neo', 'chq', -25000, 'Transfer to Savings'), categoryId: 'shopping' }]);
+    await addOtherSide(store, (await byId()).get('neo')!, accountsById.get('sav')!, accountsById, categories);
+    let rows = await byId();
+    const side = [...rows.values()].find((t) => t.source === 'transfer')!;
+    expect(side).toMatchObject({ accountId: 'sav', amountCents: 25000, transferId: 'neo', categoryId: 'transfer' });
+    expect(rows.get('neo')).toMatchObject({ transferId: side.id, categoryId: 'transfer' });
+    // From the created side too: it stays, out of the budget, and the original gets its category back.
+    await unlink(store, side, categories);
+    rows = await byId();
+    expect(rows.get(side.id)).toMatchObject({ accountId: 'sav', amountCents: 25000, transferId: null, categoryId: 'transfer' });
+    expect(rows.get('neo')).toMatchObject({ transferId: null, categoryId: 'shopping' });
+  });
+
+  describe('an added side a later statement skipped as its twin', () => {
+    async function imported() {
+      const { store, byId } = await setup([{ ...tx('chq-row', 'chq', -50000, 'Transfer to Savings'), date: '2026-10-03' }]);
+      await addOtherSide(store, (await byId()).get('chq-row')!, accountsById.get('sav')!, accountsById, categories);
+      const statement = [{ ...tx('sav-row', 'sav', 50000, 'Transfer from Chequing'), date: '2026-10-03', source: 'pdf' as const }];
+      const twins = findCrossFormatRows(statement, [...(await byId()).values()]);
+      expect(twins).toEqual(new Set(['sav-row']));
+      await store.addTransactions(statement.filter((t) => !twins.has(t.id)));
+      const savBalance = async () => [...(await byId()).values()].filter((t) => t.accountId === 'sav').reduce((sum, t) => sum + t.amountCents, 0);
+      expect(await savBalance()).toBe(50000);
+      return { store, byId, savBalance };
+    }
+
+    it('survives unlinking the original', async () => {
+      const { store, byId, savBalance } = await imported();
+      await unlink(store, (await byId()).get('chq-row')!, categories);
+      expect(await savBalance()).toBe(50000);
+    });
+
+    it('survives deleting the original, as the editor does', async () => {
+      const { store, byId, savBalance } = await imported();
+      await unlink(store, (await byId()).get('chq-row')!, categories);
+      await store.deleteTransaction('chq-row');
+      const rows = await byId();
+      expect(rows.has('chq-row')).toBe(false);
+      expect([...rows.values()]).toEqual([expect.objectContaining({ accountId: 'sav', source: 'transfer', transferId: null })]);
+      expect(await savBalance()).toBe(50000);
+    });
+  });
+
+  it('remembers a transaction isn’t a transfer', async () => {
+    const { store, byId } = await setup([tx('a', 'chq', -500), tx('b', 'sav', 500)]);
+    await markNotTransfer(store, [(await byId()).get('b')!]);
+    expect(findTransferPairs([...(await byId()).values()])).toEqual([]);
+  });
+
+  it('dismisses a wrong pair without blocking the real one', async () => {
+    const { store, byId } = await setup([
+      tx('pay', 'chq', -100000, 'CIBC VISA PAYMENT'),
+      { ...tx('rent', 'chq', -100000, 'E-TRANSFER SENT JOHN LANDLORD'), date: '2026-10-02' },
+      { ...tx('rcv', 'visa', 100000, 'PAYMENT THANK YOU'), date: '2026-10-02' },
+    ]);
+    const [wrong] = findTransferPairs([...(await byId()).values()]);
+    expect([wrong.out.id, wrong.in.id]).toEqual(['rent', 'rcv']);
+    await markNotPair(store, wrong);
+    expect(findTransferPairs([...(await byId()).values()]).map((p) => [p.out.id, p.in.id])).toEqual([['pay', 'rcv']]);
+  });
+
+  it('marks a one-sided transfer, keeping money saved as saved, and stops listing it', async () => {
+    const { store, byId } = await setup([{ ...tx('save', 'chq', -25000, 'Transfer to Savings'), categoryId: 'emergency-fund' }, tx('back', 'chq', 25000, 'Transfer from Savings')]);
+    let rows = await byId();
+    await markOneSided(store, rows.get('save')!, accountsById, categories);
+    await markOneSided(store, rows.get('back')!, accountsById, categories);
+    rows = await byId();
+    expect([rows.get('save')?.categoryId, rows.get('back')?.categoryId]).toEqual(['emergency-fund', 'transfer']);
+    expect(findOneSidedTransfers([...rows.values()], [], categories, [])).toEqual([]);
+  });
+
+  describe('a TFSA round trip nets to nothing saved', () => {
+    const saved = (rows: Map<string, Transaction>) => summarizeMonth([...rows.values()], categories, { monthlyIncomeCents: null, targets: DEFAULT_TARGETS }, '2026-10').groups.savings.spentCents;
+    const chequingSide = (id: string, amountCents: number, description: string, date: string): NewTransaction => ({
+      ...tx(id, 'chq', amountCents, description),
+      date,
+      categoryId: categorize(description, amountCents, [], new Set(categories.map((c) => c.id))).categoryId,
+    });
+
+    it('with the TFSA account tracked and both pairs linked', async () => {
+      const { store, byId } = await setup([
+        chequingSide('to', -50000, 'TRANSFER TO TFSA', '2026-10-05'),
+        { ...tx('dep', 'tfsa', 50000, 'CONTRIBUTION'), date: '2026-10-05', categoryId: 'tfsa' },
+        { ...tx('wd', 'tfsa', -50000, 'WITHDRAWAL'), date: '2026-10-20', categoryId: 'tfsa' },
+        chequingSide('from', 50000, 'TRANSFER FROM TFSA', '2026-10-20'),
+      ]);
+      for (const pair of findTransferPairs([...(await byId()).values()])) await linkPair(store, pair, accountsById, categories);
+      const rows = await byId();
+      expect(['to', 'dep', 'wd', 'from'].map((id) => [rows.get(id)?.transferId != null, rows.get(id)?.categoryId])).toEqual([
+        [true, 'tfsa'],
+        [true, 'transfer'],
+        [true, 'transfer'],
+        [true, 'tfsa'],
+      ]);
+      expect(saved(rows)).toBe(0);
+    });
+
+    it('with no TFSA statement, the sides marked or added', async () => {
+      const { store, byId } = await setup([chequingSide('to', -50000, 'TRANSFER TO TFSA', '2026-10-05'), chequingSide('from', 50000, 'TRANSFER FROM TFSA', '2026-10-20')]);
+      let rows = await byId();
+      expect(saved(rows)).toBe(0);
+      await markOneSided(store, rows.get('to')!, accountsById, categories);
+      await addOtherSide(store, rows.get('from')!, accountsById.get('tfsa')!, accountsById, categories);
+      rows = await byId();
+      expect([rows.get('to')?.categoryId, rows.get('from')?.categoryId]).toEqual(['tfsa', 'tfsa']);
+      expect([...rows.values()].find((t) => t.source === 'transfer')?.categoryId).toBe('transfer');
+      expect(saved(rows)).toBe(0);
+    });
+
+    it('adding a chequing side to a TFSA deposit counts it as saved', async () => {
+      const { store, byId } = await setup([{ ...tx('dep', 'tfsa', 50000, 'CONTRIBUTION'), categoryId: 'tfsa' }]);
+      await addOtherSide(store, (await byId()).get('dep')!, accountsById.get('chq')!, accountsById, categories);
+      const rows = await byId();
+      expect([...rows.values()].map((t) => [t.accountId, t.categoryId])).toEqual(expect.arrayContaining([
+        ['tfsa', 'transfer'],
+        ['chq', 'tfsa'],
+      ]));
+      expect(saved(rows)).toBe(50000);
+    });
+  });
+});

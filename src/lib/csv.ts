@@ -265,27 +265,44 @@ export function applyMapping(parsed: ParsedCsv, mapping: CsvMapping): MappedRow[
  * same (or an overlapping) file twice doesn't create duplicates. Identical
  * rows on the same day (two $2.10 coffees) get distinct IDs via an
  * occurrence counter.
+ *
+ * `lossy`: the same rows mapped from lossyUtf8Text, for a file that isn't valid UTF-8. Rows keep the
+ * IDs they got when such files were read that way, so those imported then are recognised. They're
+ * counted first and in full, as they were then; a row that didn't read then gets its own ID.
  */
 export function buildTransactions(
   mapped: MappedRow[],
   accountId: string,
   rules: Rule[],
-  validCategoryIds: Set<string>
+  validCategoryIds: Set<string>,
+  lossy?: MappedRow[] | null,
+  ownNames: string[] = []
 ): NewTransaction[] {
   const seen = new Map<string, number>();
-  const out: NewTransaction[] = [];
-  for (const row of mapped) {
-    if (row.error || !row.date || row.amountCents == null) continue;
+  const idOf = (row: MappedRow) => {
     const base = `${accountId}|${row.date}|${row.amountCents}|${row.description.toUpperCase()}`;
     const occurrence = seen.get(base) ?? 0;
     seen.set(base, occurrence + 1);
+    return `csv-${stableHash(`${base}|${occurrence}`)}`;
+  };
+  const lossyIds: (string | undefined)[] = [];
+  if (lossy && lossy.length === mapped.length) {
+    lossy.forEach((l, i) => {
+      if (l.error || !l.date || l.amountCents == null) return;
+      const id = idOf(l);
+      if (l.date === mapped[i].date && l.amountCents === mapped[i].amountCents) lossyIds[i] = id;
+    });
+  }
+  const out: NewTransaction[] = [];
+  for (const [i, row] of mapped.entries()) {
+    if (row.error || !row.date || row.amountCents == null) continue;
     out.push({
-      id: `csv-${stableHash(`${base}|${occurrence}`)}`,
+      id: lossyIds[i] ?? idOf(row),
       accountId,
       date: row.date,
       amountCents: row.amountCents,
       description: row.description,
-      categoryId: categorize(row.description, row.amountCents, rules, validCategoryIds).categoryId,
+      categoryId: categorize(row.description, row.amountCents, rules, validCategoryIds, ownNames).categoryId,
       notes: '',
       source: 'csv',
     });

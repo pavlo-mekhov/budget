@@ -1,6 +1,6 @@
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
-import { importRecord } from '@/lib/imports';
+import { accountRestore, importRecord } from '@/lib/imports';
 import type { Account, Category, DateRange, ImportBatch, Profile, Rule, Transaction } from '@/lib/types';
 
 import type { FinanceStore } from './store';
@@ -160,7 +160,15 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
       return { added: fresh.length, skipped: transactions.length - fresh.length, importId: record?.id ?? null };
     },
     async undoImport(id) {
-      commit({ ...state, transactions: state.transactions.filter((t) => t.importId !== id), imports: state.imports.filter((b) => b.id !== id) });
+      const record = state.imports.find((b) => b.id === id);
+      const accounts = state.accounts.map((a) => {
+        const restore = a.id === record?.accountId ? accountRestore(a, record.accountChange) : null;
+        if (!restore) return a;
+        const restored = { ...a, ...restore.set };
+        restore.unset.forEach((k) => delete restored[k]);
+        return restored;
+      });
+      commit({ ...state, accounts, transactions: state.transactions.filter((t) => t.importId !== id), imports: state.imports.filter((b) => b.id !== id) });
     },
     async updateTransaction(id, patch) {
       commit({ ...state, transactions: state.transactions.map((t) => (t.id === id ? { ...t, ...patch } : t)) });

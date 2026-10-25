@@ -77,12 +77,14 @@ export interface CategorizeResult {
  * Pick a category for a transaction. User rules win (longest pattern first),
  * then built-in keywords. Unknown inflows stay uncategorized on purpose:
  * guessing "income" for an e-Transfer would inflate the budget.
+ * `ownNames` are the user's names, so an e-Transfer to or from themselves counts as a transfer.
  */
 export function categorize(
   description: string,
   amountCents: number,
   rules: Rule[],
-  validCategoryIds?: Set<string>
+  validCategoryIds?: Set<string>,
+  ownNames: string[] = []
 ): CategorizeResult {
   const normalized = normalizeDescription(description);
   const isValid = (id: string) => !validCategoryIds || validCategoryIds.has(id);
@@ -95,6 +97,11 @@ export function categorize(
     }
   }
   if (bestRule) return { categoryId: bestRule.categoryId, source: 'rule' };
+
+  // An e-Transfer to or from the user isn't income or spending. Money to or from savings isn't guessed:
+  // whether it counts as saved (or un-saved, coming back) is the user's call, made once as a rule.
+  const transferTo = parseETransfer(normalized);
+  if (transferTo && isOwnName(transferTo.name, ownNames) && isValid('transfer')) return { categoryId: 'transfer', source: 'builtin' };
 
   // E-transfers are often rent, gifts or reimbursements; let the user decide once and learn a rule.
   if (/\bE ?TRANSFER\b|\bETFR\b|\bINTERAC E\b/.test(normalized)) return { categoryId: null, source: 'none' };
@@ -134,6 +141,39 @@ const CONNECTING_WORDS = new Set(['TO', 'FROM', 'FOR', 'OF', 'AT', 'THE', 'AND',
 const E_TRANSFER_PREFIX =
   /^(?:INTERAC )?(?:SEND )?(?:E ?TRANSFER|E ?TFR|ETFR|ETRNSFR|E TRF)(?: (?:SENT|RECEIVED|REQUEST|REQUESTED|FULFILLED|AUTODEPOSIT|AUTO DEPOSIT|DEPOSIT|RECLAIM|CANCELLED|STOPPED))*(?: (FROM|TO))?(?= |$)/;
 
+/** A normalized e-Transfer description split up: the bank's prefix, FROM/TO if given, and the other person's name. */
+function parseETransfer(normalized: string): { prefix: string; direction: string | undefined; name: string[] } | null {
+  const transfer = E_TRANSFER_PREFIX.exec(normalized);
+  if (!transfer) return null;
+  // The name runs up to a reference code (letters and digits), and banks show 3 words at most.
+  const rest = normalized.slice(transfer[0].length).split(' ').filter(Boolean);
+  const end = rest.findIndex((w) => /\d/.test(w));
+  return { prefix: transfer[0], direction: transfer[1], name: rest.slice(0, end < 0 ? 3 : Math.min(end, 3)) };
+}
+
+/** The other person's name in an e-Transfer ("Interac e-transfer sent from RYAN X" → RYAN, X); null for anything else. */
+export function eTransferName(description: string): string[] | null {
+  const name = parseETransfer(normalizeDescription(description))?.name;
+  return name?.length ? name : null;
+}
+
+/**
+ * Is this the user's own name, as a bank prints it? Every printed word must start one of the name's words,
+ * in either order ("PAVLO M", "MEKHOV PAVLO"), and it takes two: a first name alone is too common.
+ */
+export function isOwnName(printed: string[], ownNames: string[]): boolean {
+  if (printed.length < 2) return false;
+  return ownNames.some((own) => {
+    const left = normalizeDescription(own).split(' ').filter(Boolean);
+    if (left.length < 2) return false;
+    return printed.every((p) => {
+      const i = left.findIndex((w) => w.startsWith(p));
+      if (i >= 0) left.splice(i, 1);
+      return i >= 0;
+    });
+  });
+}
+
 /**
  * Suggested pattern when the user re-categorizes a transaction. Usually the
  * first two words ("TIM HORTONS TORONTO" → "TIM HORTONS"). E-transfers keep
@@ -143,16 +183,13 @@ const E_TRANSFER_PREFIX =
 export function rulePatternFor(description: string): string {
   const normalized = normalizeDescription(description);
   const words = normalized.split(' ').filter(Boolean);
-  const transfer = E_TRANSFER_PREFIX.exec(normalized);
+  const transfer = parseETransfer(normalized);
   if (transfer) {
-    // The name runs up to a reference code (letters and digits), and banks show 3 words at most.
-    const rest = normalized.slice(transfer[0].length).split(' ').filter(Boolean);
-    const end = rest.findIndex((w) => /\d/.test(w));
-    const name = rest.slice(0, end < 0 ? 3 : Math.min(end, 3));
+    const { prefix, direction, name } = transfer;
     if (name.length > 1) return name.join(' ');
     // One word alone ("JOHN") would also match "JOHN S PIZZA", so it keeps the direction word, or the
     // whole prefix when there's none (4 words would cut "INTERAC E TRANSFER AUTODEPOSIT JOHN" before the name).
-    if (name.length === 1) return transfer[1] ? `${transfer[1]} ${name[0]}` : `${transfer[0]} ${name[0]}`;
+    if (name.length === 1) return direction ? `${direction} ${name[0]}` : `${prefix} ${name[0]}`;
   }
   const isTransfer = /^(E ?TRANSFER|ETFR|INTERAC|SEND E|E TFR)/.test(normalized);
   // "TRANSFER TO" (from Neo's "Transfer to Savings") would also match "E TRANSFER TO JANE DOE".

@@ -5,6 +5,7 @@ import { StyleSheet, View } from 'react-native';
 
 import { MonthSwitcher, TransactionEditor, TransactionRow } from '@/components/finance';
 import { ThemedText } from '@/components/themed-text';
+import { TransfersReview } from '@/components/transfers';
 import { Button, Card, ChipGroup, Divider, EmptyState, Screen, TextField } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
 import { useFinance, useTransactions } from '@/data/finance';
@@ -133,6 +134,8 @@ export default function TransactionsScreen() {
           scroll={isCompact}
         />
       ) : null}
+
+      <TransfersReview range={range} />
 
       <View style={styles.totals}>
         <ThemedText type="small" themeColor="textSecondary" tabular>

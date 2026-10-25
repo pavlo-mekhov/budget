@@ -17,11 +17,26 @@ service cloud.firestore {
         && data.description is string
         && data.description.size() <= 500
         && (data.get('categoryId', null) == null || data.categoryId is string)
-        && (data.get('importId', null) == null || data.importId is string);
+        && (data.get('importId', null) == null || data.importId is string)
+        && (data.get('transferId', null) == null || data.transferId is string)
+        && (data.get('categoryBeforeTransfer', null) == null || data.categoryBeforeTransfer is string)
+        && (data.get('notTransfer', false) is bool)
+        && (data.get('notTransferWith', []) is list && data.get('notTransferWith', []).size() <= 100)
+        && (data.get('noOtherSide', false) is bool);
+    }
+
+    // The account fields an import changed, as they were or as it wrote them (null: unset).
+    function isValidAccountFields(m) {
+      return m is map
+        && m.keys().hasOnly(['balanceCents', 'balanceUpdatedAt', 'balanceAnchor', 'accountNumberLast4'])
+        && (!('balanceCents' in m) || m.balanceCents is int)
+        && (m.get('balanceUpdatedAt', null) == null || m.balanceUpdatedAt is int)
+        && (m.get('balanceAnchor', null) == null || m.balanceAnchor is map)
+        && (m.get('accountNumberLast4', null) == null || m.accountNumberLast4 is string);
     }
 
     function isValidImport(data) {
-      return data.keys().hasOnly(['accountId', 'format', 'fileName', 'count', 'from', 'to', 'createdAt'])
+      return data.keys().hasOnly(['accountId', 'format', 'fileName', 'count', 'from', 'to', 'createdAt', 'accountChange'])
         && data.accountId is string
         && data.format in ['csv', 'ofx', 'pdf']
         && data.fileName is string
@@ -29,7 +44,12 @@ service cloud.firestore {
         && data.count is int
         && data.from is string
         && data.to is string
-        && data.createdAt is int;
+        && data.createdAt is int
+        && (!('accountChange' in data) || (data.accountChange is map
+          && data.accountChange.keys().hasOnly(['before', 'after'])
+          && data.accountChange.keys().hasAll(['before', 'after'])
+          && isValidAccountFields(data.accountChange.before)
+          && isValidAccountFields(data.accountChange.after)));
     }
 
     match /users/{uid} {

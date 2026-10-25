@@ -37,7 +37,18 @@ export interface Account {
   balanceUpdatedAt: number | null;
   /** Column settings of the last CSV imported into this account. */
   importProfile?: ImportProfile;
+  /** Last 4 digits of the account or card number, from a bank file, to pick the account for the next one. */
+  accountNumberLast4?: string;
+  /** The latest balance a statement file stated, stored like balanceCents. */
+  balanceAnchor?: BalanceAnchor;
   createdAt: number;
+}
+
+export interface BalanceAnchor {
+  cents: number;
+  /** The day the balance is as of, "YYYY-MM-DD". */
+  date: string;
+  source: Exclude<ImportFormat, 'csv'>;
 }
 
 export interface ImportProfile {
@@ -60,9 +71,19 @@ export interface ImportBatch {
   from: string;
   to: string;
   createdAt: number;
+  /** The account fields this import changed, so undoing it can put them back. Absent when it changed none, and on older records. */
+  accountChange?: AccountChange;
 }
 
-export type NewImportBatch = Pick<ImportBatch, 'accountId' | 'format' | 'fileName'>;
+export type ImportedAccountField = 'balanceCents' | 'balanceUpdatedAt' | 'balanceAnchor' | 'accountNumberLast4';
+
+/** Only the fields the import changed; null where one was unset (Firestore can't store undefined). */
+export interface AccountChange {
+  before: { [K in ImportedAccountField]?: Account[K] | null };
+  after: { [K in ImportedAccountField]?: Account[K] | null };
+}
+
+export type NewImportBatch = Pick<ImportBatch, 'accountId' | 'format' | 'fileName' | 'accountChange'>;
 
 /** firestore.rules rejects a longer file name. */
 export const MAX_FILE_NAME_LENGTH = 120;
@@ -86,11 +107,25 @@ export interface Transaction {
   description: string;
   categoryId: string | null;
   notes: string;
-  source: 'manual' | 'csv' | 'demo';
+  /** 'transfer': created as the other side of a transfer, in an account with no statement for it. */
+  source: 'manual' | 'demo' | 'transfer' | ImportFormat;
   /** User confirmed this is not a duplicate charge. */
   notDuplicate?: boolean;
   /** The ImportBatch that added it. Unset for rows added by hand, or imported before batches existed. */
   importId?: string;
+  /** The other side of this transfer between the user's own accounts. */
+  transferId?: string | null;
+  /**
+   * Its category before linking filed it as a transfer (null: uncategorized), put back on unlinking.
+   * Written by every link; unset on links made before it existed.
+   */
+  categoryBeforeTransfer?: string | null;
+  /** User said this isn't a transfer, so it's never suggested as one. */
+  notTransfer?: boolean;
+  /** Transactions the user said aren't this one's other side, so they're never suggested as a pair with it. */
+  notTransferWith?: string[];
+  /** User marked this a transfer whose other side isn't tracked here, so it isn't listed for review again. */
+  noOtherSide?: boolean;
   createdAt: number;
 }
 
@@ -119,7 +154,14 @@ export interface Profile {
   /** Expected monthly take-home pay. Null = use actual income for the month. */
   monthlyIncomeCents: number | null;
   targets: BudgetTargets;
+  /** Other names the user's bank shows for them (legal name, business name), beside displayName. */
+  ownNames?: string[];
   createdAt: number;
+}
+
+/** The names an e-Transfer to or from the user can show: the display name and any others they gave. */
+export function ownNamesOf(profile: Pick<Profile, 'displayName' | 'ownNames'> | null): string[] {
+  return profile ? [profile.displayName, ...(profile.ownNames ?? [])].filter((n) => n.trim()) : [];
 }
 
 export interface DateRange {
