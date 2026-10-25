@@ -1,0 +1,31 @@
+import { todayISO } from './dates';
+import type { Account, BalanceAnchor } from './types';
+
+const isLiability = (type: Account['type']) => type === 'credit' || type === 'loan';
+
+/**
+ * A statement balance as the app stores it. Banks sign balances from the holder's side, so a card
+ * owing $500 says -500.00, while the app keeps what's owed as a positive number. "Flip signs" means
+ * the bank signs this file the other way round, so it flips the balance too.
+ */
+export function storedBalanceCents(bankCents: number, type: Account['type'], invertAmounts: boolean): number {
+  const signed = invertAmounts ? -bankCents : bankCents;
+  return (isLiability(type) ? -signed : signed) || 0;
+}
+
+/**
+ * The account fields to save for a statement's balance: always the anchor, unless a later one is stored;
+ * and the balance itself only when the statement is from a later day than the balance last entered.
+ * Null when there's nothing to change.
+ */
+export function anchorPatch(
+  account: Pick<Account, 'balanceAnchor' | 'balanceUpdatedAt'>,
+  anchor: BalanceAnchor
+): Partial<Pick<Account, 'balanceAnchor' | 'balanceCents' | 'balanceUpdatedAt'>> | null {
+  if (account.balanceAnchor && account.balanceAnchor.date > anchor.date) return null;
+  const enteredOn = account.balanceUpdatedAt == null ? null : todayISO(new Date(account.balanceUpdatedAt));
+  if (enteredOn != null && enteredOn >= anchor.date) return { balanceAnchor: anchor };
+  const [y, m, d] = anchor.date.split('-').map(Number);
+  // Noon local time, so "as of" shows the statement's day in any time zone near this one.
+  return { balanceAnchor: anchor, balanceCents: anchor.cents, balanceUpdatedAt: new Date(y, m - 1, d, 12).getTime() };
+}

@@ -1,8 +1,8 @@
 import * as DocumentPicker from 'expo-document-picker';
-import { router, useLocalSearchParams, useNavigation } from 'expo-router';
+import { router, useFocusEffect, useLocalSearchParams, useNavigation } from 'expo-router';
 import type { NavigationProp } from 'expo-router/react-navigation';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Platform, StyleSheet, View } from 'react-native';
 
 import { useConfirm } from '@/components/confirm';
 import { AccountEditor, groupColor } from '@/components/finance';
@@ -13,8 +13,11 @@ import { runningAccountJob, startAccountJob, useFinance, useImports } from '@/da
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 import { applyMapping, buildTransactions, chooseMapping, columnLabels, detectInvertAmounts, findRemappedRows, importSignature, parseCsvText, remapLookupDates, type CsvMapping, type ParsedCsv } from '@/lib/csv';
+import { anchorPatch, storedBalanceCents } from '@/lib/balances';
 import { detectDateFormat, formatDay, type DateFormat } from '@/lib/dates';
+import { findCrossFormatRows } from '@/lib/imports';
 import { formatMoney } from '@/lib/money';
+import { accountFor, accountLast4, buildOfxTransactions, looksLikeOfx, parseOfx, type OfxStatement } from '@/lib/ofx';
 import type { ImportBatch } from '@/lib/types';
 
 const MAX_BYTES = 5 * 1024 * 1024;
@@ -39,9 +42,14 @@ export default function ImportScreen() {
   const [guess, setGuess] = useState<{ from: string | null } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
-  // pickFile reads the file after awaiting the picker, so its `importing` can be stale by then.
+  // An OFX/QFX/QBO file instead of a CSV: its statements, the one shown, and "Flip signs".
+  const [ofx, setOfx] = useState<{ statements: OfxStatement[]; index: number; invert: boolean } | null>(null);
+  // The account the file's account number picked, to say so.
+  const [autoPicked, setAutoPicked] = useState<string | null>(null);
+  const [dragging, setDragging] = useState(false);
+  // loadFile reads the file after awaiting the picker, so its `importing` can be stale by then.
   const importingRef = useRef(false);
-  const [result, setResult] = useState<{ added: number; skipped: number; remapped: number; importId: string | null } | null>(null);
+  const [result, setResult] = useState<{ added: number; skipped: number; remapped: number; crossFormat: number; importId: string | null } | null>(null);
   const [undoing, setUndoing] = useState<string | null>(null);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [showAllHistory, setShowAllHistory] = useState(false);
@@ -58,7 +66,7 @@ export default function ImportScreen() {
     if (prevAccountId && !accountsById.has(prevAccountId)) reset();
   }
 
-  // The chips, "New account" and the Accounts tab's "Import CSV" link all pick the account through here.
+  // The chips, "New account" and the Accounts tab's "Import" link all pick the account through here.
   function selectAccount(id: string, type = accountsById.get(id)?.type) {
     // Not mid-import: its result would then land on an account it didn't import into.
     if (importing) return;
@@ -66,6 +74,7 @@ export default function ImportScreen() {
     if (id === accountId) return;
     setShowAllHistory(false);
     setHistoryError(null);
+    setAutoPicked(null);
     // An imported file is final: its IDs include the account, so importing it again elsewhere would duplicate it.
     if (result) reset();
     else if (parsed && guess) {
@@ -79,7 +88,7 @@ export default function ImportScreen() {
     else if (parsed && mapping) setMapping({ ...mapping, invertAmounts: detectInvertAmounts(parsed, mapping, type) });
   }
 
-  // "Import CSV" on an account row deep-links here; follow it even if this tab is already open.
+  // "Import" on an account row deep-links here; follow it even if this tab is already open.
   const [seenAccountParam, setSeenAccountParam] = useState(params.account);
   if (seenAccountParam !== params.account) {
     setSeenAccountParam(params.account);
@@ -94,23 +103,63 @@ export default function ImportScreen() {
     if (!account) return;
     setError(null);
     const res = await DocumentPicker.getDocumentAsync({
-      type: ['text/csv', 'text/comma-separated-values', 'application/vnd.ms-excel', 'text/plain', '.csv'],
+      type: [
+        'text/csv',
+        'text/comma-separated-values',
+        'application/vnd.ms-excel',
+        'text/plain',
+        '.csv',
+        'application/x-ofx',
+        'application/vnd.intu.qfx',
+        'application/vnd.intu.qbo',
+        '.ofx',
+        '.qfx',
+        '.qbo',
+      ],
       // Without the copy Android returns a content:// URI, which fetch can't read (file:// works on iOS and Android).
       copyToCacheDirectory: true,
       multiple: false,
     });
     if (res.canceled) return;
     const asset = res.assets[0];
-    if (asset.size && asset.size > MAX_BYTES) return setError('That file is over 5 MB. Export a shorter date range.');
+    await loadFile(asset.name, asset.size, () => (asset.file ? asset.file.text() : fetch(asset.uri).then((r) => r.text())));
+  }
+
+  // The picker and a file dropped on the screen (web) both land here.
+  async function loadFile(name: string, size: number | undefined, read: () => Promise<string>) {
+    if (!account || importingRef.current) return;
+    setError(null);
+    if (size && size > MAX_BYTES) return setError('That file is over 5 MB. Export a shorter date range.');
     try {
-      const text = asset.file ? await asset.file.text() : await (await fetch(asset.uri)).text();
+      const text = await read();
       if (importingRef.current) return; // Import was tapped mid-read: leave the file it's importing on screen.
+      if (looksLikeOfx(text)) {
+        const statements = parseOfx(text);
+        // Several accounts in one download: start with the one shown, if the file has it.
+        const index = Math.max(0, statements.findIndex((s) => account.accountNumberLast4 && accountLast4(s.accountId) === account.accountNumberLast4));
+        const picked = accountFor(statements[index], accounts);
+        // Only now: cancelling the picker (or a bad file) must not unlock the file that was just imported.
+        setResult(null);
+        setFileName(name);
+        setParsed(null);
+        setMapping(null);
+        setGuess(null);
+        setOfx({ statements, index, invert: false });
+        if (picked && picked !== account.id) {
+          setAccountId(picked);
+          setShowAllHistory(false);
+          setHistoryError(null);
+        }
+        setAutoPicked(picked);
+        return;
+      }
       const p = parseCsvText(text);
       if (p.rows.length === 0) return setError('That file is empty.');
-      if (p.columnCount < 2) return setError('That doesn’t look like a CSV with transactions. Check the export format (CSV, not PDF or QFX).');
-      // Only now: cancelling the picker (or a bad file) must not unlock the file that was just imported.
+      if (p.columnCount < 2) return setError('That doesn’t look like a CSV or OFX file with transactions. Check the export format.');
       setResult(null);
-      setFileName(asset.name);
+      setFileName(name);
+      setOfx(null);
+      setAutoPicked(null);
       setParsed(p);
       const chosen = chooseMapping(p, account, accounts);
       setMapping(chosen.mapping);
@@ -120,11 +169,53 @@ export default function ImportScreen() {
     }
   }
 
+  // Web: drop a file anywhere on this screen. Only while it's the tab shown, as tabs stay mounted.
+  const onDrop = useRef<(file: File) => void>(() => {});
+  useEffect(() => {
+    onDrop.current = (file) => {
+      if (!account) return setError('Add an account first.');
+      if (importing) return;
+      void loadFile(file.name, file.size, () => file.text());
+    };
+  });
+  useFocusEffect(
+    useCallback(() => {
+      if (Platform.OS !== 'web' || typeof window === 'undefined') return;
+      const hasFiles = (e: DragEvent) => !!e.dataTransfer?.types.includes('Files');
+      const over = (e: DragEvent) => {
+        if (!hasFiles(e)) return;
+        e.preventDefault(); // Otherwise the browser opens the file instead.
+        setDragging(true);
+      };
+      const leave = (e: DragEvent) => {
+        if (!e.relatedTarget) setDragging(false);
+      };
+      const drop = (e: DragEvent) => {
+        if (!hasFiles(e)) return;
+        e.preventDefault();
+        setDragging(false);
+        const file = e.dataTransfer?.files[0];
+        if (file) onDrop.current(file);
+      };
+      window.addEventListener('dragover', over);
+      window.addEventListener('dragleave', leave);
+      window.addEventListener('drop', drop);
+      return () => {
+        window.removeEventListener('dragover', over);
+        window.removeEventListener('dragleave', leave);
+        window.removeEventListener('drop', drop);
+        setDragging(false);
+      };
+    }, [])
+  );
+
   function reset() {
     setFileName(null);
     setParsed(null);
     setMapping(null);
     setGuess(null);
+    setOfx(null);
+    setAutoPicked(null);
     setResult(null);
     setError(null);
   }
@@ -133,11 +224,24 @@ export default function ImportScreen() {
   const labels = useMemo(() => (parsed && mapping ? columnLabels(parsed, mapping.hasHeader) : []), [parsed, mapping]);
   const mapped = useMemo(() => (parsed && mapping ? applyMapping(parsed, mapping) : []), [parsed, mapping]);
   const validCategoryIds = useMemo(() => new Set(categoriesById.keys()), [categoriesById]);
-  const ready = useMemo(
-    () => (accountId ? buildTransactions(mapped, accountId, rules, validCategoryIds) : []),
-    [mapped, accountId, rules, validCategoryIds]
+  const statement = ofx ? ofx.statements[ofx.index] : null;
+  const fromOfx = useMemo(
+    () => (statement && ofx && accountId ? buildOfxTransactions(statement, accountId, rules, validCategoryIds, ofx.invert) : null),
+    [statement, ofx, accountId, rules, validCategoryIds]
   );
-  const errors = mapped.filter((r) => r.error);
+  const fromCsv = useMemo(
+    () => (accountId && !fromOfx ? buildTransactions(mapped, accountId, rules, validCategoryIds) : []),
+    [mapped, accountId, rules, validCategoryIds, fromOfx]
+  );
+  const ready = fromOfx ? fromOfx.transactions : fromCsv;
+  const errors = fromOfx ? fromOfx.errors.map((e) => ({ rowIndex: e.index, error: e.error })) : mapped.filter((r) => r.error);
+  const loaded = !!(fromOfx || (parsed && mapping));
+  // The statement's balance as the account stores it, and what saving it would change.
+  const anchor =
+    statement?.ledgerBalance && account && ofx
+      ? { cents: storedBalanceCents(statement.ledgerBalance.cents, account.type, ofx.invert), date: statement.ledgerBalance.date, source: 'ofx' as const }
+      : null;
+  const last4 = statement ? accountLast4(statement.accountId) : null;
   const ambiguousDates = useMemo(() => {
     if (!parsed || !mapping) return false;
     const rows = mapping.hasHeader ? parsed.rows.slice(1) : parsed.rows;
@@ -157,7 +261,7 @@ export default function ImportScreen() {
   };
 
   async function runImport() {
-    if (!ready.length || !accountId || !mapping || !signature) return;
+    if (!ready.length || !accountId || !account || (!fromOfx && (!mapping || !signature))) return;
     const running = runningAccountJob(accountId);
     if (running) return setError(`${running === 'delete' ? 'This account is being deleted' : 'An import into this account is being undone'}, so nothing was imported.`);
     const done = startAccountJob(accountId, 'import');
@@ -165,14 +269,23 @@ export default function ImportScreen() {
     setImporting(true);
     setError(null);
     try {
-      const remapped = findRemappedRows(ready, await store.getTransactionsOn(remapLookupDates(ready)));
+      const stored = await store.getTransactionsOn(remapLookupDates(ready));
+      // Only CSV rows move with column settings; OFX IDs come from the bank.
+      const remapped = fromOfx ? new Set<string>() : findRemappedRows(ready, stored);
+      const crossFormat = findCrossFormatRows(ready.filter((t) => !remapped.has(t.id)), stored);
       const added = await store.addTransactions(
-        ready.filter((t) => !remapped.has(t.id)),
-        { accountId, format: 'csv', fileName: fileName ?? '' }
+        ready.filter((t) => !remapped.has(t.id) && !crossFormat.has(t.id)),
+        { accountId, format: fromOfx ? 'ofx' : 'csv', fileName: fileName ?? '' }
       );
-      // The next file of this layout starts from these settings.
-      await store.updateAccount(accountId, { importProfile: { signature, mapping } });
-      setResult({ ...added, remapped: remapped.size });
+      if (fromOfx) {
+        // The number picks this account for the next file; the balance is the statement's.
+        const patch = { ...(last4 && { accountNumberLast4: last4 }), ...(anchor && anchorPatch(account, anchor)) };
+        if (Object.keys(patch).length) await store.updateAccount(accountId, patch);
+      } else if (mapping && signature) {
+        // The next file of this layout starts from these settings.
+        await store.updateAccount(accountId, { importProfile: { signature, mapping } });
+      }
+      setResult({ ...added, remapped: remapped.size, crossFormat: crossFormat.size });
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Import failed.');
     } finally {
@@ -228,7 +341,7 @@ export default function ImportScreen() {
   const dateRange = ready.length ? [ready.reduce((a, t) => (t.date < a ? t.date : a), ready[0].date), ready.reduce((a, t) => (t.date > a ? t.date : a), ready[0].date)] : null;
 
   return (
-    <Screen title="Import transactions" subtitle="Bring in a CSV export from your bank or credit card.">
+    <Screen title="Import transactions" subtitle="Bring in a CSV or OFX/QFX download from your bank or credit card.">
       <Card title="1. Which account is this for?">
         {accounts.length ? (
           <ChipGroup
@@ -243,14 +356,15 @@ export default function ImportScreen() {
         <Button size="sm" variant="ghost" icon="add" label="New account" onPress={() => setCreatingAccount(true)} disabled={importing} style={{ alignSelf: 'flex-start', paddingHorizontal: 8 }} />
       </Card>
 
-      <Card title="2. Choose the CSV file">
+      <Card title="2. Choose the file" style={dragging && { borderColor: theme.text, borderStyle: 'dashed' }}>
         <ThemedText type="small" themeColor="textSecondary">
-          In your online banking, open the account, look for “Download transactions” (or “Export”), and choose CSV. Overlapping
-          date ranges are fine: transactions already imported are skipped. Importing again doesn’t change them, so check the
-          preview before you import.
+          In your online banking, open the account, look for “Download transactions” (or “Export”), and choose OFX, QFX
+          (Quicken) or QBO if offered, or CSV. Overlapping date ranges are fine: transactions already imported are skipped.
+          Importing again doesn’t change them, so check the preview before you import.
         </ThemedText>
+        {dragging ? <Badge status="good" label="Drop the file to read it" /> : null}
         <View style={styles.fileRow}>
-          <Button label={fileName ? 'Choose a different file' : 'Choose CSV file'} icon="import" variant={fileName ? 'secondary' : 'primary'} onPress={pickFile} disabled={!accountId || importing} />
+          <Button label={fileName ? 'Choose a different file' : 'Choose file'} icon="import" variant={fileName ? 'secondary' : 'primary'} onPress={pickFile} disabled={!accountId || importing} />
           {fileName ? (
             <>
               <ThemedText type="smallBold" numberOfLines={1} style={{ flexShrink: 1 }}>
@@ -260,8 +374,55 @@ export default function ImportScreen() {
             </>
           ) : null}
         </View>
-        <InlineError message={!parsed ? error : null} />
+        <InlineError message={!loaded ? error : null} />
       </Card>
+
+      {statement && ofx && account ? (
+        <Card title="3. Check the statement">
+          {ofx.statements.length > 1 ? (
+            <ChipGroup
+              label="This file has several accounts. Import:"
+              disabled={frozen}
+              options={ofx.statements.map((s, i) => ({ value: i, label: `${s.kind === 'credit' ? 'Card' : 'Account'} ending ${accountLast4(s.accountId) ?? '?'}` }))}
+              value={ofx.index}
+              onChange={(index) => {
+                setOfx({ ...ofx, index });
+                const picked = accountFor(ofx.statements[index], accounts);
+                if (picked) setAccountId(picked);
+                setAutoPicked(picked);
+              }}
+            />
+          ) : null}
+          <ThemedText type="small" themeColor="textSecondary">
+            {statement.kind === 'credit' ? 'Credit card' : 'Bank account'} statement
+            {last4 ? ` for the account ending ${last4}` : ''}
+            {autoPicked === accountId ? `, matched to ${account.name} by that number` : ''}.
+            {last4 && !account.accountNumberLast4 && autoPicked !== accountId ? ` ${account.name} will remember this number for next time.` : ''}
+          </ThemedText>
+          {last4 && account.accountNumberLast4 && account.accountNumberLast4 !== last4 ? (
+            <Badge status="warning" label={`${account.name} was last imported from the account ending ${account.accountNumberLast4}. Check you picked the right account.`} />
+          ) : null}
+          {statement.currency && statement.currency !== account.currency ? (
+            <Badge status="warning" label={`This statement is in ${statement.currency}, but ${account.name} is a ${account.currency} account.`} />
+          ) : null}
+          {anchor ? (
+            <ThemedText type="small" themeColor="textSecondary">
+              {account.type === 'credit' || account.type === 'loan' ? 'Owing' : 'Balance'} {formatMoney(anchor.cents, { currency: account.currency })} on{' '}
+              {formatDay(anchor.date)}
+              {locked ? '.' : anchorPatch(account, anchor)?.balanceCents != null ? `. Importing updates ${account.name}’s balance to this.` : `. ${account.name}’s balance was entered later, so it stays.`}
+            </ThemedText>
+          ) : null}
+          <ChipGroup
+            multiple
+            disabled={frozen}
+            options={[{ value: 'invert', label: 'Flip signs (purchases show as positive)' }]}
+            value={ofx.invert ? ['invert'] : []}
+            onChange={() => {
+              if (!frozen) setOfx({ ...ofx, invert: !ofx.invert });
+            }}
+          />
+        </Card>
+      ) : null}
 
       {parsed && mapping ? (
         <Card title="3. Check the columns">
@@ -338,7 +499,7 @@ export default function ImportScreen() {
         </Card>
       ) : null}
 
-      {parsed && mapping ? (
+      {loaded ? (
         <Card title="4. Preview and import" padded>
           <ThemedText>
             <ThemedText style={{ fontWeight: 600 }}>{ready.length}</ThemedText> transaction{ready.length === 1 ? '' : 's'} ready
@@ -349,12 +510,12 @@ export default function ImportScreen() {
             <View style={{ gap: 2 }}>
               {errors.slice(0, 3).map((e) => (
                 <ThemedText key={e.rowIndex} type="small" themeColor="textSecondary">
-                  Row {e.rowIndex + 1}: {e.error}
+                  {fromOfx ? 'Transaction' : 'Row'} {e.rowIndex + 1}: {e.error}
                 </ThemedText>
               ))}
               {errors.length > 3 ? (
                 <ThemedText type="small" themeColor="textMuted">
-                  …and {errors.length - 3} more. Summary or balance lines at the end of a file are normal.
+                  …and {errors.length - 3} more.{fromOfx ? '' : ' Summary or balance lines at the end of a file are normal.'}
                 </ThemedText>
               ) : null}
             </View>
@@ -408,10 +569,18 @@ export default function ImportScreen() {
                   file again.
                 </ThemedText>
               ) : null}
+              {result.crossFormat ? (
+                <ThemedText type="small" themeColor="textSecondary">
+                  {result.crossFormat === 1 ? '1 row matches a transaction' : `${result.crossFormat} rows match transactions`} already
+                  imported into {account?.name ?? 'this account'} from another kind of file (CSV, OFX or PDF) on the same day for the same
+                  amount, so {result.crossFormat === 1 ? 'it was' : 'they were'} skipped, not added twice. If one was a real second
+                  transaction, add it by hand.
+                </ThemedText>
+              ) : null}
               <View style={styles.result}>
                 <Badge
-                  status={result.remapped ? 'warning' : 'good'}
-                  label={`Imported ${result.added}${result.skipped ? ` · ${result.skipped} already there` : ''}${result.remapped ? ` · ${result.remapped} skipped` : ''}`}
+                  status={result.remapped || result.crossFormat ? 'warning' : 'good'}
+                  label={`Imported ${result.added}${result.skipped ? ` · ${result.skipped} already there` : ''}${result.remapped + result.crossFormat ? ` · ${result.remapped + result.crossFormat} skipped` : ''}`}
                 />
                 <Button label="See transactions" variant="primary" onPress={() => router.navigate('/transactions')} />
                 <Button label="Import another file" onPress={reset} />

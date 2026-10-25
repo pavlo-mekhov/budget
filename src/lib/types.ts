@@ -37,7 +37,18 @@ export interface Account {
   balanceUpdatedAt: number | null;
   /** Column settings of the last CSV imported into this account. */
   importProfile?: ImportProfile;
+  /** Last 4 digits of the account or card number, from a bank file, to pick the account for the next one. */
+  accountNumberLast4?: string;
+  /** The latest balance a statement file stated, stored like balanceCents. */
+  balanceAnchor?: BalanceAnchor;
   createdAt: number;
+}
+
+export interface BalanceAnchor {
+  cents: number;
+  /** The day the balance is as of, "YYYY-MM-DD". */
+  date: string;
+  source: Exclude<ImportFormat, 'csv'>;
 }
 
 export interface ImportProfile {
@@ -86,7 +97,7 @@ export interface Transaction {
   description: string;
   categoryId: string | null;
   notes: string;
-  source: 'manual' | 'csv' | 'demo';
+  source: 'manual' | 'demo' | ImportFormat;
   /** User confirmed this is not a duplicate charge. */
   notDuplicate?: boolean;
   /** The ImportBatch that added it. Unset for rows added by hand, or imported before batches existed. */
