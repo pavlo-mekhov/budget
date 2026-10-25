@@ -1,4 +1,5 @@
 import { summarizeMonth } from '../budget';
+import { missingBusinessCategories } from '../business';
 import { categorize, eTransferName, isOwnName } from '../categorize';
 import { DEFAULT_TARGETS, defaultCategories } from '../defaults';
 import { findCrossFormatRows } from '../imports';
@@ -135,6 +136,27 @@ describe('linkCategory', () => {
     expect(linkCategory(tx('a', 'chq', '2026-10-01', -500, 'x', { categoryId: 'tfsa' }), chq, tfsa, categories)).toBe('tfsa');
     expect(linkCategory(tx('b', 'chq', '2026-10-01', 500, 'x', { categoryId: 'tfsa' }), chq, tfsa, categories)).toBe('tfsa');
     expect(linkCategory(tx('c', 'chq', '2026-10-01', -500, 'x', { categoryId: 'cc-payment' }), chq, chq, categories)).toBe('cc-payment');
+  });
+
+  it('files money between the user and their business as pay or money put in on the personal side', () => {
+    const withOwner = [...categories, ...missingBusinessCategories(categories)];
+    const toBiz = { own: null, other: 'acme' };
+    const fromBiz = { own: 'acme', other: null };
+    // Pay drawn by e-Transfer, filed as a transfer on import: it's the household's income.
+    expect(linkCategory(tx('a', 'chq', '2026-10-01', 300000, 'x', { categoryId: 'transfer' }), chq, chq, withOwner, toBiz)).toBe('owner-draw');
+    // An income category chosen already stays.
+    expect(linkCategory(tx('b', 'chq', '2026-10-01', 300000, 'x', { categoryId: 'other-income' }), chq, chq, withOwner, toBiz)).toBe('other-income');
+    // Money lent to the business, even from a card or with a savings category.
+    expect(linkCategory(tx('c', 'chq', '2026-10-01', -50000, 'x', { categoryId: 'emergency-fund' }), chq, chq, withOwner, toBiz)).toBe('owner-contribution');
+    expect(linkCategory(tx('d', 'chq', '2026-10-01', -50000), chq, visa, withOwner, toBiz)).toBe('owner-contribution');
+    // The business's side is a transfer, even paying the personal card.
+    expect(linkCategory(tx('e', 'biz', '2026-10-01', -300000, 'x', { categoryId: 'biz-other' }), chq, visa, withOwner, fromBiz)).toBe('transfer');
+    expect(linkCategory(tx('f', 'biz', '2026-10-01', 50000, 'x', { categoryId: 'cc-payment' }), chq, chq, withOwner, fromBiz)).toBe('transfer');
+    // Two sides with one owner: as before.
+    expect(linkCategory(tx('g', 'chq', '2026-10-01', -500), chq, visa, withOwner, { own: 'acme', other: 'acme' })).toBe('cc-payment');
+    expect(linkCategory(tx('h', 'chq', '2026-10-01', 500, 'x', { categoryId: 'transfer' }), chq, chq, withOwner, { own: null, other: null })).toBe('transfer');
+    // No owner categories yet: a transfer, as before.
+    expect(linkCategory(tx('i', 'chq', '2026-10-01', 300000, 'x', { categoryId: 'transfer' }), chq, chq, categories, toBiz)).toBe('transfer');
   });
 
   it('files the side in a savings account as a transfer, whatever its category', () => {

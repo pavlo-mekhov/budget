@@ -177,7 +177,7 @@ export interface Profile {
   /** Expected monthly take-home pay. Null = use actual income for the month. */
   monthlyIncomeCents: number | null;
   targets: BudgetTargets;
-  /** Other names the user's bank shows for them (legal name, business name), beside displayName. */
+  /** Other names the user's bank shows for them (a legal name), beside displayName. Businesses are in `businesses`. */
   ownNames?: string[];
   /** The businesses the user runs. */
   businesses?: Business[];

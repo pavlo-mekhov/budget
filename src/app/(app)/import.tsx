@@ -14,7 +14,7 @@ import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 import { applyMapping, buildTransactions, chooseMapping, columnLabels, detectInvertAmounts, findRemappedRows, importSignature, parseCsvText, remapLookupDates, type CsvMapping, type ParsedCsv } from '@/lib/csv';
 import { anchorPatch, storedBalanceCents } from '@/lib/balances';
-import { businessOf, toBusinessCategories } from '@/lib/business';
+import { businessOf, toBusinessCategories, toPersonalCategories } from '@/lib/business';
 import { detectDateFormat, formatDay, type DateFormat } from '@/lib/dates';
 import { accountChange, findCrossFormatRows } from '@/lib/imports';
 import { formatMoney } from '@/lib/money';
@@ -271,9 +271,10 @@ export default function ImportScreen() {
     [mapped, accountId, rules, validCategoryIds, fromOfx, fromPdf, lossyMapped, ownNames]
   );
   const built = fromOfx ? fromOfx.transactions : (fromPdf ?? fromCsv);
-  // A business account's rows go on its T2125 lines: dining becomes meals, groceries is left to decide.
+  // A business account's rows go on its T2125 lines: dining becomes meals, groceries is left to decide. A
+  // personal account's keep off them, where a rule learned from a business's row could put them.
   const forBusiness = !!account && businessOf({ accountId: account.id }, accountsById, profile?.businesses ?? []) !== null;
-  const ready = useMemo(() => (forBusiness ? toBusinessCategories(built, categories) : built), [forBusiness, built, categories]);
+  const ready = useMemo(() => (forBusiness ? toBusinessCategories : toPersonalCategories)(built, categories), [forBusiness, built, categories]);
   const errors = fromOfx ? fromOfx.errors.map((e) => ({ rowIndex: e.index, error: e.error })) : fromPdf ? [] : mapped.filter((r) => r.error);
   const loaded = !!(fromOfx || fromPdf || (parsed && mapping));
   // The statement's balance as the account stores it, and what saving it would change.

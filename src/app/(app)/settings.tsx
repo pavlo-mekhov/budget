@@ -56,8 +56,8 @@ function ProfileCard() {
           label="Other names your bank shows for you"
           value={otherNames}
           onChangeText={setOtherNames}
-          placeholder="e.g. your legal name, a business name"
-          hint="Separate them with commas. An e-Transfer to or from any of your names counts as a transfer, not income or spending."
+          placeholder="e.g. your legal name"
+          hint="Separate them with commas. An e-Transfer to or from any of your names counts as a transfer, not income or spending. Add a business under Businesses instead, so the pay you take from it counts as income."
           style={{ flexGrow: 1, flexBasis: 220 }}
         />
         <Button

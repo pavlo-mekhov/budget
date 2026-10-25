@@ -58,9 +58,19 @@ export const GROUP_LABELS: Record<CategoryGroup, string> = {
 export const GROUP_ORDER: CategoryGroup[] = ['income', 'needs', 'wants', 'savings', 'transfer', 'business'];
 
 /**
+ * Personal categories for money moving between the user and their business, added with the first business.
+ * Pay drawn from the business is the household's income. Money put into the business is still the user's,
+ * lent to it, so it's neither spending nor saving.
+ */
+export const OWNER_CATEGORIES: Omit<Category, 'order' | 'monthlyLimitCents'>[] = [
+  { id: 'owner-draw', name: 'Pay from your business', group: 'income' },
+  { id: 'owner-contribution', name: 'Money put into your business', group: 'transfer' },
+];
+
+/**
  * A sole proprietor's categories, each on its line of the CRA's T2125. Line numbers are from the form's
  * Part 3 (income) and Part 4 (expenses); check them against the current year's form with an accountant.
- * Added when the user adds their first business.
+ * Added when the user adds their first business, with OWNER_CATEGORIES.
  */
 export const BUSINESS_CATEGORIES: Omit<Category, 'order' | 'monthlyLimitCents'>[] = [
   { id: 'biz-sales', name: 'Sales, fees & commissions', group: 'business', t2125: { line: '8000', kind: 'income' } },
