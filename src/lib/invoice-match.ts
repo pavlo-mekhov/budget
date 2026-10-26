@@ -3,15 +3,20 @@ import { eTransferName, normalizePattern } from './categorize';
 import { addDays, daysBetween } from './dates';
 import { totalsByCurrency, type CurrencyTotals } from './money';
 import { isSplit } from './splits';
-import type { Account, AccountType, Business, Category, Currency, Invoice, InvoicePayment, Transaction } from './types';
+import type { Account, AccountType, Business, Category, Currency, Invoice, InvoicePayment, PaymentMethod, Transaction } from './types';
 
 /**
  * Invoices and the payments recorded on them in the user's invoicing platform, checked against the bank's
  * deposits. A payment by e-Transfer matches a deposit of the same amount from the client (by the sender's
  * name, or a sender the user confirmed for that client before), a few days either side, or with the client's
  * other payments when one e-Transfer paid several invoices; a cheque matches a deposit of the same amount, or
- * with others deposited together, in the days after. Cash isn't expected in the bank. Matches are only
- * suggested: the user confirms them (Transaction.invoicePaymentIds).
+ * with others deposited together, in the days after. A card payment matches a payout of the same amount, or
+ * one of several card payments together, in the days after. A payment with no method recorded ('other') may
+ * be any of them, so it matches either way, in the widest window. Cash isn't expected in the bank. Matches
+ * are only suggested: the user confirms them (Transaction.invoicePaymentIds).
+ *
+ * Only e-Transfers and cheques are flagged when no deposit is found: a card processor usually pays out net of
+ * its fees, so no deposit is the amount, and a payment with no method may have been cash.
  *
  * A business on the 'invoices' revenue basis counts its revenue from these invoices, by issue date, and its
  * deposits confirmed here as payments aren't counted again (revenue-basis.ts); on the cash basis, the
@@ -23,6 +28,11 @@ export const ETRANSFER_DAYS = 7;
 /** A cheque is deposited after it's recorded as received (or, recorded on the deposit day, a little before). */
 export const CHEQUE_DAYS_BEFORE = 3;
 export const CHEQUE_DAYS_AFTER = 14;
+/** A card processor pays out a few business days after the charge. */
+export const CARD_DAYS_AFTER = 7;
+/** No method recorded: the widest of the windows, either side. */
+export const OTHER_DAYS_BEFORE = 7;
+export const OTHER_DAYS_AFTER = 14;
 /** Cheques deposited together, or payments one e-Transfer made: recorded at most this many days apart. */
 export const GROUP_DAYS = 5;
 /** Payments tried together for one deposit, closest first: every combination of 12 is 4,096 sums. */
@@ -43,11 +53,21 @@ export interface InvoiceBalance {
   balanceCents: number;
 }
 
-export type MatchReason = 'confirmed-invoice' | 'learned-name' | 'name' | 'cheque' | 'cheques' | 'etransfers';
+/**
+ * 'amount': a payment with no method, by amount alone. 'payout': card payments a processor paid out, one or
+ * several. 'payments': several payments in one deposit, not all cheques (some with no method).
+ */
+export type MatchReason = 'confirmed-invoice' | 'learned-name' | 'name' | 'cheque' | 'payout' | 'amount' | 'cheques' | 'payments' | 'etransfers';
+
+/** How many payments, and what they add up to in each currency. */
+export interface PaymentTotals {
+  count: number;
+  cents: CurrencyTotals;
+}
 
 export interface MatchSuggestion {
   deposit: Transaction;
-  /** One payment, several cheques deposited together, or several of a client's payments one e-Transfer made. */
+  /** One payment, several cheques deposited together, a card payout, or several of a client's payments one e-Transfer made. */
   payments: InvoicePayment[];
   reason: MatchReason;
   /** The most days between the deposit and a payment. */
@@ -83,8 +103,10 @@ export interface InvoiceReview {
   awaitingRecord: { deposit: Transaction; invoices: Invoice[] }[];
   /** The business's other deposits since its first invoice: none of the above. */
   unmatchedDeposits: Transaction[];
-  /** Cash payments, which aren't expected in the bank: how many, and what they add up to in each currency. */
-  cash: { count: number; cents: CurrencyTotals };
+  /** Cash payments, which aren't expected in the bank. */
+  cash: PaymentTotals;
+  /** Card payments and ones with no method that nothing matched: they aren't flagged (see the top of this file). */
+  unflagged: { card: PaymentTotals; other: PaymentTotals };
 }
 
 export interface InvoiceReviewInput {
@@ -119,10 +141,22 @@ export function invoiceBalances(invoices: Invoice[], payments: InvoicePayment[])
 
 /** The days a payment's deposit can be on, inclusive. */
 export function depositWindow(p: Pick<InvoicePayment, 'date' | 'method'>): { from: string; to: string } {
-  return p.method === 'etransfer'
-    ? { from: addDays(p.date, -ETRANSFER_DAYS), to: addDays(p.date, ETRANSFER_DAYS) }
-    : { from: addDays(p.date, -CHEQUE_DAYS_BEFORE), to: addDays(p.date, CHEQUE_DAYS_AFTER) };
+  switch (p.method) {
+    case 'etransfer':
+      return { from: addDays(p.date, -ETRANSFER_DAYS), to: addDays(p.date, ETRANSFER_DAYS) };
+    case 'card':
+      return { from: p.date, to: addDays(p.date, CARD_DAYS_AFTER) };
+    case 'other':
+      return { from: addDays(p.date, -OTHER_DAYS_BEFORE), to: addDays(p.date, OTHER_DAYS_AFTER) };
+    default:
+      return { from: addDays(p.date, -CHEQUE_DAYS_BEFORE), to: addDays(p.date, CHEQUE_DAYS_AFTER) };
+  }
 }
+
+/** Methods whose payment can be an e-Transfer, matched by its sender. */
+const BY_SENDER = new Set<PaymentMethod>(['etransfer', 'other']);
+/** Methods flagged when no deposit is found (see the top of this file). */
+const FLAGGED = new Set<PaymentMethod>(['etransfer', 'cheque']);
 
 /** Words a company name may have or leave out: "ACME INC" is Acme. */
 const COMPANY_WORDS = new Set(['INC', 'LTD', 'LTEE', 'LIMITED', 'CORP', 'CORPORATION', 'CO', 'LLC', 'LLP', 'THE']);
@@ -177,7 +211,7 @@ export function isBusinessDeposit(
   return !category || (category.group !== 'transfer' && !(category.group === 'business' && category.t2125?.kind !== 'income'));
 }
 
-const RANK: Record<MatchReason, number> = { 'confirmed-invoice': 0, 'learned-name': 1, name: 2, cheque: 3, cheques: 4, etransfers: 5 };
+const RANK: Record<MatchReason, number> = { 'confirmed-invoice': 0, 'learned-name': 1, name: 2, cheque: 3, payout: 4, amount: 5, cheques: 6, payments: 7, etransfers: 8 };
 
 /** Check a business's invoices and payments against its deposits. See InvoiceReview for what comes out. */
 export function reviewInvoices(input: InvoiceReviewInput): InvoiceReview {
@@ -244,8 +278,8 @@ export function reviewInvoices(input: InvoiceReviewInput): InvoiceReview {
     if (t.invoiceIds?.includes(p.invoiceId)) return 'confirmed-invoice';
     if (!inWindow(t, p)) return null;
     const printed = eTransferName(t.description);
-    if (p.method === 'cheque') return printed ? null : 'cheque';
-    return printed ? sender(printed, p) : null;
+    if (printed) return BY_SENDER.has(p.method) ? sender(printed, p) : null;
+    return p.method === 'cheque' ? 'cheque' : p.method === 'card' ? 'payout' : p.method === 'other' ? 'amount' : null;
   }
 
   // One payment to one deposit: the surest reason first, then the closest dates.
@@ -269,15 +303,17 @@ export function reviewInvoices(input: InvoiceReviewInput): InvoiceReview {
   };
   for (const c of candidates) if (!usedDeposits.has(c.deposit.id) && !usedPayments.has(c.payments[0].id)) take(c);
 
-  // Several payments in one deposit, from what's left: cheques deposited together, or one e-Transfer that paid
-  // several of the sender's invoices (each invoice's payment is recorded on its own).
+  // Several payments in one deposit, from what's left: cheques deposited together, card payments paid out
+  // together, or one e-Transfer that paid several of the sender's invoices (each invoice's payment is recorded
+  // on its own). Payments with no method can be in any of them; a payout is card payments only.
   for (const t of [...open].sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id))) {
     if (usedDeposits.has(t.id)) continue;
     const printed = eTransferName(t.description);
+    const kind = (p: InvoicePayment) => (printed ? BY_SENDER.has(p.method) && sender(printed, p) !== null : p.method !== 'etransfer');
     const fitting = pending
       .filter(
         (p) =>
-          (printed ? p.method === 'etransfer' && sender(printed, p) !== null : p.method === 'cheque') &&
+          kind(p) &&
           !usedPayments.has(p.id) &&
           p.amountCents < t.amountCents &&
           currencyOf(t) === currencyOfPayment(p) &&
@@ -287,7 +323,7 @@ export function reviewInvoices(input: InvoiceReviewInput): InvoiceReview {
       .sort((a, b) => Math.abs(daysBetween(a.date, t.date)) - Math.abs(daysBetween(b.date, t.date)) || a.id.localeCompare(b.id))
       .slice(0, MAX_GROUP_CANDIDATES);
     const group = paymentGroup(fitting, t);
-    if (group) take({ deposit: t, payments: group, reason: printed ? 'etransfers' : 'cheques', days: Math.max(...group.map((p) => Math.abs(daysBetween(p.date, t.date)))) });
+    if (group) take({ deposit: t, payments: group, reason: printed ? 'etransfers' : groupReason(group), days: Math.max(...group.map((p) => Math.abs(daysBetween(p.date, t.date)))) });
   }
 
   // The rest of the payments: flagged once their days are over and statements cover them. Covered: up to the
@@ -308,8 +344,13 @@ export function reviewInvoices(input: InvoiceReviewInput): InvoiceReview {
   const offered = new Set<string>();
   const paidNoDeposit: PaidNoDeposit[] = [];
   const waiting: InvoicePayment[] = [];
+  const unflagged: InvoicePayment[] = [];
   for (const p of pending) {
     if (usedPayments.has(p.id) || dismissed.has(paymentCheckKey(p))) continue;
+    if (!FLAGGED.has(p.method)) {
+      unflagged.push(p);
+      continue;
+    }
     const { to } = depositWindow(p);
     if (!(to < today && to <= coveredTo)) {
       waiting.push(p);
@@ -349,19 +390,33 @@ export function reviewInvoices(input: InvoiceReviewInput): InvoiceReview {
     depositUnpaid,
     awaitingRecord,
     unmatchedDeposits,
-    cash: { count: cash.length, cents: totalsByCurrency(cash, currencyOfPayment, (p) => p.amountCents) },
+    cash: totals(cash),
+    unflagged: { card: totals(unflagged.filter((p) => p.method === 'card')), other: totals(unflagged.filter((p) => p.method === 'other')) },
   };
+
+  function totals(list: InvoicePayment[]): PaymentTotals {
+    return { count: list.length, cents: totalsByCurrency(list, currencyOfPayment, (p) => p.amountCents) };
+  }
+}
+
+/** Why several payments with no e-Transfer sender are one deposit: cheques, a card payout, or a mix. */
+function groupReason(group: InvoicePayment[]): MatchReason {
+  if (group.every((p) => p.method === 'cheque')) return 'cheques';
+  if (group.every((p) => p.method === 'card')) return 'payout';
+  return 'payments';
 }
 
 /**
  * The payments (two or more) that add up to the deposit, recorded within GROUP_DAYS of each other: the fewest
- * that do, then the closest to the deposit's day. Null if none do.
+ * that do, then the closest to the deposit's day. Never cheques with card payments: a processor's payout is
+ * card payments only. Null if none do.
  */
 function paymentGroup(payments: InvoicePayment[], deposit: Transaction): InvoicePayment[] | null {
   let best: { group: InvoicePayment[]; days: number } | null = null;
   for (let mask = 1; mask < 1 << payments.length; mask++) {
     const group = payments.filter((_, i) => mask & (1 << i));
     if (group.length < 2 || group.reduce((s, p) => s + p.amountCents, 0) !== deposit.amountCents) continue;
+    if (group.some((p) => p.method === 'card') && group.some((p) => p.method === 'cheque')) continue;
     const dates = group.map((p) => p.date).sort();
     if (daysBetween(dates[0], dates[dates.length - 1]) > GROUP_DAYS) continue;
     const days = group.reduce((s, p) => s + Math.abs(daysBetween(p.date, deposit.date)), 0);

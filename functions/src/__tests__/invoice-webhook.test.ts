@@ -136,6 +136,12 @@ describe('parseWebhookEvent', () => {
     expect(parseWebhookEvent({ type: 'payment.recorded', payment: noReference }).ok).toBe(true);
   });
 
+  it('takes every method: e-Transfer, cheque, cash, card, and other when none was recorded', () => {
+    for (const method of ['etransfer', 'cheque', 'cash', 'card', 'other']) {
+      expect(parseWebhookEvent({ type: 'payment.recorded', payment: { ...payment, method } })).toEqual({ ok: true, event: { type: 'payment.recorded', payment: { ...payment, method } } });
+    }
+  });
+
   it('refuses a payment with any field wrong', () => {
     const cases: [string, Record<string, unknown>][] = [
       ['id', { id: null }],
@@ -144,7 +150,8 @@ describe('parseWebhookEvent', () => {
       ['amountCents', { amountCents: -500 }],
       ['amountCents', { amountCents: 12.5 }],
       ['date', { date: '2026-10-32' }],
-      ['method', { method: 'card' }],
+      ['method', { method: 'paypal' }],
+      ['method', { method: null }],
       ['reference', { reference: 'x'.repeat(201) }],
       ['reference', { reference: 5 }],
     ];

@@ -33,7 +33,8 @@ const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
 
 export const INVOICE_STATUSES = ['sent', 'paid', 'partial', 'void'] as const;
-export const PAYMENT_METHODS = ['etransfer', 'cheque', 'cash'] as const;
+/** 'other': the platform has no method recorded for the payment. */
+export const PAYMENT_METHODS = ['etransfer', 'cheque', 'cash', 'card', 'other'] as const;
 export const CURRENCIES = ['CAD', 'USD'] as const;
 
 export interface InvoiceEvent {

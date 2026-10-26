@@ -146,7 +146,8 @@ export const MAX_BUSINESSES = 20;
 export type RevenueBasis = 'cash' | 'invoices';
 
 export type InvoiceStatus = 'sent' | 'paid' | 'partial' | 'void';
-export type PaymentMethod = 'etransfer' | 'cheque' | 'cash';
+/** 'card': paid out by a card processor. 'other': no method recorded, so it may be any of them. */
+export type PaymentMethod = 'etransfer' | 'cheque' | 'cash' | 'card' | 'other';
 
 /**
  * An invoice from the user's invoicing platform, written only by the invoiceWebhook function
