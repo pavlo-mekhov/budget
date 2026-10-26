@@ -1,3 +1,4 @@
+import { router } from 'expo-router';
 import { useRef, useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
@@ -17,6 +18,7 @@ import { toISODate } from '@/lib/dates';
 import { BUSINESS_CATEGORIES, GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import { defaultHstFor, QUICK_RATE_PERMILLE } from '@/lib/hst';
+import { OPEN_QUESTIONS } from '@/lib/open-questions';
 import { DEFAULT_TAX_SET_ASIDE_PERCENT, setAsidePercent } from '@/lib/tax-reserve';
 import { MAX_BUSINESSES, type Business, type Category, type CategoryGroup, type HstRegistration, type HstTreatment } from '@/lib/types';
 
@@ -34,6 +36,7 @@ export default function SettingsScreen() {
       {profile?.businesses?.length ? <InvoiceSyncCard /> : null}
       <CategoriesCard />
       <RulesCard />
+      <OpenQuestionsCard />
       <InstallCard />
 
       <Card title="Session">
@@ -539,6 +542,19 @@ function RulesCard() {
           ))}
         </View>
       )}
+    </Card>
+  );
+}
+
+/** The way to Open questions: what the app assumes or hasn't checked yet. */
+function OpenQuestionsCard() {
+  return (
+    <Card title={`Open questions (${OPEN_QUESTIONS.length})`}>
+      <ThemedText type="small" themeColor="textSecondary">
+        What the app assumes or hasn’t been able to check yet: questions for your accountant, checks against your real statements, and what
+        isn’t built.
+      </ThemedText>
+      <Button size="sm" icon="info" label="See open questions" onPress={() => router.navigate('/open-questions')} style={{ alignSelf: 'flex-start' }} />
     </Card>
   );
 }

@@ -32,6 +32,7 @@ import { webhookUrl } from '@/lib/invoice-sync';
 import { parseReceiptResult, parseSavedReceipt, receiptErrorMessage } from '@/lib/receipts';
 import { assertRowId } from '@/lib/splits';
 import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
+import { rejectedWriteMessage } from '@/lib/write-errors';
 
 import type { FinanceStore } from './store';
 
@@ -75,33 +76,47 @@ async function getDocsOnline(q: Query) {
 /** How long a background write may wait for the server before onUnsynced runs. */
 const UNSYNCED_AFTER_MS = 3000;
 
+/** What the store tells the app about the writes it sends in the background (inBackground). */
+export interface WriteNotices {
+  /**
+   * A write the screens already show is still waiting for the server after a few seconds. Once until the
+   * server next confirms one (so once per offline spell, not per write).
+   */
+  onUnsynced?: () => void;
+  /** The server turned a write down, and its change was undone: the message says which (rejectedWriteMessage). */
+  onRejected?: (message: string) => void;
+}
+
 /**
  * All data lives under users/{uid}/… so security rules can simply require
  * request.auth.uid == uid. See firestore.rules.
- *
- * onUnsynced runs when a write the screens already show is still waiting for the server after a few
- * seconds, once until the server next confirms one (so once per offline spell, not per write).
  */
-export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: () => void, app?: FirebaseApp): FinanceStore {
+export function createFirestoreStore(db: Firestore, uid: string, notices: WriteNotices = {}, app?: FirebaseApp): FinanceStore {
   const userRef = doc(db, 'users', uid);
   const col = (name: 'accounts' | 'categories' | 'rules' | 'transactions' | 'imports' | 'receipts' | 'invoices' | 'invoicePayments' | 'webhookSecrets') =>
     collection(db, 'users', uid, name);
+  const { onUnsynced, onRejected } = notices;
   let unsyncedNoticed = false;
 
   /**
    * For a write that needs no server read. Firestore applies it to the local cache, and the listeners,
    * at once, but settles its promise only when the server confirms it, which offline can be never, so
    * an editor waiting on it would never close. A later rejection (e.g. a rules denial) rolls the
-   * local change back, so the screens show what's really stored; the error itself is only logged.
+   * local change back, so the screens show what's really stored, and onRejected says so: the caller
+   * has moved on by then. `action` names the write for that message ("save your settings").
    */
-  function inBackground(write: Promise<unknown>) {
+  function inBackground(write: Promise<unknown>, action: string) {
     const timer = setTimeout(() => {
       if (unsyncedNoticed || !onUnsynced) return;
       unsyncedNoticed = true;
       onUnsynced();
     }, UNSYNCED_AFTER_MS);
     write
-      .catch((e) => console.error('Write failed', e))
+      .catch((e) => {
+        console.error('Write failed', e);
+        const message = rejectedWriteMessage(e, action);
+        if (message) onRejected?.(message);
+      })
       .finally(() => {
         // The server answered, so it's reachable again.
         clearTimeout(timer);
@@ -174,18 +189,18 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
     },
 
     async updateProfile(patch) {
-      inBackground(setDoc(userRef, clean(patch), { merge: true }));
+      inBackground(setDoc(userRef, clean(patch), { merge: true }), 'save your settings');
     },
 
     async saveAccount({ id, ...data }) {
       const accountId = id ?? randomId();
       const ref = doc(col('accounts'), accountId);
-      inBackground(id ? updateDoc(ref, clean(data)) : setDoc(ref, { ...data, createdAt: Date.now() }));
+      inBackground(id ? updateDoc(ref, clean(data)) : setDoc(ref, { ...data, createdAt: Date.now() }), id ? 'save the account' : 'add the account');
       return accountId;
     },
     async updateAccount(id, patch) {
       // updateDoc, not a merging setDoc: that would bring back an account deleted meanwhile, holding only this patch.
-      inBackground(updateDoc(doc(col('accounts'), id), clean(patch)));
+      inBackground(updateDoc(doc(col('accounts'), id), clean(patch)), 'save the account');
     },
     async deleteAccount(id) {
       const [txs, imports] = await Promise.all([
@@ -198,7 +213,7 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
 
     async saveCategory({ id, ...data }) {
       const categoryId = id ?? randomId();
-      inBackground(setDoc(doc(col('categories'), categoryId), clean(data), { merge: true }));
+      inBackground(setDoc(doc(col('categories'), categoryId), clean(data), { merge: true }), 'save the category');
       return categoryId;
     },
     async deleteCategory(id) {
@@ -216,10 +231,10 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
     async saveRule(pattern, categoryId, side) {
       // One rule per pattern and side: the ID is derived from them, so re-saving overwrites.
       const id = ruleId(pattern, side) || randomId();
-      inBackground(setDoc(doc(col('rules'), id), { pattern, categoryId, createdAt: Date.now() }));
+      inBackground(setDoc(doc(col('rules'), id), { pattern, categoryId, createdAt: Date.now() }), 'save the rule');
     },
     async deleteRule(id) {
-      inBackground(deleteDoc(doc(col('rules'), id)));
+      inBackground(deleteDoc(doc(col('rules'), id)), 'delete the rule');
     },
 
     async addTransactions(transactions, batch) {
@@ -245,7 +260,7 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
       const commit = commitInChunks(ops);
       // An import already needs the server, and waits for it so a rejected batch shows. A manual add is a pure write.
       if (ids.length) await commit;
-      else inBackground(commit);
+      else inBackground(commit, 'add the transaction');
       return { added: fresh.length, skipped: transactions.length - fresh.length, importId: record?.id ?? null };
     },
     async undoImport(id) {
@@ -270,7 +285,7 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
     },
     async updateTransaction(id, patch) {
       assertRowId(id);
-      inBackground(updateDoc(doc(col('transactions'), id), clean(patch)));
+      inBackground(updateDoc(doc(col('transactions'), id), clean(patch)), 'save the transaction');
     },
     async recategorize(ids, categoryId) {
       ids.forEach(assertRowId);
@@ -278,7 +293,7 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
       for (const chunk of chunked(ids, BATCH_LIMIT)) {
         const batch = writeBatch(db);
         chunk.forEach((id) => batch.update(doc(col('transactions'), id), { categoryId }));
-        inBackground(batch.commit());
+        inBackground(batch.commit(), 'recategorize the transactions');
       }
     },
     async canReadReceipts() {
@@ -344,7 +359,7 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
     },
     async deleteTransaction(id) {
       assertRowId(id);
-      inBackground(deleteDoc(doc(col('transactions'), id)));
+      inBackground(deleteDoc(doc(col('transactions'), id)), 'delete the transaction');
     },
 
     watchInvoices: (cb, onError) => watchAll<Invoice>('invoices', cb, onError),
@@ -370,7 +385,7 @@ export function createFirestoreStore(db: Firestore, uid: string, onUnsynced?: ()
       }
     },
     async deleteWebhookSecret(businessId) {
-      inBackground(deleteDoc(doc(col('webhookSecrets'), businessId)));
+      inBackground(deleteDoc(doc(col('webhookSecrets'), businessId)), 'delete the invoice sync secret');
     },
   };
 }

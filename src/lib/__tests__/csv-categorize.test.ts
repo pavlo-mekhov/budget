@@ -116,6 +116,22 @@ describe('rulePatternFor', () => {
     expect(rulePatternFor('SEND E-TFR ***9KQ')).toBe('SEND E TFR 9KQ');
   });
 
+  it('reads past a bank channel before the e-Transfer, as CIBC’s CSV is thought to word it', () => {
+    expect(rulePatternFor('Internet Banking E-TRANSFER 105467123456 John Smith')).toBe('JOHN SMITH');
+    expect(rulePatternFor('INTERNET BANKING E-TRANSFER 105467123456 JOHN SMITH 4F8A')).toBe('JOHN SMITH');
+    expect(rulePatternFor('Mobile Banking e-Transfer to Jane Doe')).toBe('JANE DOE');
+    expect(rulePatternFor('Web Banking INTERAC E-TRANSFER FROM JANE DOE')).toBe('JANE DOE');
+    // One word still keeps the prefix, and the rule still matches the next one from the same person.
+    const one = rulePatternFor('Internet Banking E-TRANSFER 105467123456 JOHN');
+    expect(one).toBe('E TRANSFER JOHN');
+    expect(matchesPattern('Internet Banking E-TRANSFER 999999999999 John', one)).toBe(true);
+    expect(matchesPattern('JOHN S PIZZA', one)).toBe(false);
+    // Not every row from the channel: the old pattern was "INTERNET BANKING", which matched them all.
+    expect(rulePatternFor('Web Banking E-TRANSFER ***9KQ')).toBe('WEB BANKING E TRANSFER 9KQ');
+    expect(rulePatternFor('Internet Banking BILL PAYMENT ROGERS')).toBe('ROGERS');
+    expect(rulePatternFor('Internet Banking INTERNET TRANSFER 000000123456')).toBe('INTERNET TRANSFER');
+  });
+
   it('doesn’t stop at a connecting word', () => {
     // "TRANSFER TO" would also match every "e-Transfer to <name>".
     expect(rulePatternFor('Transfer to Savings')).toBe('TRANSFER TO SAVINGS');

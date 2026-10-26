@@ -75,6 +75,26 @@ describe('own names', () => {
     expect(eTransferName('LOBLAWS #1029')).toBeNull();
   });
 
+  it('reads the name after a bank channel and a reference number, as CIBC’s CSV is thought to word it', () => {
+    expect(eTransferName('Internet Banking E-TRANSFER 105467123456 John Smith')).toEqual(['JOHN', 'SMITH']);
+    expect(eTransferName('INTERNET BANKING E-TRANSFER 105467123456 JOHN')).toEqual(['JOHN']);
+    expect(eTransferName('online banking Interac e-Transfer sent from Ryan X')).toEqual(['RYAN', 'X']);
+    expect(eTransferName('Telephone Banking E-TRANSFER 105467123456 John Smith')).toEqual(['JOHN', 'SMITH']);
+    expect(eTransferName('Web Banking E-TRANSFER 105467123456 John Smith')).toEqual(['JOHN', 'SMITH']);
+    // A transfer between the user's own CIBC accounts, and a bill payment, have no one's name.
+    expect(eTransferName('Internet Banking INTERNET TRANSFER 000000123456')).toBeNull();
+    expect(eTransferName('Internet Banking BILL PAYMENT 000000123456 ROGERS')).toBeNull();
+    expect(eTransferName('INTERNET BANKING')).toBeNull();
+  });
+
+  it('files a CIBC e-Transfer to or from the user as a transfer, and spots CIBC’s own-account transfers', () => {
+    expect(categorize('Internet Banking E-TRANSFER 105467123456 Pavlo Mekhov', 50000, [], validIds, own).categoryId).toBe('transfer');
+    expect(categorize('Internet Banking E-TRANSFER 105467123456 John Smith', 50000, [], validIds, own).categoryId).toBeNull();
+    expect(looksLikeOwnTransfer('Internet Banking E-TRANSFER 105467123456 Pavlo Mekhov', own)).toBe(true);
+    expect(looksLikeOwnTransfer('Internet Banking INTERNET TRANSFER 000000123456', own)).toBe(true);
+    expect(looksLikeOwnTransfer('Internet Banking E-TRANSFER 105467123456 John Smith', own)).toBe(false);
+  });
+
   it('knows the user’s name however the bank prints it, but not a first name alone', () => {
     expect(isOwnName(['PAVLO', 'MEKHOV'], own)).toBe(true);
     expect(isOwnName(['PAVLO', 'M'], own)).toBe(true);

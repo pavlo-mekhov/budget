@@ -7,6 +7,8 @@ const PROVINCES = new Set(['ON', 'QC', 'BC', 'AB', 'MB', 'SK', 'NS', 'NB', 'NL',
 const NOISE_PREFIXES = [
   'POS PURCHASE', 'POINT OF SALE', 'INTERAC PURCHASE', 'VISA DEBIT PURCHASE', 'VISA DEBIT', 'DEBIT PURCHASE',
   'PURCHASE', 'PRE AUTHORIZED', 'PREAUTHORIZED', 'PRE AUTH', 'PAP', 'BILL PAYMENT', 'BILL PMT', 'ONLINE BANKING',
+  // The channel CIBC puts first ("Internet Banking E-TRANSFER …", "Internet Banking BILL PAYMENT …").
+  'INTERNET BANKING', 'MOBILE BANKING', 'TELEPHONE BANKING',
   'CONTACTLESS', 'RECURRING', 'IDP PURCHASE', 'OPOS', 'APOS', 'FPOS', 'SQ', 'TST', 'SP', 'PAYPAL', 'PP',
 ];
 
@@ -136,16 +138,18 @@ const CONNECTING_WORDS = new Set(['TO', 'FROM', 'FOR', 'OF', 'AT', 'THE', 'AND',
 /**
  * What banks put before the other person's name in a normalized e-Transfer description:
  * "INTERAC E TRANSFER SENT FROM" (Neo, money in), "E TRANSFER TO", "E TRANSFER AUTODEPOSIT", "SEND E TFR".
- * The direction word (FROM/TO) is captured.
+ * A channel the bank puts first ("WEB BANKING E TRANSFER") is part of it; the usual ones (CIBC's "INTERNET
+ * BANKING") are noise, gone already. The direction word (FROM/TO) is captured.
  */
 const E_TRANSFER_PREFIX =
-  /^(?:INTERAC )?(?:SEND )?(?:E ?TRANSFER|E ?TFR|ETFR|ETRNSFR|E TRF)(?: (?:SENT|RECEIVED|REQUEST|REQUESTED|FULFILLED|AUTODEPOSIT|AUTO DEPOSIT|DEPOSIT|RECLAIM|CANCELLED|STOPPED))*(?: (FROM|TO))?(?= |$)/;
+  /^(?:[A-Z]+ BANKING )?(?:INTERAC )?(?:SEND )?(?:E ?TRANSFER|E ?TFR|ETFR|ETRNSFR|E TRF)(?: (?:SENT|RECEIVED|REQUEST|REQUESTED|FULFILLED|AUTODEPOSIT|AUTO DEPOSIT|DEPOSIT|RECLAIM|CANCELLED|STOPPED))*(?: (FROM|TO))?(?= |$)/;
 
 /** A normalized e-Transfer description split up: the bank's prefix, FROM/TO if given, and the other person's name. */
 function parseETransfer(normalized: string): { prefix: string; direction: string | undefined; name: string[] } | null {
   const transfer = E_TRANSFER_PREFIX.exec(normalized);
   if (!transfer) return null;
-  // The name runs up to a reference code (letters and digits), and banks show 3 words at most.
+  // The name runs up to a reference code (letters and digits), and banks show 3 words at most. A reference
+  // number before it (CIBC's "E-TRANSFER 105467123456 John Smith") is gone already: normalizeDescription drops numbers.
   const rest = normalized.slice(transfer[0].length).split(' ').filter(Boolean);
   const end = rest.findIndex((w) => /\d/.test(w));
   return { prefix: transfer[0], direction: transfer[1], name: rest.slice(0, end < 0 ? 3 : Math.min(end, 3)) };
@@ -194,8 +198,9 @@ export function rulePatternFor(description: string): string {
     // whole prefix when there's none (4 words would cut "INTERAC E TRANSFER AUTODEPOSIT JOHN" before the name).
     if (name.length === 1) return direction ? `${direction} ${name[0]}` : `${prefix} ${name[0]}`;
   }
-  const isTransfer = /^(E ?TRANSFER|ETFR|INTERAC|SEND E|E TFR)/.test(normalized);
+  // After a bank channel ("WEB BANKING E TRANSFER …"), its two words come on top.
+  const transferAt = /^(?:([A-Z]+ BANKING) )?(?:E ?TRANSFER|ETFR|INTERAC|SEND E|E TFR)/.exec(normalized);
   // "TRANSFER TO" (from Neo's "Transfer to Savings") would also match "E TRANSFER TO JANE DOE".
-  const length = isTransfer ? 4 : CONNECTING_WORDS.has(words[1]) ? 3 : 2;
+  const length = transferAt ? (transferAt[1] ? 6 : 4) : CONNECTING_WORDS.has(words[1]) ? 3 : 2;
   return words.slice(0, length).join(' ');
 }

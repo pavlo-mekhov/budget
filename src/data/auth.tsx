@@ -14,6 +14,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { Alert, Platform } from 'react-native';
 
 import { useConfirm } from '@/components/confirm';
+import { SaveErrorBanner } from '@/components/save-error';
 
 import { buildDemoData } from './demo-data';
 import { clearCacheAndReload, clearCacheAtStart, getFirebase, isFirebaseConfigured } from './firebase';
@@ -107,6 +108,8 @@ export function AuthProvider({ children }: PropsWithChildren) {
   // back until then means first-time setup stores the real name, not the email.
   const signingUp = useRef(false);
   const [confirmDialog, confirm] = useConfirm();
+  // Web: the latest write the server turned down (SaveErrorBanner).
+  const [rejected, setRejected] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isFirebaseConfigured) return;
@@ -132,20 +135,27 @@ export function AuthProvider({ children }: PropsWithChildren) {
   const store = useMemo<FinanceStore | null>(() => {
     if (!uid) return null;
     if (demo) return createMemoryStore(() => buildDemoData());
+    // Not once signed out: the writes then wait for this user to sign in again.
+    const stillSignedIn = () => getFirebase().auth.currentUser?.uid === uid;
     // On iOS and Android, Firestore queues writes in memory only (the web keeps them in IndexedDB), so closing
     // the app before they sync loses them. Say so once they're held up. Alert, unlike useConfirm, shows over an open Sheet.
     const onUnsynced =
       Platform.OS === 'web'
         ? undefined
         : () => {
-            // Not once signed out: the writes then wait for this user to sign in again.
-            if (getFirebase().auth.currentUser?.uid !== uid) return;
+            if (!stillSignedIn()) return;
             Alert.alert(
               'Not synced yet',
               'Your changes are saved on this device but haven’t reached the server yet. They’ll sync when you’re back online. Keep the app open until then: closing it now will discard them.'
             );
           };
-    return createFirestoreStore(getFirebase().db, uid, onUnsynced, getFirebase().app);
+    // A write the server turned down, after the screen that made it had moved on. Alert does nothing on web: a banner there.
+    const onRejected = (message: string) => {
+      if (!stillSignedIn()) return;
+      if (Platform.OS === 'web') setRejected(message);
+      else Alert.alert('Not saved', message);
+    };
+    return createFirestoreStore(getFirebase().db, uid, { onUnsynced, onRejected }, getFirebase().app);
   }, [uid, demo]);
 
   const signInWithEmail = useCallback(async (email: string, password: string) => {
@@ -228,6 +238,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
     <AuthContext.Provider value={value}>
       {children}
       {confirmDialog}
+      <SaveErrorBanner message={rejected} onDismiss={() => setRejected(null)} />
     </AuthContext.Provider>
   );
 }

@@ -164,6 +164,14 @@ describe('reviewInvoices: e-Transfers', () => {
     expect([r.paidNoDeposit, r.waiting, r.depositUnpaid, r.unmatchedDeposits]).toEqual([[], [], [], []]);
   });
 
+  it('reads the sender after CIBC’s channel and reference number, so it isn’t taken for a cheque', () => {
+    const payments = [pay('p1', 'inv1', 113000, '2026-10-10')];
+    const deposit = tx('d1', '2026-10-12', 113000, 'Internet Banking E-TRANSFER 105467123456 Ryan Xu');
+    expect(review({ invoices, payments, transactions: [deposit] }).suggestions).toEqual([{ deposit, payments, reason: 'name', days: 2 }]);
+    const cheque = [pay('p1', 'inv1', 113000, '2026-10-10', 'cheque')];
+    expect(review({ invoices, payments: cheque, transactions: [deposit] }).suggestions).toEqual([]);
+  });
+
   it('doesn’t suggest another amount, another sender, or a deposit more than a week off', () => {
     const payments = [pay('p1', 'inv1', 113000, '2026-10-10')];
     for (const deposit of [

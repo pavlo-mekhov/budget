@@ -62,6 +62,10 @@ export function AppShell() {
           <TabTrigger name="settings" href="/settings" asChild>
             <NavItem variant={variant} icon="settings" label="Settings" shortLabel="Settings" />
           </TabTrigger>
+          <TabTrigger name="open-questions" href="/open-questions" asChild>
+            {/* Reached from Settings. */}
+            <NavItem variant={variant} icon="info" label="Open questions" shortLabel="Questions" hidden />
+          </TabTrigger>
         </NavContainer>
       </TabList>
       <TabSlot style={styles.flex} />

@@ -4,15 +4,23 @@ import { StyleSheet, View } from 'react-native';
 
 import { ForecastChart } from '@/components/forecast-chart';
 import { ThemedText } from '@/components/themed-text';
-import { Badge, Button, Card, ChipGroup, Divider, EmptyState, Grid, InlineError, Screen } from '@/components/ui';
+import { Badge, Button, Card, ChipGroup, Divider, EmptyState, Grid, InlineError, Screen, StatusIcon } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
 import { useFinance, usePlan } from '@/data/finance';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
-import { formatDay, todayISO } from '@/lib/dates';
+import { formatDay, monthKey, todayISO } from '@/lib/dates';
 import { FORECAST_HORIZONS, MIN_EVERYDAY_DAYS, type Forecast, type ForecastEvent } from '@/lib/forecast';
 import { formatMoney } from '@/lib/money';
-import { isCounted, LOOKS_CANCELLED_DAYS, withDismissed, type RecurringItem, type RecurringTotals } from '@/lib/subscriptions';
+import {
+  isCounted,
+  LOOKS_CANCELLED_DAYS,
+  UNLINKED_TRANSFER_DAYS,
+  withDismissed,
+  type RecurringItem,
+  type RecurringTotals,
+  type UnlinkedTransfers,
+} from '@/lib/subscriptions';
 
 type Horizon = (typeof FORECAST_HORIZONS)[number];
 
@@ -128,6 +136,7 @@ export default function PlanScreen() {
     <Screen title="Plan" subtitle="Estimates from patterns in your transactions">
       {controls}
       <InlineError message={error} />
+      <UnlinkedCard unlinked={plan.unlinked} />
       {isWide ? (
         <View style={styles.wideRow}>
           <View style={{ flex: 3, minWidth: 0 }}>{left}</View>
@@ -140,6 +149,46 @@ export default function PlanScreen() {
         </View>
       )}
     </Screen>
+  );
+}
+
+/**
+ * The recent transfers the forecast leaves out for having no other side (unlinkedTransfers), and where to link
+ * them. The Transactions tab reviews them a month at a time, so the link opens the latest one's month. Only a
+ * suggested pair (equal and opposite amounts) can be linked there: a row filed as a transfer isn't listed as
+ * one-sided (that's for rows that look like transfers but aren't filed as one), and there's no linking by hand,
+ * so one to an account not tracked here has to be re-filed instead.
+ */
+function UnlinkedCard({ unlinked }: { unlinked: UnlinkedTransfers }) {
+  const { count, outCents, inCents, latestDate } = unlinked;
+  if (!count || !latestDate) return null;
+  const one = count === 1;
+  const amounts = [outCents ? `${money(outCents)} out` : '', inCents ? `${money(inCents)} in` : ''].filter(Boolean).join(', ');
+  return (
+    <Card>
+      <View style={styles.note}>
+        <StatusIcon status="info" />
+        <View style={{ flex: 1, minWidth: 0, gap: Spacing.two }}>
+          <ThemedText type="small">
+            {count} transfer{one ? '' : 's'} in the last {UNLINKED_TRANSFER_DAYS} days ({amounts}) {one ? 'isn’t' : 'aren’t'} linked to {one ? 'its' : 'their'}{' '}
+            other account, so the forecast leaves {one ? 'it' : 'them'} out: even a monthly one, like a loan payment, isn’t expected.
+          </ThemedText>
+          <ThemedText type="caption">
+            “Transfers to review” on the Transactions tab suggests, month by month, the ones whose other side is imported with the same amount:
+            link them there. A card payment to a card tracked here changes nothing either way. One to an account you don’t track (a loan, a
+            TFSA) can’t be linked or marked yet: file it in a category that isn’t a transfer, like Rent / mortgage or TFSA, and the forecast
+            counts it.
+          </ThemedText>
+          <Button
+            size="sm"
+            label="Review transfers"
+            icon="transactions"
+            onPress={() => router.navigate({ pathname: '/transactions', params: { month: monthKey(latestDate) } })}
+            style={{ alignSelf: 'flex-start' }}
+          />
+        </View>
+      </View>
+    </Card>
   );
 }
 
@@ -455,4 +504,5 @@ const styles = StyleSheet.create({
   itemTop: { flexDirection: 'row', alignItems: 'flex-start', gap: Spacing.two },
   badges: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two },
   dismissed: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two },
+  note: { flexDirection: 'row', alignItems: 'flex-start', gap: 12 },
 });
