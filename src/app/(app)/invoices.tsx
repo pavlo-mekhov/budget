@@ -21,14 +21,14 @@ import {
 } from '@/data/invoice-actions';
 import { eTransferName } from '@/lib/categorize';
 import { formatDay } from '@/lib/dates';
-import { CHEQUE_DAYS_AFTER, ETRANSFER_DAYS, type InvoiceBalance, type MatchSuggestion } from '@/lib/invoice-match';
+import { CHEQUE_DAYS_AFTER, ETRANSFER_DAYS, OTHER_DAYS_AFTER, OTHER_DAYS_BEFORE, type InvoiceBalance, type MatchSuggestion } from '@/lib/invoice-match';
 import { formatMoney, formatTotals } from '@/lib/money';
 import type { Invoice, InvoicePayment, PaymentMethod, Transaction } from '@/lib/types';
 
 const SHOWN = 5;
 const INVOICES_SHOWN = 10;
 
-const METHOD_LABELS: Record<PaymentMethod, string> = { etransfer: 'e-Transfer', cheque: 'Cheque', cash: 'Cash' };
+const METHOD_LABELS: Record<PaymentMethod, string> = { etransfer: 'e-Transfer', cheque: 'Cheque', cash: 'Cash', card: 'Card', other: 'Payment' };
 
 /**
  * A business's synced invoices checked against its deposits: matches to confirm, payments with no deposit,
@@ -315,6 +315,20 @@ export default function InvoicesScreen() {
                 so {review.cash.count === 1 ? 'it isn’t' : 'they aren’t'} checked. Recording cash into a Cash account comes later.
               </ThemedText>
             ) : null}
+            {review.unflagged.card.count ? (
+              <ThemedText type="caption">
+                {review.unflagged.card.count} card payment{review.unflagged.card.count === 1 ? '' : 's'} ({formatTotals(review.unflagged.card.cents)}) matched no payout. A card processor
+                usually pays out less its fees, so no deposit is the amount: {review.unflagged.card.count === 1 ? 'it isn’t' : 'they aren’t'} flagged.
+              </ThemedText>
+            ) : null}
+            {review.unflagged.other.count ? (
+              <ThemedText type="caption">
+                {review.unflagged.other.count} payment{review.unflagged.other.count === 1 ? '' : 's'} with no method recorded ({formatTotals(review.unflagged.other.cents)}) matched no
+                deposit. {review.unflagged.other.count === 1 ? 'It’s' : 'They’re'} matched when a deposit fits (within {OTHER_DAYS_BEFORE} days before to {OTHER_DAYS_AFTER} after), but
+                not flagged when none does, as {review.unflagged.other.count === 1 ? 'it' : 'they'} may have been cash. Record the method in your invoicing platform to have{' '}
+                {review.unflagged.other.count === 1 ? 'it' : 'them'} checked.
+              </ThemedText>
+            ) : null}
             {result.data.invoices.some((i) => i.businessId === business.id) ? (
               <ThemedText type="caption">
                 Latest invoice update {formatTime(Math.max(...result.data.invoices.filter((i) => i.businessId === business.id).map((i) => i.updatedAt)))}.
@@ -342,10 +356,18 @@ function reasonText(s: MatchSuggestion, invoicesById: Map<string, Invoice>): str
       return `Same amount, ${days}, from ${sender}: ${client}’s name.`;
     case 'cheque':
       return `Same amount as the cheque, ${days}.`;
+    case 'payout':
+      return s.payments.length === 1
+        ? `Same amount as the card payment, ${days}: a payout of it in full.`
+        : `${s.payments.length} card payments that add up to this payout, recorded within days of it.`;
+    case 'amount':
+      return `Same amount, ${days}. No method is recorded for the payment, so only the amount and day are checked.`;
     case 'cheques':
       return `${s.payments.length} cheques that add up to this deposit, recorded within days of it.`;
+    case 'payments':
+      return `${s.payments.length} payments that add up to this deposit, recorded within days of it (some with no method recorded).`;
     case 'etransfers':
-      return `${s.payments.length} of ${client}’s e-Transfer payments that add up to this one from ${sender}, recorded within days of it.`;
+      return `${s.payments.length} of ${client}’s payments that add up to this e-Transfer from ${sender}, recorded within days of it.`;
   }
 }
 

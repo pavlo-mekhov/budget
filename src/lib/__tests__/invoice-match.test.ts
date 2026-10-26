@@ -99,6 +99,11 @@ describe('depositWindow', () => {
     expect(depositWindow({ date: '2026-10-10', method: 'etransfer' })).toEqual({ from: '2026-10-03', to: '2026-10-17' });
     expect(depositWindow({ date: '2026-10-10', method: 'cheque' })).toEqual({ from: '2026-10-07', to: '2026-10-24' });
   });
+
+  it('is the week after for a card payout, and from 7 days before to 14 after with no method', () => {
+    expect(depositWindow({ date: '2026-10-10', method: 'card' })).toEqual({ from: '2026-10-10', to: '2026-10-17' });
+    expect(depositWindow({ date: '2026-10-10', method: 'other' })).toEqual({ from: '2026-10-03', to: '2026-10-24' });
+  });
 });
 
 describe('nameMatchesClient', () => {
@@ -335,6 +340,73 @@ describe('reviewInvoices: cheques', () => {
     const payments = [pay('a', 'inv1', 100, '2026-10-01', 'cheque'), pay('b', 'inv2', 200, '2026-10-01', 'cheque'), pay('c', 'inv3', 300, '2026-10-01', 'cheque')];
     const r = review({ invoices, payments, transactions: [tx('d', '2026-10-02', 300)] });
     expect(r.suggestions.map((s) => [s.reason, ids(s.payments)])).toEqual([['cheque', ['c']]]);
+  });
+});
+
+describe('reviewInvoices: card payments', () => {
+  it('suggests a payout of the same amount in the week after, but not before or from an e-Transfer', () => {
+    const invoices = [inv('inv1', 80000, { status: 'paid' })];
+    const payments = [pay('p1', 'inv1', 80000, '2026-10-01', 'card')];
+    const reasons = (t: Transaction) => review({ invoices, payments, transactions: [t] }).suggestions.map((s) => s.reason);
+    expect(reasons(tx('d', '2026-10-03', 80000, 'STRIPE PAYOUT'))).toEqual(['payout']);
+    expect(reasons(tx('d', '2026-10-08', 80000, 'STRIPE PAYOUT'))).toEqual(['payout']);
+    expect(reasons(tx('d', '2026-10-09', 80000, 'STRIPE PAYOUT'))).toEqual([]);
+    expect(reasons(tx('d', '2026-09-30', 80000, 'STRIPE PAYOUT'))).toEqual([]);
+    expect(reasons(tx('d', '2026-10-02', 80000, 'E-TRANSFER RECEIVED RYAN X'))).toEqual([]);
+  });
+
+  it('finds several card payments in one payout, never with a cheque', () => {
+    const invoices = [inv('inv1', 30000), inv('inv2', 20000), inv('inv3', 20000)];
+    const cards = [pay('p1', 'inv1', 30000, '2026-10-01', 'card'), pay('p2', 'inv2', 20000, '2026-10-02', 'card')];
+    const payout = tx('d', '2026-10-04', 50000, 'SQUARE PAYOUT');
+    expect(review({ invoices, payments: cards, transactions: [payout] }).suggestions).toEqual([{ deposit: payout, payments: cards, reason: 'payout', days: 3 }]);
+    const mixed = [cards[0], pay('p3', 'inv3', 20000, '2026-10-02', 'cheque')];
+    expect(review({ invoices, payments: mixed, transactions: [payout] }).suggestions).toEqual([]);
+  });
+
+  it('isn’t flagged with no payout found, as payouts are usually less the fees: it’s counted instead', () => {
+    const invoices = [inv('inv1', 80000, { status: 'paid' }), inv('inv2', 10000, { status: 'paid', currency: 'USD' })];
+    const payments = [pay('p1', 'inv1', 80000, '2026-10-01', 'card'), pay('p2', 'inv2', 10000, '2026-10-01', 'card')];
+    const r = review({ invoices, payments, transactions: [tx('net', '2026-10-03', 77650, 'STRIPE PAYOUT'), tx('fee', '2026-10-20', -100)] });
+    expect([r.paidNoDeposit, r.waiting]).toEqual([[], []]);
+    expect(r.unflagged.card).toEqual({ count: 2, cents: { CAD: 80000, USD: 10000 } });
+  });
+});
+
+describe('reviewInvoices: payments with no method', () => {
+  it('matches an e-Transfer by its sender, or another deposit by amount, from 7 days before to 14 after', () => {
+    const invoices = [inv('inv1', 80000, { status: 'paid' })];
+    const payments = [pay('p1', 'inv1', 80000, '2026-10-10', 'other')];
+    const reasons = (t: Transaction) => review({ invoices, payments, transactions: [t] }).suggestions.map((s) => s.reason);
+    expect(reasons(tx('d', '2026-10-03', 80000, 'E-TRANSFER RECEIVED RYAN X'))).toEqual(['name']);
+    expect(reasons(tx('d', '2026-10-24', 80000, 'MOBILE DEPOSIT'))).toEqual(['amount']);
+    expect(reasons(tx('d', '2026-10-02', 80000, 'MOBILE DEPOSIT'))).toEqual([]);
+    expect(reasons(tx('d', '2026-10-25', 80000, 'MOBILE DEPOSIT'))).toEqual([]);
+    // Another sender's e-Transfer isn't taken by amount alone.
+    expect(reasons(tx('d', '2026-10-10', 80000, 'E-TRANSFER RECEIVED J SMITH'))).toEqual([]);
+  });
+
+  it('ranks a known method’s match first for the same deposit', () => {
+    const invoices = [inv('inv1', 80000), inv('inv2', 80000)];
+    const payments = [pay('vague', 'inv1', 80000, '2026-10-01', 'other'), pay('chq', 'inv2', 80000, '2026-10-01', 'cheque')];
+    const r = review({ invoices, payments, transactions: [tx('d', '2026-10-02', 80000)] });
+    expect(r.suggestions.map((s) => [s.reason, ids(s.payments)])).toEqual([['cheque', ['chq']]]);
+  });
+
+  it('joins cheques deposited together, or a client’s e-Transfer for several invoices', () => {
+    const invoices = [inv('inv1', 30000), inv('inv2', 20000)];
+    const payments = [pay('p1', 'inv1', 30000, '2026-10-01', 'other'), pay('p2', 'inv2', 20000, '2026-10-02', 'cheque')];
+    expect(review({ invoices, payments, transactions: [tx('d', '2026-10-04', 50000, 'BRANCH DEPOSIT')] }).suggestions.map((s) => s.reason)).toEqual(['payments']);
+    const both = [payments[0], pay('p3', 'inv2', 20000, '2026-10-02', 'etransfer')];
+    expect(review({ invoices, payments: both, transactions: [tx('d', '2026-10-04', 50000, 'E-TRANSFER RECEIVED RYAN X')] }).suggestions.map((s) => s.reason)).toEqual(['etransfers']);
+  });
+
+  it('is never flagged with no deposit found, waiting or not: it’s counted instead', () => {
+    const invoices = [inv('inv1', 80000, { status: 'paid' })];
+    const payments = [pay('p1', 'inv1', 80000, '2026-09-01', 'other'), pay('p2', 'inv1', 500, '2026-10-24', 'other')];
+    const r = review({ invoices, payments, transactions: [tx('fee', '2026-10-20', -100)] });
+    expect([r.paidNoDeposit, r.waiting]).toEqual([[], []]);
+    expect(r.unflagged).toEqual({ card: { count: 0, cents: {} }, other: { count: 2, cents: { CAD: 80500 } } });
   });
 });
 
