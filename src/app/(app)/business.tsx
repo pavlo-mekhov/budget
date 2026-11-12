@@ -14,12 +14,13 @@ import { useTheme } from '@/hooks/use-theme';
 import { toBusinessCategories } from '@/lib/business';
 import { summarizeBusiness } from '@/lib/business-summary';
 import { hstRows, smallSupplier } from '@/lib/hst';
-import { categoryWrites, expandSplits } from '@/lib/splits';
+import { categoryWrites, expandSplits, rowIdOf } from '@/lib/splits';
 import { addDays, formatDay, formatMonth, todayISO } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
 import { invoiceBasisFrom, revenueBasisIn, revenueBasisOf } from '@/lib/revenue-basis';
 import { taxReserve, taxReserveYears, taxYears } from '@/lib/tax-reserve';
 import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
+import { MAX_DISMISSED_CAPITAL_CHECKS, type Transaction } from '@/lib/types';
 import { yearEndCsv } from '@/lib/year-end';
 
 /** No business counts revenue from invoices: nothing to wait for. */
@@ -67,6 +68,9 @@ export default function BusinessScreen() {
   const payments = invoiceSet?.payments ?? NO_INVOICES.payments;
   const [refiling, setRefiling] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const dismissedCapital = profile?.dismissedCapitalChecks;
+  // The last "Capital or expense?" answer, so it can be undone.
+  const [capitalAnswer, setCapitalAnswer] = useState<{ id: string; description: string; to: 'capital' | 'expense'; categoryBefore: string | null } | null>(null);
 
   // While registered, every business's GST/HST from the day registration took effect: one return, and
   // taken out of each business's T2125 amounts.
@@ -77,9 +81,9 @@ export default function BusinessScreen() {
   const summary = useMemo(
     () =>
       business && parts && invoices && (!registered || hst)
-        ? summarizeBusiness(parts, categories, accountsById, businesses, business.id, year, { hst: hst ?? undefined, invoices, payments })
+        ? summarizeBusiness(parts, categories, accountsById, businesses, business.id, year, { hst: hst ?? undefined, invoices, payments, dismissedCapitalChecks: dismissedCapital })
         : null,
-    [business, registered, parts, hst, invoices, payments, categories, accountsById, businesses, year]
+    [business, registered, parts, hst, invoices, payments, categories, accountsById, businesses, year, dismissedCapital]
   );
   const supplier = useMemo(
     () => (!registered && parts && invoices ? smallSupplier(parts, categories, accountsById, businesses, registration, year, todayISO(), invoices, payments) : null),
@@ -129,6 +133,7 @@ export default function BusinessScreen() {
             invoices,
             payments,
             receiptLog: receiptLog.entries ? { entries: receiptLog.entries, categories: receiptLog.categories } : undefined,
+            dismissedCapitalChecks: dismissedCapital,
           })
       : null;
 
@@ -154,12 +159,42 @@ export default function BusinessScreen() {
     try {
       // A split row's parts are re-filed inside its splits.
       const mapped = toBusinessCategories(summary.onPersonalCategories, categories);
-      await Promise.all(categoryWrites(mapped, transactions).map((w) => store.updateTransaction(w.id, w.patch)));
+      await store.updateTransactions(categoryWrites(mapped, transactions));
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Couldn’t re-file them.');
     } finally {
       setRefiling(false);
     }
+  }
+
+  // Where "It's capital" files a purchase: the built-in equipment category, else any business capital one.
+  const capitalCategory =
+    categories.find((c) => c.id === 'biz-equipment' && c.group === 'business' && c.t2125?.kind === 'capital') ??
+    categories.find((c) => c.group === 'business' && c.t2125?.kind === 'capital');
+
+  /** Capital or expense? "It's capital" moves the row (or part) to the capital category; "It's an expense" stops asking. */
+  function answerCapital(t: Transaction, to: 'capital' | 'expense') {
+    if (!transactions) return;
+    setError(null);
+    const write =
+      to === 'capital'
+        ? capitalCategory && Promise.all(categoryWrites([{ id: t.id, categoryId: capitalCategory.id }], transactions).map((w) => store.updateTransaction(w.id, w.patch)))
+        : store.updateProfile({ dismissedCapitalChecks: [...new Set([...(dismissedCapital ?? []), rowIdOf(t.id)])].slice(-MAX_DISMISSED_CAPITAL_CHECKS) });
+    if (!write) return;
+    setCapitalAnswer({ id: t.id, description: t.description, to, categoryBefore: t.categoryId });
+    write.catch((e) => setError(e instanceof Error ? e.message : 'Couldn’t save that.'));
+  }
+
+  /** Take back the last answer: the row goes back to its category, or is asked about again. */
+  function undoCapital() {
+    if (!capitalAnswer || !transactions) return;
+    const { id, to, categoryBefore } = capitalAnswer;
+    setCapitalAnswer(null);
+    const write =
+      to === 'capital'
+        ? Promise.all(categoryWrites([{ id, categoryId: categoryBefore }], transactions).map((w) => store.updateTransaction(w.id, w.patch)))
+        : store.updateProfile({ dismissedCapitalChecks: (dismissedCapital ?? []).filter((x) => x !== rowIdOf(id)) });
+    write.catch((e) => setError(e instanceof Error ? e.message : 'Couldn’t undo that.'));
   }
 
   const money = (cents: number) => formatMoney(cents);
@@ -221,18 +256,70 @@ export default function BusinessScreen() {
           summary.onPersonalCategories.length ||
           summary.otherCurrencies.length ||
           summary.unmatchedSales.count ||
+          summary.unconfirmed.count ||
+          summary.capitalChecks.length ||
+          capitalAnswer ||
           summary.invoices?.otherCurrencies.length ? (
             <Card title="Needs your attention">
+              {summary.unconfirmed.count ? (
+                <View style={styles.attention}>
+                  <View style={{ flex: 1, minWidth: 200, gap: 2 }}>
+                    <ThemedText type="smallBold" tabular>
+                      Deposits not matched to an invoice: {summary.unconfirmed.count}, {money(summary.unconfirmed.cents)}
+                    </ThemedText>
+                    <ThemedText type="small">
+                      {summary.unconfirmed.count === 1 ? 'It may pay an invoice, so it isn’t' : 'They may pay invoices, so they aren’t'} counted as revenue
+                      {registered ? ' or GST/HST collected' : ''}: the invoice{summary.unconfirmed.count === 1 ? ' is' : 's are'}. Confirm{' '}
+                      {summary.unconfirmed.count === 1 ? 'it' : 'them'} on the Invoices screen; one that isn’t an invoice payment then counts as a sale.
+                    </ThemedText>
+                  </View>
+                  <Button size="sm" variant="primary" label="Confirm them" onPress={() => router.navigate({ pathname: '/invoices', params: { b: business.id } })} />
+                </View>
+              ) : null}
               {summary.unmatchedSales.count ? (
                 <View style={styles.attention}>
                   <ThemedText type="small" style={{ flex: 1, minWidth: 200 }}>
-                    {summary.unmatchedSales.count} deposit{summary.unmatchedSales.count === 1 ? '' : 's'} on Sales (line 8000),{' '}
-                    {money(summary.unmatchedSales.cents)} in all, {summary.unmatchedSales.count === 1 ? 'isn’t' : 'aren’t'} matched to an invoice, so{' '}
-                    {summary.unmatchedSales.count === 1 ? 'it counts' : 'they count'} as revenue on top of your invoices. If one is a payment on an
-                    invoice{year === switchYear ? ` dated ${year}` : ' (this year’s or last year’s)'}, match it on the Invoices screen so it isn’t counted twice
+                    {summary.unmatchedSales.count} other deposit{summary.unmatchedSales.count === 1 ? '' : 's'} on Sales (line 8000),{' '}
+                    {money(summary.unmatchedSales.cents)} in all, {summary.unmatchedSales.count === 1 ? 'fits' : 'fit'} no open invoice, so{' '}
+                    {summary.unmatchedSales.count === 1 ? 'it counts' : 'they count'} as sales not invoiced. If one is a payment on an
+                    invoice{year === switchYear ? ` dated ${year}` : ' (this year’s or last year’s)'}, such as part of one, record it in your invoicing
+                    platform and match it on the Invoices screen so it isn’t counted twice
                     {year === switchYear ? '; one paying an invoice from before then rightly counts, as that year was on the cash basis' : ''}.
                   </ThemedText>
                   <Button size="sm" label="Open invoices" onPress={() => router.navigate({ pathname: '/invoices', params: { b: business.id } })} />
+                </View>
+              ) : null}
+              {summary.capitalChecks.length ? (
+                <View style={{ gap: Spacing.two }}>
+                  <ThemedText type="small">
+                    Capital or expense? {summary.capitalChecks.length === 1 ? 'This purchase is' : 'These purchases are'} counted as{' '}
+                    {summary.capitalChecks.length === 1 ? 'an expense' : 'expenses'}. Something that lasts more than a year, like a computer or furniture,
+                    is capital: claimed as CCA over the years, not deducted at once. Check with your accountant if you’re not sure.
+                  </ThemedText>
+                  {summary.capitalChecks.map((t) => (
+                    <View key={t.id} style={styles.attention}>
+                      <View style={{ flex: 1, minWidth: 180 }}>
+                        <ThemedText type="small" numberOfLines={1}>
+                          {t.description}
+                        </ThemedText>
+                        <ThemedText type="caption" tabular>
+                          {formatDay(t.date)} · {money(-t.amountCents)} · {categories.find((c) => c.id === t.categoryId)?.name ?? ''}
+                        </ThemedText>
+                      </View>
+                      {capitalCategory ? (
+                        <Button size="sm" label="It’s capital" accessibilityLabel={`${t.description}: it’s capital`} onPress={() => answerCapital(t, 'capital')} />
+                      ) : null}
+                      <Button size="sm" variant="ghost" label="It’s an expense" accessibilityLabel={`${t.description}: it’s an expense`} onPress={() => answerCapital(t, 'expense')} />
+                    </View>
+                  ))}
+                </View>
+              ) : null}
+              {capitalAnswer ? (
+                <View style={styles.attention} accessibilityLiveRegion="polite">
+                  <ThemedText type="small" themeColor="textSecondary" style={{ flex: 1, minWidth: 180 }} numberOfLines={2}>
+                    {capitalAnswer.description}: {capitalAnswer.to === 'capital' ? `moved to ${capitalCategory?.name ?? 'capital'}` : 'kept as an expense'}.
+                  </ThemedText>
+                  <Button size="sm" variant="ghost" icon="undo" label="Undo" onPress={undoCapital} />
                 </View>
               ) : null}
               {summary.invoices?.otherCurrencies.map((c) => (

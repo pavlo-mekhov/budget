@@ -1,6 +1,16 @@
 import { businessOf } from './business';
 import type { HstRows } from './hst';
-import { INVOICE_SALES_LINE, invoiceBasis, invoiceBasisIds, invoiceRowId, invoicesIn, isInvoicePayment } from './revenue-basis';
+import {
+  INVOICE_SALES_LINE,
+  invoiceBasis,
+  invoiceBasisIds,
+  invoiceRowId,
+  invoicesIn,
+  isInvoicePayment,
+  isUnconfirmedPayment,
+  withUnconfirmedPayments,
+} from './revenue-basis';
+import { rowIdOf } from './splits';
 import type { Account, Business, Category, Currency, Invoice, InvoicePayment, RevenueBasis, T2125Line, Transaction } from './types';
 
 /**
@@ -10,6 +20,16 @@ import type { Account, Business, Category, Currency, Invoice, InvoicePayment, Re
  * GST/HST collected or paid, unless the HST is passed (hstRows, while the user is registered): then each row
  * and invoice from the day registration took effect is counted without it.
  */
+
+/**
+ * Business expenses on these T2125 lines (office expenses, supplies, other expenses) of this much or more are
+ * listed as "Capital or expense?": a purchase that lasts more than a year (a computer, furniture, a tool) is
+ * capital, claimed as CCA over the years, not an expense. Imports on a business account file Shopping on
+ * Office expenses (PERSONAL_TO_BUSINESS), so a laptop lands there. $500 is our own line, not the CRA's: as
+ * we understand it there's no dollar threshold, only whether it lasts. Check with an accountant.
+ */
+export const CAPITAL_CHECK_LINES: readonly string[] = ['8810', '8811', '9270'];
+export const CAPITAL_CHECK_FROM_CENTS = 50000;
 
 export interface LineTotal {
   line: string;
@@ -68,12 +88,23 @@ export interface BusinessSummary {
   /** 'invoices' basis: the deposits in CAD accounts that pay invoices (isInvoicePayment), left out as their invoices are the revenue. */
   invoicePayments: { count: number; cents: number };
   /**
-   * 'invoices' basis: deposits on the sales line (8000) not tied to an invoice, which are counted as revenue
-   * as they land. One may be a payment on an invoice from the switch on not matched yet, which would then be
-   * counted twice (one paying an invoice from before it rightly counts). Not the ones the user said aren't
-   * invoice payments. A year before the switch is on the cash basis, so has none.
+   * 'invoices' basis: deposits on the sales line (8000) not tied to an invoice and fitting none that's open
+   * (not `unconfirmed`), which are counted as revenue as they land: sales not invoiced, or a payment the
+   * Invoices screen can't match (a part payment not recorded yet), which would then be counted twice. Not the
+   * ones the user said aren't invoice payments. A year before the switch is on the cash basis, so has none.
    */
   unmatchedSales: { count: number; cents: number };
+  /**
+   * 'invoices' basis: deposits on the sales line that may pay invoices, not confirmed yet
+   * (withUnconfirmedPayments): left out of revenue, as their invoices count, until the user confirms or turns
+   * them down on the Invoices screen. `list` is the rows, in date order.
+   */
+  unconfirmed: { count: number; cents: number; list: Transaction[] };
+  /**
+   * Expenses that may be capital (CAPITAL_CHECK_LINES, from CAPITAL_CHECK_FROM_CENTS), not dismissed: still
+   * counted as expenses until the user moves them to a capital category. A split row's parts each on its own.
+   */
+  capitalChecks: Transaction[];
 }
 
 /**
@@ -93,7 +124,8 @@ export interface BusinessSummary {
  * On the 'invoices' basis (the business's revenueBasis, from the year in its revenueBasisFrom on), `invoices`
  * are the synced ones (any business's; the business's own are picked out): see BusinessSummary.invoices.
  * `payments` are the ones recorded on them, which say which invoice a matched deposit pays (isInvoicePayment).
- * Without `hst`, or issued before
+ * A sales deposit that may pay one and isn't confirmed yet is held out too, and listed in `unconfirmed`
+ * (withUnconfirmedPayments). Without `hst`, or issued before
  * registration took effect, an invoice counts at its total, as no HST was charged; with it, at its subtotal
  * (Quick Method: its total less what's remitted on it, as for a deposit).
  */
@@ -104,9 +136,23 @@ export function summarizeBusiness(
   businesses: Pick<Business, 'id' | 'revenueBasis' | 'revenueBasisFrom'>[],
   businessId: string,
   year: string,
-  options: { hst?: HstRows; invoices?: Invoice[]; payments?: InvoicePayment[] } = {}
+  options: {
+    hst?: HstRows;
+    invoices?: Invoice[];
+    payments?: InvoicePayment[];
+    /** Rows the user said are expenses, not capital (Profile.dismissedCapitalChecks), by stored row ID. */
+    dismissedCapitalChecks?: string[];
+  } = {}
 ): BusinessSummary {
-  const basis = invoiceBasis(businesses, options.invoices, options.payments);
+  const basis = withUnconfirmedPayments(invoiceBasis(businesses, options.invoices, options.payments), {
+    transactions,
+    categories,
+    accountsById,
+    businesses,
+    invoices: options.invoices ?? [],
+    payments: options.payments ?? [],
+  });
+  const notCapital = new Set(options.dismissedCapitalChecks ?? []);
   const categoriesById = new Map(categories.map((c) => [c.id, c]));
   const byId = new Map(transactions.map((t) => [t.id, t]));
   const owner = (t: Transaction) => businessOf(t, accountsById, businesses);
@@ -133,6 +179,8 @@ export function summarizeBusiness(
     invoices: null,
     invoicePayments: { count: 0, cents: 0 },
     unmatchedSales: { count: 0, cents: 0 },
+    unconfirmed: { count: 0, cents: 0, list: [] },
+    capitalChecks: [],
   };
   const onInvoices = s.basis === 'invoices';
 
@@ -160,6 +208,13 @@ export function summarizeBusiness(
         s.invoicePayments.count++;
         s.invoicePayments.cents += t.amountCents;
       }
+      continue;
+    }
+    // Maybe money for an invoice, not confirmed yet: held out, as the invoice counts (always in CAD).
+    if (isUnconfirmedPayment(basis, t, businessId)) {
+      s.unconfirmed.count++;
+      s.unconfirmed.cents += t.amountCents;
+      s.unconfirmed.list.push(t);
       continue;
     }
     if (currency !== 'CAD') {
@@ -210,6 +265,9 @@ export function summarizeBusiness(
     const amount = (line.kind === 'income' ? t.amountCents : -t.amountCents) - off;
     const deductible = line.kind === 'expense' ? Math.round((amount * (line.deductiblePercent ?? 100)) / 100) : amount;
     addLine(line, category.name, amount, deductible);
+    if (line.kind === 'expense' && CAPITAL_CHECK_LINES.includes(line.line) && -t.amountCents >= CAPITAL_CHECK_FROM_CENTS && !notCapital.has(rowIdOf(t.id))) {
+      s.capitalChecks.push(t);
+    }
     // A deposit tied to an invoice from before the switch counts here, rightly, and isn't unmatched.
     if (onInvoices && line.line === INVOICE_SALES_LINE && t.amountCents > 0 && !t.notInvoicePayment && !t.invoicePaymentIds?.length && !t.invoiceIds?.length) {
       s.unmatchedSales.count++;
@@ -259,6 +317,8 @@ export function summarizeBusiness(
   s.lines = [...lines.values()].sort((a, b) => a.line.localeCompare(b.line));
   s.months = [...months.values()].sort((a, b) => a.month.localeCompare(b.month));
   s.uncategorized.months.sort();
+  s.unconfirmed.list.sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
+  s.capitalChecks.sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
   s.otherCurrencies = [...otherCurrencies.values()].sort((a, b) => a.currency.localeCompare(b.currency));
   return s;
 }

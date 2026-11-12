@@ -109,15 +109,20 @@ export interface InvoiceReview {
   unflagged: { card: PaymentTotals; other: PaymentTotals };
 }
 
-export interface InvoiceReviewInput {
+/** What matching deposits to payments and invoices needs (possibleInvoicePayments); reviewInvoices needs more. */
+export interface InvoiceMatchInput {
   businessId: string;
   invoices: Invoice[];
   payments: InvoicePayment[];
   /** Whole rows (not split parts), covering the payments' days. */
   transactions: Transaction[];
-  accountsById: Map<string, Pick<Account, 'businessId' | 'currency' | 'type'>>;
+  /** An account's type says which statements cover a payment's days (reviewInvoices): unset, none it holds do. */
+  accountsById: Map<string, Pick<Account, 'businessId' | 'currency'> & { type?: AccountType }>;
   businesses: Pick<Business, 'id'>[];
   categories: Pick<Category, 'id' | 'group' | 't2125'>[];
+}
+
+export interface InvoiceReviewInput extends InvoiceMatchInput {
   /** Payments the user said need no deposit, by paymentCheckKey (Profile.dismissedPaymentChecks). */
   dismissedPayments?: string[];
   today: string;
@@ -218,9 +223,13 @@ export function isBusinessDeposit(
 
 const RANK: Record<MatchReason, number> = { 'confirmed-invoice': 0, 'learned-name': 1, name: 2, cheque: 3, payout: 4, amount: 5, cheques: 6, payments: 7, etransfers: 8 };
 
-/** Check a business's invoices and payments against its deposits. See InvoiceReview for what comes out. */
-export function reviewInvoices(input: InvoiceReviewInput): InvoiceReview {
-  const { businessId, accountsById, businesses, today } = input;
+/**
+ * The matching that reviewInvoices and possibleInvoicePayments share: the confirmed matches, the deposits
+ * still open, the payments still pending, the suggestions (one payment to one deposit, then several to
+ * one), and the open invoices a deposit could pay in full.
+ */
+function matchDeposits(input: InvoiceMatchInput) {
+  const { businessId, accountsById, businesses } = input;
   const categoriesById = new Map(input.categories.map((c) => [c.id, c]));
   const invoices = input.invoices.filter((i) => i.businessId === businessId);
   const invoicesById = new Map(invoices.map((i) => [i.id, i]));
@@ -331,6 +340,25 @@ export function reviewInvoices(input: InvoiceReviewInput): InvoiceReview {
     if (group) take({ deposit: t, payments: group, reason: printed ? 'etransfers' : groupReason(group), days: Math.max(...group.map((p) => Math.abs(daysBetween(p.date, t.date)))) });
   }
 
+  // Open invoices a deposit no payment matches could pay: not marked paid yet, so still owing, and not tied
+  // by the user to another deposit already.
+  const claimed = new Set(open.flatMap((t) => (usedDeposits.has(t.id) ? [] : (t.invoiceIds ?? []))));
+  const unpaid = balances.filter((b) => (b.invoice.status === 'sent' || b.invoice.status === 'partial') && b.balanceCents > 0 && !claimed.has(b.invoice.id));
+  /** The open invoices whose balance is the deposit, in its currency, dated on or before it, and not one the user said it isn't for. */
+  const fits = (t: Transaction) =>
+    unpaid.filter(
+      (b) => b.balanceCents === t.amountCents && b.invoice.currency === currencyOf(t) && t.date >= b.invoice.issueDate && !t.notInvoiceMatch?.includes(`invoice:${b.invoice.id}`)
+    );
+
+  return { invoices, invoicesById, payments, balances, owned, currencyOf, currencyOfPayment, byDate, matched, open, pending, cash, sameMoney, inWindow, suggestions, usedDeposits, usedPayments, fits };
+}
+
+/** Check a business's invoices and payments against its deposits. See InvoiceReview for what comes out. */
+export function reviewInvoices(input: InvoiceReviewInput): InvoiceReview {
+  const { businessId, accountsById, today } = input;
+  const { invoices, invoicesById, balances, owned, currencyOfPayment, byDate, matched, open, pending, cash, sameMoney, inWindow, suggestions, usedDeposits, usedPayments, fits } =
+    matchDeposits(input);
+
   // The rest of the payments: flagged once their days are over and statements cover them. Covered: up to the
   // last imported row of each account a deposit can go into, the earliest of them, since the deposit can be in
   // any (a card's statement, or a row added by hand, says nothing about chequing). The business's own accounts;
@@ -367,8 +395,6 @@ export function reviewInvoices(input: InvoiceReviewInput): InvoiceReview {
   }
 
   // The deposits left: one for an invoice not marked paid yet, one the user tied to an invoice, or another.
-  const claimed = new Set(open.flatMap((t) => (usedDeposits.has(t.id) ? [] : (t.invoiceIds ?? []))));
-  const unpaid = balances.filter((b) => (b.invoice.status === 'sent' || b.invoice.status === 'partial') && b.balanceCents > 0 && !claimed.has(b.invoice.id));
   const firstIssue = invoices.reduce((min, i) => (!min || i.issueDate < min ? i.issueDate : min), '');
   const depositUnpaid: DepositUnpaid[] = [];
   const awaitingRecord: InvoiceReview['awaitingRecord'] = [];
@@ -379,10 +405,8 @@ export function reviewInvoices(input: InvoiceReviewInput): InvoiceReview {
       awaitingRecord.push({ deposit: t, invoices: t.invoiceIds.flatMap((id) => invoicesById.get(id) ?? []) });
       continue;
     }
-    const fits = unpaid.filter(
-      (b) => b.balanceCents === t.amountCents && b.invoice.currency === currencyOf(t) && t.date >= b.invoice.issueDate && !t.notInvoiceMatch?.includes(`invoice:${b.invoice.id}`)
-    );
-    if (fits.length) depositUnpaid.push({ deposit: t, invoices: fits });
+    const owing = fits(t);
+    if (owing.length) depositUnpaid.push({ deposit: t, invoices: owing });
     else if (firstIssue && t.date >= firstIssue) unmatchedDeposits.push(t);
   }
 
@@ -402,6 +426,33 @@ export function reviewInvoices(input: InvoiceReviewInput): InvoiceReview {
   function totals(list: InvoicePayment[]): PaymentTotals {
     return { count: list.length, cents: totalsByCurrency(list, currencyOfPayment, (p) => p.amountCents) };
   }
+}
+
+/**
+ * The deposits the Invoices screen offers as payments on the business's invoices and the user hasn't
+ * confirmed yet, each with the invoices it would pay: one suggested for recorded payments (one, or several
+ * together), or one of an open invoice's balance (reviewInvoices' depositUnpaid). An open invoice goes to one
+ * deposit only, the earliest that fits: when three deposits fit two open invoices of one amount, the third
+ * is taken to be a sale of its own. Not the candidates offered for a payment flagged with no deposit: those
+ * depend on today and on which statements are imported, and the Invoices screen lists them only once the
+ * payment's days are over. Nor a deposit the user tied to invoices (invoiceIds): it's theirs already.
+ */
+export function possibleInvoicePayments(input: InvoiceMatchInput): Map<string, string[]> {
+  const { open, suggestions, fits } = matchDeposits(input);
+  const result = new Map<string, string[]>();
+  for (const s of suggestions) result.set(s.deposit.id, [...new Set(s.payments.map((p) => p.invoiceId))]);
+  const taken = new Set<string>();
+  for (const t of [...open].sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id))) {
+    if (result.has(t.id) || t.invoiceIds?.length) continue;
+    // The earliest invoice first, as the earliest deposit is.
+    const invoice = fits(t)
+      .filter((b) => !taken.has(b.invoice.id))
+      .sort((a, b) => a.invoice.issueDate.localeCompare(b.invoice.issueDate) || a.invoice.id.localeCompare(b.invoice.id))[0];
+    if (!invoice) continue;
+    taken.add(invoice.invoice.id);
+    result.set(t.id, [invoice.invoice.id]);
+  }
+  return result;
 }
 
 /** Why several payments with no e-Transfer sender are one deposit: cheques, a card payout, or a mix. */

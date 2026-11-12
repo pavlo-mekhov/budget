@@ -1,4 +1,9 @@
+import type { FirebaseApp } from 'firebase/app';
 import type { Firestore } from 'firebase/firestore';
+
+import { defaultCategories } from '@/lib/defaults';
+import { SIDE_TAKEN } from '@/lib/transfers';
+import type { NewTransaction } from '@/lib/types';
 
 import { createFirestoreStore } from '../firestore-store';
 
@@ -8,23 +13,78 @@ let mockNextWrite: () => Promise<void> = () => Promise.resolve();
 type MockDoc = { id: string; data: () => object };
 let mockSnapshot: ((snap: { docs: MockDoc[]; docChanges?: () => { type: string; doc: MockDoc }[] }) => void) | null = null;
 let mockAutoId = 0;
-jest.mock('firebase/firestore', () => ({
-  collection: (...path: unknown[]) => ({ path }),
-  // doc(collection) makes a new ID, as Firestore does.
-  doc: (...path: unknown[]) => ({ path, id: path.length === 1 ? `auto${++mockAutoId}` : path[path.length - 1] }),
-  setDoc: () => mockNextWrite(),
-  updateDoc: () => mockNextWrite(),
-  deleteDoc: () => mockNextWrite(),
-  query: (...args: unknown[]) => ({ args }),
-  where: (...args: unknown[]) => ({ args }),
-  orderBy: (...args: unknown[]) => ({ args }),
-  onSnapshot: (_q: unknown, next: typeof mockSnapshot) => {
-    mockSnapshot = next;
-    return () => undefined;
+// What the server holds, by collection name, for the reads that decide what's written (getDocsFromServer).
+let mockServer: Record<string, { id: string; [field: string]: unknown }[]> = {};
+// Each batch committed: its writes, as [kind, collection/ID, data].
+let mockBatches: [string, string, unknown?][][] = [];
+type MockFilter = { field: string; op: string; value: unknown };
+jest.mock('firebase/firestore', () => {
+  const name = (ref: { path: unknown[] }) => String(ref.path[ref.path.length - 1]);
+  const key = (ref: { path: [{ path: unknown[] }, string] }) => `${name(ref.path[0])}/${ref.path[1]}`;
+  return {
+    collection: (...path: unknown[]) => ({ path }),
+    // doc(collection) makes a new ID, as Firestore does.
+    doc: (...path: unknown[]) => ({ path, id: path.length === 1 ? `auto${++mockAutoId}` : path[path.length - 1] }),
+    setDoc: () => mockNextWrite(),
+    updateDoc: () => mockNextWrite(),
+    deleteDoc: () => mockNextWrite(),
+    deleteField: () => '<deleted>',
+    documentId: () => '__id__',
+    where: (field: string, op: string, value: unknown) => ({ field, op, value }),
+    query: (col: { path: unknown[] }, ...filters: MockFilter[]) => ({ path: col.path, filters }),
+    orderBy: (field: string, direction?: string) => ({ field, op: 'orderBy', value: direction }),
+    getDocsFromServer: async (q: { path: unknown[]; filters?: MockFilter[] }) => {
+      const field = (row: { id: string; [f: string]: unknown }, f: string) => (f === '__id__' ? row.id : row[f]);
+      const rows = (mockServer[name(q)] ?? []).filter((row) =>
+        (q.filters ?? []).every(({ field: f, op, value }) =>
+          op === '==' ? field(row, f) === value : op === 'in' ? (value as unknown[]).includes(field(row, f)) : op === '!=' ? field(row, f) != null && field(row, f) !== value : false
+        )
+      );
+      return { docs: rows.map(({ id, ...data }) => ({ id, data: () => data, ref: { path: [{ path: q.path }, id] } })) };
+    },
+    writeBatch: () => {
+      const writes: [string, string, unknown?][] = [];
+      return {
+        set: (ref: never, data: unknown) => writes.push(['set', key(ref), data]),
+        update: (ref: never, data: unknown) => writes.push(['update', key(ref), data]),
+        delete: (ref: never) => writes.push(['delete', key(ref)]),
+        commit: () => {
+          mockBatches.push(writes);
+          return mockNextWrite();
+        },
+      };
+    },
+    onSnapshot: (_q: unknown, next: typeof mockSnapshot) => {
+      mockSnapshot = next;
+      return () => undefined;
+    },
+  };
+});
+// What the callable functions answer, and the receipt uploads made and deleted.
+let mockCallable: (data?: unknown) => Promise<{ data: unknown }> = () => Promise.resolve({ data: null });
+const mockCalled: string[] = [];
+const mockDeletedFiles: string[] = [];
+jest.mock('firebase/functions', () => ({
+  getFunctions: () => ({}),
+  httpsCallable: (_f: unknown, name: string) => (data?: unknown) => {
+    mockCalled.push(name);
+    return mockCallable(data);
   },
 }));
-jest.mock('firebase/functions', () => ({}));
-jest.mock('firebase/storage', () => ({}));
+// The store loads these lazily (firebase-lazy.ts): hand it the mocks below.
+jest.mock('../firebase-lazy', () => ({
+  loadFunctions: () => Promise.resolve(jest.requireMock('firebase/functions')),
+  loadStorage: () => Promise.resolve(jest.requireMock('firebase/storage')),
+}));
+jest.mock('firebase/storage', () => ({
+  getStorage: () => ({}),
+  ref: (_s: unknown, path: string) => ({ path }),
+  uploadBytes: () => Promise.resolve(),
+  deleteObject: (r: { path: string }) => {
+    mockDeletedFiles.push(r.path);
+    return Promise.resolve();
+  },
+}));
 
 const rejection = (code: string) => () => Promise.reject(Object.assign(new Error(code), { code }));
 
@@ -168,5 +228,160 @@ describe('createFirestoreStore: transactions keep their objects across snapshots
     mockSnapshot!({ docs: [b2], docChanges: () => [{ type: 'removed', doc: a }] });
     expect(seen[2].map((t) => t.id)).toEqual(['b']);
     expect(seen[2][0]).toBe(seen[1][1]);
+  });
+});
+
+describe('createFirestoreStore: transactions written together', () => {
+  beforeEach(() => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    mockServer = { categories: defaultCategories().map((c) => ({ ...c })) };
+    mockBatches = [];
+    mockNextWrite = () => Promise.resolve();
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  const settle = async () => {
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+  };
+  const row = (id: string, data: object = {}) => ({ id, accountId: 'chq', date: '2026-10-01', amountCents: -100, description: id, categoryId: null, notes: '', source: 'csv', createdAt: 0, ...data });
+
+  it('sends many updates as a batch per 450, all at once, and says if one is refused', async () => {
+    const onRejected = jest.fn();
+    const store = createFirestoreStore({} as Firestore, 'u1', { onRejected });
+    let refuse: (e: Error) => void = () => undefined;
+    // None confirms: each batch goes out without waiting for the one before.
+    mockNextWrite = () => new Promise<void>((_, reject) => (refuse = reject));
+    await store.updateTransactions(Array.from({ length: 1000 }, (_, i) => ({ id: `t${i}`, patch: { notDuplicate: true, notes: undefined } })));
+    expect(mockBatches.map((b) => b.length)).toEqual([450, 450, 100]);
+    expect(mockBatches[0][0]).toEqual(['update', 'transactions/t0', { notDuplicate: true }]);
+    refuse(Object.assign(new Error('permission-denied'), { code: 'permission-denied' }));
+    await settle();
+    expect(onRejected).toHaveBeenCalledWith('Couldn’t save the transactions: the server refused it. The change was undone.');
+    await expect(store.updateTransactions([{ id: 'costco#0', patch: {} }])).rejects.toThrow(/part of a split/);
+  });
+
+  it('frees the other side of a transfer in the same batch as the undone import’s row it links to', async () => {
+    const store = createFirestoreStore({} as Firestore, 'u1', {});
+    mockServer.transactions = [
+      row('a', { importId: 'i1', transferId: 'v' }),
+      row('b', { importId: 'i1', transferId: 'c' }),
+      row('c', { importId: 'i1', transferId: 'b' }),
+      row('v', { accountId: 'visa', amountCents: 100, transferId: 'a', categoryId: 'cc-payment', categoryBeforeTransfer: 'dining' }),
+    ];
+    mockServer.imports = [{ id: 'i1', accountId: 'chq', format: 'csv', fileName: 'chq.csv', count: 3, createdAt: 0 }];
+    await store.undoImport('i1');
+    expect(mockBatches).toEqual([
+      [
+        ['delete', 'transactions/a'],
+        ['update', 'transactions/v', { transferId: null, categoryId: 'dining' }],
+        ['delete', 'transactions/b'],
+        ['delete', 'transactions/c'],
+      ],
+    ]);
+  });
+
+  it('never splits a deleted row and its freed other side across two batches', async () => {
+    const store = createFirestoreStore({} as Firestore, 'u1', {});
+    mockServer.transactions = [
+      ...Array.from({ length: 449 }, (_, i) => row(`r${i}`, { accountId: 'old' })),
+      row('last', { accountId: 'old', transferId: 'v' }),
+      row('v', { accountId: 'visa', transferId: 'last', categoryId: 'transfer' }),
+    ];
+    mockServer.imports = [];
+    await store.deleteAccount('old');
+    expect(mockBatches.map((b) => b.length)).toEqual([449, 2]);
+    expect(mockBatches[1]).toEqual([
+      ['delete', 'transactions/last'],
+      ['update', 'transactions/v', { transferId: null }],
+    ]);
+  });
+
+  it('reads no partners or categories when nothing deleted is linked outside', async () => {
+    const store = createFirestoreStore({} as Firestore, 'u1', {});
+    mockServer = { transactions: [row('a', { importId: 'i1' })], imports: [] };
+    await store.undoImport('i1');
+    expect(mockBatches).toEqual([[['delete', 'transactions/a']]]);
+  });
+
+  it('adds the other side of a transfer and links the original in one batch, or links back a side that’s there', async () => {
+    const store = createFirestoreStore({} as Firestore, 'u1', {});
+    mockServer.transactions = [row('neo', { categoryId: 'shopping' })];
+    const side: NewTransaction = { id: 'xfer-1', accountId: 'sav', date: '2026-10-01', amountCents: 100, description: 'Transfer from chq', categoryId: 'transfer', notes: '', source: 'transfer', transferId: 'neo' };
+    const { id: sideId, ...data } = side;
+    const original = { id: 'neo', patch: { transferId: 'xfer-1', categoryId: 'transfer', categoryBeforeTransfer: 'shopping' } };
+    await store.addTransferSide(side, original);
+    expect(mockBatches).toEqual([
+      [
+        ['set', `transactions/${sideId}`, { ...data, createdAt: expect.any(Number) }],
+        ['update', 'transactions/neo', original.patch],
+      ],
+    ]);
+
+    mockBatches = [];
+    mockServer.transactions.push({ ...side, transferId: null, notes: 'kept' });
+    await store.addTransferSide(side, original);
+    expect(mockBatches).toEqual([
+      [
+        ['update', 'transactions/xfer-1', { transferId: 'neo' }],
+        ['update', 'transactions/neo', original.patch],
+      ],
+    ]);
+
+    mockBatches = [];
+    mockServer.transactions = [mockServer.transactions[0], { ...side, transferId: 'someone-else' }];
+    await expect(store.addTransferSide(side, original)).rejects.toThrow(SIDE_TAKEN);
+    expect(mockBatches).toEqual([]);
+  });
+
+  it('reads the linked transactions and others by ID from the server', async () => {
+    const store = createFirestoreStore({} as Firestore, 'u1', {});
+    mockServer.transactions = [row('a', { transferId: 'b' }), row('b', { transferId: null }), row('c')];
+    expect((await store.getLinkedTransactions()).map((t) => t.id)).toEqual(['a']);
+    expect((await store.getTransactionsById(['c', 'gone'])).map((t) => t.id)).toEqual(['c']);
+  });
+});
+
+describe('createFirestoreStore: your data', () => {
+  const app = {} as FirebaseApp;
+  const functionsError = (code: string, message: string) => () => Promise.reject(Object.assign(new Error(message), { code: `functions/${code}` }));
+  beforeEach(() => {
+    mockCalled.length = 0;
+    mockNextWrite = () => Promise.resolve();
+  });
+
+  it('downloads what exportMyData answers, as JSON text', async () => {
+    mockCallable = () => Promise.resolve({ data: { uid: 'u1', collections: { transactions: [] } } });
+    const store = createFirestoreStore({} as Firestore, 'u1', {}, app);
+    expect(JSON.parse(await store.exportMyData())).toEqual({ uid: 'u1', collections: { transactions: [] } });
+    expect(mockCalled).toEqual(['exportMyData']);
+  });
+
+  it('says what the function said, or what to do when it said nothing', async () => {
+    const store = createFirestoreStore({} as Firestore, 'u1', {}, app);
+    mockCallable = functionsError('failed-precondition', 'Sign in again, then delete your account within 5 minutes.');
+    await expect(store.deleteMyData()).rejects.toThrow('Sign in again, then delete your account within 5 minutes.');
+    mockCallable = functionsError('internal', 'internal');
+    await expect(store.deleteMyData()).rejects.toThrow('Couldn’t delete everything. Check your connection and try again: what’s already gone stays gone.');
+    mockCallable = functionsError('unavailable', 'unavailable');
+    await expect(store.exportMyData()).rejects.toThrow('Couldn’t get your data. Check your connection and try again.');
+    expect(mockCalled).toEqual(['deleteMyData', 'deleteMyData', 'exportMyData']);
+  });
+
+  it('needs a signed-in account', async () => {
+    const store = createFirestoreStore({} as Firestore, 'u1', {});
+    await expect(store.exportMyData()).rejects.toThrow('Downloading your data needs a signed-in account.');
+    await expect(store.deleteMyData()).rejects.toThrow('Deleting your account needs a signed-in account.');
+    expect(mockCalled).toEqual([]);
+  });
+
+  it('deletes an uploaded receipt’s file when its document can’t be written, and doesn’t read it', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    mockDeletedFiles.length = 0;
+    mockNextWrite = () => Promise.reject(Object.assign(new Error('denied'), { code: 'permission-denied' }));
+    const store = createFirestoreStore({} as Firestore, 'u1', {}, app);
+    await expect(store.readReceipt('t1', { blob: {} as Blob, contentType: 'image/jpeg' })).rejects.toThrow();
+    expect(mockDeletedFiles).toEqual([expect.stringMatching(/^users\/u1\/receipts\/[0-9a-f]{20}$/)]);
+    expect(mockCalled).toEqual([]);
+    jest.restoreAllMocks();
   });
 });
