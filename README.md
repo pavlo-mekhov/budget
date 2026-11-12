@@ -179,12 +179,14 @@ A business can be a space of its own, so its owner can later let a bookkeeper or
 
 **Deploy order** (the migration is per user and only runs when they ask):
 
-1. Deploy the Firestore rules and the index override (additive: nothing reads `businesses/*` yet), then the functions and the Storage rules from this branch: `firebase deploy --only firestore,functions,storage`.
-2. Merge (CI publishes the web app).
+1. Merge. CI deploys the Firestore rules and the index override, the Storage rules, the functions and the web app in one `firebase deploy` (see Deploys); the rules are additive (nothing reads `businesses/*` before the app does). The Storage rules read the business document with `firestore.get`, so the Storage→Firestore permission must be granted (it is if the receipt-reader check already works).
+2. Check `firebase functions:list` shows the shared-business callables and `cleanUpBusinessReceipts`.
 3. Back up first: `gcloud firestore export gs://<bucket>/pre-sharing`.
 4. Note each business's totals on the Business tab and the GST/HST returns for 2025 and 2026, then Settings → Businesses → Move to shared businesses.
 5. Compare the numbers. If they're off, run `rollbackSharedBusinesses` and report it.
 6. Days later, once they match: run `cleanupLegacyBusinessData`.
+
+Your data: `exportMyData` includes every business the user owns (its document, collections and receipt files' names; not its invoice sync secret), and `deleteMyData` deletes them with the account (the confirmation names them). Receipts in a business's space are cleaned up like the user's own: `cleanUpBusinessReceipts` when a row is deleted, and the daily `sweepReceipts` covers both `users/` and `businesses/`. The shared-business callables follow `ENFORCE_APP_CHECK` like the others.
 
 The rules and functions are tested on the emulators: `npm run test:rules` (rules, `tests/rules`), and the migration, rollback, cleanup and webhook routing were run end to end against the Functions, Firestore and Storage emulators (`demo-budget`). In demo mode the sample data has one business in a space of its own (stored under `budget-demo-v2` in the browser; the migration isn't available there).
 
