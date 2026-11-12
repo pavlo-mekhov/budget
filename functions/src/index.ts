@@ -6,10 +6,14 @@ import { HttpsError, onCall, onRequest } from 'firebase-functions/https';
 import { logger } from 'firebase-functions/logger';
 import { defineSecret } from 'firebase-functions/params';
 
-import { ID as PLATFORM_ID, invoiceWrite, MAX_BODY_BYTES, parseWebhookEvent, signatureMatches, storedId, timestampFresh, UID } from './invoice-webhook';
+import { invoiceWrite, MAX_BODY_BYTES, parseWebhookEvent, signatureMatches, storedId, timestampFresh } from './invoice-webhook';
 import { mediaTypeOf, RECEIPT_PROMPT, RECEIPT_SCHEMA } from './receipt';
+import { roleIn, webhookTarget } from './spaces';
 
 initializeApp();
+
+// Shared businesses (README, "Shared businesses"): creating and deleting one, moving accounts, the migration.
+export { cleanupLegacyBusinessData, createBusiness, deleteBusiness, migrateToSharedBusinesses, moveAccount, rollbackSharedBusinesses } from './sharing';
 
 /** Set with `firebase functions:secrets:set ANTHROPIC_API_KEY`. */
 const anthropicKey = defineSecret('ANTHROPIC_API_KEY');
@@ -35,7 +39,8 @@ type MediaType = NonNullable<ReturnType<typeof mediaTypeOf>>;
 
 /**
  * Read a receipt the signed-in user uploaded: users/{uid}/receipts/{receiptId} names the file in Storage and
- * the transaction it's for. Claude reads it into JSON (merchant, date, totals, tax, lines), which is saved on
+ * the transaction it's for. With `businessId`, a receipt in that business's space (businesses/{id}/receipts/…),
+ * for its owner or a bookkeeper; the reader list and the daily count are still the caller's own. Claude reads it into JSON (merchant, date, totals, tax, lines), which is saved on
  * that document and returned. Each receipt is read once: it's claimed ('pending' to 'reading') before Claude is
  * called. A transaction's first receipt is linked to it at the claim (so reopening it shows the read going on, or
  * why it failed); a replacement only once it's read, so a refused or failed one leaves the earlier receipt linked.
@@ -46,23 +51,28 @@ export const readReceipt = onCall({ region: REGION, secrets: [anthropicKey], mem
   if (!uid) throw new HttpsError('unauthenticated', 'Sign in to read receipts.');
   const receiptId: unknown = request.data?.receiptId;
   if (typeof receiptId !== 'string' || !ID.test(receiptId)) throw new HttpsError('invalid-argument', 'No receipt given.');
+  const businessId: unknown = request.data?.businessId ?? null;
+  if (businessId !== null && (typeof businessId !== 'string' || !ID.test(businessId))) throw new HttpsError('invalid-argument', 'No business given.');
+  const base = businessId ? `businesses/${businessId}` : `users/${uid}`;
 
   const db = getFirestore();
-  const doc = db.doc(`users/${uid}/receipts/${receiptId}`);
+  const doc = db.doc(`${base}/receipts/${receiptId}`);
   const counter = db.doc(`users/${uid}/meta/receiptReads`);
   // Sign-up is open and each read is a paid call on the owner's key, so only users the owner listed (a
   // receiptReaders/{uid} document, added in the console; storage.rules checks it for uploads too) can read.
   const reader = db.doc(`receiptReaders/${uid}`);
   const { path, mediaType, transaction } = await db.runTransaction(async (tx) => {
-    const [allowed, snap, reads] = await tx.getAll(reader, doc, counter);
+    const [allowed, snap, reads, business] = await tx.getAll(reader, doc, counter, ...(businessId ? [db.doc(`businesses/${businessId}`)] : []));
     if (!allowed.exists) throw new HttpsError('permission-denied', 'Reading receipts isn’t turned on for this account.');
+    // In a business's space, only those who can change its money (its owner, a bookkeeper).
+    if (businessId && !['owner', 'editor'].includes(roleIn(business ?? null, uid) ?? '')) throw new HttpsError('permission-denied', 'You can’t add receipts to that business.');
     const path: unknown = snap.get('path');
     const transactionId: unknown = snap.get('transactionId');
     const mediaType = mediaTypeOf(String(snap.get('contentType') ?? ''));
-    // Only the user's own folder and transactions: the path and transaction ID are theirs to write, so they're checked, not trusted.
-    if (!snap.exists || typeof path !== 'string' || !path.startsWith(`users/${uid}/receipts/`)) throw new HttpsError('not-found', 'That receipt isn’t there.');
+    // Only the space's own folder and transactions: the path and transaction ID are the user's to write, so they're checked, not trusted.
+    if (!snap.exists || typeof path !== 'string' || !path.startsWith(`${base}/receipts/`)) throw new HttpsError('not-found', 'That receipt isn’t there.');
     if (typeof transactionId !== 'string' || !ID.test(transactionId)) throw new HttpsError('not-found', 'That transaction isn’t there.');
-    const transaction = db.doc(`users/${uid}/transactions/${transactionId}`);
+    const transaction = db.doc(`${base}/transactions/${transactionId}`);
     const row = await tx.get(transaction);
     if (!row.exists) throw new HttpsError('not-found', 'That transaction isn’t there.');
     if (!mediaType) throw new HttpsError('invalid-argument', 'Receipts can be JPEG, PNG or WebP photos, or PDFs.');
@@ -151,10 +161,11 @@ async function readClaimed(doc: DocumentReference, transaction: DocumentReferenc
 
 /**
  * Invoices and payments pushed by the user's own invoicing platform (README, "Invoice sync"). The URL names the
- * user and the business (?u=<uid>&b=<businessId>); the request is theirs only if its X-Signature is the HMAC of
- * `<X-Timestamp>.<raw body>` with that business's secret, which the app wrote to users/{uid}/webhookSecrets/{businessId}
- * (firestore.rules let the app write it but never read it back). Every refusal of the signature or timestamp is
- * the same 401, so the response doesn't tell whether a user, a business or a secret exists.
+ * business (?b=<businessId>), and for one still in its owner's profile the user too (?u=<uid>&b=…): webhookTarget
+ * says which. The request is theirs only if its X-Signature is the HMAC of `<X-Timestamp>.<raw body>` with that
+ * business's secret, which the app wrote to businesses/{id}/secrets/webhook (a business in a space of its own) or
+ * users/{uid}/webhookSecrets/{businessId} (firestore.rules let the app write it but never read it back). Every refusal
+ * of the signature or timestamp is the same 401, so the response doesn't tell whether a user, a business or a secret exists.
  *
  * 2xx for anything stored or already there (a duplicate, or an update older than the stored one), so the platform
  * stops retrying; 4xx for a request that would fail again the same way; 5xx only when storing failed.
@@ -172,11 +183,11 @@ export const invoiceWebhook = onRequest({ region: REGION, maxInstances: 2, concu
     res.set('Allow', 'POST');
     return refuse(405, 'Use POST.');
   }
-  const uid = req.query.u;
-  const businessId = req.query.b;
-  if (typeof uid !== 'string' || !UID.test(uid) || typeof businessId !== 'string' || !PLATFORM_ID.test(businessId)) {
-    return refuse(400, 'The URL needs ?u=<user>&b=<business>, as shown in the app.');
-  }
+  // Checked for shape now; where it goes once the business is read (webhookTarget).
+  const shape = webhookTarget(req.query.u, req.query.b, undefined);
+  if ('error' in shape) return refuse(400, shape.error);
+  const businessId = req.query.b as string;
+  const uid = typeof req.query.u === 'string' ? req.query.u : undefined;
   // The raw bytes, as signed: the parsed body could re-serialize differently. Already read in full by now (above).
   const raw = req.rawBody;
   if (!raw?.length) return refuse(400, 'The body is empty.');
@@ -190,14 +201,25 @@ export const invoiceWebhook = onRequest({ region: REGION, maxInstances: 2, concu
   if (!timestampFresh(timestamp, Date.now())) return unauthorized('timestamp missing or not within 5 minutes');
 
   const db = getFirestore();
+  // Where it's stored: the business's space, or (legacy) under its owner.
+  let base: string;
   try {
-    const [secretDoc, profile] = await db.getAll(db.doc(`users/${uid}/webhookSecrets/${businessId}`), db.doc(`users/${uid}`));
-    const secret: unknown = secretDoc.get('secret');
+    // Both places at once: the business, its secret, and with ?u= the owner's secret and profile.
+    const [business, spaceSecret, userSecret, profile] = await db.getAll(
+      db.doc(`businesses/${businessId}`),
+      db.doc(`businesses/${businessId}/secrets/webhook`),
+      ...(uid ? [db.doc(`users/${uid}/webhookSecrets/${businessId}`), db.doc(`users/${uid}`)] : [])
+    );
+    const target = webhookTarget(uid, businessId, business.get('status'));
+    if ('error' in target) return refuse(400, target.error);
+    if ('unauthorized' in target) return unauthorized(target.unauthorized);
+    const secret: unknown = (target.kind === 'space' ? spaceSecret : userSecret)?.get('secret');
     if (typeof secret !== 'string' || !secret) return unauthorized('no secret');
     if (!signatureMatches(secret, timestamp, raw, req.get('X-Signature'))) return unauthorized('signature');
     // A business deleted in the app keeps nothing coming in, even if its secret was left behind.
-    const businesses: unknown = profile.get('businesses');
-    if (!Array.isArray(businesses) || !businesses.some((b) => b?.id === businessId)) return unauthorized('no such business');
+    const businesses: unknown = target.kind === 'user' ? profile?.get('businesses') : null;
+    if (target.kind === 'user' && (!Array.isArray(businesses) || !businesses.some((b) => b?.id === businessId))) return unauthorized('no such business');
+    base = target.base;
   } catch (e) {
     logger.error('invoiceWebhook couldn’t read the secret', { message: e instanceof Error ? e.message : String(e) });
     return refuse(500, 'Try again later.');
@@ -218,7 +240,7 @@ export const invoiceWebhook = onRequest({ region: REGION, maxInstances: 2, concu
     // Stored per business (storedId), with the platform's ID kept in the document's `id`.
     if (event.type === 'invoice.upserted') {
       const invoice = event.invoice;
-      const ref = db.doc(`users/${uid}/invoices/${storedId(businessId, invoice.id)}`);
+      const ref = db.doc(`${base}/invoices/${storedId(businessId, invoice.id)}`);
       // In a transaction: of two updates racing, the older can't land after the newer.
       const result = await db.runTransaction(async (tx) => {
         const snap = await tx.get(ref);
@@ -230,7 +252,7 @@ export const invoiceWebhook = onRequest({ region: REGION, maxInstances: 2, concu
       return;
     }
     const payment = event.payment;
-    const ref = db.doc(`users/${uid}/invoicePayments/${storedId(businessId, payment.id)}`);
+    const ref = db.doc(`${base}/invoicePayments/${storedId(businessId, payment.id)}`);
     // A payment is stored once: the same ID again is a retry, and changes nothing.
     const result = await db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
