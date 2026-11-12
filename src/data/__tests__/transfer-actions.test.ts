@@ -123,7 +123,7 @@ describe('transfer actions', () => {
       const { store, byId } = await setup([{ ...tx('chq-row', 'chq', -50000, 'Transfer to Savings'), date: '2026-10-03' }]);
       await addOtherSide(store, (await byId()).get('chq-row')!, accountsById.get('sav')!, accountsById, categories, []);
       const statement = [{ ...tx('sav-row', 'sav', 50000, 'Transfer from Chequing'), date: '2026-10-03', source: 'pdf' as const }];
-      const twins = findCrossFormatRows(statement, [...(await byId()).values()]);
+      const { twins } = findCrossFormatRows(statement, [...(await byId()).values()]);
       expect(twins).toEqual(new Set(['sav-row']));
       await store.addTransactions(statement.filter((t) => !twins.has(t.id)));
       const savBalance = async () => [...(await byId()).values()].filter((t) => t.accountId === 'sav').reduce((sum, t) => sum + t.amountCents, 0);

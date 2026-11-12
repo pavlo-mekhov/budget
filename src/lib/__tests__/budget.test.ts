@@ -81,8 +81,23 @@ describe('summarizeMonth', () => {
     expect(averageMonthlyIncome(irregular, categories, ['2026-10', '2026-09', '2026-08'])).toBe(200000);
     // July has no rows at all (before the first import), so it isn't a month of zero.
     expect(averageMonthlyIncome(irregular, categories, ['2026-09', '2026-08', '2026-07'])).toBe(300000);
-    // Rows but no income in any of the months: zero expected, not unknown.
-    expect(averageMonthlyIncome(irregular.slice(1), categories, ['2026-10', '2026-09'])).toBe(0);
+    // No income anywhere: nothing says where it would land, so unknown.
+    expect(averageMonthlyIncome(irregular.slice(1), categories, ['2026-10', '2026-09'])).toBeNull();
+  });
+
+  it('skips a month with only another account’s rows, before the account income lands in was imported', () => {
+    const history = [
+      tx('2026-08-05', -4500, 'LOBLAWS', 'groceries', 'visa'),
+      tx('2026-09-05', -3000, 'RESTAURANT', 'dining', 'visa'),
+      tx('2026-09-12', 300000, 'PAYROLL', 'salary'),
+      tx('2026-10-05', -2500, 'LOBLAWS', 'groceries', 'visa'),
+      tx('2026-10-10', 300000, 'PAYROLL', 'salary'),
+    ];
+    // Planning November: chequing's history starts in September, so August's card rows aren't a month of no pay.
+    expect(averageMonthlyIncome(history, categories, ['2026-10', '2026-09', '2026-08'])).toBe(300000);
+    // Once chequing has rows in a month, no pay in it counts as zero.
+    const withChequing = [...history, tx('2026-08-20', -1500, 'FEE', 'fees')];
+    expect(averageMonthlyIncome(withChequing, categories, ['2026-10', '2026-09', '2026-08'])).toBe(200000);
   });
 
   it('computes safe-to-spend with upcoming bills and days left', () => {

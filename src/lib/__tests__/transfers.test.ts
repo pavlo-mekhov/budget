@@ -214,6 +214,6 @@ describe('otherSide', () => {
   it('is matched by a statement imported for that account later, so the row isn’t added twice', () => {
     const side = { ...otherSide(tx('neo-1', 'neo', '2026-10-20', -25000), { id: 'sav' }, 'Neo Everyday', 'transfer'), createdAt: 0 };
     const fromStatement = tx('pdf-1', 'sav', '2026-10-20', 25000, 'Transfer from Everyday', { source: 'pdf' });
-    expect(findCrossFormatRows([fromStatement], [side])).toEqual(new Set(['pdf-1']));
+    expect(findCrossFormatRows([fromStatement], [side]).twins).toEqual(new Set(['pdf-1']));
   });
 });

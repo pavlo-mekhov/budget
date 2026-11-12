@@ -86,7 +86,7 @@ export function accountRestore(
 const IMPORTED: ReadonlySet<Transaction['source']> = new Set(['csv', 'ofx', 'pdf', 'transfer']);
 
 /**
- * IDs of incoming rows already imported into the account from another kind of file. Each format hashes
+ * `twins`: IDs of incoming rows already imported into the account from another kind of file. Each format hashes
  * different things into its IDs (CSV the row, OFX the bank's FITID), so moving an account from CSV to
  * OFX, or back, would add the days the files share a second time.
  *
@@ -99,21 +99,37 @@ const IMPORTED: ReadonlySet<Transaction['source']> = new Set(['csv', 'ofx', 'pdf
  * from, and the statement can show the money arriving a day or few later, as findTransferPairs allows.
  * So once same-day twins are paired, it also pairs with a row up to MAX_TRANSFER_DAYS away, the closest
  * dates first. `stored` must then hold those days too (crossFormatLookupDates).
+ *
+ * `statementRows` maps each added side paired here to the incoming row it was found to be, for the import
+ * to save on it as statementRowId. A side with one is that statement row and pairs with no other: the next
+ * statement's rows are within reach of it too, and one of them can be a real transfer for the same amount.
+ * An incoming row with its ID (the same statement imported again, even after undoing it) is a twin.
  */
-export function findCrossFormatRows(incoming: NewTransaction[], stored: Transaction[]): Set<string> {
+export function findCrossFormatRows(incoming: NewTransaction[], stored: Transaction[]): { twins: Set<string>; statementRows: Map<string, string> } {
   const key = (t: Pick<NewTransaction, 'accountId' | 'date' | 'amountCents'>) => `${t.accountId}|${t.date}|${t.amountCents}`;
   const storedIds = new Set(stored.map((s) => s.id));
+  const found = new Set(stored.flatMap((s) => (s.statementRowId ? [s.statementRowId] : [])));
   const pool = new Map<string, Transaction[]>();
   const format = incoming[0]?.source;
   // Added sides last, so a same-day twin uses up a file's row before one that could pair days away.
-  const candidates = stored.filter((s) => IMPORTED.has(s.source) && s.source !== format).sort((a, b) => Number(a.source === 'transfer') - Number(b.source === 'transfer'));
+  const candidates = stored
+    .filter((s) => IMPORTED.has(s.source) && s.source !== format && !s.statementRowId)
+    .sort((a, b) => Number(a.source === 'transfer') - Number(b.source === 'transfer'));
   for (const s of candidates) pool.set(key(s), [...(pool.get(key(s)) ?? []), s]);
   const twins = new Set<string>();
   const used = new Set<string>();
+  const statementRows = new Map<string, string>();
   for (const t of incoming) {
+    if (storedIds.has(t.id)) continue;
+    if (found.has(t.id)) {
+      twins.add(t.id);
+      continue;
+    }
     const left = pool.get(key(t));
-    if (storedIds.has(t.id) || !left?.length) continue;
-    used.add(left.shift()!.id);
+    if (!left?.length) continue;
+    const s = left.shift()!;
+    used.add(s.id);
+    if (s.source === 'transfer') statementRows.set(s.id, t.id);
     twins.add(t.id);
   }
 
@@ -130,9 +146,10 @@ export function findCrossFormatRows(incoming: NewTransaction[], stored: Transact
   for (const { t, s } of near) {
     if (twins.has(t.id) || used.has(s.id)) continue;
     used.add(s.id);
+    statementRows.set(s.id, t.id);
     twins.add(t.id);
   }
-  return twins;
+  return { twins, statementRows };
 }
 
 /**

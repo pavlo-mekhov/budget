@@ -244,6 +244,12 @@ export interface Transaction {
   notTransferWith?: string[];
   /** User marked this a transfer whose other side isn't tracked here, so it isn't listed for review again. */
   noOtherSide?: boolean;
+  /**
+   * On a 'transfer' row: the ID of the statement row an import found it to be, and so skipped. It then pairs
+   * with no other statement row (findCrossFormatRows). Unset until a statement pairs it, and on rows paired
+   * before it existed.
+   */
+  statementRowId?: string;
   /** For a deposit: the invoice payments (InvoicePayment IDs, of the deposit's business) the user confirmed it's the money for. */
   invoicePaymentIds?: string[];
   /** For a deposit: invoices the user said it pays, before the invoicing platform recorded the payment. */

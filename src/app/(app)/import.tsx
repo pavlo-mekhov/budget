@@ -405,7 +405,7 @@ export default function ImportScreen() {
       const rows = reused?.transactions ?? ready;
       // Only CSV rows move with column settings; OFX IDs come from the bank, PDF ones from the printed rows.
       const remapped = fromOfx || fromPdf ? new Set<string>() : findRemappedRows(rows, stored);
-      const crossFormat = findCrossFormatRows(rows.filter((t) => !remapped.has(t.id)), stored);
+      const { twins: crossFormat, statementRows } = findCrossFormatRows(rows.filter((t) => !remapped.has(t.id)), stored);
       // The number picks this account for the next file; the balance is the statement's.
       const patch = fromOfx
         ? { ...(last4 && { accountNumberLast4: last4 }), ...(anchor && anchorPatch(account, anchor)) }
@@ -432,6 +432,8 @@ export default function ImportScreen() {
           }),
         }
       );
+      // Each added side a row was skipped for is that row now, so the next statement's rows don't pair with it too.
+      await Promise.all([...statementRows].map(([id, rowId]) => store.updateTransaction(id, { statementRowId: rowId })));
       if (patch) {
         if (Object.keys(patch).length) await store.updateAccount(accountId, patch);
       } else if (mapping && signature) {

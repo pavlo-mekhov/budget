@@ -286,39 +286,56 @@ describe('findCrossFormatRows', () => {
       row('o4', 'ofx', '2026-10-01', -330),
       row('o5', 'ofx', '2026-10-02', -1649),
     ]);
-    expect(findCrossFormatRows(file, stored)).toEqual(new Set(['o1', 'o2', 'o3']));
+    expect(findCrossFormatRows(file, stored).twins).toEqual(new Set(['o1', 'o2', 'o3']));
   });
 
   it('works the other way round, and ignores the same format, other accounts and rows added by hand', () => {
     const stored = [row('o1', 'ofx', '2026-09-30', -6000), row('c9', 'csv', '2026-09-30', -210), row('v1', 'ofx', '2026-09-30', -210, 'visa'), row('m1', 'manual', '2026-09-30', -500)];
     const file = incoming([row('c1', 'csv', '2026-09-30', -6000), row('c2', 'csv', '2026-09-30', -210), row('c3', 'csv', '2026-09-30', -500)]);
-    expect(findCrossFormatRows(file, stored)).toEqual(new Set(['c1']));
+    expect(findCrossFormatRows(file, stored).twins).toEqual(new Set(['c1']));
   });
 
   it('leaves rows whose own ID is stored to the ID check', () => {
     const stored = [row('o1', 'ofx', '2026-09-30', -6000), row('c1', 'csv', '2026-09-30', -6000)];
-    expect(findCrossFormatRows(incoming([row('c1', 'csv', '2026-09-30', -6000)]), stored).size).toBe(0);
+    expect(findCrossFormatRows(incoming([row('c1', 'csv', '2026-09-30', -6000)]), stored).twins.size).toBe(0);
   });
 
   it('pairs the other side of a transfer added here with the statement’s row a few days off, closest first, one for one', () => {
     // Added on the day the money left chequing; Neo's statement shows it the next day.
     const added = row('x1', 'transfer', '2026-10-31', 50000, 'neo');
-    expect(findCrossFormatRows(incoming([row('p1', 'pdf', '2026-11-01', 50000, 'neo')]), [added])).toEqual(new Set(['p1']));
+    expect(findCrossFormatRows(incoming([row('p1', 'pdf', '2026-11-01', 50000, 'neo')]), [added]).twins).toEqual(new Set(['p1']));
     // Two equal transfers: each statement row pairs with the nearest one left, and a third is new.
     const stored = [added, row('x2', 'transfer', '2026-11-03', 50000, 'neo')];
     const file = incoming([row('p1', 'pdf', '2026-11-01', 50000, 'neo'), row('p2', 'pdf', '2026-11-04', 50000, 'neo'), row('p3', 'pdf', '2026-11-05', 50000, 'neo')]);
-    expect(findCrossFormatRows(file, stored)).toEqual(new Set(['p1', 'p2']));
+    expect(findCrossFormatRows(file, stored).twins).toEqual(new Set(['p1', 'p2']));
     // The same day wins.
     const exact = incoming([row('p1', 'pdf', '2026-11-02', 50000, 'neo'), row('p2', 'pdf', '2026-11-03', 50000, 'neo')]);
-    expect(findCrossFormatRows(exact, [row('x2', 'transfer', '2026-11-03', 50000, 'neo')])).toEqual(new Set(['p2']));
+    expect(findCrossFormatRows(exact, [row('x2', 'transfer', '2026-11-03', 50000, 'neo')]).twins).toEqual(new Set(['p2']));
   });
 
   it('pairs a transfer side only within MAX_TRANSFER_DAYS, and another format’s row only on the same day', () => {
     const file = incoming([row('p1', 'pdf', '2026-11-06', 50000, 'neo'), row('p2', 'pdf', '2026-11-01', -2500, 'neo')]);
     const stored = [row('x1', 'transfer', '2026-11-01', 50000, 'neo'), row('c1', 'csv', '2026-10-31', -2500, 'neo')];
-    expect(findCrossFormatRows(file, stored).size).toBe(0);
-    expect(findCrossFormatRows(incoming([row('p1', 'pdf', '2026-11-05', 50000, 'neo')]), stored)).toEqual(new Set(['p1']));
-    expect(findCrossFormatRows(incoming([row('p1', 'pdf', '2026-11-01', 50000, 'chq')]), stored).size).toBe(0);
+    expect(findCrossFormatRows(file, stored).twins.size).toBe(0);
+    expect(findCrossFormatRows(incoming([row('p1', 'pdf', '2026-11-05', 50000, 'neo')]), stored).twins).toEqual(new Set(['p1']));
+    expect(findCrossFormatRows(incoming([row('p1', 'pdf', '2026-11-01', 50000, 'chq')]), stored).twins.size).toBe(0);
+  });
+
+  it('marks an added side with the statement row it was found to be, which then pairs with no other row', () => {
+    const added = row('x1', 'transfer', '2026-10-29', 20000, 'neo');
+    // October's statement shows it the same day; a twin from another format isn't an added side, so isn't marked.
+    const october = findCrossFormatRows(incoming([row('p-oct', 'pdf', '2026-10-29', 20000, 'neo'), row('p-fee', 'pdf', '2026-10-29', -500, 'neo')]), [added, row('c1', 'csv', '2026-10-29', -500, 'neo')]);
+    expect(october.twins).toEqual(new Set(['p-oct', 'p-fee']));
+    expect(october.statementRows).toEqual(new Map([['x1', 'p-oct']]));
+    expect(findCrossFormatRows(incoming([row('p-nov', 'pdf', '2026-11-01', 20000, 'neo')]), [added]).statementRows).toEqual(new Map([['x1', 'p-nov']]));
+    // Saved, it doesn't take November's real $200 on Nov 2, but October's statement imported again is still skipped.
+    const marked = { ...added, statementRowId: 'p-oct' };
+    const november = findCrossFormatRows(incoming([row('p-nov', 'pdf', '2026-11-02', 20000, 'neo')]), [marked]);
+    expect(november).toEqual({ twins: new Set(), statementRows: new Map() });
+    expect(findCrossFormatRows(incoming([row('p-oct', 'pdf', '2026-10-29', 20000, 'neo'), row('p-2', 'pdf', '2026-10-29', 20000, 'neo')]), [marked])).toEqual({
+      twins: new Set(['p-oct']),
+      statementRows: new Map(),
+    });
   });
 });
 

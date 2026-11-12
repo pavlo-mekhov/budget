@@ -26,6 +26,7 @@ service cloud.firestore {
         && (data.get('notTransfer', false) is bool)
         && (data.get('notTransferWith', []) is list && data.get('notTransferWith', []).size() <= 100)
         && (data.get('noOtherSide', false) is bool)
+        && (data.get('statementRowId', null) == null || data.statementRowId is string)
         && (data.get('invoicePaymentIds', []) is list && data.get('invoicePaymentIds', []).size() <= 20)
         && (data.get('invoiceIds', []) is list && data.get('invoiceIds', []).size() <= 20)
         && (data.get('notInvoicePayment', false) is bool)

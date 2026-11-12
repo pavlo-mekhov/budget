@@ -208,7 +208,7 @@ Design rules the code sticks to:
 
 `(expected income × (needs% + wants%)) − needs/wants spent so far − recurring bills still due this month`
 
-Expected income is your planned take-home pay if you set it on the Budget tab. Otherwise it's the higher of income received so far and your average from the last three months, because biweekly pay means mid-month income alone is misleading. A month with no income counts as zero in that average, so irregular income isn't budgeted as if every month were a good one; only months before your first import are left out. Savings are never counted as spendable.
+Expected income is your planned take-home pay if you set it on the Budget tab. Otherwise it's the higher of income received so far and your average from the last three months, because biweekly pay means mid-month income alone is misleading. A month with no income counts as zero in that average, so irregular income isn't budgeted as if every month were a good one; only months before the first import of an account your income lands in are left out (a month with only a credit card's rows isn't a month of zero pay). Savings are never counted as spendable.
 
 ## Known limits
 
