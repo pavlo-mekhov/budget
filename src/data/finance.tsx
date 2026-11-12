@@ -1,8 +1,8 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type PropsWithChildren } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore, type PropsWithChildren } from 'react';
 
 import { averageMonthlyIncome, computeSafeToSpend, summarizeMonth } from '@/lib/budget';
 import { expandSplits, householdTransactions, rowsAsSpent } from '@/lib/splits';
-import { balancesFrom, computedBalance, reconcileStatements, type AccountBalanceInfo } from '@/lib/reconcile';
+import { balancesFrom, computedBalance, reconcileStatements, type AccountBalanceInfo, type ComputedBalance } from '@/lib/reconcile';
 import { addDays, addMonths, monthKey, monthsRange, todayISO } from '@/lib/dates';
 import { everydaySpending, forecast, forecastAccounts, recurringKeysToSkip, startingBalance, transferAccountIds } from '@/lib/forecast';
 import type { ReceiptTaxes } from '@/lib/hst';
@@ -19,6 +19,7 @@ import { ownNamesOf, type Account, type Category, type DateRange, type ImportBat
 
 import { useAuth } from './auth';
 import type { FinanceStore } from './store';
+import { OWN_SPACE, SharedWatch, TransactionCache, type SpaceId } from './transaction-cache';
 
 interface FinanceContextValue {
   store: FinanceStore;
@@ -39,6 +40,38 @@ const FinanceContext = createContext<FinanceContextValue | null>(null);
  * (which filing a transaction often does) doesn't redraw every screen.
  */
 const RulesContext = createContext<Rule[]>([]);
+
+/** What the provider shares between every screen's hooks: transactions by range, and the synced invoices. */
+interface SharedData {
+  transactions: TransactionCache;
+  invoices: SharedWatch<InvoiceData>;
+}
+const SharedDataContext = createContext<SharedData | null>(null);
+
+/** Watches both invoice collections as one value, once both have loaded. */
+function watchInvoiceData(store: FinanceStore, cb: (data: InvoiceData) => void) {
+  let invoices: Invoice[] | null = null;
+  let payments: InvoicePayment[] | null = null;
+  let failed = false;
+  const emit = () => {
+    if (invoices && payments) cb({ invoices, payments, failed });
+  };
+  const onError = () => {
+    failed = true;
+    emit();
+  };
+  const subs = [
+    store.watchInvoices((rows) => {
+      invoices = rows;
+      emit();
+    }, onError),
+    store.watchInvoicePayments((rows) => {
+      payments = rows;
+      emit();
+    }, onError),
+  ];
+  return () => subs.forEach((unsub) => unsub());
+}
 
 /**
  * Keeps what's unchanged in a snapshot as it was (reuse), so the screens' memos built on it hold, and a snapshot
@@ -92,6 +125,25 @@ export function FinanceProvider({ children }: PropsWithChildren) {
     return () => subs.forEach((unsub) => unsub());
   }, [store]);
 
+  // One set per store: signing in again starts afresh.
+  const shared = useMemo<SharedData | null>(
+    () =>
+      store
+        ? {
+            transactions: new TransactionCache((space, range, cb) => store.watchTransactions(range, cb)),
+            invoices: new SharedWatch((cb) => watchInvoiceData(store, cb)),
+          }
+        : null,
+    [store]
+  );
+  useEffect(
+    () => () => {
+      shared?.transactions.dispose();
+      shared?.invoices.dispose();
+    },
+    [shared]
+  );
+
   // Each on its own input: a change to the accounts mustn't rebuild the categories' map, and the other way round.
   const accountList = useMemo(() => accounts ?? [], [accounts]);
   const categoryList = useMemo(() => categories ?? [], [categories]);
@@ -113,10 +165,12 @@ export function FinanceProvider({ children }: PropsWithChildren) {
     };
   }, [store, profile, accounts, categories, accountList, categoryList, accountsById, categoriesById, setupError, retrySetup]);
 
-  if (!value) return null;
+  if (!value || !shared) return null;
   return (
     <FinanceContext.Provider value={value}>
-      <RulesContext.Provider value={rules}>{children}</RulesContext.Provider>
+      <SharedDataContext.Provider value={shared}>
+        <RulesContext.Provider value={rules}>{children}</RulesContext.Provider>
+      </SharedDataContext.Provider>
     </FinanceContext.Provider>
   );
 }
@@ -124,6 +178,12 @@ export function FinanceProvider({ children }: PropsWithChildren) {
 export function useFinance() {
   const ctx = useContext(FinanceContext);
   if (!ctx) throw new Error('useFinance must be used inside <FinanceProvider>');
+  return ctx;
+}
+
+function useSharedData(): SharedData {
+  const ctx = useContext(SharedDataContext);
+  if (!ctx) throw new Error('Shared data is only inside <FinanceProvider>');
   return ctx;
 }
 
@@ -173,33 +233,70 @@ export function useImports() {
   return imports;
 }
 
+/** The last day there is: balances count every row after theirs, future-dated ones too. */
+const LAST_DAY = '9999-12-31';
+/** Nothing to start from yet: an empty range far in the future rather than a hook called conditionally. */
+const NO_RANGE: DateRange = { from: LAST_DAY, to: LAST_DAY };
+const balanceRange = (from: string | null): DateRange => (from ? { from, to: LAST_DAY } : NO_RANGE);
+
+/** How far back the Accounts tab checks statements against each other, unless asked for all of them. */
+const RECONCILE_MONTHS = 12;
+
 /**
  * Each account's balance now (its last known balance plus the transactions since) and how its imported
- * statements reconcile. Loads transactions from the earliest balance or statement day it needs.
+ * statements reconcile: those from the last RECONCILE_MONTHS, or all of them with `allStatements` (the pairs left
+ * out are counted in `statements.older`). Loads transactions from the earliest balance day, or statement day it
+ * checks, not from the first statement ever imported. Rows can't be queried by account and day at once without a
+ * composite index, so it's one range across the accounts.
  */
-export function useAccountBalances() {
+export function useAccountBalances(allStatements = false) {
   const { accounts } = useFinance();
   const imports = useImports();
-  const from = useMemo(() => (imports ? balancesFrom(accounts, imports) : null), [accounts, imports]);
-  // Nothing to start from yet: an empty range far in the future rather than a hook called conditionally.
-  const transactions = useTransactions(from ? { from, to: '9999-12-31' } : { from: '9999-12-31', to: '9999-12-31' });
+  const today = todayISO();
+  const since = allStatements ? undefined : `${addMonths(monthKey(today), -RECONCILE_MONTHS)}-01`;
+  const from = useMemo(() => (imports ? balancesFrom(accounts, imports, since) : null), [accounts, imports, since]);
+  const transactions = useTransactions(balanceRange(from));
   return useMemo(() => {
     if (!imports || !transactions) return null;
     return new Map<string, AccountBalanceInfo>(
-      accounts.map((a) => [a.id, { now: computedBalance(a, transactions, imports), statements: reconcileStatements(a, imports, transactions) }])
+      accounts.map((a) => [a.id, { now: computedBalance(a, transactions, imports), statements: reconcileStatements(a, imports, transactions, since) }])
     );
-  }, [accounts, imports, transactions]);
+  }, [accounts, imports, transactions, since]);
 }
 
-export function useTransactions(range: DateRange) {
-  const { store } = useFinance();
+/**
+ * Just these accounts' balances now (computedBalance), by ID; null while loading. Loads from the earliest of their
+ * balance days only: the Plan and Business tabs need no statements, nor other accounts' balances.
+ */
+export function useBalancesNow(accountIds: readonly string[]): Map<string, ComputedBalance | null> | null {
+  const { accounts } = useFinance();
+  const imports = useImports();
+  // By value, so a new list of the same accounts changes nothing.
+  const key = [...accountIds].sort().join(' ');
+  const chosen = useMemo(() => {
+    const ids = new Set(key.split(' '));
+    return accounts.filter((a) => ids.has(a.id));
+  }, [accounts, key]);
+  const from = useMemo(() => balancesFrom(chosen, []), [chosen]);
+  const transactions = useTransactions(balanceRange(from));
+  return useMemo(() => {
+    if (!imports || !transactions) return null;
+    return new Map(chosen.map((a) => [a.id, computedBalance(a, transactions, imports)]));
+  }, [chosen, imports, transactions]);
+}
+
+/**
+ * The transactions in a range, newest first; null while loading. Shared: every screen watching the same range
+ * (or one inside a range already loaded) reads the same rows from one listener (TransactionCache), and a change
+ * to one row leaves the others' objects as they were. Switching to a range not loaded yet shows "loading", not
+ * the last range's rows.
+ */
+export function useTransactions(range: DateRange, space: SpaceId = OWN_SPACE): Transaction[] | null {
+  const { transactions: cache } = useSharedData();
   const { from, to } = range;
-  const key = `${from}|${to}`;
-  // Results are tagged with the range they belong to, so switching months
-  // shows "loading" instead of the previous month's rows.
-  const [result, setResult] = useState<{ key: string; data: Transaction[] } | null>(null);
-  useEffect(() => store.watchTransactions({ from, to }, (data) => setResult({ key: `${from}|${to}`, data })), [store, from, to]);
-  return result?.key === key ? result.data : null;
+  const subscribe = useCallback((onChange: () => void) => cache.subscribe(space, { from, to }, onChange), [cache, space, from, to]);
+  const read = useCallback(() => cache.peek(space, { from, to }), [cache, space, from, to]);
+  return useSyncExternalStore(subscribe, read, read);
 }
 
 const NO_RECEIPTS: ReceiptTaxes = new Map();
@@ -230,8 +327,13 @@ export function useReceiptTaxes(transactions: Transaction[] | null): ReceiptTaxe
  */
 export function useBudgetTransactions(transactions: Transaction[] | null) {
   const { accountsById, profile } = useFinance();
+  const { transactions: cache } = useSharedData();
   const businesses = profile?.businesses;
-  return useMemo(() => (transactions ? householdTransactions(transactions, accountsById, businesses ?? []) : null), [transactions, accountsById, businesses]);
+  // Shared with the other screens reading the same rows (Overview and Budget load the same months).
+  return useMemo(
+    () => (transactions ? cache.shared(transactions, 'household', [accountsById, businesses], () => householdTransactions(transactions, accountsById, businesses ?? [])) : null),
+    [cache, transactions, accountsById, businesses]
+  );
 }
 
 /**
@@ -240,6 +342,8 @@ export function useBudgetTransactions(transactions: Transaction[] | null) {
  */
 export function useMonthOverview(month: string) {
   const { profile, categories } = useFinance();
+  const { transactions: cache } = useSharedData();
+  const today = todayISO();
   const range = useMemo(() => monthsRange(month, 4), [month]);
   const raw = useTransactions(range);
   const budget = useBudgetTransactions(raw);
@@ -249,10 +353,9 @@ export function useMonthOverview(month: string) {
   const dismissedRecurring = profile?.dismissedRecurring;
   const budgetProfile = useMemo(() => (targets ? { monthlyIncomeCents: incomeCents, targets } : null), [incomeCents, targets]);
 
-  return useMemo(() => {
+  const overview = useCallback(() => {
     if (!budget || !budgetProfile) return null;
     const { parts: transactions, rows } = budget;
-    const today = todayISO();
     const spendingGroupIds = new Set(categories.filter((c) => c.group === 'needs' || c.group === 'wants').map((c) => c.id));
     // Mid-month, only some paycheques have landed; budget from typical income instead.
     const isCurrent = month === monthKey(today);
@@ -272,11 +375,28 @@ export function useMonthOverview(month: string) {
       safe: computeSafeToSpend(summary, upcomingTotal, today),
       insights: generateInsights({ transactions, rows, categories, profile: budgetProfile, month, recurring, expectedIncomeCents: expected }),
     };
-  }, [budget, budgetProfile, dismissedRecurring, categories, month]);
+  }, [budget, budgetProfile, dismissedRecurring, categories, month, today]);
+  // Worked out once for Overview and Budget, which both show the month: kept with the rows they share. By what
+  // the screens share (budgetProfile is each one's own object).
+  return useMemo(
+    () => (raw ? cache.shared(raw, `overview ${month}`, [budget, incomeCents, targets, dismissedRecurring, categories, today], overview) : null),
+    [cache, raw, month, budget, incomeCents, targets, dismissedRecurring, categories, today, overview]
+  );
 }
 
 /** Months of history the Plan tab looks for monthly charges in: enough to tell a steady price, and one that stopped. */
 const PLAN_HISTORY_MONTHS = 6;
+
+/**
+ * The rows the Plan tab loads: PLAN_HISTORY_MONTHS, and with a business, from MAX_TRANSFER_DAYS before the first of
+ * taxYears (for the tax set-aside), to MAX_TRANSFER_DAYS after this year. The Business tab loads the same range for
+ * the set-aside, so the two share it.
+ */
+export function planRange(today: string, withBusiness: boolean): DateRange {
+  const history = monthsRange(monthKey(today), PLAN_HISTORY_MONTHS).from;
+  const taxFrom = withBusiness ? addDays(`${taxYears(today)[0]}-01-01`, -MAX_TRANSFER_DAYS) : history;
+  return { from: taxFrom < history ? taxFrom : history, to: addDays(`${today.slice(0, 4)}-12-31`, MAX_TRANSFER_DAYS) };
+}
 
 /**
  * Everything the Plan tab shows: the monthly charges and deposits (findRecurring, personal and business),
@@ -291,24 +411,23 @@ export function usePlan(horizonDays: number, withEveryday: boolean) {
   const businesses = useMemo(() => savedBusinesses ?? [], [savedBusinesses]);
   const registration = profile?.hst;
   const today = todayISO();
-  const range = useMemo(() => {
-    const history = monthsRange(monthKey(today), PLAN_HISTORY_MONTHS).from;
-    const taxFrom = businesses.length ? addDays(`${taxYears(today)[0]}-01-01`, -MAX_TRANSFER_DAYS) : history;
-    return { from: taxFrom < history ? taxFrom : history, to: addDays(`${today.slice(0, 4)}-12-31`, MAX_TRANSFER_DAYS) };
-  }, [today, businesses.length]);
+  const range = useMemo(() => planRange(today, businesses.length > 0), [today, businesses.length]);
   const transactions = useTransactions(range);
   const household = useBudgetTransactions(transactions);
   const receipts = useReceiptTaxes(transactions);
-  const balances = useAccountBalances();
   // A business counting revenue from invoices needs them for the tax set-aside; the rest don't wait for them.
-  const invoiceData = useInvoiceData();
-  const invoices = businesses.some((b) => revenueBasisOf(b) === 'invoices') ? invoiceData : NO_INVOICES;
+  const onInvoices = businesses.some((b) => revenueBasisOf(b) === 'invoices');
+  const invoiceData = useInvoiceData(onInvoices);
+  const invoices = onInvoices ? invoiceData : NO_INVOICES;
 
   // The tax savings account counts while it's an asset in CAD, as on the Business tab; its money is kept
   // for tax, so it's out of the forecast's total and pays the tax first.
   const savingsAccount = profile?.taxSavingsAccountId ? accountsById.get(profile.taxSavingsAccountId) : undefined;
   const savings = savingsAccount && savingsAccount.currency === 'CAD' && savingsAccount.type !== 'credit' && savingsAccount.type !== 'loan' ? savingsAccount : undefined;
   const dismissed = profile?.dismissedRecurring;
+  // The balances now of the forecast's accounts and the tax savings account: no other account, nor statements.
+  const balanceIds = useMemo(() => [...forecastAccounts(accounts, savings?.id).map((a) => a.id), ...(savings ? [savings.id] : [])], [accounts, savings]);
+  const balances = useBalancesNow(balanceIds);
 
   const found = useMemo(() => {
     if (!transactions || !household || !balances || !invoices || (businesses.length && registration?.registered && !receipts)) return null;
@@ -316,7 +435,7 @@ export function usePlan(horizonDays: number, withEveryday: boolean) {
     const common = { transactions, categories, accountsById, businesses, cashAccountIds, dismissed, today };
     const charges = findRecurring({ ...common, direction: 'out' });
     const income = findRecurring({ ...common, direction: 'in' });
-    const now = new Map([...balances].flatMap(([id, b]) => (b.now ? [[id, b.now.cents] as const] : [])));
+    const now = new Map([...balances].flatMap(([id, b]) => (b ? [[id, b.cents] as const] : [])));
     const savingsCents = savings ? (now.get(savings.id) ?? savings.balanceCents) : null;
     const reserve = businesses.length
       ? taxReserve({
@@ -376,44 +495,49 @@ export interface InvoiceData {
   failed: boolean;
 }
 
+const NOT_WATCHED = () => () => undefined;
+
 /**
- * Every business's synced invoices and their payments; null while loading.
- * Only the profile's businesses': a deleted business's stay stored (the app can't delete them) but aren't shown.
+ * Every business's synced invoices and their payments; null while loading. Only the profile's businesses': a
+ * deleted business's stay stored (the app can't delete them) but aren't shown. Watched once for every screen
+ * (SharedWatch), and only while a business could have any: one set up for sync, or counting revenue from invoices
+ * (or anywhere sync isn't available, the demo, where some may have been put by hand). Otherwise there are none,
+ * at once. `needed` false: the caller doesn't need them now, and gets none.
  */
-export function useInvoiceData(): InvoiceData | null {
+export function useInvoiceData(needed = true): InvoiceData | null {
   const { store, profile } = useFinance();
-  const [invoices, setInvoices] = useState<Invoice[] | null>(null);
-  const [payments, setPayments] = useState<InvoicePayment[] | null>(null);
-  // The store whose watch failed: a new one (signing in again) starts afresh.
-  const [failedStore, setFailedStore] = useState<FinanceStore | null>(null);
-  useEffect(() => {
-    const failed = () => setFailedStore(store);
-    const subs = [store.watchInvoices(setInvoices, failed), store.watchInvoicePayments(setPayments, failed)];
-    return () => subs.forEach((unsub) => unsub());
-  }, [store]);
+  const { invoices: shared } = useSharedData();
   const businesses = profile?.businesses;
-  const failed = failedStore === store;
+  const watched =
+    needed &&
+    !!businesses?.some((b) => b.webhookSecretAt != null || revenueBasisOf(b) === 'invoices' || store.invoiceWebhookUrl(b.id) === null);
+  const subscribe = useCallback((onChange: () => void) => (watched ? shared.subscribe(onChange) : NOT_WATCHED()), [shared, watched]);
+  const read = useCallback(() => (watched ? shared.peek() : NO_INVOICES), [shared, watched]);
+  const data = useSyncExternalStore(subscribe, read, read);
   return useMemo(() => {
-    if (!invoices || !payments) return null;
+    if (!data) return null;
     const ids = new Set((businesses ?? []).map((b) => b.id));
     const own = <T extends { businessId: string }>(rows: T[]) => rows.filter((r) => ids.has(r.businessId));
-    return { invoices: own(invoices), payments: own(payments), failed };
-  }, [invoices, payments, businesses, failed]);
+    return { invoices: own(data.invoices), payments: own(data.payments), failed: data.failed };
+  }, [data, businesses]);
 }
 
 /** How far back the Invoices screen loads deposits when there's nothing synced to start from. */
 const INVOICE_DEFAULT_DAYS = 90;
+/** How far back the Invoices screen checks payments against deposits, unless asked for all of them. */
+const INVOICE_REVIEW_MONTHS = 12;
 
 /**
- * A business's invoices checked against its deposits (reviewInvoices). Loads transactions from the earliest
- * day a deposit for its invoices could be on: the first invoice's issue date or the first payment's window.
- * Null while loading.
+ * A business's invoices checked against its deposits (reviewInvoices). Loads transactions from the earliest day a
+ * deposit for its invoices could be on (the first invoice's issue date or the first payment's window), but no
+ * further back than INVOICE_REVIEW_MONTHS unless `allPayments`: the payments whose deposit could be before that
+ * aren't checked (review.older), and `since` is the day it loads from then. Null while loading.
  */
-export function useInvoiceReview(businessId: string | undefined) {
+export function useInvoiceReview(businessId: string | undefined, allPayments = false) {
   const { accountsById, categories, profile } = useFinance();
   const data = useInvoiceData();
   const today = todayISO();
-  const from = useMemo(() => {
+  const first = useMemo(() => {
     if (!data || !businessId) return null;
     const days = [
       ...data.invoices.filter((i) => i.businessId === businessId).map((i) => i.issueDate),
@@ -421,8 +545,11 @@ export function useInvoiceReview(businessId: string | undefined) {
     ].sort();
     return days[0] ?? addDays(today, -INVOICE_DEFAULT_DAYS);
   }, [data, businessId, today]);
+  const windowStart = `${addMonths(monthKey(today), -INVOICE_REVIEW_MONTHS)}-01`;
+  const since = first && !allPayments && first < windowStart ? windowStart : null;
+  const from = since ?? first;
   // Nothing to start from yet: an empty range far in the future rather than a hook called conditionally.
-  const transactions = useTransactions(from ? { from, to: '9999-12-31' } : { from: '9999-12-31', to: '9999-12-31' });
+  const transactions = useTransactions(from ? { from, to: LAST_DAY } : NO_RANGE);
   const businesses = profile?.businesses;
   const dismissed = profile?.dismissedPaymentChecks;
   const review = useMemo(() => {
@@ -437,9 +564,10 @@ export function useInvoiceReview(businessId: string | undefined) {
       categories,
       dismissedPayments: dismissed,
       today,
+      since: since ?? undefined,
     });
-  }, [data, transactions, businessId, accountsById, businesses, categories, dismissed, today]);
-  return review && data ? { review, data } : null;
+  }, [data, transactions, businessId, accountsById, businesses, categories, dismissed, today, since]);
+  return review && data ? { review, data, since } : null;
 }
 
 /**

@@ -55,7 +55,9 @@ export default function InvoicesScreen() {
     if (params.b) navigation.setParams({ b: undefined });
   }, [params.b, navigation]);
   const business = businesses.find((b) => b.id === selected) ?? businesses[0];
-  const result = useInvoiceReview(business?.id);
+  // A year of payments is checked against deposits; older ones only when asked (they load more history).
+  const [allPayments, setAllPayments] = useState(false);
+  const result = useInvoiceReview(business?.id, allPayments);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   // This business's only: another business can have an invoice with the same ID.
@@ -330,6 +332,14 @@ export default function InvoicesScreen() {
                 {review.unflagged.other.count === 1 ? 'it' : 'them'} checked.
               </ThemedText>
             ) : null}
+            {review.older && result.since ? (
+              <View style={styles.older}>
+                <ThemedText type="caption" style={{ flexShrink: 1 }}>
+                  {review.older} payment{review.older === 1 ? '' : 's'} whose deposit could be before {formatDay(result.since)} {review.older === 1 ? 'isn’t' : 'aren’t'} checked against deposits.
+                </ThemedText>
+                <Button size="sm" variant="ghost" label="Check older payments" onPress={() => setAllPayments(true)} />
+              </View>
+            ) : null}
             {result.data.invoices.some((i) => i.businessId === business.id) ? (
               <ThemedText type="caption">
                 Latest invoice update {formatTime(Math.max(...result.data.invoices.filter((i) => i.businessId === business.id).map((i) => i.updatedAt)))}.
@@ -477,4 +487,5 @@ const styles = StyleSheet.create({
   candidate: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, flexWrap: 'wrap' },
   actions: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two },
   amounts: { flexDirection: 'row', gap: Spacing.two, flexWrap: 'wrap' },
+  older: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: Spacing.two },
 });

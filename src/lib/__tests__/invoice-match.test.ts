@@ -4,6 +4,8 @@ import { depositWindow, invoiceBalances, isBusinessDeposit, nameMatchesClient, p
 import { newWebhookSecret, syncStatus, webhookUrl, WEBHOOK_SECRET } from '../invoice-sync';
 import type { AccountType, Invoice, InvoicePayment, Transaction } from '../types';
 
+import { reviewInvoices as referenceReviewInvoices } from './invoice-match-reference';
+
 const personal = defaultCategories();
 const categories = [...personal, ...missingBusinessCategories(personal)];
 const accountsById = new Map<string, { businessId: string | null; currency: 'CAD' | 'USD'; type: AccountType }>([
@@ -59,8 +61,15 @@ const pay = (id: string, invoiceId: string, amountCents: number, date: string, m
   ...patch,
 });
 
+/** reviewInvoices as it was before it was made fast: every test checks the two agree. */
+function sameAsBefore(input: InvoiceReviewInput) {
+  const { older, ...result } = reviewInvoices(input);
+  expect(result).toEqual(referenceReviewInvoices(input));
+  return { ...result, older };
+}
+
 const review = (patch: Partial<InvoiceReviewInput>) =>
-  reviewInvoices({ businessId: 'acme', invoices: [], payments: [], transactions: [], accountsById, businesses, categories, today: '2026-10-25', ...patch });
+  sameAsBefore({ businessId: 'acme', invoices: [], payments: [], transactions: [], accountsById, businesses, categories, today: '2026-10-25', ...patch });
 
 const ids = (rows: { id: string }[]) => rows.map((r) => r.id);
 
@@ -552,5 +561,79 @@ describe('invoice sync set-up', () => {
   it('reports what’s come in for a business', () => {
     expect(syncStatus([inv('a', 1, { updatedAt: 5 }), inv('b', 1, { updatedAt: 9 }), inv('c', 1, { businessId: 'other', updatedAt: 20 })], 'acme')).toEqual({ count: 2, latestUpdatedAt: 9 });
     expect(syncStatus([], 'acme')).toEqual({ count: 0, latestUpdatedAt: null });
+  });
+});
+
+/** A small seeded random generator, so a failure can be run again. */
+function random(seed: number) {
+  let x = seed;
+  return () => {
+    x = (x * 1103515245 + 12345) % 2147483648;
+    return x / 2147483648;
+  };
+}
+
+/** Payments and deposits made up at random: amounts from a few values, so several add up to one deposit. */
+function made(seed: number, size: number) {
+  const r = random(seed);
+  const pick = <T,>(list: readonly T[]) => list[Math.floor(r() * list.length)];
+  const day = (n: number) => new Date(Date.UTC(2026, 0, 1 + n)).toISOString().slice(0, 10);
+  const span = Math.max(30, size * 2);
+  const clients = [
+    { id: 'c-ryan', name: 'Ryan Xu' },
+    { id: 'c-acme', name: 'Acme Corporation' },
+    { id: 'c-zoe', name: 'Zoë Tremblay' },
+  ];
+  const amounts = [1000, 2000, 2500, 3000, 4500, 5000, 7500, 10000];
+  const methods = ['etransfer', 'cheque', 'card', 'other', 'cash'] as const;
+  const invoices = Array.from({ length: Math.ceil(size / 2) }, (_, i) =>
+    inv(`inv${i}`, pick(amounts) * 2, { client: pick(clients), issueDate: day(Math.floor(r() * span)), status: pick(['sent', 'partial', 'paid'] as const) })
+  );
+  const payments = Array.from({ length: size }, (_, i) => pay(`p${i}`, pick(invoices).id, pick(amounts), day(Math.floor(r() * span)), pick(methods)));
+  const senders = ['E-TRANSFER RYAN XU', 'E-TRANSFER ACME CORP', 'INTERAC E-TRANSFER ZOE T', 'MOBILE DEPOSIT', 'DEPOSIT', 'STRIPE PAYOUT'];
+  const transactions = Array.from({ length: size }, (_, i) => {
+    const amount = r() < 0.4 ? pick(amounts) + pick(amounts) : pick(amounts);
+    const confirmed = r() < 0.05 ? { invoicePaymentIds: [pick(payments).id] } : r() < 0.05 ? { invoiceIds: [pick(invoices).id] } : {};
+    return tx(`t${i}`, day(Math.floor(r() * span)), amount, pick(senders), { accountId: pick(['biz-chq', 'biz-sav', 'biz-usd']), ...confirmed });
+  });
+  return { invoices, payments, transactions };
+}
+
+describe('reviewInvoices at scale', () => {
+  it('finds exactly what it found before, on made-up books of every size', () => {
+    for (let seed = 1; seed <= 40; seed++) {
+      const books = made(seed, 5 + (seed % 8) * 10);
+      sameAsBefore({ businessId: 'acme', accountsById, businesses, categories, today: '2026-12-31', ...books });
+    }
+  });
+
+  it('reviews 2,000 payments against 2,000 deposits in well under a second or two', () => {
+    const books = made(7, 2000);
+    const started = Date.now();
+    const result = reviewInvoices({ businessId: 'acme', accountsById, businesses, categories, today: '2026-12-31', ...books });
+    const took = Date.now() - started;
+    expect(result.suggestions.length).toBeGreaterThan(0);
+    // Was about 15 s before; a generous budget, so a slow CI machine doesn't fail it.
+    expect(took).toBeLessThan(3000);
+  });
+
+  it('leaves out payments whose deposit could be before the rows loaded, and counts them', () => {
+    const input = {
+      businessId: 'acme',
+      accountsById,
+      businesses,
+      categories,
+      today: '2026-10-25',
+      invoices: [inv('inv1', 1000), inv('inv2', 2000)],
+      payments: [pay('p1', 'inv1', 1000, '2026-09-03'), pay('p2', 'inv2', 2000, '2026-09-20')],
+      transactions: [tx('t2', '2026-09-21', 2000, 'E-TRANSFER RYAN XU')],
+    };
+    const all = reviewInvoices(input);
+    expect(all.older).toBe(0);
+    expect(all.paidNoDeposit.map((x) => x.payment.id)).toEqual(['p1']);
+    const recent = reviewInvoices({ ...input, since: '2026-09-01' });
+    expect(recent.older).toBe(1);
+    expect(recent.paidNoDeposit).toEqual([]);
+    expect(recent.suggestions.map((x) => x.payments[0].id)).toEqual(['p2']);
   });
 });

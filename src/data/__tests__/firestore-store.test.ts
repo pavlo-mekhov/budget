@@ -5,7 +5,8 @@ import { createFirestoreStore } from '../firestore-store';
 // Only what the background writes touch: each write returns the promise the test gives it.
 let mockNextWrite: () => Promise<void> = () => Promise.resolve();
 // The last listener a test's watch set up, to hand it snapshots.
-let mockSnapshot: ((snap: { docs: { id: string; data: () => object }[] }) => void) | null = null;
+type MockDoc = { id: string; data: () => object };
+let mockSnapshot: ((snap: { docs: MockDoc[]; docChanges?: () => { type: string; doc: MockDoc }[] }) => void) | null = null;
 let mockAutoId = 0;
 jest.mock('firebase/firestore', () => ({
   collection: (...path: unknown[]) => ({ path }),
@@ -14,6 +15,9 @@ jest.mock('firebase/firestore', () => ({
   setDoc: () => mockNextWrite(),
   updateDoc: () => mockNextWrite(),
   deleteDoc: () => mockNextWrite(),
+  query: (...args: unknown[]) => ({ args }),
+  where: (...args: unknown[]) => ({ args }),
+  orderBy: (...args: unknown[]) => ({ args }),
   onSnapshot: (_q: unknown, next: typeof mockSnapshot) => {
     mockSnapshot = next;
     return () => undefined;
@@ -125,5 +129,26 @@ describe('createFirestoreStore: the receipt log shows its own writes at once', (
   it('refuses an entry the rules would refuse, before writing', async () => {
     const store = createFirestoreStore({} as Firestore, 'u1', {});
     await expect(store.addReceiptLogEntry({ year: 2026, categoryId: 'gas', cents: 0 })).rejects.toThrow(/can’t be saved/);
+  });
+});
+
+describe('createFirestoreStore: transactions keep their objects across snapshots', () => {
+  const row = (id: string, cents: number) => ({ id, data: () => ({ date: '2026-10-01', amountCents: cents, description: id }) });
+
+  it('reads again only the rows a snapshot says changed, and drops removed ones', () => {
+    const store = createFirestoreStore({} as Firestore, 'u1', {});
+    const seen: { id: string; amountCents: number }[][] = [];
+    store.watchTransactions({ from: '2026-10-01', to: '2026-10-31' }, (rows) => seen.push(rows));
+    const a = row('a', 100);
+    const b = row('b', 200);
+    mockSnapshot!({ docs: [a, b], docChanges: () => [{ type: 'added', doc: a }, { type: 'added', doc: b }] });
+    const b2 = row('b', 250);
+    mockSnapshot!({ docs: [a, b2], docChanges: () => [{ type: 'modified', doc: b2 }] });
+    expect(seen[1][0]).toBe(seen[0][0]);
+    expect(seen[1][1]).not.toBe(seen[0][1]);
+    expect(seen[1].map((t) => t.amountCents)).toEqual([100, 250]);
+    mockSnapshot!({ docs: [b2], docChanges: () => [{ type: 'removed', doc: a }] });
+    expect(seen[2].map((t) => t.id)).toEqual(['b']);
+    expect(seen[2][0]).toBe(seen[1][1]);
   });
 });

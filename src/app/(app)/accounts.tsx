@@ -20,7 +20,10 @@ export default function AccountsScreen() {
   const theme = useTheme();
   const { isCompact } = useBreakpoint();
   const { accounts, store } = useFinance();
-  const balances = useAccountBalances();
+  // A year of statements is checked against each other; older ones only when asked (they load more history).
+  const [allStatements, setAllStatements] = useState(false);
+  const balances = useAccountBalances(allStatements);
+  const olderStatements = [...(balances?.values() ?? [])].reduce((n, b) => n + b.statements.older, 0);
   const [editing, setEditing] = useState<Account | null>(null);
   const [creating, setCreating] = useState(false);
   const [confirmDialog, confirm] = useConfirm();
@@ -126,6 +129,14 @@ export default function AccountsScreen() {
               </View>
             ))}
           </Card>
+          {olderStatements ? (
+            <View style={styles.older}>
+              <ThemedText type="small" themeColor="textSecondary" style={{ flexShrink: 1 }}>
+                {olderStatements} statement{olderStatements === 1 ? '' : 's'} from over a year ago {olderStatements === 1 ? 'isn’t' : 'aren’t'} checked against the one before.
+              </ThemedText>
+              <Button size="sm" variant="ghost" label="Check older statements" onPress={() => setAllStatements(true)} />
+            </View>
+          ) : null}
 
           <Card>
             <ThemedText type="heading">About bank linking</ThemedText>
@@ -204,4 +215,5 @@ const styles = StyleSheet.create({
   // Lined up with the name, past the icon and its gap.
   statementCheck: { marginLeft: 36 + 12 },
   accountActions: { flexDirection: 'row', gap: Spacing.one, flexWrap: 'wrap' },
+  older: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: Spacing.two },
 });

@@ -9,13 +9,13 @@ import { TaxSetAsideCard, YearEndPackCard } from '@/components/tax';
 import { ThemedText } from '@/components/themed-text';
 import { Button, Card, ChipGroup, Divider, EmptyState, Grid, InlineError, Money, Screen } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
-import { useAccountBalances, useFinance, useInvoiceData, useReceiptLog, useReceiptTaxes, useTransactions, type InvoiceData } from '@/data/finance';
+import { planRange, useBalancesNow, useFinance, useInvoiceData, useReceiptLog, useReceiptTaxes, useTransactions, type InvoiceData } from '@/data/finance';
 import { useTheme } from '@/hooks/use-theme';
 import { toBusinessCategories } from '@/lib/business';
 import { summarizeBusiness } from '@/lib/business-summary';
 import { hstRows, smallSupplier } from '@/lib/hst';
 import { categoryWrites, expandSplits } from '@/lib/splits';
-import { formatDay, formatMonth, todayISO } from '@/lib/dates';
+import { addDays, formatDay, formatMonth, todayISO } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
 import { invoiceBasisFrom, revenueBasisIn, revenueBasisOf } from '@/lib/revenue-basis';
 import { taxReserve, taxReserveYears, taxYears } from '@/lib/tax-reserve';
@@ -44,24 +44,24 @@ export default function BusinessScreen() {
   const [year, setYear] = useState(thisYear);
   // The tax set-aside is as of today, whatever year is shown: these years' tax may still be due.
   const reserveYears = useMemo(() => taxYears(today), [today]);
-  // From April 1 of the year before, for the small-supplier test's four quarters ending in Q1 (which also
-  // covers MAX_TRANSFER_DAYS before Jan 1), to MAX_TRANSFER_DAYS after the year, so a transfer linked
-  // across Jan 1 finds its other side. One range covers the set-aside's years too, so it starts
-  // MAX_TRANSFER_DAYS before the first of them (all of last year until its tax is due April 30) and ends
-  // after this year, also for a past year shown.
-  const range = useMemo(() => {
-    const day = (y: string, month: number, d: number) => new Date(Date.UTC(Number(y), month, d)).toISOString().slice(0, 10);
-    const from = [`${Number(year) - 1}-04-01`, day(reserveYears[0], 0, 1 - MAX_TRANSFER_DAYS)].sort()[0];
-    return { from, to: day(thisYear, 11, 31 + MAX_TRANSFER_DAYS) };
-  }, [year, reserveYears, thisYear]);
+  // The year shown: from April 1 of the year before, for the small-supplier test's four quarters ending in Q1
+  // (which also covers MAX_TRANSFER_DAYS before Jan 1), to MAX_TRANSFER_DAYS after the year, so a transfer
+  // linked across Jan 1 finds its other side.
+  const range = useMemo(() => ({ from: `${Number(year) - 1}-04-01`, to: addDays(`${year}-12-31`, MAX_TRANSFER_DAYS) }), [year]);
   const transactions = useTransactions(range);
   const parts = useMemo(() => (transactions ? expandSplits(transactions) : null), [transactions]);
   const receipts = useReceiptTaxes(transactions);
-  // Waited for only while a business counts revenue from invoices: the rest never need them.
-  const invoiceData = useInvoiceData();
+  // The set-aside's years, apart: the same range whatever year is shown, and the Plan tab's, so the two share it.
+  // It starts MAX_TRANSFER_DAYS before the first of them (all of last year until its tax is due April 30).
+  const reserveRange = useMemo(() => planRange(today, true), [today]);
+  const reserveTransactions = useTransactions(reserveRange);
+  const reserveParts = useMemo(() => (reserveTransactions ? expandSplits(reserveTransactions) : null), [reserveTransactions]);
+  const reserveReceipts = useReceiptTaxes(reserveTransactions);
   // For the year-end pack's paper receipts; the pack doesn't wait for it.
   const receiptLog = useReceiptLog();
   const anyOnInvoices = businesses.some((b) => revenueBasisOf(b) === 'invoices');
+  // Waited for only while a business counts revenue from invoices: the rest never need them.
+  const invoiceData = useInvoiceData(anyOnInvoices);
   const invoiceSet = anyOnInvoices ? invoiceData : NO_INVOICES;
   const invoices = invoiceSet?.invoices ?? null;
   const payments = invoiceSet?.payments ?? NO_INVOICES.payments;
@@ -89,28 +89,30 @@ export default function BusinessScreen() {
   // The set-aside is the person's, across every business. The tax savings account picked in Settings
   // counts while it's still there and is an asset in CAD, as the amounts are; its balance is the one now
   // (the stored one until the transactions since have loaded).
-  const balances = useAccountBalances();
   const savingsId = profile?.taxSavingsAccountId;
   const savingsAccount = savingsId ? accountsById.get(savingsId) : undefined;
   const savings = savingsAccount && savingsAccount.currency === 'CAD' && !isLiability(savingsAccount) ? savingsAccount : undefined;
-  const savingsCents = savings ? (balances?.get(savings.id)?.now?.cents ?? savings.balanceCents) : null;
+  // Only that account's balance: no other account's history, nor statements.
+  const balanceIds = useMemo(() => (savings ? [savings.id] : []), [savings]);
+  const balances = useBalancesNow(balanceIds);
+  const savingsCents = savings ? (balances?.get(savings.id)?.cents ?? savings.balanceCents) : null;
   const percent = profile?.taxSetAsidePercent;
   const reserve = useMemo(() => {
-    if (!parts || !invoices || (registered && !receipts)) return null;
+    if (!reserveParts || !invoices || (registered && !reserveReceipts)) return null;
     const years = taxReserveYears({
       years: reserveYears,
-      parts,
+      parts: reserveParts,
       categories,
       accountsById,
       businesses,
       registration,
-      receipts: receipts ?? new Map(),
+      receipts: reserveReceipts ?? new Map(),
       invoices,
       payments,
       known: hst ? { year, hst } : null,
     });
     return taxReserve({ years, registration, businesses, today, percent, savingsCents });
-  }, [parts, invoices, payments, registered, receipts, hst, registration, businesses, categories, accountsById, year, reserveYears, today, percent, savingsCents]);
+  }, [reserveParts, invoices, payments, registered, reserveReceipts, hst, registration, businesses, categories, accountsById, year, reserveYears, today, percent, savingsCents]);
   const buildPack =
     parts && receipts && invoices
       ? () =>

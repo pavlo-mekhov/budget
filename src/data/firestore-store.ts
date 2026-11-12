@@ -233,7 +233,16 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
     },
     watchTransactions(range: DateRange, cb) {
       const q = query(col('transactions'), where('date', '>=', range.from), where('date', '<=', range.to), orderBy('date', 'desc'));
-      return onSnapshot(q, (s) => cb(s.docs.map((d) => fromDoc<Transaction>(d))));
+      // Only the rows that changed are read again: the others keep their objects, so screens' memos built on
+      // them hold, and one categorized row doesn't mean decoding a year of them.
+      const rows = new Map<string, Transaction>();
+      return onSnapshot(q, (s) => {
+        for (const change of s.docChanges()) {
+          if (change.type === 'removed') rows.delete(change.doc.id);
+          else rows.set(change.doc.id, fromDoc<Transaction>(change.doc));
+        }
+        cb(s.docs.map((d) => rows.get(d.id) ?? fromDoc<Transaction>(d)));
+      });
     },
     async getTransactionsOn(dates) {
       // Only one field filtered, so the automatic single-field index serves it (no composite index).
