@@ -167,11 +167,26 @@ function InviteForm({ business }: { business: BusinessAccess }) {
   const [email, setEmail] = useState('');
   const [role, setRole] = useState<MemberRole>('editor');
   const [sending, setSending] = useState(false);
+  const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [link, setLink] = useState<(InviteLink & { email: string }) | null>(null);
   // Invitations wait until the owner's personal-card business expenses are in the business (the mirrors), so a
   // member sees the same totals as the owner.
   const ready = mode === 'demo' || business.mirrorsSyncedAt !== undefined;
+
+  // Copies the owner's personal-card business expenses into each business they own (syncMirrors); the business
+  // document's mirrorsSyncedAt then opens invitations here.
+  async function syncMirrors() {
+    setSyncing(true);
+    setError(null);
+    try {
+      await sharing.syncMirrors();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Couldn’t share them. Check your connection and try again.');
+    } finally {
+      setSyncing(false);
+    }
+  }
 
   async function invite() {
     const address = inviteEmail(email);
@@ -192,7 +207,10 @@ function InviteForm({ business }: { business: BusinessAccess }) {
     <View style={styles.section}>
       <ThemedText type="smallBold">Invite someone</ThemedText>
       {!ready ? (
-        <Badge status="info" label="Invitations open once your business expenses paid from personal cards are shared with the business." />
+        <>
+          <Badge status="info" label="Invitations open once your business expenses paid from personal cards are shared with the business." />
+          <Button size="sm" label="Share them now" loading={syncing} disabled={syncing} onPress={syncMirrors} style={{ alignSelf: 'flex-start' }} />
+        </>
       ) : null}
       <TextField
         label="Their email"

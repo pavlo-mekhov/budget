@@ -244,8 +244,11 @@ export interface Transaction {
   description: string;
   categoryId: string | null;
   notes: string;
-  /** 'transfer': created as the other side of a transfer, in an account with no statement for it. */
-  source: 'manual' | 'demo' | 'transfer' | ImportFormat;
+  /**
+   * 'transfer': created as the other side of a transfer, in an account with no statement for it. 'mirror': a
+   * business's read-only copy of a member's personal-card business expense (see mirrorOf).
+   */
+  source: 'manual' | 'demo' | 'transfer' | 'mirror' | ImportFormat;
   /** User confirmed this is not a duplicate charge. */
   notDuplicate?: boolean;
   /** The ImportBatch that added it. Unset for rows added by hand, or imported before batches existed. */
@@ -289,6 +292,15 @@ export interface Transaction {
   notInvoicePayment?: boolean;
   /** Payments ("payment:<id>") and invoices ("invoice:<id>") the user said this deposit isn't for. */
   notInvoiceMatch?: string[];
+  /**
+   * Mirrors only (source 'mirror', businesses/{b}/transactions/m-{uid}-{transactionId}): the business's portion of
+   * member `uid`'s own row `transactionId`, which only they can see and change. Written by the Cloud Functions
+   * (functions/src/mirror.ts) on the made-up account paidByAccountId(b, uid, currency); the app leaves out the
+   * viewer's own, as it counts their row itself.
+   */
+  mirrorOf?: { uid: string; transactionId: string };
+  /** Mirrors only: the currency of the account the member paid from. */
+  currency?: Currency;
   createdAt: number;
 }
 
@@ -444,16 +456,16 @@ export interface BusinessDoc extends Business {
   registrationCovers: number;
   /** As Profile.dismissedPaymentChecks, for this business's payments (moved here from the profile). */
   dismissedPaymentChecks?: string[];
+  /**
+   * When the owner's personal-card expenses filed to it were last all mirrored into it (syncMirrors, or the migration's
+   * end). Unset: never, and invitations wait for it (a member would see the business without them).
+   */
+  mirrorsSyncedAt?: number;
   /** 'migrating' while migrateToSharedBusinesses copies it, then 'active'; 'rolledBack' once copied back to the profile. */
   status: 'migrating' | 'active' | 'rolledBack';
   createdAt: number;
   /** The uid whose profile it was copied from, when the migration made it. */
   migratedFrom?: string;
-  /**
-   * When the owner's business expenses paid from personal cards were last copied in (mirrors, the syncMirrors
-   * function). Unset: never, and invitations wait for it (a member would see the business without them).
-   */
-  mirrorsSyncedAt?: number;
   schema: 1;
 }
 

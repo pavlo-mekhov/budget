@@ -6,7 +6,7 @@
 import { initializeTestEnvironment, type RulesTestEnvironment } from '@firebase/rules-unit-testing';
 import { deleteApp, initializeApp, type FirebaseApp } from 'firebase/app';
 import { applyActionCode, connectAuthEmulator, createUserWithEmailAndPassword, getAuth, sendEmailVerification, type Auth } from 'firebase/auth';
-import { collectionGroup, connectFirestoreEmulator, deleteDoc, doc, getDoc, getDocs, getFirestore, query, setDoc, updateDoc, where, type Firestore } from 'firebase/firestore';
+import { collectionGroup, connectFirestoreEmulator, deleteDoc, deleteField, doc, getDoc, getDocs, getFirestore, query, setDoc, updateDoc, where, type Firestore } from 'firebase/firestore';
 import { connectFunctionsEmulator, getFunctions, httpsCallable } from 'firebase/functions';
 
 const PROJECT = 'demo-budget';
@@ -78,7 +78,7 @@ const business = async (id: string) => {
   await env.withSecurityRulesDisabled(async (ctx) => {
     data = (await getDoc(doc(ctx.firestore() as unknown as Firestore, `businesses/${id}`))).data() ?? {};
   });
-  return data as { ownerUid: string; ownerName: string; members: Record<string, { role: string; email: string | null }>; memberUids: string[]; hst: unknown };
+  return data as { mirrorsSyncedAt?: number; ownerUid: string; ownerName: string; members: Record<string, { role: string; email: string | null }>; memberUids: string[]; hst: unknown };
 };
 
 const tx = { accountId: 'acme-chq', date: '2026-10-01', amountCents: -100, description: 'Paper', categoryId: null, notes: '', source: 'manual', createdAt: 1 };
@@ -101,11 +101,14 @@ it('invites, accepts once confirmed, gives the role’s access, and takes it awa
   const { id } = await pat.call<{ id: string }>('createBusiness', { name: 'Acme' });
   await setDoc(doc(pat.db, `businesses/${id}/transactions/t1`), tx);
 
-  // Not until the owner's personal-card expenses are in the business (syncMirrors sets mirrorsSyncedAt).
-  expect(await outcome(pat.call('inviteMember', { businessId: id, email: 'sam@example.com', role: 'viewer' }))).toBe('functions/failed-precondition');
+  // A new business has nothing to mirror yet, so it's open at once. One whose owner's personal-card expenses aren't
+  // all in it yet (a migrated one, before syncMirrors) isn't, until syncMirrors has run.
+  expect(typeof (await business(id)).mirrorsSyncedAt).toBe('number');
   await env.withSecurityRulesDisabled(async (ctx) => {
-    await updateDoc(doc(ctx.firestore() as unknown as Firestore, `businesses/${id}`), { mirrorsSyncedAt: Date.now() });
+    await updateDoc(doc(ctx.firestore() as unknown as Firestore, `businesses/${id}`), { mirrorsSyncedAt: deleteField() });
   });
+  expect(await outcome(pat.call('inviteMember', { businessId: id, email: 'sam@example.com', role: 'viewer' }))).toBe('functions/failed-precondition');
+  await pat.call('syncMirrors', {});
 
   const sam = await person('sam', 'sam@example.com');
   await setDoc(doc(sam.db, `users/${sam.uid}`), { displayName: 'Sam', layout: 2 });
@@ -165,9 +168,6 @@ it('hands a business on to a member: the old owner stays as a bookkeeper, and it
   await setDoc(doc(lee.db, `users/${lee.uid}`), { displayName: 'Lee', layout: 2, hst: { registered: true, method: 'regular', quickRate: null, period: 'annual', registeredFrom: null } });
   const { id } = await lee.call<{ id: string }>('createBusiness', { name: 'Studio' });
   expect((await business(id)).hst).toEqual(expect.objectContaining({ registered: true }));
-  await env.withSecurityRulesDisabled(async (ctx) => {
-    await updateDoc(doc(ctx.firestore() as unknown as Firestore, `businesses/${id}`), { mirrorsSyncedAt: Date.now() });
-  });
   const kim = await person('kim', 'kim@example.com');
   await setDoc(doc(kim.db, `users/${kim.uid}`), { displayName: 'Kim', ownNames: ['Kimberly Ho'], layout: 2 });
 
@@ -206,9 +206,6 @@ it('takes someone who deletes their account out of the businesses shared with th
   const ann = await person('ann', 'ann@example.com');
   await setDoc(doc(ann.db, `users/${ann.uid}`), { displayName: 'Ann', layout: 2 });
   const { id } = await ann.call<{ id: string }>('createBusiness', { name: 'Bakery' });
-  await env.withSecurityRulesDisabled(async (ctx) => {
-    await updateDoc(doc(ctx.firestore() as unknown as Firestore, `businesses/${id}`), { mirrorsSyncedAt: Date.now() });
-  });
   const ben = await person('ben', 'ben@example.com');
   await setDoc(doc(ben.db, `users/${ben.uid}`), { displayName: 'Ben', layout: 2 });
   const { inviteId } = await ann.call<{ inviteId: string }>('inviteMember', { businessId: id, email: 'ben@example.com', role: 'viewer' });

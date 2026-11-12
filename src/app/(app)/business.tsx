@@ -14,6 +14,7 @@ import { useTheme } from '@/hooks/use-theme';
 import { toBusinessCategories } from '@/lib/business';
 import { summarizeBusiness } from '@/lib/business-summary';
 import { hstRows, smallSupplier } from '@/lib/hst';
+import { isMirror } from '@/lib/mirrors';
 import { categoryWrites, expandSplits, rowIdOf } from '@/lib/splits';
 import { formatDay, formatMonth, todayISO } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
@@ -169,7 +170,8 @@ export default function BusinessScreen() {
     setError(null);
     try {
       // A split row's parts are re-filed inside its splits.
-      const mapped = toBusinessCategories(summary.onPersonalCategories, categories);
+      // Not a mirror: the business's copy of someone's own row, which only they re-file.
+      const mapped = toBusinessCategories(summary.onPersonalCategories.filter((t) => !isMirror(t)), categories);
       await store.updateTransactions(categoryWrites(mapped, transactions));
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Couldn’t re-file them.');

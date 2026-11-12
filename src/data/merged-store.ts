@@ -1,5 +1,6 @@
 import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
+import { isMirror, withoutOwnMirrors } from '@/lib/mirrors';
 import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, NewTransaction, Role, Rule, Transaction } from '@/lib/types';
 
 import { PERSONAL, type CrossSpaceWrites, type PersonalStore, type SpaceKey, type SpaceStore } from './space-store';
@@ -24,8 +25,13 @@ export interface MergedOptions {
   roles: Map<string, Role>;
   /** Moves an account and everything on it to another space (SharingStore.moveAccount; null: personal). */
   moveAccount?: (accountId: string, from: string | null, to: string | null) => Promise<void>;
-  /** Writes across spaces in one batch (FinanceRoot.across): the two sides of a transfer between them. */
-  across?: CrossSpaceWrites;
+  /** The signed-in user's uid: their own rows' mirrors in a business (lib/mirrors.ts) are left out, as their rows count. */
+  viewer?: string;
+  /**
+   * Writes across spaces in one batch (FinanceRoot.across): the two sides of a transfer between them. Required, so
+   * a store can't be made that writes such a pair as two separate writes, or can't add one at all.
+   */
+  across: CrossSpaceWrites;
   /**
    * Watches one space's transactions in a range. The provider passes its per-space TransactionCache, so every merged
    * store of a session shares one listener per space and range. Unset: the space store's own watch.
@@ -117,7 +123,7 @@ const byCreatedAt = (a: { createdAt: number }, b: { createdAt: number }) => a.cr
 const byDateDesc = (a: { date: string }, b: { date: string }) => b.date.localeCompare(a.date);
 
 export function createMergedStore(personal: PersonalStore, spaces: Map<string, SpaceStore>, options: MergedOptions): MergedStore {
-  const { layout, roles, moveAccount, across } = options;
+  const { layout, roles, moveAccount, across, viewer } = options;
   const watchSpaceRows = options.watchTransactions ?? ((space: SpaceKey, range: DateRange, cb: (rows: Transaction[]) => void) => storeOf(space).watchTransactions(range, cb));
   const keys: SpaceKey[] = [PERSONAL, ...spaces.keys()];
   const storeOf = (key: SpaceKey): SpaceStore => (key === PERSONAL ? personal : (spaces.get(key) ?? personal));
@@ -223,9 +229,20 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
   }
 
   const indexAccounts = (bySpace: Map<SpaceKey, Account[]>) => mergeById(bySpace).spaceOf.forEach((key, id) => accountSpace.set(id, key));
+  /** Mirrors shown: read-only, so a write to one is refused here with a reason rather than by the rules. */
+  const mirrorIds = new Set<string>();
   const indexTransactions = (spaceOf: Map<string, SpaceKey>, rows: Transaction[]) => {
     spaceOf.forEach((key, id) => txSpace.set(id, key));
-    for (const t of rows) if (t.receiptId) receiptSpace.set(t.receiptId, spaceOf.get(t.id) ?? PERSONAL);
+    for (const t of rows) {
+      if (t.receiptId) receiptSpace.set(t.receiptId, spaceOf.get(t.id) ?? PERSONAL);
+      if (isMirror(t)) mirrorIds.add(t.id);
+    }
+  };
+  /** Each space's rows less the mirrors of the viewer's own rows, which count among the viewer's (lib/mirrors.ts). */
+  const withoutOwn = (bySpace: Map<SpaceKey, Transaction[]>) =>
+    viewer ? new Map([...bySpace].map(([key, rows]) => [key, key === PERSONAL ? rows : withoutOwnMirrors(rows, viewer)])) : bySpace;
+  const assertNotMirror = (id: string) => {
+    if (mirrorIds.has(id)) throw new Error('This is a copy of a business expense someone paid personally: only they can change it, from their own transactions.');
   };
 
   async function accountSpaceOf(accountId: string): Promise<SpaceKey> {
@@ -356,7 +373,7 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
   async function readRows(read: (store: SpaceStore) => Promise<Transaction[]>): Promise<Transaction[]> {
     const found = await Promise.all(keys.map(async (key) => [key, await read(storeOf(key))] as const));
     const legacy = layout === 2 && spaces.size ? legacyOf((await readEach<Account[]>((s, cb) => s.watchAccounts(cb))).get(PERSONAL) ?? []) : new Set<string>();
-    const { rows, spaceOf } = mergeById(withoutLegacy(new Map(found), legacy));
+    const { rows, spaceOf } = mergeById(withoutOwn(withoutLegacy(new Map(found), legacy)));
     indexTransactions(spaceOf, rows);
     return rows;
   }
@@ -408,7 +425,7 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
       return watchWithoutLegacy<Transaction>(
         (emit) => watchEach<Transaction[]>((_s, key, next) => watchSpaceRows(key, range, next), emit),
         (bySpace) => {
-          const { rows, spaceOf } = mergeById(bySpace);
+          const { rows, spaceOf } = mergeById(withoutOwn(bySpace));
           indexTransactions(spaceOf, rows);
           cb(rows.sort(byDateDesc));
         }
@@ -498,6 +515,7 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
       await freeAcrossSpaces();
     },
     async updateTransaction(id, patch) {
+      assertNotMirror(id);
       const from = await txSpaceOf(id);
       if (patch.accountId !== undefined && spaces.size) {
         const to = await accountSpaceOf(patch.accountId);
@@ -506,6 +524,7 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
       await storeOf(from).updateTransaction(id, patch);
     },
     async updateTransactions(writes) {
+      writes.forEach((w) => assertNotMirror(w.id));
       if (!spaces.size) return personal.updateTransactions(writes);
       const placed = await Promise.all(writes.map(async (w) => ({ ...w, space: await txSpaceOf(w.id) })));
       const inSpaces = new Set(placed.map((w) => w.space));
@@ -513,16 +532,14 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
       for (const { space, patch } of placed) if (patch.transferId) refuseLinkAcross(space, placedSpace.get(patch.transferId) ?? (await txSpaceOf(patch.transferId)));
       if (inSpaces.size === 1) return storeOf(placed[0].space).updateTransactions(writes);
       // The two sides of a transfer between the user's money and a business's: one batch, as within a space.
-      if (across) return across.updateTransactions(placed);
-      for (const key of inSpaces) await storeOf(key).updateTransactions(placed.filter((w) => w.space === key));
+      return across.updateTransactions(placed);
     },
     async addTransferSide(side, original) {
       if (!spaces.size) return personal.addTransferSide(side, original);
       const [sideSpace, originalSpace] = await Promise.all([accountSpaceOf(side.accountId), txSpaceOf(original.id)]);
       refuseLinkAcross(sideSpace, originalSpace);
       if (sideSpace === originalSpace) await storeOf(sideSpace).addTransferSide(side, original);
-      else if (across) await across.addTransferSide(side, sideSpace, original, originalSpace);
-      else throw new Error('A transfer between your own and a business’s accounts can’t be added here.');
+      else await across.addTransferSide(side, sideSpace, original, originalSpace);
       txSpace.set(side.id, sideSpace);
     },
     async restoreTransaction(row, relink) {
@@ -531,22 +548,21 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
       const rowSpace = await accountSpaceOf(row.accountId);
       const relinkSpace = relink ? await txSpaceOf(relink.id) : rowSpace;
       if (!relink || relinkSpace === rowSpace) await storeOf(rowSpace).restoreTransaction(row, relink);
-      else if (across) await across.restoreTransaction(row, rowSpace, relink, relinkSpace);
-      else {
-        await storeOf(rowSpace).restoreTransaction(row);
-        await storeOf(relinkSpace).updateTransactions([relink]);
-      }
+      else await across.restoreTransaction(row, rowSpace, relink, relinkSpace);
       txSpace.set(row.id, rowSpace);
     },
     async recategorize(ids, categoryId) {
-      await bySpace(ids, (store, group) => store.recategorize(group, categoryId));
+      // A rule learned from a row re-files the rows like it on screen; a mirror among them is its payer's to file.
+      await bySpace(ids.filter((id) => !mirrorIds.has(id)), (store, group) => store.recategorize(group, categoryId));
     },
     async deleteTransaction(id) {
+      assertNotMirror(id);
       await storeOf(await txSpaceOf(id)).deleteTransaction(id);
     },
 
     canReadReceipts: () => personal.canReadReceipts(),
     async readReceipt(transactionId, file) {
+      assertNotMirror(transactionId);
       const key = await txSpaceOf(transactionId);
       const read = await storeOf(key).readReceipt(transactionId, file);
       receiptSpace.set(read.receiptId, key);

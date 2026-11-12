@@ -9,8 +9,9 @@ import { everydaySpending, forecast, forecastAccounts, recurringKeysToSkip, star
 import type { ReceiptTaxes } from '@/lib/hst';
 import { generateInsights } from '@/lib/insights';
 import { CHEQUE_DAYS_BEFORE, ETRANSFER_DAYS, MATCH_MARGIN_DAYS, reviewInvoices } from '@/lib/invoice-match';
+import { paidByAccounts } from '@/lib/mirrors';
 import { detectRecurring, upcomingCharges } from '@/lib/recurring';
-import { ownAccounts as ownAccountsOf, ownRows } from '@/lib/members';
+import { ownAccounts as ownAccountsOf, ownRows, withFormerMembers } from '@/lib/members';
 import { receiptCategoriesOf, type ReceiptLogCategory, type ReceiptLogEntry } from '@/lib/receipt-log';
 import { revenueBasisOf } from '@/lib/revenue-basis';
 import { reuse } from '@/lib/stable';
@@ -67,6 +68,10 @@ interface FinanceContextValue {
    */
   ownAccounts: Account[];
   categories: Category[];
+  /**
+   * `accounts` by ID, and the made-up accounts other members' mirrors are on ("Paid personally by Sam":
+   * paidByAccounts), which aren't in `accounts`.
+   */
   accountsById: Map<string, Account>;
   categoriesById: Map<string, Category>;
   /** First-time setup failed; until it's retried (or the data shows up anyway) the app can't start. */
@@ -124,6 +129,20 @@ const current = <T,>(tagged: Of<T> | null, root: FinanceRoot | null): T | null =
  */
 function keep<T>(root: FinanceRoot, set: (update: (prev: Of<T> | null) => Of<T>) => void) {
   return (next: T) => set((prev) => ({ root, value: reuse(prev?.root === root ? prev.value : null, next) }));
+}
+
+/**
+ * `value`, with every part holding the same data as the last one returned kept as that object, and that one itself
+ * when nothing changed (reuse): for a value built from several snapshots, made anew whenever any of them changes.
+ * Held in state, not a ref, as a render mustn't read a ref; a new value is set during render, so React renders again
+ * at once with the kept one, before any child sees it.
+ */
+function useStable<T>(value: T): T {
+  const [held, setHeld] = useState({ value, stable: value });
+  if (held.value === value) return held.stable;
+  const stable = reuse(held.stable, value);
+  setHeld({ value, stable });
+  return stable;
 }
 
 /**
@@ -202,12 +221,14 @@ export function FinanceProvider({ children }: PropsWithChildren) {
   }, [root, shared]);
 
   const docs = current(docsOf, root);
-  // Made again only when the profile or the business documents change: both keep their objects across snapshots
-  // with nothing new in them (keep), and screens and cached results compare this list by identity.
-  const businesses = useMemo<BusinessAccess[]>(() => {
+  // Built again on every change to the profile or the business documents, most of which (a dismissed bill, the
+  // income, another member's invite) leave the list as it was; useStable then keeps the last list, as screens and
+  // cached results compare it by identity.
+  const built = useMemo<BusinessAccess[]>(() => {
     if (!root || !profile) return [];
     return shared ? accessibleBusinesses(docs ?? [], root.uid) : legacyBusinesses(profile, root.uid);
   }, [root, profile, shared, docs]);
+  const businesses = useStable(built);
 
   // Every space's transactions, one listener per space and range, for the whole session (watchThrough).
   const spaceCache = useMemo(() => (root ? new TransactionCache((space, range, cb) => (space === PERSONAL ? root.personal : root.spaceFor(space)).watchTransactions(range, cb)) : null), [root]);
@@ -219,7 +240,7 @@ export function FinanceProvider({ children }: PropsWithChildren) {
     if (!root || !spaceCache) return null;
     const roles = new Map(spaceKey ? spaceKey.split('|').map((entry) => entry.split('=') as [string, Role]) : []);
     const spaces = new Map([...roles.keys()].map((id) => [id, root.spaceFor(id)]));
-    return createMergedStore(root.personal, spaces, { layout: shared ? 2 : 1, roles, moveAccount: root.sharing.moveAccount, watchTransactions: watchThrough(spaceCache) });
+    return createMergedStore(root.personal, spaces, { layout: shared ? 2 : 1, roles, moveAccount: root.sharing.moveAccount, across: root.across, watchTransactions: watchThrough(spaceCache), viewer: root.uid });
   }, [root, spaceCache, spaceKey, shared]);
 
   useEffect(() => {
@@ -258,7 +279,15 @@ export function FinanceProvider({ children }: PropsWithChildren) {
   // Each on its own input: a change to the accounts mustn't rebuild the categories' map, and the other way round.
   const accountList = useMemo(() => accounts ?? [], [accounts]);
   const categoryList = useMemo(() => categories ?? [], [categories]);
-  const accountsById = useMemo(() => new Map(accountList.map((a) => [a.id, a])), [accountList]);
+  // With the made-up accounts other members' mirrors are on (paidByAccounts), which aren't in `accounts`.
+  const accountsById = useMemo(
+    () =>
+      withFormerMembers(
+        new Map([...(shared && docs && root ? paidByAccounts(docs, root.uid) : []), ...accountList].map((a) => [a.id, a])),
+        new Set(businesses.map((b) => b.id))
+      ),
+    [shared, docs, root, accountList, businesses]
+  );
   const ownAccounts = useMemo(() => ownAccountsOf(accountList, businesses), [accountList, businesses]);
   const categoriesById = useMemo(() => new Map(categoryList.map((c) => [c.id, c])), [categoryList]);
   const categoriesOfBusiness = useCallback(
@@ -327,6 +356,22 @@ function useSharedData(): SharedData {
 /** The learned rules (RulesContext), every space's together. */
 export function useRules(): Rule[] {
   return useContext(RulesContext).rules;
+}
+
+/**
+ * Where a rule is kept, to save it back after deleting it: each copy of it with the business whose space holds it
+ * (null: the user's own). Shared businesses can have it in more than one (the migration's copies), and deleting it
+ * takes every one; in legacy mode it's in the user's own.
+ */
+export function useRuleCopies(): (id: string) => { rule: Rule; businessId: string | null }[] {
+  const { rules, bySpace } = useContext(RulesContext);
+  return useCallback(
+    (id: string) =>
+      bySpace
+        ? [...bySpace].flatMap(([key, list]) => list.filter((r) => r.id === id).map((rule) => ({ rule, businessId: key === PERSONAL ? null : key })))
+        : rules.filter((r) => r.id === id).map((rule) => ({ rule, businessId: null })),
+    [rules, bySpace]
+  );
 }
 
 /** A space's own learned rules (null: the user's own); in legacy mode, all of them. */
@@ -586,7 +631,8 @@ export function usePlan(horizonDays: number, withEveryday: boolean) {
   const today = todayISO();
   const range = useMemo(() => planRange(today, owned.length > 0), [today, owned.length]);
   const loaded = useTransactions(range);
-  const transactions = useMemo(() => (loaded ? ownRows(loaded, ownIds) : null), [loaded, ownIds]);
+  const ownedIds = useMemo(() => new Set(owned.map((b) => b.id)), [owned]);
+  const transactions = useMemo(() => (loaded ? ownRows(loaded, ownIds, ownedIds) : null), [loaded, ownIds, ownedIds]);
   const household = useBudgetTransactions(transactions);
   const receipts = useReceiptTaxes(transactions);
   // A business counting revenue from invoices needs them for the tax set-aside; the rest don't wait for them.

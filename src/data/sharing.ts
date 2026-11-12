@@ -1,12 +1,12 @@
 import type { FirebaseApp } from 'firebase/app';
 import { collection, collectionGroup, doc, getDoc, onSnapshot, query, updateDoc, where, writeBatch, type DocumentSnapshot, type Firestore } from 'firebase/firestore';
-import { getFunctions, httpsCallable } from 'firebase/functions';
 
 import type { BusinessDoc, Invite } from '@/lib/types';
 import { rejectedWriteMessage } from '@/lib/write-errors';
 
+import { loadFunctions } from './firebase-lazy';
 import type { WriteNotices } from './firestore-store';
-import type { MigrationStatus, SharingStore } from './store';
+import type { MigrationStatus, MirrorSync, SharingStore } from './store';
 
 /** Where the Cloud Functions run (functions/src/index.ts), next to the database. */
 const FUNCTIONS_REGION = 'northamerica-northeast2';
@@ -40,6 +40,7 @@ export function createFirestoreSharing(db: Firestore, uid: string, notices: Writ
   const call = async <T>(name: string, data: object, timeout: number, fallback: string): Promise<T> => {
     if (!app) throw new Error('This needs a signed-in account.');
     try {
+      const { getFunctions, httpsCallable } = await loadFunctions();
       const { data: result } = await httpsCallable(getFunctions(app, FUNCTIONS_REGION), name, { timeout })(data);
       return result as T;
     } catch (e) {
@@ -141,6 +142,9 @@ export function createFirestoreSharing(db: Firestore, uid: string, notices: Writ
     },
     async transferOwnership(businessId, memberUid) {
       await call('transferOwnership', { businessId, uid: memberUid }, MEMBER_TIMEOUT_MS, MEMBER_FALLBACK);
+    },
+    async syncMirrors() {
+      return call<MirrorSync>('syncMirrors', {}, MIGRATION_TIMEOUT_MS, 'Couldn’t bring the businesses up to date. Check your connection and try again.');
     },
 
     watchMigration(cb) {

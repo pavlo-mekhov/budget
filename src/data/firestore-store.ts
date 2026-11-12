@@ -27,6 +27,7 @@ import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
 import { accountRestore, importRecord, statementRowsToClear } from '@/lib/imports';
 import { webhookUrl } from '@/lib/invoice-sync';
+import { isMirror } from '@/lib/mirrors';
 import { isValidEntry, sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
 import { parseReceiptResult, parseSavedReceipt, receiptErrorMessage } from '@/lib/receipts';
 import { assertRowId } from '@/lib/splits';
@@ -462,7 +463,8 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
         getDocsOnline(query(col('rules'), where('categoryId', '==', id))),
       ]);
       await commitInChunks([
-        ...txs.docs.map((d) => (b: ReturnType<typeof writeBatch>) => b.update(d.ref, { categoryId: null })),
+        // Not a mirror: the rules refuse the app's writes to one, and the trigger clears it from its payer's row.
+        ...txs.docs.filter((d) => !isMirror(fromDoc<Transaction>(d))).map((d) => (b: ReturnType<typeof writeBatch>) => b.update(d.ref, { categoryId: null })),
         ...rules.docs.map((d) => (b: ReturnType<typeof writeBatch>) => b.delete(d.ref)),
       ]);
       await deleteDoc(doc(col('categories'), id));

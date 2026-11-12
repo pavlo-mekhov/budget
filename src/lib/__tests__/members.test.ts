@@ -14,6 +14,7 @@ import {
   partialRegistration,
   pendingInvites,
   registrantBusinesses,
+  withFormerMembers,
 } from '../members';
 import type { BusinessAccess, Role } from '../types';
 
@@ -178,5 +179,26 @@ describe('labels and landing', () => {
     expect(landsOnBusiness([], [books])).toBe(true);
     expect(landsOnBusiness([{ businessId: null }, { businessId: 'books' }], [books])).toBe(false);
     expect(landsOnBusiness([], [])).toBe(false);
+  });
+});
+
+describe('mirrors of members’ purchases', () => {
+  it('counts a member’s purchase for a business the user owns in the user’s plan, and none for one shared with them', () => {
+    const rows = [
+      { id: 'own', accountId: 'chq' },
+      { id: 'for-mine', accountId: 'paid-by:mine:sam:CAD', businessId: 'mine', source: 'mirror' as const },
+      { id: 'for-books', accountId: 'paid-by:books:pat:CAD', businessId: 'books', source: 'mirror' as const },
+    ];
+    expect(ownRows(rows, new Set(['chq']), new Set(['mine'])).map((t) => t.id)).toEqual(['own', 'for-mine']);
+    expect(ownRows(rows, new Set(['chq'])).map((t) => t.id)).toEqual(['own']);
+  });
+
+  it('names the account of a member removed since, in a business the user opens', () => {
+    const byId = withFormerMembers(new Map([['chq', { id: 'chq', name: 'Chequing', institution: '', type: 'chequing' as const, currency: 'CAD' as const, balanceCents: 0, balanceUpdatedAt: null, createdAt: 0 }]]), new Set(['mine']));
+    expect(byId.get('chq')?.name).toBe('Chequing');
+    expect(byId.get('paid-by:mine:gone:USD')).toEqual(expect.objectContaining({ name: 'Paid personally by a former member', businessId: 'mine', currency: 'USD' }));
+    expect(byId.has('paid-by:mine:gone:CAD')).toBe(true);
+    expect(byId.get('paid-by:other:gone:CAD')).toBeUndefined();
+    expect(byId.get('nope')).toBeUndefined();
   });
 });

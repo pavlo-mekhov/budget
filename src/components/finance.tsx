@@ -22,6 +22,7 @@ import { MAX_DESCRIPTION_LENGTH, MAX_NAME_LENGTH, MAX_NOTES_LENGTH, type Account
 import { useSheetConfirm } from './confirm';
 import { ReceiptSection } from './receipt';
 import { Icon } from './icon';
+import { MirrorSheet } from './mirror';
 import { ThemedText } from './themed-text';
 import { Button, ChipGroup, DateField, InlineError, Sheet, TextField } from './ui';
 import { useUndo } from './undo-toast';
@@ -206,6 +207,8 @@ interface TransactionEditorProps {
 export function TransactionEditor(props: TransactionEditorProps) {
   const { accountsById, roleOf } = useFinance();
   if (!props.visible) return null;
+  // A business's copy of someone's own row: read-only, theirs to change.
+  if (props.transaction?.source === 'mirror') return <MirrorSheet transaction={props.transaction} onClose={props.onClose} />;
   // An accountant reads a business's money; only its owner or a bookkeeper changes it (firestore.rules).
   if (props.transaction && !accountEditable(accountsById.get(props.transaction.accountId), roleOf)) {
     return <TransactionDetails transaction={props.transaction} visible={props.visible} onClose={props.onClose} />;

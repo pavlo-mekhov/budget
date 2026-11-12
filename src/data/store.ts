@@ -229,6 +229,19 @@ export interface SharingStore {
   migrate(): Promise<MigrationStatus>;
   /** The migration's progress; null before it's ever run. */
   watchMigration(cb: (status: MigrationStatus | null) => void): Unsubscribe;
+  /**
+   * Mirrors every one of the user's own rows filed to a business into it (the syncMirrors function: README, "Mirrors"),
+   * and stamps each business they own `mirrorsSyncedAt`. The trigger keeps them in step after; this is the backfill.
+   */
+  syncMirrors(): Promise<MirrorSync>;
+}
+
+/** What syncMirrors did: rows looked at, mirrors written and deleted, receipts shared. */
+export interface MirrorSync {
+  rows: number;
+  written: number;
+  removed: number;
+  shared: number;
 }
 
 /**

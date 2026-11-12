@@ -1,3 +1,4 @@
+import { isMirror } from './mirrors';
 import type { Account, BusinessAccess, Invite, Member, Role, Transaction } from './types';
 
 /**
@@ -48,8 +49,34 @@ export function ownAccounts<T extends Pick<Account, 'businessId'>>(accounts: T[]
 }
 
 /** The rows on these accounts (ownAccounts): the money that's the user's to budget and forecast. */
-export function ownRows<T extends Pick<Transaction, 'accountId'>>(rows: T[], accountIds: Set<string>): T[] {
-  return rows.filter((t) => accountIds.has(t.accountId));
+export function ownRows<T extends Pick<Transaction, 'accountId'> & Partial<Pick<Transaction, 'businessId' | 'source'>>>(rows: T[], accountIds: Set<string>, ownedBusinesses?: Set<string>): T[] {
+  // With `ownedBusinesses`, also the mirrors in those businesses: a member's purchase for the user's business, paid
+  // personally (on a made-up "Paid personally by" account, never in `accounts`), is the business's expense.
+  return rows.filter((t) => accountIds.has(t.accountId) || (!!ownedBusinesses && isMirror(t as Pick<Transaction, 'source'>) && !!t.businessId && ownedBusinesses.has(t.businessId)));
+}
+
+/** A mirror's made-up account (lib/mirrors.ts): paid-by:{business}:{uid}:{currency}. */
+const PAID_BY = /^paid-by:([^:]+):([^:]+):(CAD|USD)$/;
+
+/**
+ * accountsById, also answering for the made-up account of a member removed since, whose mirrors stay in the business
+ * (frozen) but who is no longer among its members (paidByAccounts names only current ones): "Paid personally by a
+ * former member", the business's, in the currency it names. Only for a business in `businessIds` (one the user opens).
+ */
+export function withFormerMembers(byId: Map<string, Account>, businessIds: ReadonlySet<string>): Map<string, Account> {
+  const former = (id: string): Account | undefined => {
+    const m = PAID_BY.exec(id);
+    if (!m || !businessIds.has(m[1])) return undefined;
+    return { id, name: 'Paid personally by a former member', institution: '', type: 'other', currency: m[3] as Account['currency'], balanceCents: 0, balanceUpdatedAt: null, businessId: m[1], createdAt: 0 };
+  };
+  return new (class extends Map<string, Account> {
+    get(id: string) {
+      return super.get(id) ?? former(id);
+    }
+    has(id: string) {
+      return super.has(id) || former(id) !== undefined;
+    }
+  })(byId);
 }
 
 /**

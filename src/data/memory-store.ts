@@ -4,6 +4,7 @@ import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
 import { sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
 import { accountRestore, importRecord, statementRowsToClear } from '@/lib/imports';
+import { isMirror } from '@/lib/mirrors';
 import { assertRowId } from '@/lib/splits';
 import { freePartners, SIDE_TAKEN } from '@/lib/transfers';
 import { MAX_NAME_LENGTH, type Account, type BusinessDoc, type Category, type DateRange, type ImportBatch, type Invite, type Invoice, type InvoicePayment, type Profile, type Rule, type Transaction } from '@/lib/types';
@@ -243,7 +244,8 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
         update(key, {
           categories: s().categories.filter((c) => c.id !== id),
           rules: s().rules.filter((r) => r.categoryId !== id),
-          transactions: s().transactions.map((t) => (t.categoryId === id ? { ...t, categoryId: null } : t)),
+          // A mirror keeps it, as in Firestore: only the trigger writes one, from its payer's row.
+          transactions: s().transactions.map((t) => (t.categoryId === id && !isMirror(t) ? { ...t, categoryId: null } : t)),
         });
       },
 
@@ -500,6 +502,10 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
     },
     async transferOwnership() {
       throw new Error(NOT_IN_DEMO);
+    },
+    // The demo has one person, whose own rows are never mirrored to them: there's nothing to copy.
+    async syncMirrors() {
+      return { rows: 0, written: 0, removed: 0, shared: 0 };
     },
   };
 

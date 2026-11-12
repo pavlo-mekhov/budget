@@ -22,7 +22,7 @@ interface Filed {
   row: Transaction;
   categoryId: string;
   /** The rule learned with it, to take back too. */
-  rule: { pattern: string; side: RuleSide; replaced: Rule | undefined; refiled: { id: string; categoryId: string | null }[] } | null;
+  rule: { pattern: string; side: RuleSide; replaced: Rule | undefined; refiled: { id: string; categoryId: string | null }[]; owner: string | null } | null;
 }
 
 /**
@@ -50,13 +50,12 @@ export function QuickCategorizeSheet({
 }) {
   const theme = useTheme();
   const { isCompact } = useBreakpoint();
-  const { store, categories, categoriesById, accountsById, profile } = useFinance();
+  const { store, categories, categoriesById, accountsById, businesses } = useFinance();
   const rules = useRules();
   const ownNames = useOwnNames();
   // Read here, not by the screen: the sheet is mounted only while open, so the half-year listener is too.
   // Until it arrives, suggestions come from the rules alone.
   const history = useTransactions(useMemo(() => monthsRange(month, 6), [month]));
-  const businesses = profile?.businesses ?? [];
   // The order rows were in when the sheet opened, so filing one doesn't reshuffle the rest.
   const [order] = useState(() => queue.map((t) => t.id));
   const [handled, setHandled] = useState<ReadonlySet<string>>(new Set());
@@ -91,16 +90,17 @@ export function QuickCategorizeSheet({
       await store.updateTransaction(row.id, { categoryId });
       let rule: Filed['rule'] = null;
       if (remember && canRemember) {
-        // As the full editor does: a rule for the merchant, and the rows like it on screen filed with it.
+        // As the full editor does: a rule for the merchant (with a business's money, in its space), and the rows
+        // like it on screen filed with it.
         const side = ruleSide(categoryId, categoriesById);
         const replaced = rules.find((r) => r.id === ruleId(pattern, side));
         const refiled = rowsToRefile(queue, { id: row.id, categoryId: null }, pattern, owner, accountsById, businesses).map((t) => ({
           id: t.id,
           categoryId: t.categoryId,
         }));
-        await store.saveRule(pattern, categoryId, side);
+        await store.saveRule(pattern, categoryId, side, owner);
         if (refiled.length) await store.recategorize(refiled.map((t) => t.id), categoryId);
-        rule = { pattern, side, replaced, refiled };
+        rule = { pattern, side, replaced, refiled, owner };
       }
       setLast({ row, categoryId, rule });
       setHandled((h) => new Set([...h, row.id]));
@@ -126,7 +126,7 @@ export function QuickCategorizeSheet({
     setError(null);
     try {
       await store.updateTransaction(was.id, { categoryId: was.categoryId });
-      if (rule) await undoRule(store, rule.pattern, rule.side, rule.replaced, rule.refiled);
+      if (rule) await undoRule(store, rule.pattern, rule.side, rule.replaced, rule.refiled, rule.owner);
       // Back to that row.
       setHandled((h) => new Set([...h].filter((id) => id !== was.id && !rule?.refiled.some((r) => r.id === id))));
       setFrom(order.indexOf(was.id));
