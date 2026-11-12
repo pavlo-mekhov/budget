@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type ReactNode } from 'react';
+import { createElement, useEffect, useId, useState, type ReactNode, type Ref } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -13,6 +13,7 @@ import {
   type Insets,
   type StyleProp,
   type TextInputProps,
+  type TextStyle,
   type ViewStyle,
 } from 'react-native';
 import { Gesture, GestureDetector, GestureHandlerRootView } from 'react-native-gesture-handler';
@@ -27,9 +28,11 @@ import Animated, {
 } from 'react-native-reanimated';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { MaxContentWidth, Radius, Spacing } from '@/constants/theme';
+import { Fonts, MaxContentWidth, Radius, Spacing } from '@/constants/theme';
 import { useBackToClose } from '@/hooks/use-back-to-close';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
+import { isMac, keyLabel, useShortcuts } from '@/hooks/use-shortcuts';
+import { useColorScheme } from '@/hooks/use-color-scheme';
 import { useTheme } from '@/hooks/use-theme';
 import { formatMoney } from '@/lib/money';
 import type { Currency } from '@/lib/types';
@@ -193,6 +196,8 @@ export function Button({
   size = 'md',
   accessibilityLabel,
   style,
+  textColor,
+  shortcut,
 }: {
   label?: string;
   onPress?: () => void;
@@ -203,16 +208,22 @@ export function Button({
   size?: 'sm' | 'md';
   accessibilityLabel?: string;
   style?: StyleProp<ViewStyle>;
+  /** The label's colour, for a button on a dark surface (the undo toast). */
+  textColor?: string;
+  /** Its keyboard shortcut, as useShortcuts takes it ("n", "Mod+Enter"): shown beside the label where there's likely a keyboard. */
+  shortcut?: string;
 }) {
   const theme = useTheme();
+  const { isCompact } = useBreakpoint();
   const [hovered, setHovered] = useState(false);
+  const showShortcut = !!shortcut && !!label && Platform.OS === 'web' && !isCompact;
   const bg = {
     primary: theme.primary,
     secondary: theme.surfaceRaised,
     ghost: 'transparent',
     danger: theme.critical,
   }[variant];
-  const fg = { primary: theme.onPrimary, secondary: theme.text, ghost: theme.text, danger: '#ffffff' }[variant];
+  const fg = textColor ?? { primary: theme.onPrimary, secondary: theme.text, ghost: theme.text, danger: '#ffffff' }[variant];
   const inactive = disabled || loading;
   // A small button keeps its look, but not its small target.
   const slop = size === 'sm' ? (label ? SM_BUTTON_SLOP : SM_ICON_BUTTON_SLOP) : NO_SLOP;
@@ -227,6 +238,7 @@ export function Button({
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel ?? label}
       accessibilityState={{ disabled: !!inactive, busy: !!loading }}
+      {...(shortcut && Platform.OS === 'web' ? ({ 'aria-keyshortcuts': ariaShortcut(shortcut) } as object) : null)}
       style={({ pressed }) => [
         styles.button,
         size === 'sm' && styles.buttonSm,
@@ -234,8 +246,8 @@ export function Button({
         !label && size === 'sm' && styles.buttonIconOnlySm,
         { backgroundColor: bg },
         variant === 'secondary' && { borderWidth: 1, borderColor: theme.borderStrong },
-        variant === 'ghost' && hovered && { backgroundColor: theme.backgroundElement },
-        (pressed || (hovered && variant !== 'ghost')) && { opacity: 0.85 },
+        variant === 'ghost' && hovered && !textColor && { backgroundColor: theme.backgroundElement },
+        (pressed || (hovered && (variant !== 'ghost' || !!textColor))) && { opacity: 0.85 },
         inactive && { opacity: 0.45 },
         style,
       ]}>
@@ -244,6 +256,11 @@ export function Button({
       {label ? (
         <ThemedText type={size === 'sm' ? 'smallBold' : 'heading'} style={{ color: fg, fontSize: size === 'sm' ? 13 : 14 }}>
           {label}
+        </ThemedText>
+      ) : null}
+      {showShortcut ? (
+        <ThemedText type="caption" style={[styles.shortcut, { color: fg, borderColor: fg }]}>
+          {keyLabel(shortcut!)}
         </ThemedText>
       ) : null}
     </Pressable>
@@ -258,8 +275,9 @@ export function TextField({
   hint,
   style,
   prefix,
+  inputRef,
   ...props
-}: TextInputProps & { label: string; error?: string | null; hint?: string; prefix?: string }) {
+}: TextInputProps & { label: string; error?: string | null; hint?: string; prefix?: string; inputRef?: Ref<TextInput> }) {
   const theme = useTheme();
   const [focused, setFocused] = useState(false);
   // The error, or else the hint, is read out with the field: tied to it on the web, its hint elsewhere.
@@ -279,6 +297,7 @@ export function TextField({
         ]}>
         {prefix ? <ThemedText themeColor="textSecondary">{prefix}</ThemedText> : null}
         <TextInput
+          ref={inputRef}
           placeholderTextColor={theme.textMuted}
           {...props}
           onFocus={(e) => {
@@ -306,6 +325,81 @@ export function TextField({
       ) : hint ? (
         <ThemedText type="caption" nativeID={noteId} themeColor="textMuted">
           {hint}
+        </ThemedText>
+      ) : null}
+    </View>
+  );
+}
+
+/* --------------------------------------------------------------- DateField */
+
+/**
+ * A day, as YYYY-MM-DD. On the web it's the browser's own date input, with its calendar; elsewhere a text field
+ * for the same format. `onSubmit`: what Enter in it does.
+ */
+export function DateField({
+  label,
+  value,
+  onChange,
+  onSubmit,
+  error,
+  style,
+}: {
+  label: string;
+  value: string;
+  onChange: (date: string) => void;
+  onSubmit?: () => void;
+  error?: string | null;
+  style?: StyleProp<ViewStyle>;
+}) {
+  const theme = useTheme();
+  const scheme = useColorSchemeName();
+  const [focused, setFocused] = useState(false);
+  if (Platform.OS !== 'web') {
+    return (
+      <TextField label={label} value={value} onChangeText={onChange} onSubmitEditing={onSubmit} placeholder="YYYY-MM-DD" autoCapitalize="none" error={error} style={style as StyleProp<TextStyle>} />
+    );
+  }
+  return (
+    <View style={[{ gap: 6 }, style]}>
+      <ThemedText type="smallBold">{label}</ThemedText>
+      <View
+        style={[
+          styles.inputWrap,
+          { backgroundColor: theme.surfaceRaised, borderColor: error ? theme.critical : focused ? theme.text : theme.borderStrong },
+        ]}>
+        {createElement('input', {
+          type: 'date',
+          value,
+          'aria-label': label,
+          'aria-invalid': error ? true : undefined,
+          onChange: (e: { target: { value: string } }) => onChange(e.target.value),
+          onKeyDown: (e: { key: string; ctrlKey: boolean; metaKey: boolean; preventDefault: () => void }) => {
+            if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey && onSubmit) {
+              e.preventDefault();
+              onSubmit();
+            }
+          },
+          onFocus: () => setFocused(true),
+          onBlur: () => setFocused(false),
+          // The input draws its own calendar icon: in the scheme's colours, so it shows on a dark field.
+          style: {
+            flex: 1,
+            minWidth: 0,
+            fontFamily: Fonts.sans,
+            fontSize: 16,
+            color: theme.text,
+            background: 'transparent',
+            border: 'none',
+            outline: 'none',
+            padding: '10px 0',
+            colorScheme: scheme,
+          },
+        })}
+      </View>
+      {error ? (
+        <ThemedText type="caption" style={{ color: theme.criticalText }}>
+          {error}
         </ThemedText>
       ) : null}
     </View>
@@ -514,6 +608,8 @@ const SWIPE_CLOSE_VELOCITY = 900;
  *
  * `dirty`: the sheet holds edits that aren't saved. Closing it by the backdrop, Esc, Back, a swipe or the close
  * button then asks "Discard changes?" first. The sheet's own Cancel button still closes it at once.
+ *
+ * `onSubmit`: what Ctrl+Enter (⌘↵ on a Mac) does, from anywhere in the sheet: its Save.
  */
 export function Sheet({
   visible,
@@ -522,6 +618,7 @@ export function Sheet({
   children,
   footer,
   dirty,
+  onSubmit,
 }: {
   visible: boolean;
   onClose: () => void;
@@ -529,6 +626,7 @@ export function Sheet({
   children: ReactNode;
   footer?: ReactNode;
   dirty?: boolean;
+  onSubmit?: () => void;
 }) {
   const theme = useTheme();
   const { isCompact } = useBreakpoint();
@@ -540,6 +638,7 @@ export function Sheet({
   /** Closing other than by the sheet's own buttons. */
   const dismiss = () => (dirty ? setAskingDiscard(true) : onClose());
   useBackToClose(visible, dismiss);
+  useShortcuts({ 'Mod+Enter': () => (askingDiscard ? undefined : onSubmit?.()) }, visible && !!onSubmit, { overModals: true });
 
   // How far a bottom sheet is dragged down from where it rests. Each opening starts at rest.
   const drag = useSharedValue(0);
@@ -715,6 +814,14 @@ export function InlineError({ message }: { message: string | null }) {
   );
 }
 
+/** A shortcut as aria-keyshortcuts writes it ("Control+Enter", "Meta+K", "N"). */
+const ariaShortcut = (shortcut: string) => shortcut.replace(/^Mod\+/, isMac ? 'Meta+' : 'Control+').replace(/\+(\w)$/, (_m, k: string) => `+${k.toUpperCase()}`);
+
+/** 'light' or 'dark', as the theme picks them. */
+function useColorSchemeName(): 'light' | 'dark' {
+  return useColorScheme() === 'dark' ? 'dark' : 'light';
+}
+
 const SM_BUTTON_HEIGHT = 34;
 const CHIP_HEIGHT = 36;
 const NO_SLOP: Insets = {};
@@ -751,6 +858,7 @@ const styles = StyleSheet.create({
   buttonSm: { minHeight: SM_BUTTON_HEIGHT, paddingHorizontal: 12, borderRadius: Radius.sm },
   buttonIconOnly: { width: 44, paddingHorizontal: 0 },
   buttonIconOnlySm: { width: SM_BUTTON_HEIGHT },
+  shortcut: { opacity: 0.6, borderWidth: StyleSheet.hairlineWidth, borderRadius: 4, paddingHorizontal: 4, lineHeight: 16 },
   inputWrap: {
     flexDirection: 'row',
     alignItems: 'center',

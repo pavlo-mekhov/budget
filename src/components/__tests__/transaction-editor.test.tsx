@@ -21,7 +21,7 @@ const mockFinance = {
   shared: true,
   categoriesOf: () => categories,
 };
-jest.mock('@/data/finance', () => ({ useFinance: () => mockFinance }));
+jest.mock('@/data/finance', () => ({ useFinance: () => mockFinance, useRules: () => [] }));
 // The sheet is a Modal: only its contents and footer matter here.
 jest.mock('../ui', () => {
   const actual = jest.requireActual('../ui');

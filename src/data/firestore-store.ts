@@ -65,6 +65,13 @@ function clean<T extends object>(obj: T): T {
   return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as T;
 }
 
+/** The fields firestore.rules (isValidTransaction) lets a transaction have. Keep the two lists the same. */
+const TRANSACTION_FIELDS = new Set([
+  'accountId', 'date', 'amountCents', 'description', 'categoryId', 'notes', 'source', 'notDuplicate', 'importId', 'transferId',
+  'categoryBeforeTransfer', 'businessId', 'splits', 'receiptId', 'notTransfer', 'notTransferWith', 'noOtherSide', 'invoicePaymentIds',
+  'invoiceIds', 'notInvoicePayment', 'notInvoiceMatch', 'createdAt', 'learnedPayerNameId', 'postedDate', 'statementRowId', 'transferOwner',
+]);
+
 /**
  * For reads that decide what gets written or deleted. Offline, getDocs answers from the local
  * cache without an error, and that holds only what this device has loaded, so a stored doc would look missing.
@@ -151,6 +158,20 @@ function crossSpaceWrites(db: Firestore, uid: string, notices: WriteNotices): Cr
       else batch.set(rowRef(sideSpace, id), clean({ ...data, createdAt: Date.now() }));
       batch.update(rowRef(originalSpace, original.id), clean(original.patch));
       await batch.commit();
+    },
+    async restoreTransaction({ id, ...data }, rowSpace, relink, relinkSpace) {
+      assertRowId(id);
+      assertRowId(relink.id);
+      // As a space's restoreTransaction: only the fields the rules take, in one background write.
+      const kept = Object.fromEntries(Object.entries(data).filter(([key]) => TRANSACTION_FIELDS.has(key)));
+      const batch = writeBatch(db);
+      batch.set(rowRef(rowSpace, id), clean(kept));
+      batch.update(rowRef(relinkSpace, relink.id), clean(relink.patch));
+      batch.commit().catch((e) => {
+        console.error('Write failed', e);
+        const message = rejectedWriteMessage(e, 'put back the transaction');
+        if (message) notices.onRejected?.(message);
+      });
     },
   };
 }
@@ -469,7 +490,8 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       const record = batch ? importRecord(batch, fresh, randomId(), now) : null;
       const ops = fresh.map((t) => (b: ReturnType<typeof writeBatch>) => {
         const { id, ...data } = t;
-        b.set(doc(col('transactions'), id), clean({ ...data, importId: record?.id, createdAt: now }));
+        // A row added back without a batch keeps the import it came from, as the memory store's does.
+        b.set(doc(col('transactions'), id), clean({ ...data, importId: record?.id ?? data.importId, createdAt: now }));
       });
       if (record) {
         const { id, ...data } = record;
@@ -616,6 +638,18 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
     async deleteTransaction(id) {
       assertRowId(id);
       inBackground(deleteDoc(doc(col('transactions'), id)), 'delete the transaction');
+    },
+    async restoreTransaction({ id, ...data }, relink) {
+      assertRowId(id);
+      if (relink) assertRowId(relink.id);
+      // Only the fields firestore.rules lets a transaction have: a field an older version wrote and the rules no
+      // longer take would fail the whole write.
+      const kept = Object.fromEntries(Object.entries(data).filter(([key]) => TRANSACTION_FIELDS.has(key)));
+      // Queued after the delete it takes back, so it lands after it even offline.
+      const batch = writeBatch(db);
+      batch.set(doc(col('transactions'), id), clean(kept));
+      if (relink) batch.update(doc(col('transactions'), relink.id), clean(relink.patch));
+      inBackground(batch.commit(), 'put back the transaction');
     },
 
     watchInvoices: (cb, onError) => watchAll<Invoice>('invoices', cb, onError),

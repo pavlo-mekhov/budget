@@ -7,13 +7,35 @@ import { findOneSidedTransfers, findTransferPairs, SIDE_TAKEN } from '@/lib/tran
 import { MAX_NOT_TRANSFER_WITH, type Account, type NewTransaction, type Transaction } from '@/lib/types';
 
 import { createMemoryStore } from '../memory-store';
-import { addOtherSide, freeDanglingTransferLinks, linkPair, markNotPair, markNotTransfer, markOneSided, notPairedWith, unlink } from '../transfer-actions';
+import {
+  addOtherSide,
+  deleteTransaction,
+  freeDanglingTransferLinks,
+  linkPair,
+  linkPairs,
+  markNotPair,
+  markNotTransfer,
+  markOneSided,
+  notPairedWith,
+  undoLinkPairs,
+  undoNotPair,
+  undoNotTransfer,
+  undoOneSided,
+  unlink,
+} from '../transfer-actions';
 
 const account = (id: string, type: Account['type']): Account => ({ id, name: id, institution: '', type, currency: 'CAD', balanceCents: 0, balanceUpdatedAt: null, createdAt: 0 });
 const accounts = [account('chq', 'chequing'), account('visa', 'credit'), account('sav', 'savings'), account('tfsa', 'tfsa')];
 const accountsById = new Map(accounts.map((a) => [a.id, a]));
 const categories = defaultCategories();
-const tx = (id: string, accountId: string, amountCents: number, description = id): NewTransaction => ({
+/** deleteTransaction's question about a row's receipt, answered yes. */
+const yes = async () => true;
+/** The undo deleteTransaction resolved to, failing the test when there's none. */
+function undoOf(result: Awaited<ReturnType<typeof deleteTransaction>>) {
+  if (typeof result !== 'function') throw new Error(`No undo: ${result}`);
+  return result;
+}
+const tx =(id: string, accountId: string, amountCents: number, description = id): NewTransaction => ({
   id,
   accountId,
   date: '2026-10-01',
@@ -42,6 +64,145 @@ async function setup(rows: NewTransaction[]) {
 }
 
 describe('transfer actions', () => {
+  it('takes back a link, a "not a pair", a "not a transfer" and a one-sided transfer', async () => {
+    const { store, byId } = await setup([tx('pay', 'chq', -50000, 'VISA PAYMENT'), tx('rcv', 'visa', 50000, 'PAYMENT THANK YOU'), tx('one', 'chq', -2000, 'TRANSFER TO TFSA')]);
+    const before = await byId();
+    const [pair] = findTransferPairs([...before.values()]);
+    await linkPair(store, pair, accountsById, categories, []);
+    await undoLinkPairs(store, [pair]);
+    let rows = await byId();
+    expect([rows.get('pay'), rows.get('rcv')].map((t) => [t?.transferId, t?.categoryId])).toEqual([
+      [null, null],
+      [null, null],
+    ]);
+    expect(findTransferPairs([...rows.values()])).toHaveLength(1);
+
+    await markNotPair(store, pair);
+    expect(findTransferPairs([...(await byId()).values()])).toHaveLength(0);
+    await undoNotPair(store, pair);
+    expect(findTransferPairs([...(await byId()).values()])).toHaveLength(1);
+
+    const one = before.get('one')!;
+    await markNotTransfer(store, [one]);
+    await undoNotTransfer(store, [one]);
+    expect((await byId()).get('one')?.notTransfer).toBe(false);
+
+    await markOneSided(store, one, accountsById, categories);
+    await undoOneSided(store, one);
+    rows = await byId();
+    expect([rows.get('one')?.categoryId, rows.get('one')?.noOtherSide]).toEqual([one.categoryId, false]);
+  });
+
+  it('links every suggested pair in one write, and takes them all back in one', async () => {
+    const { store, byId } = await setup([
+      tx('pay1', 'chq', -50000, 'VISA PAYMENT'),
+      tx('rcv1', 'visa', 50000, 'PAYMENT THANK YOU'),
+      tx('pay2', 'chq', -20000, 'VISA PAYMENT B'),
+      tx('rcv2', 'visa', 20000, 'PAYMENT RECEIVED B'),
+    ]);
+    const pairs = findTransferPairs([...(await byId()).values()]);
+    expect(pairs).toHaveLength(2);
+    const writes = jest.spyOn(store, 'updateTransactions');
+    await linkPairs(store, pairs, accountsById, categories, []);
+    expect(writes).toHaveBeenCalledTimes(1);
+    expect(findTransferPairs([...(await byId()).values()])).toHaveLength(0);
+    await undoLinkPairs(store, pairs);
+    expect(writes).toHaveBeenCalledTimes(2);
+    const rows = await byId();
+    expect(['pay1', 'rcv1', 'pay2', 'rcv2'].map((id) => rows.get(id)?.transferId)).toEqual([null, null, null, null]);
+    expect(findTransferPairs([...rows.values()])).toHaveLength(2);
+  });
+
+  it('deletes a row at once, and its undo adds it back as it was', async () => {
+    const { store, byId } = await setup([{ ...tx('coffee', 'chq', -450, 'TIM HORTONS'), categoryId: 'dining', importId: 'imp1', notes: 'with Sam' }]);
+    const before = (await byId()).get('coffee')!;
+    const undo = await deleteTransaction(store, before, categories, yes);
+    expect((await byId()).has('coffee')).toBe(false);
+    await undoOf(undo)();
+    expect((await byId()).get('coffee')).toEqual(before);
+  });
+
+  it('asks first about a row with a receipt, which is deleted with it and has no undo', async () => {
+    const { store, byId } = await setup([{ ...tx('coffee', 'chq', -450, 'TIM HORTONS'), receiptId: 'r1' }]);
+    const ask = jest.fn(yes);
+    expect(await deleteTransaction(store, (await byId()).get('coffee')!, categories, ask)).toBeNull();
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect((await byId()).has('coffee')).toBe(false);
+  });
+
+  it('asks about a receipt read after the caller’s copy, and writes nothing when the answer is no', async () => {
+    const { store, byId } = await setup([
+      { ...tx('loblaws', 'chq', -5000, 'LOBLAWS'), categoryId: 'groceries' },
+      { ...tx('refund', 'visa', 5000, 'AMAZON REFUND'), date: '2026-10-03' },
+    ]);
+    await linkPair(store, findTransferPairs([...(await byId()).values()])[0], accountsById, categories, []);
+    const opened = (await byId()).get('refund')!;
+    // Read in the open editor: the row has the receipt, the editor's copy doesn't.
+    await store.updateTransaction('refund', { receiptId: 'r1' });
+    const before = await byId();
+    const writes = jest.spyOn(store, 'updateTransactions');
+    const deletes = jest.spyOn(store, 'deleteTransaction');
+    const ask = jest.fn(async () => false);
+    expect(await deleteTransaction(store, opened, categories, ask)).toBe('cancelled');
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect([writes, deletes].map((spy) => spy.mock.calls.length)).toEqual([0, 0]);
+    expect(await byId()).toEqual(before);
+  });
+
+  it('asks from the caller’s copy when the row can’t be read offline', async () => {
+    const { store, byId } = await setup([{ ...tx('coffee', 'chq', -450, 'TIM HORTONS'), receiptId: 'r1' }]);
+    const unreachable = () => Promise.reject(new Error('Can’t reach the server'));
+    const offline = { ...store, getTransactionsById: unreachable };
+    const ask = jest.fn(async () => false);
+    expect(await deleteTransaction(offline, (await byId()).get('coffee')!, categories, ask)).toBe('cancelled');
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect((await byId()).has('coffee')).toBe(true);
+  });
+
+  it('deletes an unlinked row offline, and its undo puts it back offline too', async () => {
+    const { store, byId } = await setup([{ ...tx('coffee', 'chq', -450, 'TIM HORTONS'), categoryId: 'dining', importId: 'imp1', notes: 'with Sam' }]);
+    const before = (await byId()).get('coffee')!;
+    // As the Firestore store is offline: what reads the server fails, background writes still apply.
+    const unreachable = () => Promise.reject(new Error('Can’t reach the server'));
+    const offline = { ...store, getTransactionsById: unreachable, getTransactionsOn: unreachable, addTransactions: unreachable };
+    const undo = await deleteTransaction(offline, before, categories, yes);
+    expect((await byId()).has('coffee')).toBe(false);
+    await undoOf(undo)();
+    expect((await byId()).get('coffee')).toEqual(before);
+  });
+
+  it('puts back the row as it was when deleted, not as the caller last saw it', async () => {
+    const { store, byId } = await setup([{ ...tx('coffee', 'chq', -450, 'TIM HORTONS'), categoryId: 'dining' }]);
+    const opened = (await byId()).get('coffee')!;
+    // Written while the editor held `opened` (an edit on another device).
+    await store.updateTransaction('coffee', { notes: 'from the phone' });
+    const undo = await deleteTransaction(store, opened, categories, yes);
+    await undoOf(undo)();
+    expect((await byId()).get('coffee')?.notes).toBe('from the phone');
+    // A receipt the readReceipt function linked meanwhile goes with the row, so there's no undo.
+    await store.updateTransaction('coffee', { receiptId: 'r1' });
+    expect(await deleteTransaction(store, opened, categories, yes)).toBeNull();
+  });
+
+  it('deletes a linked side, freeing the other, and its undo links them again', async () => {
+    const { store, byId } = await setup([
+      { ...tx('loblaws', 'chq', -5000, 'LOBLAWS'), categoryId: 'groceries' },
+      { ...tx('refund', 'visa', 5000, 'AMAZON REFUND'), date: '2026-10-03' },
+    ]);
+    await linkPair(store, findTransferPairs([...(await byId()).values()])[0], accountsById, categories, []);
+    let rows = await byId();
+    const undo = await deleteTransaction(store, rows.get('refund')!, categories, yes);
+    rows = await byId();
+    expect(rows.has('refund')).toBe(false);
+    expect([rows.get('loblaws')?.transferId, rows.get('loblaws')?.categoryId]).toEqual([null, 'groceries']);
+    await undoOf(undo)();
+    rows = await byId();
+    expect([rows.get('loblaws'), rows.get('refund')].map((t) => [t?.transferId, t?.categoryId])).toEqual([
+      ['refund', 'cc-payment'],
+      ['loblaws', 'cc-payment'],
+    ]);
+  });
+
   it('links a card payment, filing both sides as one, and unlinks it putting the categories back', async () => {
     const { store, byId } = await setup([tx('pay', 'chq', -50000, 'VISA PAYMENT'), tx('rcv', 'visa', 50000, 'PAYMENT THANK YOU')]);
     const [pair] = findTransferPairs([...(await byId()).values()]);
@@ -163,8 +324,7 @@ describe('transfer actions', () => {
 
     it('survives deleting the original, as the editor does', async () => {
       const { store, byId, savBalance } = await imported();
-      await unlink(store, (await byId()).get('chq-row')!, categories);
-      await store.deleteTransaction('chq-row');
+      await deleteTransaction(store, (await byId()).get('chq-row')!, categories, yes);
       const rows = await byId();
       expect(rows.has('chq-row')).toBe(false);
       expect([...rows.values()]).toEqual([expect.objectContaining({ accountId: 'sav', source: 'transfer', transferId: null })]);

@@ -9,19 +9,21 @@ import { InvoiceSyncCard } from '@/components/invoices';
 import { InstallCard } from '@/components/pwa';
 import { saveJson } from '@/components/save-csv';
 import { ThemedText } from '@/components/themed-text';
+import { useUndo } from '@/components/undo-toast';
 import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen, Sheet, TextField, TouchSlop, touchSlop } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
 import { authErrorMessage, useAuth } from '@/data/auth';
 import { addBusiness, deleteBusiness, migrationRunning, saveRegistration, updateBusiness } from '@/data/business-actions';
 import { useFinance, useRules } from '@/data/finance';
 import { useTheme } from '@/hooks/use-theme';
+import { ruleSide } from '@/lib/business';
 import { todayISO, toISODate } from '@/lib/dates';
 import { BUSINESS_CATEGORIES, GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import { defaultHstFor, QUICK_RATE_PERMILLE } from '@/lib/hst';
 import { OPEN_QUESTIONS } from '@/lib/open-questions';
 import { DEFAULT_TAX_SET_ASIDE_PERCENT, setAsidePercent } from '@/lib/tax-reserve';
-import { MAX_BUSINESSES, MAX_NAME_LENGTH, ownNamesProblem, type Business, type Category, type CategoryGroup, type HstRegistration, type HstTreatment, type Role } from '@/lib/types';
+import { MAX_BUSINESSES, MAX_NAME_LENGTH, ownNamesProblem, type Business, type Category, type CategoryGroup, type HstRegistration, type HstTreatment, type Role, type Rule } from '@/lib/types';
 
 export default function SettingsScreen() {
   const { mode, signOut } = useAuth();
@@ -614,7 +616,13 @@ function CategoryForm({ category, visible, nextOrder, onClose, onDelete }: Categ
 function RulesCard() {
   const { categoriesById, store } = useFinance();
   const rules = useRules();
+  const undo = useUndo();
   const sorted = [...rules].sort((a, b) => a.pattern.localeCompare(b.pattern));
+  // One tap deletes; Undo saves it again, on the side its category is on (as the editor saved it).
+  const remove = (r: Rule) => {
+    store.deleteRule(r.id).catch(() => undefined);
+    undo({ message: `Deleted the rule for ${r.pattern}`, undo: () => store.saveRule(r.pattern, r.categoryId, ruleSide(r.categoryId, categoriesById)) });
+  };
   return (
     <Card title="Learned rules">
       <ThemedText type="small" themeColor="textSecondary">
@@ -634,7 +642,7 @@ function RulesCard() {
                 <ThemedText type="small" themeColor="textSecondary" style={{ flex: 1 }} numberOfLines={1}>
                   → {categoriesById.get(r.categoryId)?.name ?? 'Deleted category'}
                 </ThemedText>
-                <Button size="sm" variant="ghost" icon="delete" accessibilityLabel={`Delete rule ${r.pattern}`} onPress={() => store.deleteRule(r.id)} />
+                <Button size="sm" variant="ghost" icon="delete" accessibilityLabel={`Delete rule ${r.pattern}`} onPress={() => remove(r)} />
               </View>
             </View>
           ))}

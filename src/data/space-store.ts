@@ -58,4 +58,6 @@ export interface CrossSpaceWrites {
   updateTransactions(writes: { space: SpaceKey; id: string; patch: TransactionPatch }[]): Promise<void>;
   /** As FinanceStore.addTransferSide, with the new side in one space and the original in another. Needs the server. */
   addTransferSide(side: NewTransaction, sideSpace: SpaceKey, original: { id: string; patch: TransactionPatch }, originalSpace: SpaceKey): Promise<void>;
+  /** As FinanceStore.restoreTransaction, with the row put back in one space and its other side relinked in another. */
+  restoreTransaction(row: Transaction, rowSpace: SpaceKey, relink: { id: string; patch: TransactionPatch }, relinkSpace: SpaceKey): Promise<void>;
 }

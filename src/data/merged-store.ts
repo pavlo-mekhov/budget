@@ -503,6 +503,19 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
       else throw new Error('A transfer between your own and a business’s accounts can’t be added here.');
       txSpace.set(side.id, sideSpace);
     },
+    async restoreTransaction(row, relink) {
+      if (!spaces.size) return personal.restoreTransaction(row, relink);
+      // Back in its account's space (where it was deleted from), and its other side relinked where that is.
+      const rowSpace = await accountSpaceOf(row.accountId);
+      const relinkSpace = relink ? await txSpaceOf(relink.id) : rowSpace;
+      if (!relink || relinkSpace === rowSpace) await storeOf(rowSpace).restoreTransaction(row, relink);
+      else if (across) await across.restoreTransaction(row, rowSpace, relink, relinkSpace);
+      else {
+        await storeOf(rowSpace).restoreTransaction(row);
+        await storeOf(relinkSpace).updateTransactions([relink]);
+      }
+      txSpace.set(row.id, rowSpace);
+    },
     async recategorize(ids, categoryId) {
       await bySpace(ids, (store, group) => store.recategorize(group, categoryId));
     },

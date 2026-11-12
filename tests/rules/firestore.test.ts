@@ -6,7 +6,7 @@ import { readFileSync } from 'fs';
 import { resolve } from 'path';
 
 import { assertFails, assertSucceeds, initializeTestEnvironment, type RulesTestContext, type RulesTestEnvironment } from '@firebase/rules-unit-testing';
-import { deleteDoc, deleteField, doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
+import { deleteDoc, deleteField, doc, getDoc, setDoc, updateDoc, writeBatch } from 'firebase/firestore';
 
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
@@ -214,6 +214,18 @@ describe('transactions', () => {
     const { importId: _, ...manual } = imported;
     await assertSucceeds(setDoc(doc(db, path('transactions', 'manual-1')), { ...manual, source: 'manual', businessId: null, notes: 'Lunch' }));
     await assertSucceeds(setDoc(doc(db, path('transactions', 'xfer-1')), { ...imported, source: 'transfer', transferId: 'csv-1', categoryId: 'transfer' }));
+  });
+
+  test('a deleted row is put back whole, its other side linked back in the same write (restoreTransaction)', async () => {
+    const row = { ...imported, notes: 'Lunch', transferId: 'other', categoryId: 'cc-payment', categoryBeforeTransfer: 'groceries', notTransferWith: ['x1'], statementRowId: 'pdf-1' };
+    await seed(path('transactions', 'csv-2'), row);
+    await seed(path('transactions', 'other'), { ...imported, transferId: 'csv-2', categoryId: 'cc-payment' });
+    await assertSucceeds(deleteDoc(doc(db, path('transactions', 'csv-2'))));
+    await assertSucceeds(updateDoc(doc(db, path('transactions', 'other')), { transferId: null, categoryId: null }));
+    const batch = writeBatch(db);
+    batch.set(doc(db, path('transactions', 'csv-2')), row);
+    batch.update(doc(db, path('transactions', 'other')), { transferId: 'csv-2', categoryId: 'cc-payment' });
+    await assertSucceeds(batch.commit());
   });
 
   test('an added transfer side can be marked as a statement’s row, and the mark cleared on undo', async () => {

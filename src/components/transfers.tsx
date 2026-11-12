@@ -3,9 +3,21 @@ import { StyleSheet, View } from 'react-native';
 
 import { ThemedText } from '@/components/themed-text';
 import { Button, Card, ChipGroup, Divider, InlineError } from '@/components/ui';
+import { useUndo } from '@/components/undo-toast';
 import { Spacing } from '@/constants/theme';
 import { useFinance, useOwnNames, useTransactions } from '@/data/finance';
-import { addOtherSide, linkPair, markNotPair, markNotTransfer, markOneSided } from '@/data/transfer-actions';
+import {
+  addOtherSide,
+  linkPair,
+  linkPairs,
+  markNotPair,
+  markNotTransfer,
+  markOneSided,
+  undoLinkPairs,
+  undoNotPair,
+  undoNotTransfer,
+  undoOneSided,
+} from '@/data/transfer-actions';
 import { formatDay } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
 import { findOneSidedTransfers, findTransferPairs, MAX_TRANSFER_DAYS, type TransferPair } from '@/lib/transfers';
@@ -28,7 +40,9 @@ export function TransfersReview({ range }: { range: DateRange }) {
   const ownNames = useOwnNames();
   const wide = useMemo(() => widen(range), [range]);
   const transactions = useTransactions(wide);
-  const [busy, setBusy] = useState<string | null>(null);
+  const undo = useUndo();
+  /** The rows with an action under way: only those wait, the others can still be reviewed. */
+  const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
   const [error, setError] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
   const [sideFor, setSideFor] = useState<string | null>(null);
@@ -46,17 +60,38 @@ export function TransfersReview({ range }: { range: DateRange }) {
   const total = pairs.length + oneSided.length;
   if (!total) return null;
 
-  async function run(key: string, action: () => Promise<void>) {
-    setBusy(key);
+  /** Runs a review action on rows `keys`, then offers to take it back. */
+  async function run(keys: string[], action: () => Promise<void>, done?: { message: string; undo: () => Promise<void> }) {
+    setBusy((b) => new Set([...b, ...keys]));
     setError(null);
     try {
       await action();
+      if (done) undo(done);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Couldn’t save that.');
     } finally {
-      setBusy(null);
+      setBusy((b) => new Set([...b].filter((k) => !keys.includes(k))));
     }
   }
+
+  const pairKey = (pair: TransferPair) => `${pair.out.id}|${pair.in.id}`;
+  const link = (pair: TransferPair) =>
+    run([pairKey(pair)], () => linkPair(store, pair, accountsById, categories, businesses, { shared }), {
+      message: `Linked ${pair.out.description} as a transfer`,
+      undo: () => undoLinkPairs(store, [pair]),
+    });
+  // Every suggested pair at once, the ones not under way already. Undo unlinks them all.
+  const free = pairs.filter((p) => !busy.has(pairKey(p)));
+  const linkAll = () =>
+    run(
+      free.map(pairKey),
+      // One write for them all, as for one pair: each pair links both its sides or neither.
+      () => linkPairs(store, free, accountsById, categories, businesses, { shared }),
+      {
+        message: `Linked ${free.length} transfer${free.length === 1 ? '' : 's'}`,
+        undo: () => undoLinkPairs(store, free),
+      }
+    );
 
   const items: ({ kind: 'pair'; pair: TransferPair } | { kind: 'one'; t: Transaction })[] = [
     ...pairs.map((pair) => ({ kind: 'pair' as const, pair })),
@@ -69,8 +104,20 @@ export function TransfersReview({ range }: { range: DateRange }) {
         Money moving between your own accounts isn’t spending or income. Link both sides, or say it isn’t a transfer.
       </ThemedText>
       <InlineError message={error} />
+      {pairs.length > 1 ? (
+        <Button
+          size="sm"
+          variant="primary"
+          icon="check"
+          label={`Link all ${free.length} suggested pair${free.length === 1 ? '' : 's'}`}
+          disabled={free.length === 0}
+          onPress={linkAll}
+          style={{ alignSelf: 'flex-start' }}
+        />
+      ) : null}
       {(showAll ? items : items.slice(0, shown)).map((item, i) => {
-        const key = item.kind === 'pair' ? `${item.pair.out.id}|${item.pair.in.id}` : item.t.id;
+        const key = item.kind === 'pair' ? pairKey(item.pair) : item.t.id;
+        const rowBusy = busy.has(key);
         return (
           <View key={key} style={{ gap: Spacing.two }}>
             {i > 0 ? <Divider /> : null}
@@ -79,8 +126,16 @@ export function TransfersReview({ range }: { range: DateRange }) {
                 <Side t={item.pair.out} />
                 <Side t={item.pair.in} />
                 <View style={styles.actions}>
-                  <Button size="sm" variant="primary" icon="check" label="Link as a transfer" loading={busy === key} disabled={!!busy} onPress={() => run(key, () => linkPair(store, item.pair, accountsById, categories, businesses, { shared }))} />
-                  <Button size="sm" variant="ghost" label="Not a transfer" disabled={!!busy} onPress={() => run(key, () => markNotPair(store, item.pair))} />
+                  <Button size="sm" variant="primary" icon="check" label="Link as a transfer" loading={rowBusy} disabled={rowBusy} onPress={() => link(item.pair)} />
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    label="Not a transfer"
+                    disabled={rowBusy}
+                    onPress={() =>
+                      run([key], () => markNotPair(store, item.pair), { message: 'Won’t suggest those two again', undo: () => undoNotPair(store, item.pair) })
+                    }
+                  />
                 </View>
               </>
             ) : (
@@ -95,27 +150,43 @@ export function TransfersReview({ range }: { range: DateRange }) {
                     label="Other side in"
                     options={accounts.filter((a) => a.id !== item.t.accountId).map((a) => ({ value: a.id, label: a.name }))}
                     value={null}
-                    disabled={!!busy}
+                    disabled={rowBusy}
                     onChange={(id) => {
                       const target = accountsById.get(id);
-                      if (target) void run(key, () => addOtherSide(store, item.t, target, accountsById, categories, businesses, { shared })).then(() => setSideFor(null));
+                      if (target) void run([key], () => addOtherSide(store, item.t, target, accountsById, categories, businesses, { shared })).then(() => setSideFor(null));
                     }}
                   />
                 ) : null}
                 <View style={styles.actions}>
                   {accounts.length > 1 && sideFor !== item.t.id ? (
-                    <Button size="sm" label="Add the other side" disabled={!!busy} onPress={() => setSideFor(item.t.id)} />
+                    <Button size="sm" label="Add the other side" disabled={rowBusy} onPress={() => setSideFor(item.t.id)} />
                   ) : null}
                   <Button
                     size="sm"
                     variant="primary"
                     icon="check"
                     label="Mark as a transfer"
-                    loading={busy === key}
-                    disabled={!!busy}
-                    onPress={() => run(key, () => markOneSided(store, item.t, accountsById, categories))}
+                    loading={rowBusy}
+                    disabled={rowBusy}
+                    onPress={() =>
+                      run([key], () => markOneSided(store, item.t, accountsById, categories), {
+                        message: `Marked ${item.t.description} as a transfer`,
+                        undo: () => undoOneSided(store, item.t),
+                      })
+                    }
                   />
-                  <Button size="sm" variant="ghost" label="Not a transfer" disabled={!!busy} onPress={() => run(key, () => markNotTransfer(store, [item.t]))} />
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    label="Not a transfer"
+                    disabled={rowBusy}
+                    onPress={() =>
+                      run([key], () => markNotTransfer(store, [item.t]), {
+                        message: 'Won’t suggest it as a transfer again',
+                        undo: () => undoNotTransfer(store, [item.t]),
+                      })
+                    }
+                  />
                 </View>
               </>
             )}

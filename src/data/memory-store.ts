@@ -322,6 +322,14 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
         assertRowId(id);
         update(key, { transactions: s().transactions.filter((t) => t.id !== id) });
       },
+      async restoreTransaction(row, relink) {
+        assertRowId(row.id);
+        if (relink) assertRowId(relink.id);
+        const others = s()
+          .transactions.filter((t) => t.id !== row.id)
+          .map((t) => (t.id === relink?.id ? { ...t, ...relink.patch } : t));
+        update(key, { transactions: [...others, row] });
+      },
 
       watchInvoices: (cb) => watch(() => s().invoices ?? [], cb),
       watchInvoicePayments: (cb) => watch(() => s().invoicePayments ?? [], cb),
@@ -482,6 +490,15 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
       const next = { ...state.spaces, [sideSpace]: { ...target, transactions: sideRows } };
       const source = next[originalSpace] ?? EMPTY_SPACE;
       next[originalSpace] = { ...source, transactions: source.transactions.map((t) => (t.id === original.id ? { ...t, ...original.patch } : t)) };
+      commit({ ...state, spaces: next });
+    },
+    async restoreTransaction(row, rowSpace, relink, relinkSpace) {
+      assertRowId(row.id);
+      assertRowId(relink.id);
+      const target = spaceOf(rowSpace);
+      const next = { ...state.spaces, [rowSpace]: { ...target, transactions: [...target.transactions.filter((t) => t.id !== row.id), row] } };
+      const other = next[relinkSpace] ?? EMPTY_SPACE;
+      next[relinkSpace] = { ...other, transactions: other.transactions.map((t) => (t.id === relink.id ? { ...t, ...relink.patch } : t)) };
       commit({ ...state, spaces: next });
     },
   };

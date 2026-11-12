@@ -150,6 +150,36 @@ describe('createFirestoreStore: background writes', () => {
     mockNextWrite = () => Promise.resolve();
     await expect(store.putTransaction(moved)).resolves.toBeUndefined();
   });
+
+  it('puts a deleted row back whole, by its ID, with its other side linked back, without waiting for the server', async () => {
+    mockNextWrite = () => new Promise<void>(() => {});
+    mockBatches = [];
+    const row = {
+      id: 't1',
+      accountId: 'chq',
+      date: '2026-10-01',
+      amountCents: -450,
+      description: 'TIM HORTONS',
+      categoryId: 'dining',
+      notes: 'with Sam',
+      source: 'csv' as const,
+      importId: 'imp1',
+      receiptId: 'r1',
+      transferId: 'o1',
+      createdAt: 1000,
+      // A field an older version wrote, which the rules no longer take.
+      legacyField: true,
+    };
+    await expect(store.restoreTransaction(row, { id: 'o1', patch: { transferId: 't1', categoryId: 'transfer' } })).resolves.toBeUndefined();
+    const { id: _id, legacyField: _legacy, ...data } = row;
+    // One write: the row and its other side come back together or not at all.
+    expect(mockBatches).toEqual([
+      [
+        ['set', 'transactions/t1', data],
+        ['update', 'transactions/o1', { transferId: 't1', categoryId: 'transfer' }],
+      ],
+    ]);
+  });
 });
 
 describe('createFirestoreStore: the receipt log shows its own writes at once', () => {

@@ -201,6 +201,9 @@ export function LogPanel({
   const focused = useIsFocused();
   function handleKey(e: KeyboardEvent) {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
+    // Handled already, or a sheet is open over the screen that `active` doesn't know of (the command palette's,
+    // over the whole app): react-native-web marks a Modal's content aria-modal, as useShortcuts checks.
+    if (e.defaultPrevented || document.querySelector('[aria-modal="true"]')) return;
     // On the web the ref is the <input> itself. Not isFocused(): React Native Web only knows of focus it gave, and
     // autoFocus isn't, so the first keys after a load would look as if they were typed into another field.
     const input = inputRef.current as unknown as Element | null;

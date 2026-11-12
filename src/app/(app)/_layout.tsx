@@ -5,6 +5,7 @@ import { AppShell } from '@/components/app-shell';
 import { Icon } from '@/components/icon';
 import { ThemedText } from '@/components/themed-text';
 import { Button, InlineError, Loading, Skeleton, SkeletonCard } from '@/components/ui';
+import { UndoProvider } from '@/components/undo-toast';
 import { APP_NAME } from '@/constants/app';
 import { Radius, Spacing } from '@/constants/theme';
 import { useAuth } from '@/data/auth';
@@ -38,7 +39,12 @@ function ReadyGate() {
       </View>
     );
   }
-  return <AppShell />;
+  // The undo toast sits over every screen.
+  return (
+    <UndoProvider>
+      <AppShell />
+    </UndoProvider>
+  );
 }
 
 /**

@@ -537,8 +537,8 @@ export default function ImportScreen() {
             canReadReceipts == null ? null : canReadReceipts ? (
               <>
                 <ThemedText type="small" themeColor="textSecondary">
-                  {sharedReceipt.name} is ready to attach. Open the transaction it’s for on the Transactions tab and tap “Read the shared
-                  receipt”. It waits until you use it or discard it.
+                  {sharedReceipt.name} is ready to attach. Transactions lists your recent spending without a receipt: open the one it’s for
+                  and tap “Read the shared receipt”. It waits until you use it or discard it.
                 </ThemedText>
                 <View style={styles.fileRow}>
                   <Button label="Open transactions" variant="primary" icon="transactions" onPress={() => router.navigate('/transactions')} />
@@ -549,9 +549,20 @@ export default function ImportScreen() {
               <>
                 <ThemedText type="small" themeColor="textSecondary">
                   {sharedReceipt.name} looks like a receipt, but reading receipts isn’t turned on for this account, so it can’t be attached
-                  to a transaction.
+                  to a transaction. Log its amount in Receipts instead, where receipts are totalled by year and category for tax time.
                 </ThemedText>
-                <Button label="Discard" onPress={() => discardSharedReceipt().catch(() => undefined)} style={{ alignSelf: 'flex-start' }} />
+                <View style={styles.fileRow}>
+                  <Button
+                    label="Log it in Receipts"
+                    variant="primary"
+                    icon="receipt"
+                    onPress={() => {
+                      discardSharedReceipt().catch(() => undefined);
+                      router.navigate('/receipts');
+                    }}
+                  />
+                  <Button label="Discard" variant="ghost" onPress={() => discardSharedReceipt().catch(() => undefined)} />
+                </View>
               </>
             )
           ) : (

@@ -1,5 +1,5 @@
 import { invoiceIsNewer, planMigration, type Doc, type MigrationSnapshot } from '../migration-plan';
-import { webhookTarget } from '../spaces';
+import { spaceReceiptFileOf, webhookTarget } from '../spaces';
 
 const doc = (id: string, data: Record<string, unknown>): Doc => ({ id, data });
 const row = (id: string, accountId: string, patch: Record<string, unknown> = {}) => doc(id, { accountId, date: '2026-10-01', amountCents: -100, description: id, categoryId: null, notes: '', source: 'csv', createdAt: 0, ...patch });
@@ -181,5 +181,18 @@ describe('webhookTarget', () => {
     expect(webhookTarget(undefined, 'b1', undefined)).toEqual({ unauthorized: 'no such business' });
     expect(webhookTarget(undefined, 'b1', 'rolledBack')).toEqual({ unauthorized: 'no such business' });
     expect(webhookTarget(undefined, 'b1', 'rolledBack', 'not/a/uid')).toEqual({ unauthorized: 'no such business' });
+  });
+});
+
+describe('spaceReceiptFileOf', () => {
+  it('reads a receipt file’s space and ID from its path, the user’s own or a business’s', () => {
+    expect(spaceReceiptFileOf('users/u1/receipts/r1')).toEqual({ base: 'users/u1', receiptId: 'r1' });
+    expect(spaceReceiptFileOf('businesses/b1/receipts/r1')).toEqual({ base: 'businesses/b1', receiptId: 'r1' });
+  });
+
+  it('takes nothing else', () => {
+    for (const name of ['users/u1/other/r1', 'businesses/b1/receipts/r1/x', 'teams/t1/receipts/r1', 'users/u 1/receipts/r1', 'businesses/b1/receipts/']) {
+      expect(spaceReceiptFileOf(name)).toBeNull();
+    }
   });
 });
