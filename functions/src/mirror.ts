@@ -169,9 +169,12 @@ export interface MirrorTarget {
  * Which mirrors of one row to write and which to delete. `row` is the row now (null: deleted), `account` its
  * account now (null: gone), `candidates` every business it is or was tagged to (taggedBusinesses of the row before
  * and after), and `targets` those businesses (a missing one: deleted). A business gets the mirror while it's active
- * and the payer can change its money (owner or bookkeeper); otherwise any mirror there goes. Only a personal
- * account's rows are mirrored: one whose account says it's a business's is that business's own row, or the old copy
- * the migration left under the user (until cleanupLegacyBusinessData) of one that's in the business's space.
+ * and the payer can change its money (owner or bookkeeper), and loses it there once the row no longer wants it. A
+ * business that's gone or not active loses it too. One where the payer is no longer owner or bookkeeper (removed,
+ * or made a viewer) is left alone, neither written nor deleted: their mirrors stay as they were, frozen, as the
+ * business may have counted them in a return already. Only a personal account's rows are mirrored: one whose
+ * account says it's a business's is that business's own row, or the old copy the migration left under the user
+ * (until cleanupLegacyBusinessData) of one that's in the business's space.
  */
 export function mirrorWrites(input: {
   uid: string;
@@ -190,7 +193,9 @@ export function mirrorWrites(input: {
   for (const b of new Set([...input.candidates, ...wanted.keys()])) {
     const target = targets.get(b);
     const mirror = wanted.get(b);
-    if (mirror && target?.active && (target.role === 'owner' || target.role === 'editor')) set.set(b, mirror);
+    if (!target?.active) remove.push(b);
+    else if (target.role !== 'owner' && target.role !== 'editor') continue;
+    else if (mirror) set.set(b, mirror);
     else remove.push(b);
   }
   return { set, remove };

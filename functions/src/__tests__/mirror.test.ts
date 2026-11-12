@@ -133,11 +133,20 @@ describe('mirrorWrites', () => {
     expect(moved.remove).toEqual(['acme']);
   });
 
-  it('deletes it from a business that isn’t active, gone, or where the payer only reads', () => {
+  it('deletes it from a business that isn’t active or is gone', () => {
     expect(mirrorWrites(input({ targets: new Map([['acme', { active: false, role: 'owner' }]]) })).remove).toEqual(['acme']);
     expect(mirrorWrites(input({ targets: new Map() })).remove).toEqual(['acme']);
-    expect(mirrorWrites(input({ targets: new Map([['acme', { active: true, role: 'viewer' }]]) })).remove).toEqual(['acme']);
-    expect(mirrorWrites(input({ targets: new Map([['acme', { active: true, role: null }]]) })).remove).toEqual(['acme']);
+  });
+
+  it('leaves a removed member’s or a viewer’s mirror as it was, frozen: no write, no delete', () => {
+    const none = { set: new Map(), remove: [] };
+    for (const role of ['viewer', null] as const) {
+      const targets = new Map<string, MirrorTarget>([['acme', { active: true, role }]]);
+      expect(mirrorWrites(input({ targets }))).toEqual(none);
+      expect(mirrorWrites(input({ targets, row: null }))).toEqual(none);
+      expect(mirrorWrites(input({ targets, row: row({ businessId: null }) }))).toEqual(none);
+      expect(mirrorWrites(input({ targets, account: null }))).toEqual(none);
+    }
   });
 
   it('mirrors only a personal account’s rows, in its currency', () => {

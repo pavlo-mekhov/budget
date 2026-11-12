@@ -22,7 +22,7 @@ initializeApp();
 // Shared businesses (README, "Shared businesses"): creating and deleting one, moving accounts, the migration.
 export { cleanupLegacyBusinessData, createBusiness, deleteBusiness, migrateToSharedBusinesses, moveAccount, rollbackSharedBusinesses } from './sharing';
 // Mirrors (README, "Mirrors"): a business's read-only copy of a personal-card business expense.
-export { mirrorPersonalTransaction, syncMirrors } from './mirror-sync';
+export { mirrorAccountChange, mirrorPersonalTransaction, syncMirrors } from './mirror-sync';
 
 /** Set with `firebase functions:secrets:set ANTHROPIC_API_KEY`. */
 const anthropicKey = defineSecret('ANTHROPIC_API_KEY');

@@ -37,7 +37,8 @@ const mirrorRef = (db: Firestore, b: string, uid: string, txId: string) => db.do
 /**
  * Brings the mirrors of user `uid`'s row `txId` in line with the row as it is now: written to each business it's
  * tagged to that's active and where they're owner or bookkeeper, deleted from the rest of `candidates` (businesses
- * it is or was tagged to). In one transaction with the read of the row, so a change to the row while this runs
+ * it is or was tagged to), except one where they're no longer owner or bookkeeper, whose mirror (and its shared
+ * receipt) stays as it was (mirrorWrites). In one transaction with the read of the row, so a change to the row while this runs
  * waits for it, and its own event then syncs again. A mirror that's already right isn't written. Then each mirror's
  * read receipt is shared with its business, and a shared copy no mirror points at any more is deleted.
  */
@@ -155,6 +156,23 @@ async function readAll(db: Firestore, path: string): Promise<QueryDocumentSnapsh
   }
 }
 
+/** syncRow for each of user `uid`'s rows (by ID, with its candidates), PARALLEL at a time; the counts added up. */
+async function syncRows(db: Firestore, bucket: Bucket, uid: string, rows: Map<string, Iterable<string>>): Promise<RowSync> {
+  const total: RowSync = { written: 0, removed: 0, shared: 0 };
+  const queue = [...rows];
+  await Promise.all(
+    Array.from({ length: PARALLEL }, async () => {
+      for (let next = queue.shift(); next; next = queue.shift()) {
+        const r = await syncRow(db, bucket, uid, next[0], next[1]);
+        total.written += r.written;
+        total.removed += r.removed;
+        total.shared += r.shared;
+      }
+    })
+  );
+  return total;
+}
+
 export interface UserSync extends RowSync {
   /** Rows looked at: the user's tagged rows, and the sources of mirrors they already have. */
   rows: number;
@@ -180,18 +198,7 @@ export async function syncUserMirrors(db: Firestore, bucket: Bucket, uid: string
     }
   }
 
-  const total: UserSync = { rows: candidates.size, written: 0, removed: 0, shared: 0 };
-  const queue = [...candidates];
-  await Promise.all(
-    Array.from({ length: PARALLEL }, async () => {
-      for (let next = queue.shift(); next; next = queue.shift()) {
-        const r = await syncRow(db, bucket, uid, next[0], next[1]);
-        total.written += r.written;
-        total.removed += r.removed;
-        total.shared += r.shared;
-      }
-    })
-  );
+  const total: UserSync = { rows: candidates.size, ...(await syncRows(db, bucket, uid, candidates)) };
 
   const now = Date.now();
   const owned = memberOf.filter((d) => d.get('status') === 'active' && roleIn(d, uid) === 'owner');
@@ -217,6 +224,30 @@ export const mirrorPersonalTransaction = onDocumentWritten({ document: 'users/{u
     await syncRow(getFirestore(), getStorage().bucket(), uid, txId, candidates);
   } catch (e) {
     logger.error('mirrorPersonalTransaction failed', { uid, txId, message: e instanceof Error ? e.message : String(e) });
+    throw e;
+  }
+});
+
+/**
+ * A user's account changed its currency or what it belongs to (or was deleted): the mirrors of its rows follow,
+ * as each mirror's currency and paid-by account are its account's, and only a personal account's rows are mirrored.
+ * The rows themselves weren't written, so mirrorPersonalTransaction doesn't see it. Any other change to an account
+ * (its name, its balance) and a new account (no rows yet) stop here without a read. Not retried, like the row
+ * trigger: syncMirrors puts right what an error leaves behind.
+ */
+export const mirrorAccountChange = onDocumentWritten({ document: 'users/{uid}/accounts/{accountId}', region: REGION, maxInstances: 3 }, async (event) => {
+  const before = event.data?.before.exists ? event.data.before.data() : null;
+  const after = event.data?.after.exists ? event.data.after.data() : null;
+  if (!before || (after && before.currency === after.currency && before.businessId === after.businessId)) return;
+  const { uid, accountId } = event.params;
+  try {
+    const db = getFirestore();
+    const rows = await db.collection(`users/${uid}/transactions`).where('accountId', '==', accountId).get();
+    const tagged = new Map<string, Iterable<string>>();
+    for (const row of rows.docs) if (taggedBusinesses(row.data()).size) tagged.set(row.id, []);
+    if (tagged.size) await syncRows(db, getStorage().bucket(), uid, tagged);
+  } catch (e) {
+    logger.error('mirrorAccountChange failed', { uid, accountId, message: e instanceof Error ? e.message : String(e) });
     throw e;
   }
 });
