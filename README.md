@@ -66,8 +66,10 @@ Your invoicing platform pushes each business's invoices, and the payments you re
 **URL** (one per business):
 
 ```
-POST https://northamerica-northeast2-mekhov-budget.cloudfunctions.net/invoiceWebhook?u=<uid>&b=<businessId>
+POST https://northamerica-northeast2-mekhov-budget.cloudfunctions.net/invoiceWebhook?b=<businessId>
 ```
+
+A business still in its owner's profile (legacy mode, see Shared businesses) has `?u=<uid>&b=<businessId>`; that URL keeps working after the business moves to a space of its own, where its secret is `businesses/{b}/secrets/webhook` and its invoices are stored.
 
 The app builds it from the project ID and the region. That's the `cloudfunctions.net` form Firebase's docs show. A 2nd-gen function also gets a Cloud Run URL (`https://invoicewebhook-<hash>-pd.a.run.app`), and we believe both work, but this hasn't been checked on this project yet. If `firebase deploy` prints a different URL for `invoiceWebhook`, use that one with the same `?u=…&b=…`. `u` and `b` only say whose secret to check, so they aren't secrets themselves.
 
@@ -149,6 +151,29 @@ At most 2 instances run at once, each taking 10 requests at a time (a limit on w
 **One-time backfill:** after setting up the secret, send `invoice.upserted` for every invoice of the current year (and last year's still unpaid), then `payment.recorded` for each of their payments. A payment that arrives before its invoice is still stored. Run it again any time: it's idempotent.
 
 Deploy the function with `firebase deploy --only functions:invoiceWebhook,firestore:rules` (the rules add the new collections). It needs no secret of its own.
+
+### Shared businesses
+
+A business can be a space of its own, so its owner can later let a bookkeeper or an accountant into it from their own account (inviting people comes in a later change; for now every business is its owner's alone). The pieces:
+
+- **Data model.** `businesses/{b}` holds the business's settings (`name`, `revenueBasis`, `revenueBasisFrom`, `webhookSecretAt`), whose it is (`ownerUid`, `ownerName`, `ownerNames`), who can open it (`members: {uid: {role, email, name, since, addedBy}}` and `memberUids`), the owner's GST/HST registration copied on (`hst`, `registrationCovers`), its `dismissedPaymentChecks`, and `status` (`migrating`, `active`, `rolledBack`). Under it are the same collections a user has: `accounts`, `transactions`, `imports`, `categories`, `rules`, `receipts`, `invoices`, `invoicePayments`, and `secrets/webhook` (invoice sync, write-only). Roles: `owner` (everything), `editor` ("Bookkeeper": its money, accounts, imports and rules) and `viewer` ("Accountant": reads only); [firestore.rules](firestore.rules) and [storage.rules](storage.rules) enforce them, and only the Cloud Functions change members, owners, status or which space an account is in. The profile says where the user's businesses live: `layout: 2` (spaces), or unset with businesses in `profile.businesses` (**legacy mode**, exactly as before). New users start on layout 2.
+- **In the app** nothing above the store changes: `src/data/merged-store.ts` merges the user's space (`users/{uid}`) with every business space they can open into one `FinanceStore`, stamping each business account with its business's ID, and sends each write to the space the thing is in. A business's copy of a row wins over a personal one with the same ID (the migration's old copies, until cleanup). A transfer linked between spaces says on each side whose the other side is (`transferOwner`), so a member who sees only one side still tells a draw from a move between the business's own accounts. Changing an account's owner moves it, with its transactions, imports and receipts, through the `moveAccount` function.
+- **Functions** (`functions/src/sharing.ts`, `spaces.ts`, `migration-plan.ts`): `createBusiness`, `deleteBusiness` (moves its accounts back to the owner, then deletes the space), `moveAccount`, `migrateToSharedBusinesses`, `rollbackSharedBusinesses`, `cleanupLegacyBusinessData`. `invoiceWebhook` sends a business that's `active` in its own space there (`?b=` alone; an old `?u=&b=` URL keeps working, and `u` is ignored), and any other business to its owner's profile as before. `readReceipt` takes a `businessId` for a receipt in a business's space (owner or bookkeeper; the reader list and daily count are still the caller's own).
+
+**Migration.** Settings → Businesses offers "Move to shared businesses" to a user in legacy mode. `migrateToSharedBusinesses` works on the caller's own data only: it makes each business's document (`migrating`), reads everything, copies each business's accounts with their transactions, imports and receipts (documents and files), its invoices, payments and secret, and the business and transfer categories with their rules into its space (same IDs), sets `transferOwner` on both sides of every linked pair it puts in different spaces, lists rows on a business's account filed to another business (copied as they are, not converted), checks the counts, then sets each business `active` and the profile `layout: 2`, and copies any invoice the webhook stored under the user meanwhile. Progress is in `users/{uid}/meta/migration`; the app pauses on every device while it runs. Every write is a whole `set` by ID, so a run cut off is finished by running it again, and a second run once done changes nothing. The old copies stay under the user until `cleanupLegacyBusinessData`, which the owner runs (from the console or a script, for now) once they've compared the numbers.
+
+**Rollback.** `rollbackSharedBusinesses` copies every business space the user owns back under the user (overwriting the old copies, so changes made since are kept and rows deleted since stay deleted), rebuilds `profile.businesses` from the business documents, removes `transferOwner` from the user's rows (legacy mode looks the other side up), sets `layout: 1` and each business `rolledBack`. Migrating again later starts those spaces afresh.
+
+**Deploy order** (the migration is per user and only runs when they ask):
+
+1. Deploy the Firestore rules and the index override (additive: nothing reads `businesses/*` yet), then the functions and the Storage rules from this branch: `firebase deploy --only firestore,functions,storage`.
+2. Merge (CI publishes the web app).
+3. Back up first: `gcloud firestore export gs://<bucket>/pre-sharing`.
+4. Note each business's totals on the Business tab and the GST/HST returns for 2025 and 2026, then Settings → Businesses → Move to shared businesses.
+5. Compare the numbers. If they're off, run `rollbackSharedBusinesses` and report it.
+6. Days later, once they match: run `cleanupLegacyBusinessData`.
+
+The rules and functions are tested on the emulators: `npm run test:rules` (rules, `tests/rules`), and the migration, rollback, cleanup and webhook routing were run end to end against the Functions, Firestore and Storage emulators (`demo-budget`). In demo mode the sample data has one business in a space of its own (stored under `budget-demo-v2` in the browser; the migration isn't available there).
 
 ### Deploys
 
