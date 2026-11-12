@@ -265,6 +265,53 @@ it('hands a business on to a member: the old owner stays as a bookkeeper, and it
   expect((await business(id)).memberUids).toEqual([kim.uid]);
 });
 
+it('lets an invitation only bring someone in: never change a member’s role, or bring back someone removed', async () => {
+  const joe = await person('joe', 'joe@example.com');
+  await setDoc(doc(joe.db, `users/${joe.uid}`), { displayName: 'Joe', layout: 2 });
+  const { id } = await joe.call<{ id: string }>('createBusiness', { name: 'Garage' });
+  const eve = await person('eve', 'eve@example.com');
+  await setDoc(doc(eve.db, `users/${eve.uid}`), { displayName: 'Eve', layout: 2 });
+  await verify(eve);
+
+  // Two calls at once make one invitation.
+  const both = await Promise.all([0, 1].map(() => joe.call<{ inviteId: string }>('inviteMember', { businessId: id, email: 'eve@example.com', role: 'editor' })));
+  expect(both[1].inviteId).toBe(both[0].inviteId);
+  // A second one still waiting for the address all the same (one that got past that, or made before it).
+  const invite = (ctx: { firestore(): unknown }, inviteId: string) => doc(ctx.firestore() as unknown as Firestore, `businesses/${id}/invites/${inviteId}`);
+  const stray = (inviteId: string, role: string) =>
+    env.withSecurityRulesDisabled((ctx) =>
+      setDoc(invite(ctx, inviteId), { email: 'eve@example.com', role, businessName: 'Garage', invitedBy: joe.uid, invitedByName: 'Joe', expiresAt: Date.now() + 86400000, createdAt: 1, status: 'pending' })
+    );
+  const statusOf = async (inviteId: string) => {
+    let status: unknown;
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      status = (await getDoc(invite(ctx, inviteId))).get('status');
+    });
+    return status;
+  };
+  await stray('second', 'editor');
+
+  // Accepting one uses the other up.
+  await eve.call('acceptInvite', { businessId: id, inviteId: both[0].inviteId });
+  expect(await statusOf('second')).toBe('accepted');
+  await joe.call('setMemberRole', { businessId: id, uid: eve.uid, role: 'viewer' });
+  expect(await eve.call('acceptInvite', { businessId: id, inviteId: 'second' })).toEqual({ businessId: id, businessName: 'Garage', role: 'viewer' });
+  expect((await business(id)).members[eve.uid].role).toBe('viewer');
+
+  // One still waiting doesn't change the role the owner gave them.
+  await stray('third', 'editor');
+  expect(await eve.call('acceptInvite', { businessId: id, inviteId: 'third' })).toEqual({ businessId: id, businessName: 'Garage', role: 'viewer' });
+  expect((await business(id)).members[eve.uid].role).toBe('viewer');
+
+  // Removed, the ones waiting are withdrawn with them.
+  await stray('fourth', 'editor');
+  await joe.call('removeMember', { businessId: id, uid: eve.uid });
+  expect(await statusOf('fourth')).toBe('revoked');
+  expect(await outcome(eve.call('acceptInvite', { businessId: id, inviteId: 'fourth' }))).toBe('functions/failed-precondition');
+  for (const used of [both[0].inviteId, 'second', 'third']) expect(await outcome(eve.call('acceptInvite', { businessId: id, inviteId: used }))).toBe('ok');
+  expect((await business(id)).memberUids).toEqual([joe.uid]);
+});
+
 it('rolls back only once no one else is in the owner’s businesses or invited to them', async () => {
   const ola = await person('ola', 'ola@example.com');
   await setDoc(doc(ola.db, `users/${ola.uid}`), { displayName: 'Ola', layout: 2 });

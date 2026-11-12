@@ -627,7 +627,10 @@ const mirrorsSynced = (business: DocumentSnapshot) => typeof business.get('mirro
 /**
  * The owner invites someone, by email, as a bookkeeper ('editor') or an accountant ('viewer'). Nothing is emailed: the
  * owner sends the link returned (https://…/join?b=…&i=…) themselves. Inviting the same address again while an
- * invitation waits renews that one (its role and expiry), so a double tap doesn't make two.
+ * invitation waits renews that one (its role and expiry), so a double tap doesn't make two. The members and the
+ * invitations waiting are read in the transaction that writes: two calls at once (a double tap, a retry, two devices)
+ * can't both find none and make one each, and one crossing an acceptance either sees the new member, and is refused,
+ * or comes first, and that acceptance uses its invitation up (acceptInvite).
  */
 export const inviteMember = onCall(MEMBER_OPTIONS, async (request) => {
   const uid = signedIn(request);
@@ -639,23 +642,26 @@ export const inviteMember = onCall(MEMBER_OPTIONS, async (request) => {
   const db = getFirestore();
   const business = await ownedBusiness(db, uid, businessId);
   if (!mirrorsSynced(business)) throw new HttpsError('failed-precondition', 'Invitations open once your business expenses paid from personal cards are shared with the business.');
-  const members = (business.get('members') ?? {}) as Record<string, { email?: unknown }>;
-  if (Object.values(members).some((m) => normalizeEmail(m?.email) === email)) throw new HttpsError('already-exists', 'Someone with that email is already a member.');
-  if (Object.keys(members).length >= MAX_MEMBERS) throw new HttpsError('resource-exhausted', `A business can have up to ${MAX_MEMBERS} members.`);
 
-  const now = Date.now();
   const invites = db.collection(`businesses/${businessId}/invites`);
-  const pending = (await invites.where('status', '==', 'pending').get()).docs.filter((d) => Number(d.get('expiresAt')) > now);
-  const same = pending.find((d) => d.get('email') === email);
-  const fields = { role, businessName: String(business.get('name') ?? ''), invitedBy: uid, invitedByName: String(business.get('ownerName') ?? ''), expiresAt: now + INVITE_MS };
-  if (same) {
-    await same.ref.update(fields);
-    return { inviteId: same.id, url: joinUrl(businessId, same.id) };
-  }
-  if (pending.length >= MAX_PENDING_INVITES) throw new HttpsError('resource-exhausted', 'Too many invitations are waiting. Withdraw some first.');
-  const ref = invites.doc();
-  await ref.set({ email, ...fields, createdAt: now, status: 'pending' });
-  return { inviteId: ref.id, url: joinUrl(businessId, ref.id) };
+  return db.runTransaction(async (tx) => {
+    const [current, waiting] = await Promise.all([tx.get(business.ref), tx.get(invites.where('status', '==', 'pending'))]);
+    const members = (current.get('members') ?? {}) as Record<string, { email?: unknown }>;
+    if (Object.values(members).some((m) => normalizeEmail(m?.email) === email)) throw new HttpsError('already-exists', 'Someone with that email is already a member.');
+    if (Object.keys(members).length >= MAX_MEMBERS) throw new HttpsError('resource-exhausted', `A business can have up to ${MAX_MEMBERS} members.`);
+    const now = Date.now();
+    const pending = waiting.docs.filter((d) => Number(d.get('expiresAt')) > now);
+    const same = pending.find((d) => d.get('email') === email);
+    const fields = { role, businessName: String(current.get('name') ?? ''), invitedBy: uid, invitedByName: String(current.get('ownerName') ?? ''), expiresAt: now + INVITE_MS };
+    if (same) {
+      tx.update(same.ref, fields);
+      return { inviteId: same.id, url: joinUrl(businessId, same.id) };
+    }
+    if (pending.length >= MAX_PENDING_INVITES) throw new HttpsError('resource-exhausted', 'Too many invitations are waiting. Withdraw some first.');
+    const ref = invites.doc();
+    tx.set(ref, { email, ...fields, createdAt: now, status: 'pending' });
+    return { inviteId: ref.id, url: joinUrl(businessId, ref.id) };
+  });
 });
 
 /** The owner withdraws an invitation still waiting; its link then stops working. */
@@ -677,6 +683,11 @@ export const revokeInvite = onCall(MEMBER_OPTIONS, async (request) => {
  * The person invited takes their place. Only someone signed in with the invitation's address, confirmed (the token's
  * email_verified), while it's waiting and not expired; in one transaction with the business, so a withdrawal or a
  * second acceptance can't cross it. Accepting again what they accepted already answers the same.
+ *
+ * An invitation only ever lets someone in: one taken up by someone already a member (another invitation to their
+ * address, made before they accepted the first) leaves their role as the owner set it, and is used up. So are any
+ * others still waiting for the address, as this one is accepted: kept, one would let them back in after the owner
+ * removed them (or after they left), against the owner's last decision. (dropMember withdraws them too.)
  */
 export const acceptInvite = onCall(MEMBER_OPTIONS, async (request) => {
   const uid = signedIn(request);
@@ -692,20 +703,26 @@ export const acceptInvite = onCall(MEMBER_OPTIONS, async (request) => {
     const [business, invite] = await tx.getAll(businessRef, inviteRef);
     const check = acceptProblem(invite.exists ? (invite.data() as StoredInvite) : undefined, { uid, email: token?.email, verified: token?.email_verified }, Date.now());
     if ('problem' in check) throw new HttpsError(check.code, check.problem);
-    const role = invite.get('role') as MemberRole;
+    const current = roleIn(business, uid);
+    // A member's answer is the role they have, which the invitation doesn't change.
+    const role = current === 'editor' || current === 'viewer' ? current : (invite.get('role') as MemberRole);
     const answer = { businessId, businessName: String(business.get('name') ?? invite.get('businessName') ?? ''), role };
     if (check.again) return answer;
     if (!business.exists || business.get('status') !== 'active') throw new HttpsError('failed-precondition', 'That business isn’t there any more.');
-    const current = roleIn(business, uid);
     if (current === 'owner') throw new HttpsError('failed-precondition', 'You already own this business.');
     const members = (business.get('members') ?? {}) as Record<string, unknown>;
     if (!current && Object.keys(members).length >= MAX_MEMBERS) throw new HttpsError('resource-exhausted', `A business can have up to ${MAX_MEMBERS} members.`);
     const email = normalizeEmail(token?.email);
     const now = Date.now();
-    tx.update(businessRef, {
-      [`members.${uid}`]: { role, email, name: memberName(profile.get('displayName'), token?.name, email), since: now, addedBy: String(invite.get('invitedBy') ?? '') },
-      memberUids: FieldValue.arrayUnion(uid),
-    });
+    // acceptProblem checked the invitation is for this address, as stored (normalized).
+    const others = await tx.get(db.collection(`businesses/${businessId}/invites`).where('email', '==', invite.get('email')).where('status', '==', 'pending'));
+    if (!current) {
+      tx.update(businessRef, {
+        [`members.${uid}`]: { role, email, name: memberName(profile.get('displayName'), token?.name, email), since: now, addedBy: String(invite.get('invitedBy') ?? '') },
+        memberUids: FieldValue.arrayUnion(uid),
+      });
+    }
+    for (const d of others.docs) if (d.id !== inviteId) tx.update(d.ref, { status: 'accepted', acceptedBy: uid, acceptedAt: now });
     tx.update(inviteRef, { status: 'accepted', acceptedBy: uid, acceptedAt: now });
     return answer;
   });
@@ -714,7 +731,9 @@ export const acceptInvite = onCall(MEMBER_OPTIONS, async (request) => {
 /**
  * Takes a member out: the owner removing someone (`target`), or (`self`) a member leaving. The owner can't be removed
  * and can't leave: they hand the business on first (transferOwnership) or delete it. Mirrors of a member's rows stay,
- * as they were.
+ * as they were. Invitations still waiting for their address are withdrawn with them: taken up afterwards, one would
+ * put them back in. acceptInvite uses those up and inviteMember refuses a member's address, so there are normally
+ * none; this holds even for one that got past them.
  */
 async function dropMember(businessId: string, uid: string, target: string, self: boolean) {
   const db = getFirestore();
@@ -728,7 +747,10 @@ async function dropMember(businessId: string, uid: string, target: string, self:
       return;
     }
     if (role === 'owner') throw new HttpsError('failed-precondition', self ? 'You own this business: make someone else its owner first, or delete it.' : 'The owner can’t be removed.');
+    const email = normalizeEmail(business.get(`members.${target}.email`));
+    const waiting = email ? (await tx.get(db.collection(`businesses/${businessId}/invites`).where('email', '==', email).where('status', '==', 'pending'))).docs : [];
     tx.update(ref, { [`members.${target}`]: FieldValue.delete(), memberUids: FieldValue.arrayRemove(target) });
+    for (const d of waiting) tx.update(d.ref, { status: 'revoked' });
   });
 }
 
