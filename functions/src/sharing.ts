@@ -80,6 +80,26 @@ async function copyFiles(files: { from: string; to: string }[]) {
   return copied;
 }
 
+/**
+ * Copies business `b`'s invoices and payments from one place to another: its space (businesses/{b}), or its
+ * owner's own (users/{uid}, where they're told apart by `businessId`). An invoice is copied where it's missing or
+ * older, a payment where it's missing, so copying again changes nothing. The webhook stores into whichever place
+ * its read of the business's status says, and a switchover changes that status only at its end: so each copies
+ * again once it has, and before an old copy is deleted, or an invoice or payment stored meanwhile would be lost
+ * (the platform sends each once).
+ */
+async function copyInvoices(db: Firestore, from: string, to: string, b: string) {
+  const of = (base: string, c: 'invoices' | 'invoicePayments') =>
+    base === `businesses/${b}` ? db.collection(`${base}/${c}`) : db.collection(`${base}/${c}`).where('businessId', '==', b);
+  const [inv, pay, have, paid] = await Promise.all([of(from, 'invoices').get(), of(from, 'invoicePayments').get(), of(to, 'invoices').get(), of(to, 'invoicePayments').get()]);
+  const stored = new Map(have.docs.map((d) => [d.id, d.get('updatedAt')]));
+  const paidIds = new Set(paid.docs.map((d) => d.id));
+  await commitAll(db, [
+    ...inv.docs.filter((d) => invoiceIsNewer(stored.get(d.id), d.get('updatedAt'))).map((d) => (batch: WriteBatch) => batch.set(db.doc(`${to}/invoices/${d.id}`), d.data())),
+    ...pay.docs.filter((d) => !paidIds.has(d.id)).map((d) => (batch: WriteBatch) => batch.set(db.doc(`${to}/invoicePayments/${d.id}`), d.data())),
+  ]);
+}
+
 /** Deletes a business's space: its documents (recursively) and its receipt files. */
 async function deleteSpace(db: Firestore, businessId: string) {
   await db.recursiveDelete(db.doc(`businesses/${businessId}`));
@@ -200,16 +220,40 @@ export const migrateToSharedBusinesses = onCall({ region: REGION, timeoutSeconds
   const progress = (state: MigrationState['state'], step: string, extra: Partial<MigrationState> = {}) =>
     metaRef.set({ state, step, counts, updatedAt: Date.now(), ...extra } satisfies MigrationState);
 
-  // One run at a time: a second tab's click while one runs is refused.
+  // One run at a time: a second tab's click while one runs is refused. On layout 2 the switch is done, and a run
+  // that failed or was cut off after it (in step 7) is finished by catching up on invoices again.
   const started = await db.runTransaction(async (tx) => {
     const [profile, meta] = await tx.getAll(profileRef, metaRef);
-    if (profile.get('layout') === 2) return 'done';
-    if (meta.get('state') === 'running' && Date.now() - Number(meta.get('updatedAt') ?? 0) < STALE_RUN_MS) return 'running';
-    tx.set(metaRef, { state: 'running', step: 'Starting', counts: {}, updatedAt: Date.now() });
-    return 'started';
+    const state: unknown = meta.get('state');
+    if (state === 'running' && Date.now() - Number(meta.get('updatedAt') ?? 0) < STALE_RUN_MS) return 'running';
+    const switched = profile.get('layout') === 2;
+    if (switched && state !== 'failed' && state !== 'running') return 'done';
+    tx.set(metaRef, { state: 'running', step: 'Starting', counts: switched ? (meta.get('counts') ?? {}) : {}, updatedAt: Date.now() });
+    return switched ? 'catchUp' : 'started';
   });
   if (started === 'done') return (await metaRef.get()).data() ?? { state: 'done', step: 'Already done', counts: {}, updatedAt: Date.now() };
   if (started === 'running') throw new HttpsError('failed-precondition', 'The move is already running. Wait for it to finish.');
+  const failed = async (e: unknown) => {
+    const message = e instanceof Error ? e.message : String(e);
+    logger.error('migrateToSharedBusinesses failed', { uid, message });
+    await progress('failed', 'Stopped', { error: 'The move didn’t finish. Nothing was lost: try again.' }).catch(() => undefined);
+    return new HttpsError('internal', 'The move didn’t finish. Nothing was lost: try again.');
+  };
+
+  if (started === 'catchUp') {
+    try {
+      Object.assign(counts, (await metaRef.get()).get('counts'));
+      await progress('running', 'Catching up on invoices');
+      const migrated = (await ownedBusinesses(db, uid)).filter((d) => d.get('status') === 'active' && d.get('migratedFrom') === uid);
+      for (const d of migrated) await copyInvoices(db, `users/${uid}`, `businesses/${d.id}`, d.id);
+      await refreshRegistrationCovers(db, uid);
+      const done: MigrationState = { state: 'done', step: 'Done', counts, updatedAt: Date.now() };
+      await metaRef.set(done);
+      return done;
+    } catch (e) {
+      throw await failed(e);
+    }
+  }
 
   try {
     const profile = (await profileRef.get()).data() ?? {};
@@ -219,11 +263,13 @@ export const migrateToSharedBusinesses = onCall({ region: REGION, timeoutSeconds
 
     // 1. A document per business, 'migrating'. One rolled back before, or left 'migrating' by a run that failed,
     // starts again from nothing: the copy only sets, so a row, import or account deleted or moved since would
-    // otherwise stay in the space and come back once it's active.
+    // otherwise stay in the space and come back once it's active. A rolled-back one's invoices and payments are
+    // copied back first: the webhook may have stored some there while the rollback ran.
     await progress('running', 'Setting up your businesses');
     for (const b of businesses) {
       const existing = await db.doc(`businesses/${b.id}`).get();
       if (existing.exists && existing.get('ownerUid') !== uid) throw new Error(`Business ${b.id} belongs to someone else.`);
+      if (existing.get('status') === 'rolledBack') await copyInvoices(db, `businesses/${b.id}`, `users/${uid}`, b.id);
       if (existing.get('status') === 'rolledBack' || existing.get('status') === 'migrating') await deleteSpace(db, b.id);
     }
 
@@ -298,29 +344,13 @@ export const migrateToSharedBusinesses = onCall({ region: REGION, timeoutSeconds
 
     // 7. Invoices the webhook stored under the user while this ran (it switches to the space once it's active).
     await progress('running', 'Catching up on invoices');
-    for (const b of businesses) {
-      const [inv, pay, have, paid] = await Promise.all([
-        db.collection(`${base}/invoices`).where('businessId', '==', b.id).get(),
-        db.collection(`${base}/invoicePayments`).where('businessId', '==', b.id).get(),
-        db.collection(`businesses/${b.id}/invoices`).get(),
-        db.collection(`businesses/${b.id}/invoicePayments`).get(),
-      ]);
-      const stored = new Map(have.docs.map((d) => [d.id, d.get('updatedAt')]));
-      const paidIds = new Set(paid.docs.map((d) => d.id));
-      await commitAll(db, [
-        ...inv.docs.filter((d) => invoiceIsNewer(stored.get(d.id), d.get('updatedAt'))).map((d) => (batch: WriteBatch) => batch.set(db.doc(`businesses/${b.id}/invoices/${d.id}`), d.data())),
-        ...pay.docs.filter((d) => !paidIds.has(d.id)).map((d) => (batch: WriteBatch) => batch.set(db.doc(`businesses/${b.id}/invoicePayments/${d.id}`), d.data())),
-      ]);
-    }
+    for (const b of businesses) await copyInvoices(db, base, `businesses/${b.id}`, b.id);
     await refreshRegistrationCovers(db, uid);
     const done: MigrationState = { state: 'done', step: 'Done', counts, skipped: plan.skipped, updatedAt: Date.now() };
     await metaRef.set(done);
     return done;
   } catch (e) {
-    const message = e instanceof Error ? e.message : String(e);
-    logger.error('migrateToSharedBusinesses failed', { uid, message });
-    await progress('failed', 'Stopped', { error: 'The move didn’t finish. Nothing was lost: try again.' }).catch(() => undefined);
-    throw new HttpsError('internal', 'The move didn’t finish. Nothing was lost: try again.');
+    throw await failed(e);
   }
 });
 
@@ -430,6 +460,9 @@ export const rollbackSharedBusinesses = onCall({ region: REGION, timeoutSeconds:
     ...owned.map((d) => (batch: WriteBatch) => batch.update(d.ref, { status: 'rolledBack' })),
     (batch) => batch.set(metaRef, { state: 'rolledBack', step: 'Rolled back', counts, businesses: owned.length, updatedAt: Date.now() }),
   ]);
+  // The webhook stored into the spaces until just now. What it stored since they were read above is copied too
+  // (and, if this is cut off, by the next migration before it empties them).
+  for (const d of owned) await copyInvoices(db, `businesses/${d.id}`, base, d.id);
   return { businesses: owned.length, counts };
 });
 
@@ -470,6 +503,7 @@ async function legacyCopies(db: Firestore, base: string, b: string, del: (kind: 
  * After the owner has compared the numbers: deletes the old copies the migration left under users/{uid} (the moved
  * accounts with their transactions, imports and receipts, the invoices, payments and secrets, the business
  * categories and their rules) and the profile's `businesses`. Rows on personal accounts filed to a business stay.
+ * Any of those invoices or payments the space lacks is copied there first.
  */
 export const cleanupLegacyBusinessData = onCall({ region: REGION, timeoutSeconds: 540, memory: '512MiB', maxInstances: 3 }, async (request) => {
   const uid = signedIn(request);
@@ -487,6 +521,9 @@ export const cleanupLegacyBusinessData = onCall({ region: REGION, timeoutSeconds
     counts[kind] = (counts[kind] ?? 0) + 1;
   };
   const filePaths: string[] = [];
+  // Invoices and payments the webhook stored under the user that the migration didn't catch up on go to the space
+  // before the user's copies are deleted.
+  for (const b of migrated) await copyInvoices(db, base, `businesses/${b}`, b);
   for (const b of migrated) await legacyCopies(db, base, b, del, filePaths);
   if (migrated.length) {
     const businessCategories = await db.collection(`${base}/categories`).where('group', '==', 'business').get();

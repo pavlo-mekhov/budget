@@ -95,13 +95,15 @@ export interface MoveResult {
  * Moves an account from one space to another (null: the user's own): the account, its transactions and imports, and
  * the receipts of its rows (the document with its `path` rewritten, and the file copied in Storage). Everything is
  * written to `to` first, then deleted from `from`, so a move cut off half-way leaves copies in both (the app shows
- * the business's copy: merged-store.ts) and running it again finishes it. IDs don't change, so the links between rows
+ * the business's copy: merged-store.ts) and running it again finishes it: the account is deleted last, so it's there
+ * to be moved again until everything else is gone. IDs don't change, so the links between rows
  * survive. A moved row linked to a transfer whose other side stays behind, in any of `spaces` (where to look for it),
  * gets transferOwner on both sides: whose the other side is.
  *
  * Into the user's own space, its rows and imports there on the account that aren't moving are deleted: they're the
  * old copies a migration left (until cleanupLegacyBusinessData) of ones deleted from the business since, and would
- * otherwise come back as the user's own money, where cleanup no longer looks.
+ * otherwise come back as the user's own money, where cleanup no longer looks. Not when running again a move cut off
+ * while deleting: the account it wrote there says so, and the rows there are the ones it moved.
  */
 export async function moveAccountDocs(
   db: Firestore,
@@ -114,13 +116,15 @@ export async function moveAccountDocs(
 ): Promise<MoveResult> {
   const fromBase = baseOf(uid, from);
   const toBase = baseOf(uid, to);
-  const account = await db.doc(`${fromBase}/accounts/${accountId}`).get();
+  const [account, landed] = await db.getAll(db.doc(`${fromBase}/accounts/${accountId}`), db.doc(`${toBase}/accounts/${accountId}`));
   if (!account.exists) throw new Error('That account isn’t there any more.');
+  // The migration's old copy of the account says it's the business's; the one this writes, that it's personal.
+  const clearOld = to === null && landed.get('businessId') !== null;
   const [txs, imports, oldTxs, oldImports] = await Promise.all([
     db.collection(`${fromBase}/transactions`).where('accountId', '==', accountId).get(),
     db.collection(`${fromBase}/imports`).where('accountId', '==', accountId).get(),
-    to === null ? db.collection(`${toBase}/transactions`).where('accountId', '==', accountId).get() : null,
-    to === null ? db.collection(`${toBase}/imports`).where('accountId', '==', accountId).get() : null,
+    clearOld ? db.collection(`${toBase}/transactions`).where('accountId', '==', accountId).get() : null,
+    clearOld ? db.collection(`${toBase}/imports`).where('accountId', '==', accountId).get() : null,
   ]);
   const movedIds = new Set(txs.docs.map((d) => d.id));
   const movedImports = new Set(imports.docs.map((d) => d.id));
@@ -163,12 +167,13 @@ export async function moveAccountDocs(
   }
   await commitAll(db, ops);
 
-  // Then gone from where it was.
-  await commitAll(db, [account.ref, ...txs.docs.map((d) => d.ref), ...imports.docs.map((d) => d.ref), ...receipts.map((r) => r.ref)].map((ref) => (b) => b.delete(ref)));
+  // Then gone from where it was: the receipt files first, while their documents still say where they are, and the
+  // account last, so a run cut off part-way finds it and the rest when run again.
   for (const r of receipts) {
     const old: unknown = r.get('path');
     if (typeof old === 'string' && old !== `${toBase}/receipts/${r.id}`) await deleteFile(bucket, old);
   }
+  await commitAll(db, [...receipts.map((r) => r.ref), ...imports.docs.map((d) => d.ref), ...txs.docs.map((d) => d.ref), account.ref].map((ref) => (b) => b.delete(ref)));
   return { transactions: txs.size, imports: imports.size, receipts: receipts.length, files };
 }
 

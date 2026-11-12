@@ -167,12 +167,21 @@ describe('summarizeBusiness', () => {
     expect([s.drawsCents, s.contributionsCents]).toEqual([400000, 50000]);
     // Unset, the other side is looked up as before: missing, it's counted as inside the business.
     expect(year([tx('draw', 'biz-chq', '2026-05-01', -400000, 'transfer', { transferId: 'personal-side' })]).drawsCents).toBe(0);
-    // Its word beats the lookup: a side moved to another space since still counts as the owner's.
+    // The other side, when here, beats its word: it may be stale.
     expect(
       year([
         tx('draw', 'biz-chq', '2026-05-01', -400000, 'transfer', { transferId: 'other', transferOwner: null }),
         tx('other', 'biz-sav', '2026-05-01', 400000, 'transfer', { transferId: 'draw' }),
       ]).drawsCents
-    ).toBe(400000);
+    ).toBe(0);
+  });
+
+  it('follows the other side when its "Belongs to" changes after linking, not the stale word on this side', () => {
+    // A personal row linked to a deposit in the business (so it says its other side is personal), then filed to the business.
+    const s = year([
+      tx('deposit', 'biz-chq', '2026-05-01', 50000, 'transfer', { transferId: 'personal', transferOwner: null }),
+      tx('personal', 'chq', '2026-05-01', -50000, 'transfer', { transferId: 'deposit', businessId: 'acme' }),
+    ]);
+    expect([s.contributionsCents, s.drawsCents]).toEqual([0, 0]);
   });
 });
