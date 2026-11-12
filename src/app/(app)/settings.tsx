@@ -11,7 +11,7 @@ import { ThemedText } from '@/components/themed-text';
 import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen, Sheet, TextField } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
 import { useAuth } from '@/data/auth';
-import { useFinance } from '@/data/finance';
+import { useFinance, useRules } from '@/data/finance';
 import { useTheme } from '@/hooks/use-theme';
 import { missingBusinessCategories } from '@/lib/business';
 import { toISODate } from '@/lib/dates';
@@ -515,7 +515,8 @@ function CategoryForm({ category, visible, nextOrder, onClose, onDelete }: Categ
 }
 
 function RulesCard() {
-  const { rules, categoriesById, store } = useFinance();
+  const { categoriesById, store } = useFinance();
+  const rules = useRules();
   const sorted = [...rules].sort((a, b) => a.pattern.localeCompare(b.pattern));
   return (
     <Card title="Learned rules">

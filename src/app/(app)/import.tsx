@@ -9,11 +9,11 @@ import { AccountEditor, groupColor } from '@/components/finance';
 import { ThemedText } from '@/components/themed-text';
 import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
-import { runningAccountJob, startAccountJob, useFinance, useImports } from '@/data/finance';
+import { runningAccountJob, startAccountJob, useFinance, useImports, useOwnNames, useRules } from '@/data/finance';
 import { discardSharedReceipt, keepSharedReceipt, takeSharedFiles, useSharedReceipt, type SharedFile } from '@/data/pwa';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
-import { applyMapping, buildTransactions, chooseMapping, columnLabels, detectInvertAmounts, findRemappedRows, importSignature, parseCsvText, remapLookupDates, type CsvMapping, type ParsedCsv } from '@/lib/csv';
+import { applyMapping, buildTransactions, chooseMapping, columnLabels, detectInvertAmounts, findRemappedRows, importSignature, remapLookupDates, type CsvMapping, type ParsedCsv } from '@/lib/csv';
 import { anchorPatch, storedBalanceCents } from '@/lib/balances';
 import { businessOf, rulesFor, toBusinessCategories, toPersonalCategories } from '@/lib/business';
 import { detectDateFormat, formatDay, type DateFormat } from '@/lib/dates';
@@ -23,7 +23,7 @@ import { buildPdfTransactions, looksLikePdf, NeoStatementError, parseNeoStatemen
 import { accountFor, accountLast4, buildOfxTransactions, decodeBankFile, looksLikeOfx, lossyUtf8Text, parseOfx, type OfxStatement } from '@/lib/ofx';
 import { readPdfText } from '@/lib/pdf-text';
 import { pickSharedFile, receiptTypeOf } from '@/lib/pwa';
-import { ownNamesOf, type BalanceAnchor, type ImportBatch } from '@/lib/types';
+import type { BalanceAnchor, ImportBatch } from '@/lib/types';
 
 const MAX_BYTES = 5 * 1024 * 1024;
 const HISTORY_SHOWN = 5;
@@ -35,8 +35,9 @@ export default function ImportScreen() {
   const navigation = useNavigation<NavigationProp<{ import: { account?: string; shared?: string } }>>();
   const theme = useTheme();
   const { isCompact } = useBreakpoint();
-  const { accounts, accountsById, categories, categoriesById, profile, rules, store } = useFinance();
-  const ownNames = useMemo(() => ownNamesOf(profile), [profile]);
+  const { accounts, accountsById, categories, categoriesById, profile, store } = useFinance();
+  const rules = useRules();
+  const ownNames = useOwnNames();
   const imports = useImports();
   const [confirmDialog, confirm] = useConfirm();
   const [selectedAccountId, setAccountId] = useState<string | null>(params.account ?? accounts[0]?.id ?? null);
@@ -183,6 +184,7 @@ export default function ImportScreen() {
         setAutoPicked(picked);
         return;
       }
+      const { parseCsvText } = await import('@/lib/csv-text');
       const p = parseCsvText(text);
       if (p.rows.length === 0) return setError('That file is empty.');
       if (p.columnCount < 2) return setError('That doesn’t look like a CSV or OFX file with transactions. Check the export format.');

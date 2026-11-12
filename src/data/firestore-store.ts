@@ -20,8 +20,6 @@ import {
 } from 'firebase/firestore';
 
 import type { FirebaseApp } from 'firebase/app';
-import { getFunctions, httpsCallable } from 'firebase/functions';
-import { getDownloadURL, getStorage, ref, uploadBytes } from 'firebase/storage';
 
 import { ruleId } from '@/lib/business';
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
@@ -42,6 +40,13 @@ const FUNCTIONS_REGION = 'northamerica-northeast2';
 
 const BATCH_LIMIT = 450; // Firestore allows 500 writes per batch
 const IN_LIMIT = 30; // Firestore allows 30 values in an 'in' filter
+
+/**
+ * Firebase Storage and Cloud Functions, loaded the first time a receipt is attached or opened. Only receipts use
+ * them, and they'd otherwise be in the bundle every page load parses. Both need the network anyway.
+ */
+const loadStorage = () => import('firebase/storage');
+const loadFunctions = () => import('firebase/functions');
 
 /** How long setWebhookSecret waits for the server to confirm before saying it couldn't. */
 const SECRET_WRITE_MS = 15_000;
@@ -358,6 +363,7 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       const receiptId = randomId();
       const path = `users/${uid}/receipts/${receiptId}`;
       try {
+        const [{ getStorage, ref, uploadBytes }, { getFunctions, httpsCallable }] = await Promise.all([loadStorage(), loadFunctions()]);
         await uploadBytes(ref(getStorage(app), path), file.blob, { contentType: file.contentType });
         // Awaited: the function reads it from the server. The function, not the app, links the transaction to
         // it (a first receipt once claimed, a replacement once read), so a refused or failed read leaves any
@@ -400,6 +406,7 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
     async receiptUrl(receiptId) {
       if (!app) return null;
       try {
+        const { getDownloadURL, getStorage, ref } = await loadStorage();
         return await getDownloadURL(ref(getStorage(app), `users/${uid}/receipts/${receiptId}`));
       } catch {
         return null;

@@ -11,10 +11,11 @@ import { CHEQUE_DAYS_BEFORE, ETRANSFER_DAYS, reviewInvoices } from '@/lib/invoic
 import { detectRecurring, upcomingCharges } from '@/lib/recurring';
 import { receiptCategoriesOf, type ReceiptLogCategory, type ReceiptLogEntry } from '@/lib/receipt-log';
 import { revenueBasisOf } from '@/lib/revenue-basis';
+import { reuse } from '@/lib/stable';
 import { findRecurring, recurringTotals, unlinkedTransfers } from '@/lib/subscriptions';
 import { taxReserve, taxReserveYears, taxYears } from '@/lib/tax-reserve';
 import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
-import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
+import { ownNamesOf, type Account, type Category, type DateRange, type ImportBatch, type Invoice, type InvoicePayment, type Profile, type Rule, type Transaction } from '@/lib/types';
 
 import { useAuth } from './auth';
 import type { FinanceStore } from './store';
@@ -25,7 +26,6 @@ interface FinanceContextValue {
   profile: Profile | null;
   accounts: Account[];
   categories: Category[];
-  rules: Rule[];
   accountsById: Map<string, Account>;
   categoriesById: Map<string, Category>;
   /** First-time setup failed; until it's retried (or the data shows up anyway) the app can't start. */
@@ -34,6 +34,19 @@ interface FinanceContextValue {
 }
 
 const FinanceContext = createContext<FinanceContextValue | null>(null);
+/**
+ * The learned rules, apart from the rest: only importing and filing a transaction use them, so saving one
+ * (which filing a transaction often does) doesn't redraw every screen.
+ */
+const RulesContext = createContext<Rule[]>([]);
+
+/**
+ * Keeps what's unchanged in a snapshot as it was (reuse), so the screens' memos built on it hold, and a snapshot
+ * with nothing new in it (the server confirming a write already shown) doesn't redraw anything.
+ */
+function keep<T>(set: (update: (prev: T) => T) => void) {
+  return (next: T) => set((prev) => reuse(prev, next));
+}
 
 /** Live profile, accounts, categories and rules for the signed-in user. */
 export function FinanceProvider({ children }: PropsWithChildren) {
@@ -71,13 +84,19 @@ export function FinanceProvider({ children }: PropsWithChildren) {
   useEffect(() => {
     if (!store) return;
     const subs = [
-      store.watchProfile(setProfile),
-      store.watchAccounts(setAccounts),
-      store.watchCategories(setCategories),
-      store.watchRules(setRules),
+      store.watchProfile(keep(setProfile)),
+      store.watchAccounts(keep(setAccounts)),
+      store.watchCategories(keep(setCategories)),
+      store.watchRules(keep(setRules)),
     ];
     return () => subs.forEach((unsub) => unsub());
   }, [store]);
+
+  // Each on its own input: a change to the accounts mustn't rebuild the categories' map, and the other way round.
+  const accountList = useMemo(() => accounts ?? [], [accounts]);
+  const categoryList = useMemo(() => categories ?? [], [categories]);
+  const accountsById = useMemo(() => new Map(accountList.map((a) => [a.id, a])), [accountList]);
+  const categoriesById = useMemo(() => new Map(categoryList.map((c) => [c.id, c])), [categoryList]);
 
   const value = useMemo<FinanceContextValue | null>(() => {
     if (!store) return null;
@@ -85,24 +104,44 @@ export function FinanceProvider({ children }: PropsWithChildren) {
       store,
       ready: profile !== null && accounts !== null && categories !== null,
       profile,
-      accounts: accounts ?? [],
-      categories: categories ?? [],
-      rules,
-      accountsById: new Map((accounts ?? []).map((a) => [a.id, a])),
-      categoriesById: new Map((categories ?? []).map((c) => [c.id, c])),
+      accounts: accountList,
+      categories: categoryList,
+      accountsById,
+      categoriesById,
       setupError,
       retrySetup,
     };
-  }, [store, profile, accounts, categories, rules, setupError, retrySetup]);
+  }, [store, profile, accounts, categories, accountList, categoryList, accountsById, categoriesById, setupError, retrySetup]);
 
   if (!value) return null;
-  return <FinanceContext.Provider value={value}>{children}</FinanceContext.Provider>;
+  return (
+    <FinanceContext.Provider value={value}>
+      <RulesContext.Provider value={rules}>{children}</RulesContext.Provider>
+    </FinanceContext.Provider>
+  );
 }
 
 export function useFinance() {
   const ctx = useContext(FinanceContext);
   if (!ctx) throw new Error('useFinance must be used inside <FinanceProvider>');
   return ctx;
+}
+
+/** The learned rules (RulesContext). */
+export function useRules(): Rule[] {
+  return useContext(RulesContext);
+}
+
+/**
+ * The names an e-Transfer to or from the user can show (ownNamesOf), kept while the profile's names don't
+ * change, whatever else in it does.
+ */
+export function useOwnNames(): string[] {
+  const { profile } = useFinance();
+  const hasProfile = profile !== null;
+  const displayName = profile?.displayName ?? '';
+  const others = profile?.ownNames;
+  return useMemo(() => (hasProfile ? ownNamesOf({ displayName, ownNames: others }) : []), [hasProfile, displayName, others]);
 }
 
 type AccountJob = 'import' | 'delete' | 'undo';
@@ -204,19 +243,24 @@ export function useMonthOverview(month: string) {
   const range = useMemo(() => monthsRange(month, 4), [month]);
   const raw = useTransactions(range);
   const budget = useBudgetTransactions(raw);
+  // Only what the budget reads from the profile: saving another setting leaves the month as it was.
+  const incomeCents = profile?.monthlyIncomeCents ?? null;
+  const targets = profile?.targets;
+  const dismissedRecurring = profile?.dismissedRecurring;
+  const budgetProfile = useMemo(() => (targets ? { monthlyIncomeCents: incomeCents, targets } : null), [incomeCents, targets]);
 
   return useMemo(() => {
-    if (!budget || !profile) return null;
+    if (!budget || !budgetProfile) return null;
     const { parts: transactions, rows } = budget;
     const today = todayISO();
     const spendingGroupIds = new Set(categories.filter((c) => c.group === 'needs' || c.group === 'wants').map((c) => c.id));
     // Mid-month, only some paycheques have landed; budget from typical income instead.
     const isCurrent = month === monthKey(today);
     const expected = isCurrent ? averageMonthlyIncome(transactions, categories, [1, 2, 3].map((n) => addMonths(month, -n))) : null;
-    const summary = summarizeMonth(transactions, categories, profile, month, expected);
+    const summary = summarizeMonth(transactions, categories, budgetProfile, month, expected);
     // By row: a bill split in parts is still one charge a month. Not the merchants the user said aren't
     // recurring on the Plan tab (by the same merchant key).
-    const dismissed = new Set(profile.dismissedRecurring ?? []);
+    const dismissed = new Set(dismissedRecurring ?? []);
     const recurring = detectRecurring(rowsAsSpent(transactions, rows, (id) => spendingGroupIds.has(id))).filter((r) => !dismissed.has(r.key));
     const upcoming = upcomingCharges(recurring, month, today);
     const upcomingTotal = upcoming.reduce((s, u) => s + u.amountCents, 0);
@@ -226,9 +270,9 @@ export function useMonthOverview(month: string) {
       recurring,
       upcoming,
       safe: computeSafeToSpend(summary, upcomingTotal, today),
-      insights: generateInsights({ transactions, rows, categories, profile, month, recurring, expectedIncomeCents: expected }),
+      insights: generateInsights({ transactions, rows, categories, profile: budgetProfile, month, recurring, expectedIncomeCents: expected }),
     };
-  }, [budget, profile, categories, month]);
+  }, [budget, budgetProfile, dismissedRecurring, categories, month]);
 }
 
 /** Months of history the Plan tab looks for monthly charges in: enough to tell a steady price, and one that stopped. */
@@ -243,7 +287,8 @@ const PLAN_HISTORY_MONTHS = 6;
  */
 export function usePlan(horizonDays: number, withEveryday: boolean) {
   const { accounts, accountsById, categories, profile } = useFinance();
-  const businesses = useMemo(() => profile?.businesses ?? [], [profile]);
+  const savedBusinesses = profile?.businesses;
+  const businesses = useMemo(() => savedBusinesses ?? [], [savedBusinesses]);
   const registration = profile?.hst;
   const today = todayISO();
   const range = useMemo(() => {

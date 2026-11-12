@@ -1,4 +1,3 @@
-import { parseCsvText } from './csv';
 import { stableHash } from './hash';
 import { parseAmountToCents } from './money';
 
@@ -240,14 +239,13 @@ export interface TracktableImport {
 export const MAX_IMPORT_ROWS = 50_000;
 
 /**
- * Reads a Tracktable CSV export (Year,Category,Amount; or this app's own export, whose entries follow a summary).
+ * Reads a Tracktable CSV export, as parseCsvText's rows (Year,Category,Amount; or this app's own export, whose entries follow a summary).
  * The n-th identical row (same year, category and amount) gets the same ID each time, so re-importing an unchanged
  * file changes nothing, and a file with one more receipt adds just that one. Category labels match the list's by
  * name, ignoring case; others become new categories while there's room, else their rows are skipped.
  * Entries keep the file's order (createdAt counts up from `now`), so the log reads as it did.
  */
-export function parseTracktableCsv(text: string, categories: ReceiptLogCategory[], now: number = Date.now()): TracktableImport {
-  const { rows } = parseCsvText(text);
+export function parseTracktableCsv(rows: string[][], categories: ReceiptLogCategory[], now: number = Date.now()): TracktableImport {
   // The entries table starts after the last Year,Category,Amount header (this app's export has a summary first).
   let start = -1;
   rows.forEach((r, i) => {

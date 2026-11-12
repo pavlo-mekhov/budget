@@ -36,7 +36,12 @@ const TRANSFER_HINT = /\b(TRANSFER|TFR|XFER|PAYMENT|PAIEMENT|VIREMENT)\b/;
 export function findTransferPairs(transactions: Transaction[]): TransferPair[] {
   const open = transactions.filter((t) => t.amountCents !== 0 && !t.transferId && !t.notTransfer && !isSplit(t));
   const ins = new Map<number, Transaction[]>();
-  for (const t of open) if (t.amountCents > 0) ins.set(t.amountCents, [...(ins.get(t.amountCents) ?? []), t]);
+  for (const t of open) {
+    if (t.amountCents <= 0) continue;
+    const list = ins.get(t.amountCents);
+    if (list) list.push(t);
+    else ins.set(t.amountCents, [t]);
+  }
   const candidates: (TransferPair & { hints: number })[] = [];
   for (const out of open) {
     if (out.amountCents > 0) continue;

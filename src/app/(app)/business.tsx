@@ -32,7 +32,8 @@ const NO_INVOICES: InvoiceData = { invoices: [], payments: [], failed: false };
 export default function BusinessScreen() {
   const theme = useTheme();
   const { accountsById, categories, profile, store } = useFinance();
-  const businesses = useMemo(() => profile?.businesses ?? [], [profile]);
+  const savedBusinesses = profile?.businesses;
+  const businesses = useMemo(() => savedBusinesses ?? [], [savedBusinesses]);
   // GST/HST registration is the user's, covering every business.
   const registration = profile?.hst;
   const registered = !!registration?.registered;

@@ -128,7 +128,12 @@ export function invoiceBalances(invoices: Invoice[], payments: InvoicePayment[])
   // IDs are the platform's, so two businesses can share one: joined on both (neither has a newline).
   const key = (businessId: string, id: string) => `${businessId}\n${id}`;
   const byInvoice = new Map<string, InvoicePayment[]>();
-  for (const p of payments) byInvoice.set(key(p.businessId, p.invoiceId), [...(byInvoice.get(key(p.businessId, p.invoiceId)) ?? []), p]);
+  for (const p of payments) {
+    const k = key(p.businessId, p.invoiceId);
+    const list = byInvoice.get(k);
+    if (list) list.push(p);
+    else byInvoice.set(k, [p]);
+  }
   return invoices
     .map((invoice) => {
       const paid = byInvoice.get(key(invoice.businessId, invoice.id)) ?? [];
