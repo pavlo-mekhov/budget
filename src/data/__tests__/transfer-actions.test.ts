@@ -94,6 +94,16 @@ describe('transfer actions', () => {
     expect(back).toEqual(was);
   });
 
+  it('puts back the row as it was when deleted, not as the caller last saw it', async () => {
+    const { store, byId } = await setup([{ ...tx('coffee', 'chq', -450, 'TIM HORTONS'), categoryId: 'dining' }]);
+    const opened = (await byId()).get('coffee')!;
+    // Written while the editor held `opened`, as the readReceipt function does.
+    await store.updateTransaction('coffee', { receiptId: 'r1' });
+    const undo = await deleteTransaction(store, opened, categories);
+    await undo();
+    expect((await byId()).get('coffee')?.receiptId).toBe('r1');
+  });
+
   it('deletes a linked side, freeing the other, and its undo links them again', async () => {
     const { store, byId } = await setup([
       { ...tx('loblaws', 'chq', -5000, 'LOBLAWS'), categoryId: 'groceries' },

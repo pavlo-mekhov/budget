@@ -115,10 +115,25 @@ export async function unlink(store: FinanceStore, t: Transaction, categories: Ca
  * the row added back as it was, with the same ID, and linked again to its other side, which gets back the
  * category it had just before. A linked row needs the server to read its other side, as unlink does; adding
  * an imported row back needs it too, as imports do. The row's createdAt is the time it's added back.
+ *
+ * `given` is the caller's copy, which may be older than the row: the editor keeps the one it opened with, so
+ * a receipt the readReceipt function attached since, or an edit on another device, would be lost on Undo.
+ * So the row is read from the server and that copy is what's freed and put back (the caller's if not found,
+ * as when its date was moved away). A row the caller's copy shows unlinked is still deleted when the server
+ * can't be reached, from that copy, as it was before reading it.
  */
-export async function deleteTransaction(store: FinanceStore, t: Transaction, categories: Category[]): Promise<() => Promise<void>> {
+export async function deleteTransaction(store: FinanceStore, given: Transaction, categories: Category[]): Promise<() => Promise<void>> {
+  let around: Transaction[] | undefined;
+  try {
+    around = await store.getTransactionsOn(datesAround(given.date));
+  } catch (e) {
+    if (given.transferId) throw e;
+  }
+  const t = around?.find((o) => o.id === given.id) ?? given;
   const otherId = t.transferId;
-  const other = otherId ? await linkedSide(store, t) : undefined;
+  // The same read finds the other side, unless the row's date was edited since (its other side may be further off).
+  const sides = otherId ? (around && t.date === given.date ? around : await store.getTransactionsOn(datesAround(t.date))) : [];
+  const other = sides.find((o) => o.id === otherId);
   if (otherId) await free(store, otherId, other, categories);
   await store.deleteTransaction(t.id);
   return async () => {
