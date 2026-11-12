@@ -3,11 +3,11 @@ import { businessOf, missingBusinessCategories } from '@/lib/business';
 import { categorize } from '@/lib/categorize';
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { findCrossFormatRows } from '@/lib/imports';
-import { findOneSidedTransfers, findTransferPairs } from '@/lib/transfers';
-import type { Account, NewTransaction, Transaction } from '@/lib/types';
+import { findOneSidedTransfers, findTransferPairs, SIDE_TAKEN } from '@/lib/transfers';
+import { MAX_NOT_TRANSFER_WITH, type Account, type NewTransaction, type Transaction } from '@/lib/types';
 
 import { createMemoryStore } from '../memory-store';
-import { addOtherSide, linkPair, markNotPair, markNotTransfer, markOneSided, unlink } from '../transfer-actions';
+import { addOtherSide, freeDanglingTransferLinks, linkPair, markNotPair, markNotTransfer, markOneSided, notPairedWith, unlink } from '../transfer-actions';
 
 const account = (id: string, type: Account['type']): Account => ({ id, name: id, institution: '', type, currency: 'CAD', balanceCents: 0, balanceUpdatedAt: null, createdAt: 0 });
 const accounts = [account('chq', 'chequing'), account('visa', 'credit'), account('sav', 'savings'), account('tfsa', 'tfsa')];
@@ -118,6 +118,30 @@ describe('transfer actions', () => {
     expect(rows.get('neo')).toMatchObject({ transferId: null, categoryId: 'shopping' });
   });
 
+  it('links back a side added before and since unlinked, rather than adding it again', async () => {
+    const { store, byId } = await setup([{ ...tx('neo', 'chq', -25000, 'Transfer to Savings'), categoryId: 'shopping' }]);
+    await addOtherSide(store, (await byId()).get('neo')!, accountsById.get('sav')!, accountsById, categories, []);
+    const side = [...(await byId()).values()].find((t) => t.source === 'transfer')!;
+    await unlink(store, side, categories);
+    await store.updateTransaction(side.id, { notes: 'kept' });
+    await addOtherSide(store, (await byId()).get('neo')!, accountsById.get('sav')!, accountsById, categories, []);
+    const rows = await byId();
+    expect(rows.size).toBe(2);
+    expect(rows.get(side.id)).toMatchObject({ transferId: 'neo', notes: 'kept' });
+    expect(rows.get('neo')).toMatchObject({ transferId: side.id, categoryId: 'transfer' });
+  });
+
+  it('won’t take an added side linked to another transaction since', async () => {
+    const { store, byId } = await setup([tx('neo', 'chq', -25000, 'Transfer to Savings'), tx('other', 'chq', -25000)]);
+    await addOtherSide(store, (await byId()).get('neo')!, accountsById.get('sav')!, accountsById, categories, []);
+    const side = [...(await byId()).values()].find((t) => t.source === 'transfer')!;
+    await unlink(store, side, categories);
+    await linkPair(store, { out: (await byId()).get('other')!, in: (await byId()).get(side.id)!, days: 0 }, accountsById, categories, []);
+    await expect(addOtherSide(store, (await byId()).get('neo')!, accountsById.get('sav')!, accountsById, categories, [])).rejects.toThrow(SIDE_TAKEN);
+    const rows = await byId();
+    expect([rows.get('neo')?.transferId, rows.get(side.id)?.transferId, rows.get('other')?.transferId]).toEqual([null, 'other', side.id]);
+  });
+
   describe('an added side a later statement skipped as its twin', () => {
     async function imported() {
       const { store, byId } = await setup([{ ...tx('chq-row', 'chq', -50000, 'Transfer to Savings'), date: '2026-10-03' }]);
@@ -146,6 +170,73 @@ describe('transfer actions', () => {
       expect([...rows.values()]).toEqual([expect.objectContaining({ accountId: 'sav', source: 'transfer', transferId: null })]);
       expect(await savBalance()).toBe(50000);
     });
+  });
+
+  it('writes both sides of a link, an unlink and a dismissed pair in one write', async () => {
+    const { store, byId } = await setup([tx('pay', 'chq', -50000, 'VISA PAYMENT'), tx('rcv', 'visa', 50000, 'PAYMENT THANK YOU'), tx('x', 'chq', -700), tx('y', 'sav', 700)]);
+    const single = jest.spyOn(store, 'updateTransaction');
+    const bulk = jest.spyOn(store, 'updateTransactions');
+    const [pay, other] = findTransferPairs([...(await byId()).values()]);
+    await linkPair(store, pay, accountsById, categories, []);
+    await unlink(store, (await byId()).get('pay')!, categories);
+    await markNotPair(store, other);
+    await markNotTransfer(store, [(await byId()).get('pay')!, (await byId()).get('rcv')!]);
+    expect(single).not.toHaveBeenCalled();
+    expect(bulk.mock.calls.map(([writes]) => writes.map((w) => w.id))).toEqual([
+      ['pay', 'rcv'],
+      ['pay', 'rcv'],
+      ['x', 'y'],
+      ['pay', 'rcv'],
+    ]);
+  });
+
+  it('unlinks a side whose other side was deleted, and leaves one linked elsewhere since', async () => {
+    const { store, byId } = await setup([
+      { ...tx('a', 'chq', -5000), categoryId: 'transfer', categoryBeforeTransfer: 'groceries', transferId: 'gone' },
+      { ...tx('b', 'chq', -6000), transferId: 'c' },
+      { ...tx('c', 'sav', 6000), transferId: 'd', categoryId: 'transfer', categoryBeforeTransfer: 'dining' },
+    ]);
+    await unlink(store, (await byId()).get('a')!, categories);
+    await unlink(store, (await byId()).get('b')!, categories);
+    const rows = await byId();
+    expect(['a', 'b', 'c'].map((id) => [rows.get(id)?.transferId, rows.get(id)?.categoryId])).toEqual([
+      [null, 'groceries'],
+      [null, null],
+      ['d', 'transfer'],
+    ]);
+  });
+
+  describe('a statement imported with its signs flipped, linked, then undone', () => {
+    it('frees the card’s side, which pairs with the statement imported again', async () => {
+      const { store, byId } = await setup([{ ...tx('rcv', 'visa', 50000, 'PAYMENT THANK YOU'), categoryId: 'dining' }]);
+      const flipped = await store.addTransactions([tx('pay-wrong', 'chq', -50000, 'VISA PAYMENT')], { accountId: 'chq', format: 'csv', fileName: 'chq.csv' });
+      await linkPair(store, findTransferPairs([...(await byId()).values()])[0], accountsById, categories, []);
+      expect((await byId()).get('rcv')).toMatchObject({ transferId: 'pay-wrong', categoryId: 'cc-payment' });
+      await store.undoImport(flipped.importId!);
+      expect((await byId()).get('rcv')).toMatchObject({ transferId: null, categoryId: 'dining' });
+      await store.addTransactions([tx('pay', 'chq', -50000, 'VISA PAYMENT')], { accountId: 'chq', format: 'csv', fileName: 'chq.csv' });
+      expect(findTransferPairs([...(await byId()).values()]).map((p) => [p.out.id, p.in.id])).toEqual([['pay', 'rcv']]);
+    });
+  });
+
+  it('frees links to rows deleted before deletes freed them, once, and no others', async () => {
+    const { store, byId } = await setup([
+      { ...tx('orphan', 'visa', 5000), categoryId: 'cc-payment', categoryBeforeTransfer: null, transferId: 'deleted-long-ago' },
+      { ...tx('a', 'chq', -6000), transferId: 'b', categoryId: 'transfer', categoryBeforeTransfer: 'dining' },
+      { ...tx('b', 'sav', 6000), transferId: 'a', categoryId: 'transfer', categoryBeforeTransfer: null },
+      // Its other side is there but no longer links back: not this pass's to change.
+      { ...tx('one-way', 'chq', -700), transferId: 'c' },
+      tx('c', 'sav', 700),
+    ]);
+    expect(await freeDanglingTransferLinks(store, categories)).toBe(1);
+    const rows = await byId();
+    expect(['orphan', 'a', 'b', 'one-way'].map((id) => [rows.get(id)?.transferId, rows.get(id)?.categoryId])).toEqual([
+      [null, null],
+      ['b', 'transfer'],
+      ['a', 'transfer'],
+      ['c', null],
+    ]);
+    expect(await freeDanglingTransferLinks(store, categories)).toBe(0);
   });
 
   it('remembers a transaction isn’t a transfer', async () => {
@@ -271,6 +362,14 @@ describe('money between the user and their business', () => {
     expect([rows.get('draw')?.categoryId, rows.get('pay')?.categoryId]).toEqual(['biz-other', 'transfer']);
   });
 
+  it('keeps the business’s side on the Business tab when the personal account it was linked to is deleted', async () => {
+    const { store, byId } = await setupBiz([{ ...tx('pay', 'chq', 300000, 'E-TRANSFER FROM PAVLO MEKHOV'), categoryId: 'transfer' }, { ...tx('draw', 'biz', -300000, 'E-TRANSFER SENT PAVLO MEKHOV'), categoryId: 'biz-other' }]);
+    await linkPair(store, findTransferPairs([...(await byId()).values()])[0], bizAccounts, withBusiness, businesses);
+    expect((await byId()).get('draw')).toMatchObject({ transferId: 'pay', categoryId: 'transfer' });
+    await store.deleteAccount('chq');
+    expect([...(await byId()).values()]).toEqual([expect.objectContaining({ id: 'draw', transferId: null, categoryId: 'biz-other' })]);
+  });
+
   it('files money put into the business as neither spending nor saving', async () => {
     const { store, byId } = await setupBiz([{ ...tx('lend', 'chq', -100000, 'E-TRANSFER SENT ACME'), categoryId: 'emergency-fund' }, tx('loan', 'biz', 100000, 'E-TRANSFER RECEIVED')]);
     await linkPair(store, findTransferPairs([...(await byId()).values()])[0], bizAccounts, withBusiness, businesses);
@@ -289,5 +388,17 @@ describe('money between the user and their business', () => {
       ['biz', 'transfer'],
     ]));
     expect(household(rows).incomeCents).toBe(250000);
+  });
+});
+
+describe('notPairedWith', () => {
+  it('adds the other side once, keeping at most MAX_NOT_TRANSFER_WITH (firestore.rules refuses more), the oldest dropped', () => {
+    expect(notPairedWith({}, 'a')).toEqual(['a']);
+    expect(notPairedWith({ notTransferWith: ['a', 'b'] }, 'a')).toEqual(['b', 'a']);
+    const full = Array.from({ length: MAX_NOT_TRANSFER_WITH }, (_, i) => `t${i}`);
+    const next = notPairedWith({ notTransferWith: full }, 'new');
+    expect(next).toHaveLength(MAX_NOT_TRANSFER_WITH);
+    expect(next[0]).toBe('t1');
+    expect(next.at(-1)).toBe('new');
   });
 });

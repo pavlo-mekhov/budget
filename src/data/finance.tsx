@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type PropsWithChildren } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type PropsWithChildren } from 'react';
 
 import { averageMonthlyIncome, computeSafeToSpend, summarizeMonth } from '@/lib/budget';
 import { expandSplits, householdTransactions, rowsAsSpent } from '@/lib/splits';
@@ -19,6 +19,7 @@ import { ownNamesOf, type Account, type Category, type DateRange, type ImportBat
 
 import { useAuth } from './auth';
 import type { FinanceStore } from './store';
+import { freeDanglingTransferLinks } from './transfer-actions';
 
 interface FinanceContextValue {
   store: FinanceStore;
@@ -97,6 +98,18 @@ export function FinanceProvider({ children }: PropsWithChildren) {
   const categoryList = useMemo(() => categories ?? [], [categories]);
   const accountsById = useMemo(() => new Map(accountList.map((a) => [a.id, a])), [accountList]);
   const categoriesById = useMemo(() => new Map(categoryList.map((c) => [c.id, c])), [categoryList]);
+
+  // Once per account: free the transfer sides still linked to rows an undone import or a deleted account took
+  // with it, before those freed their other side. It reads from the server, so offline it fails, and the next
+  // start tries again.
+  const linksCheckedFor = useRef<FinanceStore | null>(null);
+  useEffect(() => {
+    if (!store || !profile || !categories || profile.transferLinksCheckedAt || linksCheckedFor.current === store) return;
+    linksCheckedFor.current = store;
+    freeDanglingTransferLinks(store, categories)
+      .then(() => store.updateProfile({ transferLinksCheckedAt: Date.now() }))
+      .catch((e) => console.warn('Checking transfer links failed', e));
+  }, [store, profile, categories]);
 
   const value = useMemo<FinanceContextValue | null>(() => {
     if (!store) return null;

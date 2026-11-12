@@ -1,6 +1,6 @@
 import { missingBusinessCategories } from '../business';
 import { defaultCategories } from '../defaults';
-import { depositWindow, invoiceBalances, isBusinessDeposit, nameMatchesClient, paymentCheckKey, reviewInvoices, type InvoiceReviewInput } from '../invoice-match';
+import { depositWindow, invoiceBalances, isBusinessDeposit, nameMatchesClient, paymentCheckKey, possibleInvoicePayments, reviewInvoices, type InvoiceReviewInput } from '../invoice-match';
 import { newWebhookSecret, syncStatus, webhookUrl, WEBHOOK_SECRET } from '../invoice-sync';
 import type { AccountType, Invoice, InvoicePayment, Transaction } from '../types';
 
@@ -552,5 +552,44 @@ describe('invoice sync set-up', () => {
   it('reports what’s come in for a business', () => {
     expect(syncStatus([inv('a', 1, { updatedAt: 5 }), inv('b', 1, { updatedAt: 9 }), inv('c', 1, { businessId: 'other', updatedAt: 20 })], 'acme')).toEqual({ count: 2, latestUpdatedAt: 9 });
     expect(syncStatus([], 'acme')).toEqual({ count: 0, latestUpdatedAt: null });
+  });
+});
+
+describe('possibleInvoicePayments', () => {
+  const possible = (patch: Partial<InvoiceReviewInput>) =>
+    possibleInvoicePayments({ businessId: 'acme', invoices: [], payments: [], transactions: [], accountsById, businesses, categories, ...patch });
+
+  it('takes the deposits suggested for recorded payments, with their invoices', () => {
+    const invoices = [inv('inv1', 30000, { status: 'paid' }), inv('inv2', 20000, { status: 'paid' })];
+    const payments = [pay('p1', 'inv1', 30000, '2026-10-01', 'cheque'), pay('p2', 'inv2', 20000, '2026-10-01', 'cheque')];
+    const found = possible({ invoices, payments, transactions: [tx('both', '2026-10-03', 50000)] });
+    expect([...found]).toEqual([['both', ['inv1', 'inv2']]]);
+  });
+
+  it('gives each open invoice’s balance to one deposit, the earliest, on or after its date', () => {
+    const invoices = [inv('inv1', 113000), inv('inv2', 113000, { issueDate: '2026-09-05' })];
+    const deposits = [tx('d3', '2026-09-20', 113000), tx('d1', '2026-09-10', 113000), tx('early', '2026-08-30', 113000), tx('d2', '2026-09-15', 113000)];
+    expect([...possible({ invoices, transactions: deposits })]).toEqual([
+      ['d1', ['inv1']],
+      ['d2', ['inv2']],
+    ]);
+    // What the Invoices screen lists them under is unchanged: every deposit that fits, with every invoice it fits.
+    expect(review({ invoices, transactions: deposits }).depositUnpaid.map((d) => [d.deposit.id, d.invoices.map((b) => b.invoice.id)])).toEqual([
+      ['d3', ['inv2', 'inv1']],
+      ['d2', ['inv2', 'inv1']],
+      ['d1', ['inv2', 'inv1']],
+    ]);
+  });
+
+  it('leaves out confirmed deposits, ones tied to invoices, and ones the user turned down', () => {
+    const invoices = [inv('inv1', 113000)];
+    const transactions = [
+      tx('confirmed', '2026-09-10', 113000, 'DEPOSIT', { invoicePaymentIds: ['p9'] }),
+      tx('not-payment', '2026-09-12', 113000, 'DEPOSIT', { notInvoicePayment: true }),
+      tx('not-this', '2026-09-13', 113000, 'DEPOSIT', { notInvoiceMatch: ['invoice:inv1'] }),
+    ];
+    expect(possible({ invoices, transactions }).size).toBe(0);
+    // Tied by the user to the invoice: it's the invoice's already, so a later deposit of its amount isn't held for it.
+    expect(possible({ invoices, transactions: [tx('tied', '2026-09-11', 113000, 'DEPOSIT', { invoiceIds: ['inv1'] }), tx('later', '2026-09-20', 113000)] }).size).toBe(0);
   });
 });

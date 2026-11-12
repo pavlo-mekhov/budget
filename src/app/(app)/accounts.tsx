@@ -36,7 +36,7 @@ export default function AccountsScreen() {
   async function remove(account: Account) {
     const ok = await confirm({
       title: `Delete ${account.name}?`,
-      message: 'This permanently deletes the account and every transaction in it. This can’t be undone.',
+      message: 'This permanently deletes the account and every transaction in it, with any receipts attached to them. This can’t be undone.',
       confirmLabel: 'Delete account',
       destructive: true,
     });
