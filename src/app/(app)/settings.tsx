@@ -8,7 +8,7 @@ import { Icon } from '@/components/icon';
 import { InvoiceSyncCard } from '@/components/invoices';
 import { InstallCard } from '@/components/pwa';
 import { ThemedText } from '@/components/themed-text';
-import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen, Sheet, TextField } from '@/components/ui';
+import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen, Sheet, TextField, TouchSlop, touchSlop } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
 import { useAuth } from '@/data/auth';
 import { useFinance } from '@/data/finance';
@@ -330,6 +330,7 @@ function BusinessForm({ business, visible, onClose, onSave, onDelete }: { busine
     <Sheet
       visible={visible}
       onClose={onClose}
+      dirty={name !== (business?.name ?? '')}
       title={business ? 'Edit business' : 'Add business'}
       footer={
         confirmFooter ?? (
@@ -372,9 +373,11 @@ function CategoriesCard() {
                 <Pressable
                   key={c.id}
                   onPress={() => setEditing(c)}
+                  hitSlop={CATEGORY_CHIP_SLOP}
                   accessibilityRole="button"
                   accessibilityLabel={`Edit ${c.name}`}
                   style={({ pressed }) => [styles.categoryChip, { borderColor: theme.borderStrong, backgroundColor: theme.surfaceRaised }, pressed && { opacity: 0.8 }]}>
+                  <TouchSlop slop={CATEGORY_CHIP_SLOP} />
                   <View style={[styles.dot, { backgroundColor: groupColor(theme, g) }]} />
                   <ThemedText type="small">{c.name}</ThemedText>
                   <Icon name="edit" size={12} color={theme.textMuted} />
@@ -431,6 +434,7 @@ function CategoryForm({ category, visible, nextOrder, onClose, onDelete }: Categ
   const [hst, setHst] = useState<HstTreatment | null>(category?.hst ?? null);
   const shownHst = hst ?? (line ? defaultHstFor(line) : null);
   const [error, setError] = useState<string | null>(null);
+  const dirty = name !== (category?.name ?? '') || group !== (category?.group ?? 'wants') || line !== (category?.t2125?.line ?? null) || hst !== (category?.hst ?? null);
   // Each save of a new category creates a document, so a double tap mustn't save twice.
   const saving = useRef(false);
 
@@ -478,6 +482,7 @@ function CategoryForm({ category, visible, nextOrder, onClose, onDelete }: Categ
     <Sheet
       visible={visible}
       onClose={onClose}
+      dirty={dirty}
       title={category ? 'Edit category' : 'New category'}
       footer={
         confirmFooter ?? (
@@ -559,10 +564,14 @@ function OpenQuestionsCard() {
   );
 }
 
+/** The category chips are small, so their touch area reaches past them. */
+const CATEGORY_CHIP_HEIGHT = 34;
+const CATEGORY_CHIP_SLOP = touchSlop(CATEGORY_CHIP_HEIGHT);
+
 const styles = StyleSheet.create({
   inline: { flexDirection: 'row', alignItems: 'flex-end', gap: Spacing.two, flexWrap: 'wrap' },
   categoryWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
-  categoryChip: { flexDirection: 'row', alignItems: 'center', gap: 6, minHeight: 34, paddingHorizontal: 10, borderRadius: 999, borderWidth: 1 },
+  categoryChip: { flexDirection: 'row', alignItems: 'center', gap: 6, minHeight: CATEGORY_CHIP_HEIGHT, paddingHorizontal: 10, borderRadius: 999, borderWidth: 1 },
   dot: { width: 8, height: 8, borderRadius: 4 },
   ruleRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, paddingVertical: 4 },
   businessRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, paddingVertical: Spacing.two },

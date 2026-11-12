@@ -5,7 +5,7 @@ import { StyleSheet, View } from 'react-native';
 
 import { formatTime, STATUS_LABELS } from '@/components/invoices';
 import { ThemedText } from '@/components/themed-text';
-import { Badge, Button, Card, ChipGroup, Divider, EmptyState, InlineError, Screen } from '@/components/ui';
+import { Badge, Button, Card, ChipGroup, Divider, EmptyState, InlineError, Loading, Screen, SkeletonCard } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
 import { useAuth } from '@/data/auth';
 import { useFinance, useInvoiceReview } from '@/data/finance';
@@ -100,7 +100,10 @@ export default function InvoicesScreen() {
       <InlineError message={error} />
 
       {!review ? (
-        <ThemedText themeColor="textSecondary">Loading…</ThemedText>
+        <Loading label="Loading invoices" style={{ gap: Spacing.three }}>
+          <SkeletonCard lines={3} hero={false} />
+          <SkeletonCard lines={5} hero={false} />
+        </Loading>
       ) : review.invoices.length === 0 && review.matched.length === 0 ? (
         <Card>
           <EmptyState

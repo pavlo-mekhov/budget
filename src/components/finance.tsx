@@ -213,6 +213,10 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   const [pattern, setPattern] = useState(transaction ? rulePatternFor(transaction.description) : '');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  // What the form opened with, so closing it by accident (the backdrop, Esc, Back) can ask before losing edits.
+  const draft = JSON.stringify([description, amount, direction, date, accountId, categoryId, notes, pickedOwner, parts]);
+  const [opened] = useState(draft);
+  const dirty = draft !== opened;
 
   // A split row's categories are its parts': no rule is learned from it.
   const categoryChanged = !!transaction && !parts && categoryId !== transaction.categoryId && categoryId !== null;
@@ -340,6 +344,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
     <Sheet
       visible={visible}
       onClose={onClose}
+      dirty={dirty}
       title={transaction ? 'Edit transaction' : 'Add transaction'}
       footer={
         confirmFooter ?? (
@@ -558,6 +563,8 @@ function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: Ac
   const [balanceTouched, setBalanceTouched] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const draft = JSON.stringify([name, institution, businessId, type, currency, balance, balanceNegative]);
+  const [opened] = useState(draft);
 
   const liability = isLiability({ type });
 
@@ -591,6 +598,7 @@ function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: Ac
     <Sheet
       visible={visible}
       onClose={onClose}
+      dirty={draft !== opened}
       title={account ? 'Edit account' : 'Add account'}
       footer={
         <>
@@ -662,7 +670,12 @@ export function CategorySpendRow({ category, spentCents, onPress }: { category: 
   const over = limit != null && spentCents > limit;
   const ratio = limit ? Math.min(spentCents / limit, 1) : 0;
   return (
-    <Pressable onPress={onPress} disabled={!onPress} accessibilityRole={onPress ? 'button' : undefined} style={({ pressed }) => [styles.spendRow, pressed && { opacity: 0.7 }]}>
+    <Pressable
+      onPress={onPress}
+      disabled={!onPress}
+      accessibilityRole={onPress ? 'button' : undefined}
+      // A row to tap is a full touch target tall; a row only to read stays compact.
+      style={({ pressed }) => [styles.spendRow, onPress && styles.spendRowTappable, pressed && { opacity: 0.7 }]}>
       <View style={styles.spendTop}>
         <View style={[styles.dot, { backgroundColor: groupColor(theme, category.group) }]} />
         <ThemedText style={styles.flex} numberOfLines={1}>
@@ -720,6 +733,7 @@ const styles = StyleSheet.create({
   twoColItem: { flex: 1, minWidth: 140 },
   rememberBox: { gap: Spacing.two },
   spendRow: { gap: 6, paddingVertical: 6 },
+  spendRowTappable: { minHeight: 44, justifyContent: 'center' },
   spendTop: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two },
   spendMeter: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, paddingLeft: 16 },
   spendTrack: { flex: 1, height: 6, borderRadius: 3, overflow: 'hidden' },

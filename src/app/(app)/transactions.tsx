@@ -6,7 +6,7 @@ import { StyleSheet, View } from 'react-native';
 import { MonthSwitcher, TransactionEditor, TransactionRow } from '@/components/finance';
 import { ThemedText } from '@/components/themed-text';
 import { TransfersReview } from '@/components/transfers';
-import { Button, Card, ChipGroup, Divider, EmptyState, Screen, TextField } from '@/components/ui';
+import { Button, Card, ChipGroup, Divider, EmptyState, Loading, Screen, SkeletonRows, TextField } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
 import { useFinance, useTransactions } from '@/data/finance';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
@@ -153,9 +153,9 @@ export default function TransactionsScreen() {
 
       <Card padded={false}>
         {transactions === null ? (
-          <ThemedText themeColor="textSecondary" style={{ padding: Spacing.three }}>
-            Loading…
-          </ThemedText>
+          <Loading label="Loading transactions">
+            <SkeletonRows count={8} />
+          </Loading>
         ) : visible.length === 0 ? (
           <EmptyState
             icon={filter === 'uncategorized' ? 'good' : 'transactions'}

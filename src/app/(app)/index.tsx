@@ -4,7 +4,7 @@ import { StyleSheet, View } from 'react-native';
 
 import { CategorySpendRow, groupColor, MonthSwitcher } from '@/components/finance';
 import { ThemedText } from '@/components/themed-text';
-import { Button, Card, Divider, EmptyState, Meter, Screen, StatusIcon } from '@/components/ui';
+import { Button, Card, Divider, EmptyState, Loading, Meter, Screen, SkeletonCard, StatusIcon } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
 import { useFinance, useMonthOverview } from '@/data/finance';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
@@ -85,7 +85,7 @@ export default function OverviewScreen() {
         </>
       }>
       {!overview ? (
-        <ThemedText themeColor="textSecondary">Loading…</ThemedText>
+        <OverviewSkeleton wide={isWide} />
       ) : noData ? (
         // Plan is still worth a look: it goes by every month imported, not this one.
         <View style={styles.column}>
@@ -111,6 +111,37 @@ export default function OverviewScreen() {
         </View>
       )}
     </Screen>
+  );
+}
+
+/** The Overview's cards while the month loads, in the same columns. */
+function OverviewSkeleton({ wide }: { wide: boolean }) {
+  const left = (
+    <View style={styles.column}>
+      <SkeletonCard lines={3} />
+      <SkeletonCard lines={6} hero={false} />
+    </View>
+  );
+  const right = (
+    <View style={styles.column}>
+      <SkeletonCard lines={4} hero={false} />
+      <SkeletonCard lines={2} hero={false} />
+    </View>
+  );
+  return (
+    <Loading label="Loading the month" style={wide ? styles.wideRow : styles.column}>
+      {wide ? (
+        <>
+          <View style={{ flex: 3, minWidth: 0 }}>{left}</View>
+          <View style={{ flex: 2, minWidth: 0 }}>{right}</View>
+        </>
+      ) : (
+        <>
+          {left}
+          {right}
+        </>
+      )}
+    </Loading>
   );
 }
 

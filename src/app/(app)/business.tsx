@@ -7,7 +7,7 @@ import { HstReturnCard, SmallSupplierCard } from '@/components/hst';
 import { InvoicesSummaryCard } from '@/components/invoices';
 import { TaxSetAsideCard, YearEndPackCard } from '@/components/tax';
 import { ThemedText } from '@/components/themed-text';
-import { Button, Card, ChipGroup, Divider, EmptyState, Grid, InlineError, Money, Screen } from '@/components/ui';
+import { Button, Card, ChipGroup, Divider, EmptyState, Grid, InlineError, Loading, Money, Screen, SkeletonCard } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
 import { useAccountBalances, useFinance, useInvoiceData, useReceiptLog, useReceiptTaxes, useTransactions, type InvoiceData } from '@/data/finance';
 import { useTheme } from '@/hooks/use-theme';
@@ -180,7 +180,15 @@ export default function BusinessScreen() {
       <InlineError message={invoiceSet?.failed ? 'Invoices couldn’t be loaded; revenue from invoices may be missing.' : null} />
 
       {!summary ? (
-        <ThemedText themeColor="textSecondary">Loading…</ThemedText>
+        // The three figures, then the expenses by line.
+        <Loading label="Loading the year" style={{ gap: Spacing.three }}>
+          <Grid columns={3} minItemWidth={260}>
+            <SkeletonCard lines={0} />
+            <SkeletonCard lines={1} />
+            <SkeletonCard lines={0} />
+          </Grid>
+          <SkeletonCard lines={7} hero={false} />
+        </Loading>
       ) : (
         <>
           {/* Wide enough for "$123,456.78" at hero size, so a number never wraps mid-way: one column on a phone. */}

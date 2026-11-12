@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useId, useState, type ReactNode } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -9,13 +9,26 @@ import {
   StyleSheet,
   TextInput,
   View,
+  type DimensionValue,
+  type Insets,
   type StyleProp,
   type TextInputProps,
   type ViewStyle,
 } from 'react-native';
+import { Gesture, GestureDetector, GestureHandlerRootView } from 'react-native-gesture-handler';
+import Animated, {
+  cancelAnimation,
+  useAnimatedStyle,
+  useReducedMotion,
+  useSharedValue,
+  withRepeat,
+  withSpring,
+  withTiming,
+} from 'react-native-reanimated';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { MaxContentWidth, Radius, Spacing } from '@/constants/theme';
+import { useBackToClose } from '@/hooks/use-back-to-close';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 import { formatMoney } from '@/lib/money';
@@ -40,7 +53,7 @@ export function Screen({
   scroll?: boolean;
 }) {
   const theme = useTheme();
-  const { isCompact } = useBreakpoint();
+  const { isCompact, hasSidebar } = useBreakpoint();
   const pad = isCompact ? Spacing.three : Spacing.five;
 
   const header = (
@@ -65,7 +78,8 @@ export function Screen({
   );
 
   return (
-    <SafeAreaView edges={['top']} style={[styles.flex, { backgroundColor: theme.background }]}>
+    // The sides matter on a phone held sideways (its notch). With a sidebar, the sidebar takes the left one.
+    <SafeAreaView edges={hasSidebar ? ['top', 'right'] : ['top', 'left', 'right']} style={[styles.flex, { backgroundColor: theme.background }]}>
       {scroll ? (
         <ScrollView style={styles.flex} contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled">
           {body}
@@ -138,6 +152,33 @@ export function Grid({
   );
 }
 
+/* -------------------------------------------------------------- Touch area */
+
+/** The smallest touch target, in points (Apple's 44; Android's 48dp is close). */
+export const MIN_TOUCH = 44;
+
+/** How far past its edges a control of this size has to reach to be MIN_TOUCH each way. */
+export function touchSlop(height: number, width?: number): Insets {
+  const y = Math.max(0, Math.ceil((MIN_TOUCH - height) / 2));
+  const x = width == null ? 0 : Math.max(0, Math.ceil((MIN_TOUCH - width) / 2));
+  return { top: y, bottom: y, left: x, right: x };
+}
+
+/**
+ * The web's half of a touch slop. react-native-web ignores `hitSlop`, so an invisible box reaches past the
+ * control's edges instead: it's a child of the control, so a tap on it is a tap on the control. Pass the same
+ * insets as the control's `hitSlop`, which covers iOS and Android. The control mustn't clip its overflow.
+ */
+export function TouchSlop({ slop }: { slop: Insets }) {
+  if (Platform.OS !== 'web' || !(slop.top || slop.bottom || slop.left || slop.right)) return null;
+  return (
+    <View
+      aria-hidden
+      style={{ position: 'absolute', top: -(slop.top ?? 0), bottom: -(slop.bottom ?? 0), left: -(slop.left ?? 0), right: -(slop.right ?? 0) }}
+    />
+  );
+}
+
 /* ------------------------------------------------------------------ Button */
 
 type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger';
@@ -173,11 +214,14 @@ export function Button({
   }[variant];
   const fg = { primary: theme.onPrimary, secondary: theme.text, ghost: theme.text, danger: '#ffffff' }[variant];
   const inactive = disabled || loading;
+  // A small button keeps its look, but not its small target.
+  const slop = size === 'sm' ? (label ? SM_BUTTON_SLOP : SM_ICON_BUTTON_SLOP) : NO_SLOP;
 
   return (
     <Pressable
       onPress={onPress}
       disabled={inactive}
+      hitSlop={slop}
       onHoverIn={() => setHovered(true)}
       onHoverOut={() => setHovered(false)}
       accessibilityRole="button"
@@ -195,6 +239,7 @@ export function Button({
         inactive && { opacity: 0.45 },
         style,
       ]}>
+      <TouchSlop slop={slop} />
       {loading ? <ActivityIndicator size="small" color={fg} /> : icon ? <Icon name={icon} size={size === 'sm' ? 16 : 18} color={fg} /> : null}
       {label ? (
         <ThemedText type={size === 'sm' ? 'smallBold' : 'heading'} style={{ color: fg, fontSize: size === 'sm' ? 13 : 14 }}>
@@ -217,6 +262,13 @@ export function TextField({
 }: TextInputProps & { label: string; error?: string | null; hint?: string; prefix?: string }) {
   const theme = useTheme();
   const [focused, setFocused] = useState(false);
+  // The error, or else the hint, is read out with the field: tied to it on the web, its hint elsewhere.
+  const noteId = `${useId()}-note`;
+  const note = error || hint;
+  const described =
+    Platform.OS === 'web'
+      ? ({ 'aria-invalid': error ? true : undefined, 'aria-describedby': note ? noteId : undefined } as object)
+      : { accessibilityHint: note || undefined };
   return (
     <View style={[{ gap: 6 }, style as StyleProp<ViewStyle>]}>
       <ThemedText type="smallBold">{label}</ThemedText>
@@ -238,6 +290,7 @@ export function TextField({
             props.onBlur?.(e);
           }}
           accessibilityLabel={label}
+          {...described}
           style={[
             styles.input,
             { color: theme.text },
@@ -247,11 +300,11 @@ export function TextField({
         />
       </View>
       {error ? (
-        <ThemedText type="caption" style={{ color: theme.criticalText }}>
+        <ThemedText type="caption" nativeID={noteId} style={{ color: theme.criticalText }}>
           {error}
         </ThemedText>
       ) : hint ? (
-        <ThemedText type="caption" themeColor="textMuted">
+        <ThemedText type="caption" nativeID={noteId} themeColor="textMuted">
           {hint}
         </ThemedText>
       ) : null}
@@ -295,6 +348,7 @@ export function ChipGroup<T extends string | number>({
         key={String(o.value)}
         onPress={() => onChange(o.value)}
         disabled={disabled}
+        hitSlop={CHIP_SLOP}
         accessibilityRole={multiple ? 'checkbox' : 'radio'}
         accessibilityState={multiple ? { checked: on, disabled: !!disabled } : { selected: on, disabled: !!disabled }}
         style={({ pressed }) => [
@@ -303,6 +357,7 @@ export function ChipGroup<T extends string | number>({
           pressed && { opacity: 0.8 },
           disabled && { opacity: 0.45 },
         ]}>
+        <TouchSlop slop={CHIP_SLOP} />
         {o.color ? <View style={[styles.dot, { backgroundColor: o.color }]} /> : null}
         <ThemedText type="small" style={{ fontWeight: on ? 600 : 400 }}>
           {o.label}
@@ -318,12 +373,15 @@ export function ChipGroup<T extends string | number>({
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
-          contentContainerStyle={styles.chipRowNoWrap}
-          accessibilityRole={multiple ? undefined : 'radiogroup'}>
+          // Room for the chips' touch slop, which a scroll view would clip.
+          contentContainerStyle={[styles.chipRowNoWrap, styles.chipRowScroll]}
+          style={styles.chipScroll}
+          accessibilityRole={multiple ? undefined : 'radiogroup'}
+          accessibilityLabel={label}>
           {chips}
         </ScrollView>
       ) : (
-        <View style={styles.chipRow} accessibilityRole={multiple ? undefined : 'radiogroup'}>
+        <View style={styles.chipRow} accessibilityRole={multiple ? undefined : 'radiogroup'} accessibilityLabel={label}>
           {chips}
         </View>
       )}
@@ -446,54 +504,194 @@ export function EmptyState({ icon, title, body, action }: { icon: IconName; titl
 
 /* ------------------------------------------------------------------- Sheet */
 
-/** Bottom sheet on phones, centered dialog on larger screens. */
+/** How far down, or how fast (points a second), a bottom sheet is dragged to close it. */
+const SWIPE_CLOSE_DISTANCE = 120;
+const SWIPE_CLOSE_VELOCITY = 900;
+
+/**
+ * Bottom sheet on phones, centered dialog on larger screens. On a phone it has a grabber, and dragging its top
+ * down far or fast enough closes it. On the web, Back closes it instead of leaving the page.
+ *
+ * `dirty`: the sheet holds edits that aren't saved. Closing it by the backdrop, Esc, Back, a swipe or the close
+ * button then asks "Discard changes?" first. The sheet's own Cancel button still closes it at once.
+ */
 export function Sheet({
   visible,
   onClose,
   title,
   children,
   footer,
+  dirty,
 }: {
   visible: boolean;
   onClose: () => void;
   title: string;
   children: ReactNode;
   footer?: ReactNode;
+  dirty?: boolean;
 }) {
   const theme = useTheme();
   const { isCompact } = useBreakpoint();
   const insets = useSafeAreaInsets();
+  const reduceMotion = useReducedMotion();
+  const [askingDiscard, setAskingDiscard] = useState(false);
+  if (!visible && askingDiscard) setAskingDiscard(false);
+
+  /** Closing other than by the sheet's own buttons. */
+  const dismiss = () => (dirty ? setAskingDiscard(true) : onClose());
+  useBackToClose(visible, dismiss);
+
+  // How far a bottom sheet is dragged down from where it rests. Each opening starts at rest.
+  const drag = useSharedValue(0);
+  useEffect(() => {
+    if (visible) drag.set(0);
+  }, [visible, drag]);
+  // A spring from wherever the drag let go, so a new drag can catch it mid-way.
+  const settle = () => drag.set(reduceMotion ? 0 : withSpring(0, { damping: 28, stiffness: 320 }));
+  const swipe = Gesture.Pan()
+    .enabled(isCompact)
+    .runOnJS(true)
+    // Vertical drags only, so a tap on the close button is still a tap.
+    .activeOffsetY([-8, 8])
+    .failOffsetX([-24, 24])
+    .onUpdate((e) => drag.set(Math.max(0, e.translationY)))
+    .onEnd((e) => {
+      const flung = e.translationY > SWIPE_CLOSE_DISTANCE || (e.translationY > 24 && e.velocityY > SWIPE_CLOSE_VELOCITY);
+      if (flung && !dirty) return onClose();
+      settle();
+      if (flung) setAskingDiscard(true);
+    })
+    .onFinalize((_e, success) => {
+      if (!success) settle();
+    });
+  const dragStyle = useAnimatedStyle(() => ({ transform: [{ translateY: drag.get() }] }));
+
+  const discardFooter = (
+    <>
+      <ThemedText accessibilityRole="alert" style={{ flexBasis: '100%' }}>
+        <ThemedText style={{ fontWeight: 600 }}>Discard changes?</ThemedText> What you changed here isn’t saved.
+      </ThemedText>
+      <Button label="Keep editing" onPress={() => setAskingDiscard(false)} />
+      <Button label="Discard" variant="danger" onPress={onClose} />
+    </>
+  );
+  const shownFooter = askingDiscard ? discardFooter : footer;
+
   return (
-    <Modal visible={visible} transparent animationType={isCompact ? 'slide' : 'fade'} onRequestClose={onClose}>
-      {/* iOS draws the keyboard over modals: pad the overlay so the sheet and its footer sit above it. The bottom sheet
-          already pads for the home indicator, which the keyboard covers, hence the negative offset. */}
-      <KeyboardAvoidingView
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-        keyboardVerticalOffset={isCompact ? -insets.bottom : 0}
-        style={[styles.overlay, { backgroundColor: theme.overlay }]}>
-        <View style={[styles.overlay, isCompact ? styles.overlayCompact : styles.overlayCentered]}>
-          <Pressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="Close" />
-          <View
-            accessibilityViewIsModal
-            style={[
-              styles.sheet,
-              { backgroundColor: theme.surface, borderColor: theme.border },
-              isCompact ? [styles.sheetCompact, { paddingBottom: insets.bottom }] : styles.sheetCentered,
-            ]}>
-            <View style={styles.sheetHeader}>
-              <ThemedText type="subtitle" accessibilityRole="header" style={{ flexShrink: 1 }}>
-                {title}
-              </ThemedText>
-              <Button icon="close" variant="ghost" onPress={onClose} accessibilityLabel="Close" size="sm" />
+    <Modal visible={visible} transparent animationType={reduceMotion ? 'none' : isCompact ? 'slide' : 'fade'} onRequestClose={dismiss}>
+      {/* A Modal is outside the app's root view on iOS and Android, so its gestures need a root of their own. */}
+      <GestureHandlerRootView style={styles.overlay}>
+        {/* iOS draws the keyboard over modals: pad the overlay so the sheet and its footer sit above it. The bottom sheet
+            already pads for the home indicator, which the keyboard covers, hence the negative offset. */}
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          keyboardVerticalOffset={isCompact ? -insets.bottom : 0}
+          style={[styles.overlay, { backgroundColor: theme.overlay }]}>
+          <View style={[styles.overlay, isCompact ? styles.overlayCompact : styles.overlayCentered]}>
+            <Pressable style={StyleSheet.absoluteFill} onPress={dismiss} accessibilityLabel="Close" />
+            <Animated.View
+              accessibilityViewIsModal
+              style={[
+                styles.sheet,
+                { backgroundColor: theme.surface, borderColor: theme.border },
+                isCompact ? [styles.sheetCompact, { paddingBottom: insets.bottom }, dragStyle] : styles.sheetCentered,
+              ]}>
+              <GestureDetector gesture={swipe}>
+                <View style={isCompact ? styles.dragArea : undefined}>
+                  {isCompact ? (
+                    <View style={styles.grabberRow}>
+                      <View style={[styles.grabber, { backgroundColor: theme.borderStrong }]} />
+                    </View>
+                  ) : null}
+                  <View style={[styles.sheetHeader, isCompact && styles.sheetHeaderCompact]}>
+                    <ThemedText type="subtitle" accessibilityRole="header" style={{ flexShrink: 1 }}>
+                      {title}
+                    </ThemedText>
+                    <Button icon="close" variant="ghost" onPress={dismiss} accessibilityLabel="Close" size="sm" />
+                  </View>
+                </View>
+              </GestureDetector>
+              <ScrollView contentContainerStyle={styles.sheetBody} keyboardShouldPersistTaps="handled">
+                {children}
+              </ScrollView>
+              {shownFooter ? <View style={[styles.sheetFooter, { borderTopColor: theme.border }]}>{shownFooter}</View> : null}
+            </Animated.View>
+          </View>
+        </KeyboardAvoidingView>
+      </GestureHandlerRootView>
+    </Modal>
+  );
+}
+
+/* ---------------------------------------------------------------- Skeleton */
+
+/**
+ * A placeholder shaped like content that's still loading. It holds the content's place, so nothing jumps when
+ * it arrives, and pulses gently unless the system asks for less motion.
+ */
+export function Skeleton({
+  width = '100%',
+  height = 14,
+  radius = Radius.sm,
+  style,
+}: {
+  width?: DimensionValue;
+  height?: number;
+  radius?: number;
+  style?: StyleProp<ViewStyle>;
+}) {
+  const theme = useTheme();
+  const reduceMotion = useReducedMotion();
+  const pulse = useSharedValue(1);
+  useEffect(() => {
+    if (reduceMotion) return;
+    pulse.set(withRepeat(withTiming(0.5, { duration: 900 }), -1, true));
+    return () => cancelAnimation(pulse);
+  }, [reduceMotion, pulse]);
+  const pulseStyle = useAnimatedStyle(() => ({ opacity: pulse.get() }));
+  return <Animated.View aria-hidden style={[{ width, height, borderRadius: radius, backgroundColor: theme.backgroundElement }, pulseStyle, style]} />;
+}
+
+/** Holds skeletons, which are hidden from screen readers, and tells a screen reader what's loading. */
+export function Loading({ label, children, style }: { label: string; children: ReactNode; style?: StyleProp<ViewStyle> }) {
+  return (
+    <View accessible accessibilityRole="progressbar" accessibilityLabel={label} aria-busy style={style}>
+      {children}
+    </View>
+  );
+}
+
+/** Rows shaped like a list of transactions: a description with a line under it, and the amount. */
+export function SkeletonRows({ count = 8 }: { count?: number }) {
+  return (
+    <View>
+      {Array.from({ length: count }, (_, i) => (
+        <View key={i}>
+          {i > 0 ? <Divider /> : null}
+          <View style={styles.skeletonRow}>
+            <View style={{ flex: 1, gap: 6 }}>
+              <Skeleton width={`${55 + ((i * 17) % 30)}%`} height={14} />
+              <Skeleton width={`${30 + ((i * 11) % 20)}%`} height={10} />
             </View>
-            <ScrollView contentContainerStyle={styles.sheetBody} keyboardShouldPersistTaps="handled">
-              {children}
-            </ScrollView>
-            {footer ? <View style={[styles.sheetFooter, { borderTopColor: theme.border }]}>{footer}</View> : null}
+            <Skeleton width={72} height={14} />
           </View>
         </View>
-      </KeyboardAvoidingView>
-    </Modal>
+      ))}
+    </View>
+  );
+}
+
+/** A card-shaped skeleton: a label, a big figure (unless `hero` is false) and a few lines. */
+export function SkeletonCard({ lines = 3, hero = true }: { lines?: number; hero?: boolean }) {
+  const theme = useTheme();
+  return (
+    <View style={[styles.card, styles.cardPadded, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+      <Skeleton width={120} height={12} />
+      {hero ? <Skeleton width={180} height={36} radius={Radius.md} /> : null}
+      {Array.from({ length: lines }, (_, i) => (
+        <Skeleton key={i} width={`${90 - ((i * 13) % 35)}%`} height={12} />
+      ))}
+    </View>
   );
 }
 
@@ -516,6 +714,13 @@ export function InlineError({ message }: { message: string | null }) {
     </View>
   );
 }
+
+const SM_BUTTON_HEIGHT = 34;
+const CHIP_HEIGHT = 36;
+const NO_SLOP: Insets = {};
+const SM_BUTTON_SLOP = touchSlop(SM_BUTTON_HEIGHT);
+const SM_ICON_BUTTON_SLOP = touchSlop(SM_BUTTON_HEIGHT, SM_BUTTON_HEIGHT);
+const CHIP_SLOP = touchSlop(CHIP_HEIGHT);
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
@@ -543,9 +748,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: Spacing.three,
     borderRadius: Radius.md,
   },
-  buttonSm: { minHeight: 34, paddingHorizontal: 12, borderRadius: Radius.sm },
+  buttonSm: { minHeight: SM_BUTTON_HEIGHT, paddingHorizontal: 12, borderRadius: Radius.sm },
   buttonIconOnly: { width: 44, paddingHorizontal: 0 },
-  buttonIconOnlySm: { width: 34 },
+  buttonIconOnlySm: { width: SM_BUTTON_HEIGHT },
   inputWrap: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -555,14 +760,17 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     minHeight: 44,
   },
-  input: { flex: 1, fontSize: 15, paddingVertical: 10, minWidth: 0 },
+  // 16px on the web: iOS Safari zooms in on a focused field whose text is smaller.
+  input: { flex: 1, fontSize: Platform.OS === 'web' ? 16 : 15, paddingVertical: 10, minWidth: 0 },
   chipRow: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two },
   chipRowNoWrap: { flexDirection: 'row', gap: Spacing.two },
+  chipRowScroll: { paddingVertical: (MIN_TOUCH - CHIP_HEIGHT) / 2 },
+  chipScroll: { marginVertical: -(MIN_TOUCH - CHIP_HEIGHT) / 2 },
   chip: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    minHeight: 36,
+    minHeight: CHIP_HEIGHT,
     paddingHorizontal: 12,
     borderRadius: Radius.pill,
     borderWidth: 1,
@@ -596,6 +804,11 @@ const styles = StyleSheet.create({
     paddingBottom: Spacing.two,
     gap: Spacing.two,
   },
+  sheetHeaderCompact: { paddingTop: Spacing.one },
+  // The browser mustn't scroll the page when the top of a bottom sheet is dragged.
+  dragArea: Platform.OS === 'web' ? ({ touchAction: 'none' } as object) : {},
+  grabberRow: { alignItems: 'center', paddingTop: Spacing.two, paddingBottom: Spacing.one },
+  grabber: { width: 36, height: 5, borderRadius: 3 },
   sheetBody: { paddingHorizontal: Spacing.three, paddingBottom: Spacing.three, gap: Spacing.three },
   sheetFooter: {
     flexDirection: 'row',
@@ -605,6 +818,7 @@ const styles = StyleSheet.create({
     padding: Spacing.three,
     borderTopWidth: StyleSheet.hairlineWidth,
   },
+  skeletonRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.three, paddingHorizontal: Spacing.three, minHeight: 56 },
   inlineError: {
     flexDirection: 'row',
     alignItems: 'center',

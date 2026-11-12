@@ -90,7 +90,13 @@ function NavContainer({ variant, children, style: _ignored, ...rest }: TabListPr
         accessibilityRole="tablist"
         style={[
           styles.bar,
-          { backgroundColor: theme.surface, borderTopColor: theme.border, paddingBottom: Math.max(insets.bottom, 6) },
+          {
+            backgroundColor: theme.surface,
+            borderTopColor: theme.border,
+            paddingBottom: Math.max(insets.bottom, 6),
+            paddingLeft: insets.left,
+            paddingRight: insets.right,
+          },
         ]}>
         {children}
       </View>
@@ -98,7 +104,8 @@ function NavContainer({ variant, children, style: _ignored, ...rest }: TabListPr
   }
 
   return (
-    <View {...rest} style={[styles.sidebar, { backgroundColor: theme.surface, borderRightColor: theme.border }]}>
+    // A phone held sideways has its notch on the left.
+    <View {...rest} style={[styles.sidebar, { backgroundColor: theme.surface, borderRightColor: theme.border, paddingLeft: insets.left, width: SIDEBAR_WIDTH + insets.left }]}>
       <ScrollView contentContainerStyle={styles.sidebarScroll}>
         <View style={styles.brand}>
           <View style={[styles.logo, { backgroundColor: theme.primary }]}>
@@ -186,6 +193,8 @@ const NavItem = forwardRef<View, NavItemProps>(function NavItem(
   );
 });
 
+const SIDEBAR_WIDTH = 232;
+
 const styles = StyleSheet.create({
   flex: { flex: 1 },
   bar: {
@@ -195,7 +204,7 @@ const styles = StyleSheet.create({
   },
   barItem: { flex: 1, alignItems: 'center', gap: 2, minHeight: 52, justifyContent: 'center' },
   barIcon: { width: 56, height: 30, borderRadius: Radius.pill, alignItems: 'center', justifyContent: 'center' },
-  sidebar: { width: 232, borderRightWidth: StyleSheet.hairlineWidth },
+  sidebar: { width: SIDEBAR_WIDTH, borderRightWidth: StyleSheet.hairlineWidth },
   sidebarScroll: { flexGrow: 1, paddingVertical: Spacing.four, paddingHorizontal: Spacing.three, gap: Spacing.four },
   brand: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: Spacing.two },
   logo: { width: 32, height: 32, borderRadius: 9, alignItems: 'center', justifyContent: 'center' },

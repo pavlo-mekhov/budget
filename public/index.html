@@ -3,7 +3,9 @@
   <head>
     <meta charset="utf-8" />
     <meta httpEquiv="X-UA-Compatible" content="IE=edge" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no" />
+    <!-- viewport-fit=cover: the page reaches under the notch and the home indicator, and env(safe-area-inset-*)
+         reports their sizes, which the app pads for (react-native-safe-area-context reads them). Without it they're 0. -->
+    <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no, viewport-fit=cover" />
     <title>%WEB_TITLE%</title>
     <!-- Installable web app (PWA): the manifest, the colours of the browser's bar, and the home-screen icon on iOS.
          The service worker is registered by the app itself, in production builds only (src/data/pwa.ts). -->
@@ -14,6 +16,9 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-title" content="Budget" />
+    <!-- "default": the installed app starts below an opaque status bar, so the top inset stays 0 and nothing is drawn
+         under the clock. ("black-translucent" would draw the page under it, with white status text that a light page hides.)
+         The bottom inset, the home indicator, is padded by the tab bar and the sheets. -->
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <!-- The `react-native-web` recommended style reset: https://necolas.github.io/react-native-web/docs/setup/#root-element -->
     <style id="expo-reset">

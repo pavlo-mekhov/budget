@@ -660,6 +660,7 @@ export function CategoriesSheet({
     <Sheet
       visible={visible}
       onClose={onClose}
+      dirty={JSON.stringify(draft) !== JSON.stringify(categories)}
       title="Receipt categories"
       footer={
         <View style={styles.sheetFooter}>
@@ -776,6 +777,8 @@ export function ImportSheet({ visible, onClose, categories }: { visible: boolean
     <Sheet
       visible={visible}
       onClose={close}
+      // A file read but not imported yet.
+      dirty={!!parsed}
       title="Import from Tracktable"
       footer={
         <View style={styles.sheetFooter}>

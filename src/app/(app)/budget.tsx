@@ -183,6 +183,7 @@ function LimitForm({ category, onClose }: { category: Category; onClose: () => v
     <Sheet
       visible
       onClose={onClose}
+      dirty={value !== centsToInput(category.monthlyLimitCents)}
       title={`${category.name} limit`}
       footer={
         <>
