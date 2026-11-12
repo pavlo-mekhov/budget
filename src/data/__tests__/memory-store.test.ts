@@ -122,3 +122,35 @@ describe('memory store writes to split parts', () => {
     await expect(store.deleteTransaction('costco#0')).rejects.toThrow(/part of a split/);
   });
 });
+
+describe('receipt log', () => {
+  it('adds, edits and deletes entries, oldest first, and puts back a deleted one by its ID', async () => {
+    const { store } = await setup();
+    const a = await store.addReceiptLogEntry({ year: 2026, categoryId: 'gas', cents: 4000 });
+    await store.addReceiptLogEntry({ year: 2026, categoryId: 'food', cents: 1250 });
+    await store.updateReceiptLogEntry(a, { cents: 4100 });
+    let log = await latest(store.watchReceiptLog);
+    expect(log.map((e) => [e.categoryId, e.cents])).toEqual([
+      ['gas', 4100],
+      ['food', 1250],
+    ]);
+
+    const removed = log[0];
+    await store.deleteReceiptLogEntry(a);
+    expect(await latest(store.watchReceiptLog)).toHaveLength(1);
+    await store.putReceiptLogEntries([removed]);
+    log = await latest(store.watchReceiptLog);
+    expect(log[0]).toEqual(removed);
+  });
+
+  it('overwrites by ID, so the same import twice adds nothing', async () => {
+    const { store } = await setup();
+    const rows = [
+      { id: 'tt-1', year: 2025, categoryId: 'gas', cents: 100, createdAt: 1 },
+      { id: 'tt-2', year: 2025, categoryId: 'gas', cents: 100, createdAt: 2 },
+    ];
+    await store.putReceiptLogEntries(rows);
+    await store.putReceiptLogEntries(rows);
+    expect(await latest(store.watchReceiptLog)).toHaveLength(2);
+  });
+});

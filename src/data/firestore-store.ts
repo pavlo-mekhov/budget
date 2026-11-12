@@ -29,6 +29,7 @@ import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
 import { accountRestore, importRecord } from '@/lib/imports';
 import { webhookUrl } from '@/lib/invoice-sync';
+import { isValidEntry, sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
 import { parseReceiptResult, parseSavedReceipt, receiptErrorMessage } from '@/lib/receipts';
 import { assertRowId } from '@/lib/splits';
 import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
@@ -93,7 +94,9 @@ export interface WriteNotices {
  */
 export function createFirestoreStore(db: Firestore, uid: string, notices: WriteNotices = {}, app?: FirebaseApp): FinanceStore {
   const userRef = doc(db, 'users', uid);
-  const col = (name: 'accounts' | 'categories' | 'rules' | 'transactions' | 'imports' | 'receipts' | 'invoices' | 'invoicePayments' | 'webhookSecrets') =>
+  const col = (
+    name: 'accounts' | 'categories' | 'rules' | 'transactions' | 'imports' | 'receipts' | 'invoices' | 'invoicePayments' | 'webhookSecrets' | 'receiptLog'
+  ) =>
     collection(db, 'users', uid, name);
   const { onUnsynced, onRejected } = notices;
   let unsyncedNoticed = false;
@@ -147,6 +150,51 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
         onError?.();
       }
     );
+  }
+
+  /**
+   * The receipt log is typed into fast (amount, Enter, amount, Enter…), and with the persistent cache Firestore can
+   * show a local write well after it's made, on a cold start most of all: an edit of "the last entry" would then pick
+   * the wrong one. So this store's own writes are laid over the snapshot at once and kept there until the server
+   * answers. A rejected write drops out, and the snapshot shows what's really stored. null: deleted.
+   */
+  const logOverlay = new Map<string, { entry: ReceiptLogEntry | null; token: object }>();
+  let logSnapshot: ReceiptLogEntry[] | null = null;
+  const logWatchers = new Set<(entries: ReceiptLogEntry[]) => void>();
+
+  function currentLog(): ReceiptLogEntry[] {
+    const byId = new Map((logSnapshot ?? []).map((e) => [e.id, e]));
+    for (const [id, { entry }] of logOverlay) {
+      if (entry) byId.set(id, entry);
+      else byId.delete(id);
+    }
+    return sortEntries([...byId.values()]);
+  }
+
+  function publishLog() {
+    if (!logSnapshot) return;
+    const entries = currentLog();
+    logWatchers.forEach((cb) => cb(entries));
+  }
+
+  function trackLog(id: string, entry: ReceiptLogEntry | null, write: Promise<unknown>, action: string) {
+    const token = {};
+    logOverlay.set(id, { entry, token });
+    publishLog();
+    inBackground(write, action);
+    write
+      .catch(() => undefined)
+      .finally(() => {
+        // A newer write to the same entry keeps its own.
+        if (logOverlay.get(id)?.token !== token) return;
+        logOverlay.delete(id);
+        publishLog();
+      });
+  }
+
+  function receiptLogData(e: Omit<ReceiptLogEntry, 'id'>) {
+    if (!isValidEntry(e)) throw new Error('That receipt can’t be saved: check the year and the amount.');
+    return { year: e.year, categoryId: e.categoryId, cents: e.cents, createdAt: e.createdAt };
   }
 
   return {
@@ -386,6 +434,64 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
     },
     async deleteWebhookSecret(businessId) {
       inBackground(deleteDoc(doc(col('webhookSecrets'), businessId)), 'delete the invoice sync secret');
+    },
+
+    watchReceiptLog(cb, onError) {
+      logWatchers.add(cb);
+      if (logSnapshot) cb(currentLog());
+      const unsubscribe = onSnapshot(
+        col('receiptLog'),
+        (s) => {
+          logSnapshot = s.docs.map((d) => fromDoc<ReceiptLogEntry>(d)).filter(isValidEntry);
+          publishLog();
+        },
+        (e) => {
+          console.error('Watching the receipt log failed', e);
+          onError?.('Couldn’t load your receipts. Check your connection and reload.');
+        }
+      );
+      return () => {
+        logWatchers.delete(cb);
+        unsubscribe();
+        if (logWatchers.size === 0) logSnapshot = null;
+      };
+    },
+    async addReceiptLogEntry(entry) {
+      const ref = doc(col('receiptLog'));
+      const data = receiptLogData({ ...entry, createdAt: Date.now() });
+      trackLog(ref.id, { id: ref.id, ...data }, setDoc(ref, data), 'save the receipt');
+      return ref.id;
+    },
+    async updateReceiptLogEntry(id, patch) {
+      const current = currentLog().find((e) => e.id === id);
+      if (!current) return;
+      const data = receiptLogData({ ...current, ...patch });
+      // updateDoc: an entry deleted meanwhile (in another tab) stays deleted.
+      trackLog(id, { id, ...data }, updateDoc(doc(col('receiptLog'), id), { year: data.year, categoryId: data.categoryId, cents: data.cents }), 'save the receipt');
+    },
+    async deleteReceiptLogEntry(id) {
+      trackLog(id, null, deleteDoc(doc(col('receiptLog'), id)), 'delete the receipt');
+    },
+    async putReceiptLogEntries(entries) {
+      const rows = entries.map((e) => ({ id: e.id, data: receiptLogData(e) }));
+      // Every batch at once, as recategorize does: commitInChunks would hold each back until the server confirmed the last.
+      for (const chunk of chunked(rows, BATCH_LIMIT)) {
+        const batch = writeBatch(db);
+        chunk.forEach(({ id, data }) => batch.set(doc(col('receiptLog'), id), data));
+        const write = batch.commit();
+        chunk.forEach(({ id, data }) => {
+          const token = {};
+          logOverlay.set(id, { entry: { id, ...data }, token });
+          write
+            .catch(() => undefined)
+            .finally(() => {
+              if (logOverlay.get(id)?.token === token) logOverlay.delete(id);
+            });
+        });
+        inBackground(write, 'import the receipts');
+        void write.catch(() => undefined).finally(publishLog);
+      }
+      publishLog();
     },
   };
 }

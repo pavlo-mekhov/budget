@@ -1,4 +1,5 @@
 import type { ReceiptTaxes } from '@/lib/hst';
+import type { NewReceiptLogEntry, ReceiptLogEntry } from '@/lib/receipt-log';
 import type { ReceiptResult, SavedReceipt } from '@/lib/receipts';
 import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, NewImportBatch, NewTransaction, Profile, Rule, RuleSide, Transaction } from '@/lib/types';
 
@@ -97,4 +98,19 @@ export interface FinanceStore {
   setWebhookSecret(businessId: string, secret: string): Promise<void>;
   /** Delete it, so nothing more comes in for the business. */
   deleteWebhookSecret(businessId: string): Promise<void>;
+
+  /**
+   * The receipt log (receipt-log.ts), oldest first. Open to every user, the demo included. A change made here shows
+   * at once, before the server has it. onError runs if watching fails.
+   */
+  watchReceiptLog(cb: (entries: ReceiptLogEntry[]) => void, onError?: (message: string) => void): Unsubscribe;
+  /** Adds an entry and returns its ID. Works offline: it syncs when the connection is back. */
+  addReceiptLogEntry(entry: NewReceiptLogEntry): Promise<string>;
+  updateReceiptLogEntry(id: string, patch: Partial<NewReceiptLogEntry>): Promise<void>;
+  deleteReceiptLogEntry(id: string): Promise<void>;
+  /**
+   * Writes these entries whole, by ID (an import, or putting back deleted ones): one already there is overwritten.
+   * Like the other writes, resolves once applied locally and syncs in the background.
+   */
+  putReceiptLogEntries(entries: ReceiptLogEntry[]): Promise<void>;
 }

@@ -44,6 +44,10 @@ export function AppShell() {
             {/* On phones, Plan is reached from the Overview, to keep the bar to six items. */}
             <NavItem variant={variant} icon="plan" label="Plan" shortLabel="Plan" hiddenInBar />
           </TabTrigger>
+          <TabTrigger name="receipts" href="/receipts" asChild>
+            {/* In the phone's bar: logging a receipt is done standing at the till. */}
+            <NavItem variant={variant} icon="receipt" label="Receipts" shortLabel="Receipts" />
+          </TabTrigger>
           <TabTrigger name="business" href="/business" asChild>
             {/* Only for someone who runs a business: six items still fit a phone's bar. */}
             <NavItem variant={variant} icon="business" label="Business" shortLabel="Business" hidden={!hasBusiness} />
@@ -60,7 +64,8 @@ export function AppShell() {
             <NavItem variant={variant} icon="import" label="Import" shortLabel="Import" hiddenInBar />
           </TabTrigger>
           <TabTrigger name="settings" href="/settings" asChild>
-            <NavItem variant={variant} icon="settings" label="Settings" shortLabel="Settings" />
+            {/* On phones, Settings is the gear on the Overview, to keep the bar to six items with Receipts in it. */}
+            <NavItem variant={variant} icon="settings" label="Settings" shortLabel="Settings" hiddenInBar />
           </TabTrigger>
           <TabTrigger name="open-questions" href="/open-questions" asChild>
             {/* Reached from Settings. */}

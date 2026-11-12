@@ -4,12 +4,20 @@ import { createFirestoreStore } from '../firestore-store';
 
 // Only what the background writes touch: each write returns the promise the test gives it.
 let mockNextWrite: () => Promise<void> = () => Promise.resolve();
+// The last listener a test's watch set up, to hand it snapshots.
+let mockSnapshot: ((snap: { docs: { id: string; data: () => object }[] }) => void) | null = null;
+let mockAutoId = 0;
 jest.mock('firebase/firestore', () => ({
   collection: (...path: unknown[]) => ({ path }),
-  doc: (...path: unknown[]) => ({ path }),
+  // doc(collection) makes a new ID, as Firestore does.
+  doc: (...path: unknown[]) => ({ path, id: path.length === 1 ? `auto${++mockAutoId}` : path[path.length - 1] }),
   setDoc: () => mockNextWrite(),
   updateDoc: () => mockNextWrite(),
   deleteDoc: () => mockNextWrite(),
+  onSnapshot: (_q: unknown, next: typeof mockSnapshot) => {
+    mockSnapshot = next;
+    return () => undefined;
+  },
 }));
 jest.mock('firebase/functions', () => ({}));
 jest.mock('firebase/storage', () => ({}));
@@ -65,5 +73,57 @@ describe('createFirestoreStore: background writes', () => {
     await store.updateProfile({ displayName: 'P' });
     await settle();
     expect(onRejected).not.toHaveBeenCalled();
+  });
+});
+
+describe('createFirestoreStore: the receipt log shows its own writes at once', () => {
+  beforeEach(() => jest.spyOn(console, 'error').mockImplementation(() => {}));
+  afterEach(() => jest.restoreAllMocks());
+
+  const settle = async () => {
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+  };
+  const doc = (id: string, data: object) => ({ id, data: () => data });
+
+  it('lays a new entry over a snapshot that hasn’t caught up, and drops it if the server refuses it', async () => {
+    const onRejected = jest.fn();
+    const store = createFirestoreStore({} as Firestore, 'u1', { onRejected });
+    const seen: string[][] = [];
+    store.watchReceiptLog((entries) => seen.push(entries.map((e) => `${e.categoryId}:${e.cents}`)));
+    mockSnapshot!({ docs: [doc('old', { year: 2026, categoryId: 'gas', cents: 100, createdAt: 1 })] });
+
+    let refuse: (e: Error) => void = () => undefined;
+    mockNextWrite = () => new Promise<void>((_, reject) => (refuse = reject));
+    await store.addReceiptLogEntry({ year: 2026, categoryId: 'food', cents: 250 });
+    expect(seen.at(-1)).toEqual(['gas:100', 'food:250']);
+
+    // A snapshot from before the write landed locally keeps it.
+    mockSnapshot!({ docs: [doc('old', { year: 2026, categoryId: 'gas', cents: 100, createdAt: 1 })] });
+    expect(seen.at(-1)).toEqual(['gas:100', 'food:250']);
+
+    refuse(Object.assign(new Error('permission-denied'), { code: 'permission-denied' }));
+    await settle();
+    expect(seen.at(-1)).toEqual(['gas:100']);
+    expect(onRejected).toHaveBeenCalledWith(expect.stringMatching(/save the receipt/));
+  });
+
+  it('edits and deletes by the current view, and leaves out stored rows that don’t hold up', async () => {
+    const store = createFirestoreStore({} as Firestore, 'u1', {});
+    let latest: string[] = [];
+    store.watchReceiptLog((entries) => (latest = entries.map((e) => `${e.id}:${e.cents}`)));
+    mockSnapshot!({
+      docs: [doc('a', { year: 2026, categoryId: 'gas', cents: 100, createdAt: 1 }), doc('bad', { year: 2026, categoryId: 'gas', cents: -5, createdAt: 2 })],
+    });
+    expect(latest).toEqual(['a:100']);
+    mockNextWrite = () => new Promise<void>(() => {});
+    await store.updateReceiptLogEntry('a', { cents: 300 });
+    expect(latest).toEqual(['a:300']);
+    await store.deleteReceiptLogEntry('a');
+    expect(latest).toEqual([]);
+  });
+
+  it('refuses an entry the rules would refuse, before writing', async () => {
+    const store = createFirestoreStore({} as Firestore, 'u1', {});
+    await expect(store.addReceiptLogEntry({ year: 2026, categoryId: 'gas', cents: 0 })).rejects.toThrow(/can’t be saved/);
   });
 });

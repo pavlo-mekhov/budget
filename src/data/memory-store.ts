@@ -2,6 +2,7 @@ import { ruleId } from '@/lib/business';
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
+import { sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
 import { accountRestore, importRecord } from '@/lib/imports';
 import { assertRowId } from '@/lib/splits';
 import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
@@ -21,6 +22,8 @@ interface State {
    */
   invoices?: Invoice[];
   invoicePayments?: InvoicePayment[];
+  /** Missing in demo data saved before the receipt log existed. */
+  receiptLog?: ReceiptLogEntry[];
 }
 
 const STORAGE_KEY = 'budget-demo-v1';
@@ -217,5 +220,23 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
       throw new Error('Invoice sync needs a signed-in account. It isn’t available in the demo.');
     },
     async deleteWebhookSecret() {},
+
+    watchReceiptLog: (cb) => watch(() => sortEntries(state.receiptLog ?? []), cb),
+    async addReceiptLogEntry(entry) {
+      const id = randomId();
+      commit({ ...state, receiptLog: [...(state.receiptLog ?? []), { ...entry, id, createdAt: Date.now() }] });
+      return id;
+    },
+    async updateReceiptLogEntry(id, patch) {
+      commit({ ...state, receiptLog: (state.receiptLog ?? []).map((e) => (e.id === id ? { ...e, ...patch } : e)) });
+    },
+    async deleteReceiptLogEntry(id) {
+      commit({ ...state, receiptLog: (state.receiptLog ?? []).filter((e) => e.id !== id) });
+    },
+    async putReceiptLogEntries(entries) {
+      const byId = new Map((state.receiptLog ?? []).map((e) => [e.id, e]));
+      for (const e of entries) byId.set(e.id, e);
+      commit({ ...state, receiptLog: [...byId.values()] });
+    },
   };
 }

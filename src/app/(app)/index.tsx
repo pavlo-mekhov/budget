@@ -31,7 +31,11 @@ const INCOME_LABEL: Record<MonthSummary['incomeBasis'], string> = {
 
 export default function OverviewScreen() {
   const { accounts, profile } = useFinance();
-  const { isWide } = useBreakpoint();
+  const { isWide, hasSidebar } = useBreakpoint();
+  // On phones Settings isn't in the tab bar: it's this gear, here on the first screen.
+  const settings = hasSidebar ? null : (
+    <Button size="sm" variant="ghost" icon="settings" accessibilityLabel="Settings" onPress={() => router.navigate('/settings')} />
+  );
   const [month, setMonth] = useState(() => monthKey(todayISO()));
   const overview = useMonthOverview(month);
   const isCurrent = month === monthKey(todayISO());
@@ -40,7 +44,7 @@ export default function OverviewScreen() {
 
   if (accounts.length === 0) {
     return (
-      <Screen title={greeting}>
+      <Screen title={greeting} actions={settings}>
         <Card>
           <EmptyState
             icon="accounts"
@@ -72,7 +76,14 @@ export default function OverviewScreen() {
   ) : null;
 
   return (
-    <Screen title={greeting} actions={<MonthSwitcher month={month} onChange={setMonth} />}>
+    <Screen
+      title={greeting}
+      actions={
+        <>
+          <MonthSwitcher month={month} onChange={setMonth} />
+          {settings}
+        </>
+      }>
       {!overview ? (
         <ThemedText themeColor="textSecondary">Loading…</ThemedText>
       ) : noData ? (

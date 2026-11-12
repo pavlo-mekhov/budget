@@ -1,3 +1,5 @@
+import type { ReceiptLogCategory } from './receipt-log';
+
 /**
  * Core domain types. Money is always stored as integer cents to avoid
  * floating-point drift. Dates are ISO calendar dates ("YYYY-MM-DD") so they
@@ -302,6 +304,8 @@ export interface Profile {
   dismissedRecurring?: string[];
   /** Invoice payments the user said need no deposit found (paid into an account not tracked here), as `<businessId>:<id>` (paymentCheckKey): the Invoices screen stops flagging them. */
   dismissedPaymentChecks?: string[];
+  /** The receipt log's categories (receipt-log.ts), in order. Unset: DEFAULT_RECEIPT_CATEGORIES. */
+  receiptCategories?: ReceiptLogCategory[];
   createdAt: number;
 }
 

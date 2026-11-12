@@ -1,0 +1,296 @@
+import { parseCsvText } from './csv';
+import { stableHash } from './hash';
+import { parseAmountToCents } from './money';
+
+/**
+ * The receipt log: a fast tally of paper receipts (gas, meals, materials…), each just a year, a category and an
+ * amount, for totals at tax time. Brought over from Tracktable. Separate from the receipts read off a transaction
+ * (receipts.ts): those are files attached to bank rows; these are amounts typed in, with no transaction behind them.
+ *
+ * Firestore: users/{uid}/receiptLog/{id}. The categories live on the profile (receiptCategories).
+ */
+
+export interface ReceiptLogCategory {
+  /** Stable: entries point at it. Lowercase letters, digits and dashes. */
+  id: string;
+  label: string;
+  /** The key that picks it on a keyboard: one lowercase character, not a digit, '.', ',' or a space. */
+  key: string;
+}
+
+export interface ReceiptLogEntry {
+  id: string;
+  year: number;
+  categoryId: string;
+  /** Positive integer cents. */
+  cents: number;
+  /** Epoch ms; orders the log. */
+  createdAt: number;
+}
+
+export type NewReceiptLogEntry = Omit<ReceiptLogEntry, 'id' | 'createdAt'>;
+
+/** firestore.rules rejects more, longer labels, or larger amounts. */
+export const MAX_RECEIPT_CATEGORIES = 9;
+export const MAX_RECEIPT_LABEL = 30;
+export const MAX_RECEIPT_CENTS = 100_000_000 - 1;
+export const MIN_RECEIPT_YEAR = 1900;
+export const MAX_RECEIPT_YEAR = 2100;
+
+/** Tracktable's four, with its keys. */
+export const DEFAULT_RECEIPT_CATEGORIES: readonly ReceiptLogCategory[] = [
+  { id: 'gas', label: 'Gas', key: 'g' },
+  { id: 'food', label: 'Food', key: 'f' },
+  { id: 'materials', label: 'Materials', key: 'm' },
+  { id: 'personal', label: 'Personal', key: 'p' },
+];
+
+/** One colour per place in the list, from a categorical palette that reads in light and dark. */
+const PALETTE = ['#e0832b', '#1baf7a', '#2a78d6', '#8e5bd6', '#c9a227', '#d23f8a', '#2aa5b5', '#7f8c2a', '#a0694a'];
+
+export function receiptCategoryColor(index: number): string {
+  return PALETTE[((index % PALETTE.length) + PALETTE.length) % PALETTE.length];
+}
+
+/** The profile's categories, or the defaults when it has none (or they don't hold up). */
+export function receiptCategoriesOf(profile: { receiptCategories?: ReceiptLogCategory[] | null } | null): ReceiptLogCategory[] {
+  const saved = profile?.receiptCategories;
+  return saved && saved.length && !validateReceiptCategories(saved) ? saved : [...DEFAULT_RECEIPT_CATEGORIES];
+}
+
+/** Digits, separators and whitespace type amounts; named keys (Enter, arrows, Esc…) drive the log. */
+export function isBindable(key: string): boolean {
+  return key.length === 1 && !/[\d.,\s]/.test(key);
+}
+
+export function categoryForKey(categories: ReceiptLogCategory[], key: string): ReceiptLogCategory | undefined {
+  const k = key.toLowerCase();
+  return categories.find((c) => c.key === k);
+}
+
+/** What's wrong with a category list, or null when it can be saved. */
+export function validateReceiptCategories(categories: ReceiptLogCategory[]): string | null {
+  if (categories.length === 0) return 'Keep at least one category.';
+  if (categories.length > MAX_RECEIPT_CATEGORIES) return `At most ${MAX_RECEIPT_CATEGORIES} categories.`;
+  const ids = new Set<string>();
+  const keys = new Set<string>();
+  const labels = new Set<string>();
+  for (const c of categories) {
+    const label = c.label.trim();
+    if (!label) return 'Every category needs a name.';
+    if (label.length > MAX_RECEIPT_LABEL) return `“${label.slice(0, 20)}…” is too long: ${MAX_RECEIPT_LABEL} characters at most.`;
+    if (labels.has(label.toLowerCase())) return `Two categories are called “${label}”.`;
+    if (!/^[a-z0-9-]{1,40}$/.test(c.id) || ids.has(c.id)) return 'A category’s ID is missing or repeated.';
+    if (!isBindable(c.key) || c.key !== c.key.toLowerCase()) return `“${c.key}” can’t be a key: digits, “.” and “,” type amounts.`;
+    if (keys.has(c.key)) return `Two categories use the key ${c.key.toUpperCase()}.`;
+    labels.add(label.toLowerCase());
+    ids.add(c.id);
+    keys.add(c.key);
+  }
+  return null;
+}
+
+/** An ID for a new category, from its label, not taken by any in the list. */
+export function newCategoryId(label: string, taken: Iterable<string>): string {
+  const used = new Set(taken);
+  const base =
+    label
+      .toLowerCase()
+      .normalize('NFKD')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 30) || 'category';
+  let id = base;
+  for (let n = 2; used.has(id); n++) id = `${base}-${n}`;
+  return id;
+}
+
+/** The first letter of the label that's free as a key, else any free letter. */
+export function suggestKey(label: string, categories: ReceiptLogCategory[]): string {
+  const used = new Set(categories.map((c) => c.key));
+  const candidates = [...label.toLowerCase(), ...'abcdefghijklmnopqrstuvwxyz'];
+  return candidates.find((ch) => /^[a-z]$/.test(ch) && !used.has(ch)) ?? '';
+}
+
+/** Keep digits and one decimal point (a comma counts as one), at most 2 decimals and 9 whole digits: for typing. */
+export function sanitizeAmount(raw: string): string {
+  const s = raw.replace(/,/g, '.').replace(/[^\d.]/g, '');
+  const dot = s.indexOf('.');
+  if (dot === -1) return s.slice(0, 9);
+  return s.slice(0, Math.min(dot, 9)) + '.' + s.slice(dot + 1).replace(/\./g, '').slice(0, 2);
+}
+
+/** A typed amount in cents, or null when it isn't a positive amount the log takes. */
+export function amountToCents(amount: string): number | null {
+  const m = /^(\d*)(?:\.(\d{0,2}))?$/.exec(amount);
+  if (!m || (!m[1] && !m[2])) return null;
+  const cents = Number(m[1] || 0) * 100 + Number((m[2] ?? '').padEnd(2, '0'));
+  return cents > 0 && cents <= MAX_RECEIPT_CENTS ? cents : null;
+}
+
+export function isValidEntry(e: Pick<ReceiptLogEntry, 'year' | 'categoryId' | 'cents'>): boolean {
+  return (
+    Number.isInteger(e.year) &&
+    e.year >= MIN_RECEIPT_YEAR &&
+    e.year <= MAX_RECEIPT_YEAR &&
+    typeof e.categoryId === 'string' &&
+    e.categoryId.length > 0 &&
+    Number.isInteger(e.cents) &&
+    e.cents > 0 &&
+    e.cents <= MAX_RECEIPT_CENTS
+  );
+}
+
+/** Oldest first, as logged. */
+export function sortEntries(entries: ReceiptLogEntry[]): ReceiptLogEntry[] {
+  return [...entries].sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+export interface SummaryRow {
+  /** The year, or 'Total'. */
+  label: string;
+  byCategory: Record<string, number>;
+  cents: number;
+  count: number;
+}
+
+/**
+ * One row per year (oldest first) plus a grand total. byCategory has every category ID that occurs, and the
+ * ones asked for, so columns line up; an entry on a category no longer in the list still counts.
+ */
+export function summarize(entries: ReceiptLogEntry[], categoryIds: string[] = []): { rows: SummaryRow[]; total: SummaryRow } {
+  const empty = (label: string): SummaryRow => ({ label, byCategory: Object.fromEntries(categoryIds.map((id) => [id, 0])), cents: 0, count: 0 });
+  const byYear = new Map<number, SummaryRow>();
+  const total = empty('Total');
+  for (const e of entries) {
+    let row = byYear.get(e.year);
+    if (!row) byYear.set(e.year, (row = empty(String(e.year))));
+    for (const r of [row, total]) {
+      r.byCategory[e.categoryId] = (r.byCategory[e.categoryId] ?? 0) + e.cents;
+      r.cents += e.cents;
+      r.count += 1;
+    }
+  }
+  const rows = [...byYear.entries()].sort(([a], [b]) => a - b).map(([, r]) => r);
+  return { rows, total };
+}
+
+/** Each year that has entries, newest first. */
+export function yearsOf(entries: ReceiptLogEntry[]): number[] {
+  return [...new Set(entries.map((e) => e.year))].sort((a, b) => b - a);
+}
+
+const csvCell = (s: string | number) => {
+  const v = String(s);
+  // Quote what CSV needs quoted, and stop a spreadsheet reading a label as a formula.
+  const safe = /^[=+\-@\t\r]/.test(v) && typeof s === 'string' ? `'${v}` : v;
+  return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+};
+const amount = (cents: number) => (cents / 100).toFixed(2);
+
+/**
+ * The log as one CSV: a year × category summary, then every entry (oldest year first, then as logged) with the
+ * same Year,Category,Amount columns Tracktable exported, so the file imports back (parseTracktableCsv).
+ */
+export function receiptLogCsv(entries: ReceiptLogEntry[], categories: ReceiptLogCategory[]): string {
+  const labelOf = categoryLabeler(categories);
+  const ids = categoryColumns(entries, categories);
+  const { rows, total } = summarize(entries, ids);
+  const lines: (string | number)[][] = [
+    ['Summary'],
+    ['Year', ...ids.map(labelOf), 'Total', 'Count'],
+    ...[...rows, total].map((r) => [r.label, ...ids.map((id) => amount(r.byCategory[id] ?? 0)), amount(r.cents), r.count]),
+    [],
+    ['Year', 'Category', 'Amount'],
+    ...[...entries]
+      .sort((a, b) => a.year - b.year || a.createdAt - b.createdAt)
+      .map((e) => [e.year, labelOf(e.categoryId), amount(e.cents)]),
+  ];
+  return lines.map((l) => l.map(csvCell).join(',')).join('\r\n') + '\r\n';
+}
+
+export function receiptLogFileName(years: number[] | null): string {
+  return `receipts_${years && years.length ? [...years].sort((a, b) => a - b).join('-') : 'all-years'}.csv`;
+}
+
+/** The categories' labels, and a fallback for an entry whose category was removed. */
+export function categoryLabeler(categories: ReceiptLogCategory[]): (id: string) => string {
+  const byId = new Map(categories.map((c) => [c.id, c.label]));
+  return (id) => byId.get(id) ?? `Removed (${id})`;
+}
+
+/** Column order for a summary: the list's categories, then any removed ones that still have entries. */
+export function categoryColumns(entries: ReceiptLogEntry[], categories: ReceiptLogCategory[]): string[] {
+  const listed = categories.map((c) => c.id);
+  const known = new Set(listed);
+  const orphans = [...new Set(entries.map((e) => e.categoryId))].filter((id) => !known.has(id)).sort();
+  return [...listed, ...orphans];
+}
+
+export interface TracktableImport {
+  /** With deterministic IDs: importing the same file again overwrites them instead of adding copies. */
+  entries: ReceiptLogEntry[];
+  /** Labels in the file with no category of that name: added to the list, if there's room. */
+  newCategories: ReceiptLogCategory[];
+  /** Rows that couldn't be read, with their line numbers. */
+  skipped: string[];
+}
+
+/** Rows a file may have: more is surely the wrong file. */
+export const MAX_IMPORT_ROWS = 50_000;
+
+/**
+ * Reads a Tracktable CSV export (Year,Category,Amount; or this app's own export, whose entries follow a summary).
+ * The n-th identical row (same year, category and amount) gets the same ID each time, so re-importing an unchanged
+ * file changes nothing, and a file with one more receipt adds just that one. Category labels match the list's by
+ * name, ignoring case; others become new categories while there's room, else their rows are skipped.
+ * Entries keep the file's order (createdAt counts up from `now`), so the log reads as it did.
+ */
+export function parseTracktableCsv(text: string, categories: ReceiptLogCategory[], now: number = Date.now()): TracktableImport {
+  const { rows } = parseCsvText(text);
+  // The entries table starts after the last Year,Category,Amount header (this app's export has a summary first).
+  let start = -1;
+  rows.forEach((r, i) => {
+    if (r.length >= 3 && r[0].toLowerCase() === 'year' && r[1].toLowerCase() === 'category' && r[2].toLowerCase() === 'amount') start = i;
+  });
+  if (start === -1) throw new Error('This isn’t a Tracktable export: it needs Year, Category and Amount columns.');
+  const body = rows.slice(start + 1);
+  if (body.length > MAX_IMPORT_ROWS) throw new Error(`That file has over ${MAX_IMPORT_ROWS.toLocaleString()} rows. Is it the right file?`);
+
+  const list = [...categories];
+  const byLabel = new Map(list.map((c) => [c.label.trim().toLowerCase(), c]));
+  const newCategories: ReceiptLogCategory[] = [];
+  const skipped: string[] = [];
+  const seen = new Map<string, number>();
+  const entries: ReceiptLogEntry[] = [];
+
+  body.forEach((r, i) => {
+    const line = start + i + 2;
+    const [yearText = '', labelText = '', amountText = ''] = r;
+    const year = Number(yearText);
+    const cents = parseAmountToCents(amountText);
+    const label = labelText.trim();
+    if (!Number.isInteger(year) || year < MIN_RECEIPT_YEAR || year > MAX_RECEIPT_YEAR) return void skipped.push(`Line ${line}: “${yearText}” isn’t a year.`);
+    if (cents == null || cents <= 0 || cents > MAX_RECEIPT_CENTS) return void skipped.push(`Line ${line}: “${amountText}” isn’t an amount.`);
+    if (!label) return void skipped.push(`Line ${line}: no category.`);
+
+    let category = byLabel.get(label.toLowerCase());
+    if (!category) {
+      if (list.length >= MAX_RECEIPT_CATEGORIES || label.length > MAX_RECEIPT_LABEL) {
+        return void skipped.push(`Line ${line}: no room for a new category “${label}”.`);
+      }
+      category = { id: newCategoryId(label, list.map((c) => c.id)), label, key: suggestKey(label, list) };
+      if (!category.key) return void skipped.push(`Line ${line}: no key left for a new category “${label}”.`);
+      list.push(category);
+      newCategories.push(category);
+      byLabel.set(label.toLowerCase(), category);
+    }
+
+    const signature = `${year}|${category.id}|${cents}`;
+    const n = (seen.get(signature) ?? 0) + 1;
+    seen.set(signature, n);
+    entries.push({ id: `tt-${stableHash(`${signature}|${n}`)}`, year, categoryId: category.id, cents, createdAt: now + entries.length });
+  });
+
+  return { entries, newCategories, skipped };
+}

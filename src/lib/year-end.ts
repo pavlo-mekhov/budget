@@ -1,6 +1,7 @@
 import { businessOf } from './business';
 import { summarizeBusiness, type BusinessSummary } from './business-summary';
 import { hstPeriods, hstReturn, hstRows, type HstLines, type HstRows, type ReceiptTaxes } from './hst';
+import { categoryColumns, categoryLabeler, summarize, type ReceiptLogCategory, type ReceiptLogEntry } from './receipt-log';
 import { invoiceBasis, invoiceBasisIds, invoiceRowId, invoicesIn, isInvoicePayment, type InvoiceBasis } from './revenue-basis';
 import { partOf, rowIdOf } from './splits';
 import type { Account, Business, Category, HstRegistration, Invoice, InvoicePayment, Transaction } from './types';
@@ -78,6 +79,8 @@ export interface YearEndInput {
   invoices?: Invoice[];
   /** The payments recorded on them: which invoice a matched deposit pays. */
   payments?: InvoicePayment[];
+  /** The receipt log (Receipts screen): paper receipts tallied by year and category, with no bank row behind them. */
+  receiptLog?: { entries: ReceiptLogEntry[]; categories: ReceiptLogCategory[] };
 }
 
 interface Built {
@@ -368,10 +371,41 @@ function transactionsSection(b: Built): Field[][] {
   return rows;
 }
 
+/**
+ * The year's totals from the receipt log, by category. Left out when nothing was logged for the year. The log
+ * isn't tied to bank rows, so it's shown beside the T2125 rather than added to it: a receipt paid by a card whose
+ * statement is imported is already in the expenses above.
+ */
+function receiptLogSection(b: Built): Field[][] {
+  const log = b.input.receiptLog;
+  const year = Number(b.input.year);
+  const entries = (log?.entries ?? []).filter((e) => e.year === year);
+  if (!log || entries.length === 0) return [];
+  const labelOf = categoryLabeler(log.categories);
+  const { total } = summarize(entries, log.categories.map((c) => c.id));
+  const rows: Field[][] = [['Paper receipts logged'], ['Category', 'Receipts', 'Total']];
+  for (const id of categoryColumns(entries, log.categories)) {
+    const count = entries.filter((e) => e.categoryId === id).length;
+    if (count) rows.push([labelOf(id), count, money(total.byCategory[id] ?? 0)]);
+  }
+  rows.push(['Total', total.count, money(total.cents)]);
+  rows.push(['Logged on the Receipts screen, by year and category only, with no bank row behind them. Not added to the T2125 above: one paid by a card whose statement is imported is already counted there.']);
+  return rows;
+}
+
 /** The whole pack as one CSV, its sections in order: summary first, the long transaction list last. */
 export function yearEndCsv(input: YearEndInput): string {
   const b = build(input);
-  const sections = [headerSection(b), t2125Section(b), hstSection(b), missingReceiptsSection(b), attentionSection(b), invoicesSection(b), transactionsSection(b)];
+  const sections = [
+    headerSection(b),
+    t2125Section(b),
+    hstSection(b),
+    missingReceiptsSection(b),
+    receiptLogSection(b),
+    attentionSection(b),
+    invoicesSection(b),
+    transactionsSection(b),
+  ].filter((s) => s.length > 0);
   return toCsv(sections.flatMap((s, i) => (i > 0 ? [[], ...s] : s)));
 }
 

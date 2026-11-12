@@ -100,6 +100,41 @@ service cloud.firestore {
           && isValidBusinessAt(data.businesses, 18) && isValidBusinessAt(data.businesses, 19));
     }
 
+    // The receipt log's categories (the profile's receiptCategories, receipt-log.ts): at most 9
+    // (MAX_RECEIPT_CATEGORIES), each an ID, a name of up to 30 characters and a one-character key. Checked by index,
+    // as for businesses.
+    function isValidReceiptCategory(c) {
+      return c is map
+        && c.keys().hasOnly(['id', 'label', 'key'])
+        && c.id is string && c.id.matches('^[a-z0-9-]{1,40}$')
+        && c.label is string && c.label.size() >= 1 && c.label.size() <= 30
+        && c.key is string && c.key.size() == 1;
+    }
+
+    function isValidReceiptCategoryAt(list, i) {
+      return list.size() <= i || isValidReceiptCategory(list[i]);
+    }
+
+    function isValidReceiptCategories(data) {
+      return data.get('receiptCategories', null) == null
+        || (data.receiptCategories is list && data.receiptCategories.size() <= 9
+          && isValidReceiptCategoryAt(data.receiptCategories, 0) && isValidReceiptCategoryAt(data.receiptCategories, 1)
+          && isValidReceiptCategoryAt(data.receiptCategories, 2) && isValidReceiptCategoryAt(data.receiptCategories, 3)
+          && isValidReceiptCategoryAt(data.receiptCategories, 4) && isValidReceiptCategoryAt(data.receiptCategories, 5)
+          && isValidReceiptCategoryAt(data.receiptCategories, 6) && isValidReceiptCategoryAt(data.receiptCategories, 7)
+          && isValidReceiptCategoryAt(data.receiptCategories, 8));
+    }
+
+    // One paper receipt in the log: a year, a category and a positive amount in cents (under $1,000,000).
+    function isValidReceiptLogEntry(d) {
+      return d.keys().hasAll(['year', 'categoryId', 'cents', 'createdAt'])
+        && d.keys().hasOnly(['year', 'categoryId', 'cents', 'createdAt'])
+        && d.year is int && d.year >= 1900 && d.year <= 2100
+        && d.categoryId is string && d.categoryId.matches('^[a-z0-9-]{1,40}$')
+        && d.cents is int && d.cents > 0 && d.cents < 100000000
+        && d.createdAt is int;
+    }
+
     // The account fields an import changed, as they were or as it wrote them (null: unset).
     function isValidAccountFields(m) {
       return m is map
@@ -141,14 +176,15 @@ service cloud.firestore {
 
     match /users/{uid} {
       // The profile's other fields aren't checked (they never were); its GST/HST registration, tax set-aside,
-      // dismissed recurring merchants, dismissed payment checks and businesses' revenue basis are.
+      // dismissed recurring merchants, dismissed payment checks, businesses' revenue basis and receipt categories are.
       allow read, delete: if isOwner(uid);
       allow create, update: if isOwner(uid)
         && (request.resource.data.get('hst', null) == null || isValidHst(request.resource.data.hst))
         && isValidTaxSetAside(request.resource.data)
         && isValidDismissedRecurring(request.resource.data)
         && isValidDismissedPaymentChecks(request.resource.data)
-        && isValidBusinesses(request.resource.data);
+        && isValidBusinesses(request.resource.data)
+        && isValidReceiptCategories(request.resource.data);
 
       match /transactions/{transactionId} {
         allow read, delete: if isOwner(uid);
@@ -202,6 +238,12 @@ service cloud.firestore {
           && request.resource.data.secret.matches('^[0-9a-f]{64}$')
           && request.resource.data.createdAt is int;
         allow delete: if isOwner(uid);
+      }
+
+      // The receipt log: every user's, open to all (no receiptReaders check: nothing here costs a paid call).
+      match /receiptLog/{entryId} {
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid) && isValidReceiptLogEntry(request.resource.data);
       }
 
       // Written once by an import, deleted by its undo (or the account's deletion).

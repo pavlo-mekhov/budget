@@ -9,7 +9,7 @@ import { TaxSetAsideCard, YearEndPackCard } from '@/components/tax';
 import { ThemedText } from '@/components/themed-text';
 import { Button, Card, ChipGroup, Divider, EmptyState, Grid, InlineError, Money, Screen } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
-import { useAccountBalances, useFinance, useInvoiceData, useReceiptTaxes, useTransactions, type InvoiceData } from '@/data/finance';
+import { useAccountBalances, useFinance, useInvoiceData, useReceiptLog, useReceiptTaxes, useTransactions, type InvoiceData } from '@/data/finance';
 import { useTheme } from '@/hooks/use-theme';
 import { toBusinessCategories } from '@/lib/business';
 import { summarizeBusiness } from '@/lib/business-summary';
@@ -58,6 +58,8 @@ export default function BusinessScreen() {
   const receipts = useReceiptTaxes(transactions);
   // Waited for only while a business counts revenue from invoices: the rest never need them.
   const invoiceData = useInvoiceData();
+  // For the year-end pack's paper receipts; the pack doesn't wait for it.
+  const receiptLog = useReceiptLog();
   const anyOnInvoices = businesses.some((b) => revenueBasisOf(b) === 'invoices');
   const invoiceSet = anyOnInvoices ? invoiceData : NO_INVOICES;
   const invoices = invoiceSet?.invoices ?? null;
@@ -110,7 +112,21 @@ export default function BusinessScreen() {
   }, [parts, invoices, payments, registered, receipts, hst, registration, businesses, categories, accountsById, year, reserveYears, today, percent, savingsCents]);
   const buildPack =
     parts && receipts && invoices
-      ? () => yearEndCsv({ year, today, name: profile?.displayName, businesses, parts, categories, accountsById, registration, receipts, invoices, payments })
+      ? () =>
+          yearEndCsv({
+            year,
+            today,
+            name: profile?.displayName,
+            businesses,
+            parts,
+            categories,
+            accountsById,
+            registration,
+            receipts,
+            invoices,
+            payments,
+            receiptLog: receiptLog.entries ? { entries: receiptLog.entries, categories: receiptLog.categories } : undefined,
+          })
       : null;
 
   if (!business) {

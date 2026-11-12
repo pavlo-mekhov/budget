@@ -1,6 +1,7 @@
 import { categorize } from '@/lib/categorize';
 import { addMonths, daysInMonth, monthKey, toISODate, todayISO } from '@/lib/dates';
 import { defaultCategories } from '@/lib/defaults';
+import type { ReceiptLogEntry } from '@/lib/receipt-log';
 import type { Account, Category, Rule, Transaction } from '@/lib/types';
 
 /** Deterministic pseudo-random numbers so the demo looks the same every time. */
@@ -100,5 +101,22 @@ export function buildDemoData(now: Date = new Date()) {
   // One the categorizer can't place, to show the "needs a category" flow.
   add('demo-chq', toISODate(Number(current.slice(0, 4)), Number(current.slice(5, 7)), 1), -6000, 'E-TRANSFER SENT ALEX P');
 
-  return { accounts, categories, rules, transactions };
+  // A few paper receipts in the log, this year and last, so the Receipts screen has totals to show.
+  const year = Number(today.slice(0, 4));
+  const receiptLog: ReceiptLogEntry[] = [];
+  const logged: [number, string, number, number][] = [
+    [year - 1, 'gas', 40, 90],
+    [year - 1, 'materials', 25, 180],
+    [year - 1, 'food', 12, 45],
+    [year, 'gas', 40, 95],
+    [year, 'gas', 40, 95],
+    [year, 'materials', 20, 240],
+    [year, 'food', 10, 40],
+    [year, 'personal', 15, 80],
+  ];
+  for (const [y, categoryId, min, max] of logged) {
+    receiptLog.push({ id: `demo-receipt-${receiptLog.length}`, year: y, categoryId, cents: between(min, max), createdAt: created + receiptLog.length });
+  }
+
+  return { accounts, categories, rules, transactions, receiptLog };
 }

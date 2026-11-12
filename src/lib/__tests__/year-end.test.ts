@@ -277,3 +277,32 @@ describe('yearEndCsv, revenue from invoices', () => {
     expect(earlier).toContain('No business counts revenue from invoices: every one is on the cash basis.');
   });
 });
+
+describe('yearEndCsv: paper receipts from the receipt log', () => {
+  const categories = [
+    { id: 'gas', label: 'Gas', key: 'g' },
+    { id: 'materials', label: 'Materials', key: 'm' },
+  ];
+  const entry = (id: string, year: number, categoryId: string, cents: number) => ({ id, year, categoryId, cents, createdAt: 0 });
+
+  it('totals the year’s logged receipts by category, leaving other years out', () => {
+    const csv = yearEndCsv(
+      input(undefined, {
+        receiptLog: {
+          categories,
+          entries: [entry('a', 2026, 'gas', 4000), entry('b', 2026, 'gas', 1050), entry('c', 2025, 'gas', 999), entry('d', 2026, 'materials', 12345)],
+        },
+      })
+    );
+    expect(section(csv, 'Paper receipts logged')).toEqual([
+      { Category: 'Gas', Receipts: '2', Total: '50.50' },
+      { Category: 'Materials', Receipts: '1', Total: '123.45' },
+      { Category: 'Total', Receipts: '3', Total: '173.95' },
+    ]);
+  });
+
+  it('leaves the section out when nothing was logged that year', () => {
+    const csv = yearEndCsv(input(undefined, { receiptLog: { categories, entries: [entry('c', 2025, 'gas', 999)] } }));
+    expect(() => section(csv, 'Paper receipts logged')).toThrow(/No section/);
+  });
+});

@@ -9,6 +9,7 @@ import type { ReceiptTaxes } from '@/lib/hst';
 import { generateInsights } from '@/lib/insights';
 import { CHEQUE_DAYS_BEFORE, ETRANSFER_DAYS, reviewInvoices } from '@/lib/invoice-match';
 import { detectRecurring, upcomingCharges } from '@/lib/recurring';
+import { receiptCategoriesOf, type ReceiptLogCategory, type ReceiptLogEntry } from '@/lib/receipt-log';
 import { revenueBasisOf } from '@/lib/revenue-basis';
 import { findRecurring, recurringTotals, unlinkedTransfers } from '@/lib/subscriptions';
 import { taxReserve, taxReserveYears, taxYears } from '@/lib/tax-reserve';
@@ -394,4 +395,30 @@ export function useInvoiceReview(businessId: string | undefined) {
     });
   }, [data, transactions, businessId, accountsById, businesses, categories, dismissed, today]);
   return review && data ? { review, data } : null;
+}
+
+/**
+ * The receipt log, oldest first, and its categories (the profile's, else the defaults). entries is null while
+ * loading; error says watching failed.
+ */
+export function useReceiptLog(): { entries: ReceiptLogEntry[] | null; categories: ReceiptLogCategory[]; error: string | null } {
+  const { store, profile } = useFinance();
+  // Tagged with the store, so signing in again shows "loading" rather than the last user's rows.
+  const [result, setResult] = useState<{ store: FinanceStore; entries: ReceiptLogEntry[] } | null>(null);
+  const [failed, setFailed] = useState<{ store: FinanceStore; message: string } | null>(null);
+  useEffect(
+    () =>
+      store.watchReceiptLog(
+        (entries) => setResult({ store, entries }),
+        (message) => setFailed({ store, message })
+      ),
+    [store]
+  );
+  const savedCategories = profile?.receiptCategories;
+  const categories = useMemo(() => receiptCategoriesOf({ receiptCategories: savedCategories }), [savedCategories]);
+  return {
+    entries: result?.store === store ? result.entries : null,
+    categories,
+    error: failed?.store === store ? failed.message : null,
+  };
 }
