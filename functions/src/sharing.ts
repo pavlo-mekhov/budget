@@ -811,12 +811,65 @@ export const transferOwnership = onCall(MEMBER_OPTIONS, async (request) => {
       return !elsewhere(tag) && Array.isArray(parts) && parts.some((p) => !!p && typeof p === 'object' && elsewhere((p as { businessId?: unknown }).businessId));
     }).length;
     const misfiled = own.data().count + other.data().count + splitElsewhere;
+    const businessName = String(business.get('name') ?? '') || 'this business';
     if (misfiled) {
-      const name = String(business.get('name') ?? '') || 'this business';
       const one = misfiled === 1;
       throw new HttpsError(
         'failed-precondition',
-        `${misfiled} transaction${one ? '' : 's'} on ${name}’s accounts ${one ? 'is' : 'are'} filed, whole or in part, as your own money or another business’s. Re-file ${one ? 'it' : 'them'} to ${name} first (“Belongs to”), then hand it on.`
+        `${misfiled} transaction${one ? '' : 's'} on ${businessName}’s accounts ${one ? 'is' : 'are'} filed, whole or in part, as your own money or another business’s. Re-file ${one ? 'it' : 'them'} to ${businessName} first (“Belongs to”), then hand it on.`
+      );
+    }
+    // The other way round: money on the accounts of the caller's other businesses filed to this one, whole or in
+    // part. A row stays in its account's space, so it would stay in the old owner's business, counted in this one only
+    // in their app (where they're still a member) and out of that business's numbers, and the new owner would never
+    // see it. Refused too. Rows on the caller's personal accounts filed to it are mirrored into it, as any member's
+    // are, and stay theirs: they're left alone. An owner has at most MAX_BUSINESSES, so a query each is fine.
+    const mine = await tx.get(db.collection('businesses').where('ownerUid', '==', uid));
+    const others = mine.docs.filter((d) => d.id !== businessId && d.get('status') === 'active').map((d) => db.collection(`businesses/${d.id}/transactions`));
+    const filedHere = await Promise.all(
+      others.map(async (rows) => {
+        const [whole, parts] = await Promise.all([
+          tx.get(rows.where('businessId', '==', businessId).count()),
+          tx.get(rows.where('splits', '!=', null).select('businessId', 'splits')),
+        ]);
+        // A row filed here is counted already.
+        const partly = parts.docs.filter((d) => {
+          const list: unknown = d.get('splits');
+          return d.get('businessId') !== businessId && Array.isArray(list) && list.some((p) => !!p && typeof p === 'object' && (p as { businessId?: unknown }).businessId === businessId);
+        }).length;
+        return whole.data().count + partly;
+      })
+    );
+    const strays = filedHere.reduce((sum, n) => sum + n, 0);
+    if (strays) {
+      const one = strays === 1;
+      throw new HttpsError(
+        'failed-precondition',
+        `${strays} transaction${one ? '' : 's'} on your other businesses’ accounts ${one ? 'is' : 'are'} filed, whole or in part, to ${businessName}. Re-file ${one ? 'it' : 'them'} to the business ${one ? 'it’s' : 'they’re'} on first (“Belongs to”), then hand it on.`
+      );
+    }
+    // Transfers between the business and the caller's own money or another of their businesses (the side here says
+    // whose the other is: transferOwner null, or another business's ID). Handed on, the new owner couldn't read the
+    // other side, and their app, the business being theirs, would take it for one deleted and unlink it, making the
+    // old owner's draws and contributions the business's income and expenses. So they're unlinked first. Only linked
+    // rows count (an unlinked side keeps transferOwner, as null), and only those whose other side isn't here: a side
+    // re-filed since (“Belongs to” doesn't update its partner) may still say null. != leaves out null and unset;
+    // unset is a link made before transferOwner, inside the business.
+    const [toOwn, toOther] = await Promise.all([
+      tx.get(transactions.where('transferOwner', '==', null).select('transferId')),
+      tx.get(transactions.where('transferOwner', '!=', businessId).select('transferId')),
+    ]);
+    const linked = [...toOwn.docs, ...toOther.docs].filter((d) => {
+      const id: unknown = d.get('transferId');
+      return typeof id === 'string' && id !== '' && !id.includes('/');
+    });
+    const partners = linked.length ? await tx.getAll(...linked.map((d) => transactions.doc(String(d.get('transferId'))))) : [];
+    const across = partners.filter((p) => !p.exists).length;
+    if (across) {
+      const one = across === 1;
+      throw new HttpsError(
+        'failed-precondition',
+        `${across} transfer${one ? '' : 's'} link${one ? 's' : ''} ${businessName}’s accounts with your own accounts or another of your businesses. Unlink ${one ? 'it' : 'them'} first, then hand it on.`
       );
     }
     const owned = await tx.get(db.collection('businesses').where('ownerUid', '==', target));

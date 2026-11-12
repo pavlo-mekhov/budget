@@ -127,6 +127,27 @@ export function moneyHolder(account: Pick<Account, 'businessId'> | undefined, ro
 }
 
 /**
+ * The rows a rule just learned from a row on `account` may re-file along with it (rowsToRefile takes these): ones the
+ * user may change (accountEditable; not a mirror, which only its payer changes) that hold the same person's money
+ * (moneyHolder). businessOf can't tell them apart: on a shared business's account, a row filed as no business's is
+ * its owner's own money, and reads as "personal" like the user's own personal rows. Without this a bookkeeper's rule
+ * for their own purchase would re-file the owner's money, and the reverse, and a row on an accountant's business
+ * would be refused after an Undo that said it was filed.
+ */
+export function sameMoneyRows<T extends Pick<Transaction, 'accountId' | 'source'>>(
+  rows: T[],
+  account: Pick<Account, 'businessId'> | undefined,
+  accountsById: Map<string, Pick<Account, 'businessId'>>,
+  roleOf: (businessId: string) => Role | null
+): T[] {
+  const holder = moneyHolder(account, roleOf);
+  return rows.filter((t) => {
+    const on = accountsById.get(t.accountId);
+    return !isMirror(t) && accountEditable(on, roleOf) && moneyHolder(on, roleOf) === holder;
+  });
+}
+
+/**
  * The names an e-Transfer to or from "the user" shows, for rows on this account (categorize, findOneSidedTransfers):
  * on a business's account shared with the user, its owner's (BusinessAccess.ownerNames), since it's the owner's
  * money; otherwise the user's own (`ownNames`). A bookkeeper's fee e-Transferred to them from the business is an

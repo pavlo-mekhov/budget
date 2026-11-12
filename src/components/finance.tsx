@@ -16,7 +16,7 @@ import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { rowCurrency } from '@/lib/mirrors';
 import { centsToInput, formatMoney, parseUserMoney } from '@/lib/money';
 import { businessOf, categoryFitsOwner, categoryGroupsFor, ownerPatch, ruleId, rowsToRefile, ruleSide } from '@/lib/business';
-import { accountEditable, moveTargets, ownerChoices, READ_ONLY_NOTE } from '@/lib/members';
+import { accountEditable, moveTargets, ownerChoices, READ_ONLY_NOTE, sameMoneyRows } from '@/lib/members';
 import { isSplit, MAX_SPLITS, remainder, rowNeedsCategory, splitProblem } from '@/lib/splits';
 import { MAX_DESCRIPTION_LENGTH, MAX_NAME_LENGTH, MAX_NOTES_LENGTH, type Account, type Category, type CategoryGroup, type Split, type Transaction } from '@/lib/types';
 
@@ -337,8 +337,10 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   };
   const matching = useMemo(() => {
     if (!transaction || !categoryChanged || !remember || cleanPattern.length < 3) return [];
-    return rowsToRefile(siblings, transaction, cleanPattern, owner || null, accountsById, businesses);
-  }, [categoryChanged, remember, cleanPattern, siblings, transaction, accountsById, businesses, owner]);
+    // Only the same person's money, on rows the user may change (sameMoneyRows).
+    const candidates = sameMoneyRows(siblings, accountId ? accountsById.get(accountId) : undefined, accountsById, roleOf);
+    return rowsToRefile(candidates, transaction, cleanPattern, owner || null, accountsById, businesses);
+  }, [categoryChanged, remember, cleanPattern, siblings, transaction, accountsById, businesses, owner, accountId, roleOf]);
 
   async function save() {
     if (savingNow.current) return;

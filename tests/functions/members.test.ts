@@ -211,6 +211,46 @@ it('hands a business on to a member: the old owner stays as a bookkeeper, and it
     await updateDoc(row(ctx, 'lunch'), { splits: [part(-60), part(-40, id)] });
   });
 
+  // Nor while money on Lee's other businesses' accounts is filed to it, whole or in part: it would stay there, where
+  // Kim can't see it. Lee's personal rows filed to it are mirrored, and stay Lee's: they don't count.
+  const { id: shop } = await lee.call<{ id: string }>('createBusiness', { name: 'Shop' });
+  const shopRow = (ctx: { firestore(): unknown }, rowId: string) => doc(ctx.firestore() as unknown as Firestore, `businesses/${shop}/transactions/${rowId}`);
+  const own = (ctx: { firestore(): unknown }, rowId: string) => doc(ctx.firestore() as unknown as Firestore, `users/${lee.uid}/transactions/${rowId}`);
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await setDoc(shopRow(ctx, 'frames'), { ...tx, accountId: 'shop-chq', businessId: id });
+    await setDoc(shopRow(ctx, 'glue'), { ...tx, accountId: 'shop-chq', splits: [part(-60), part(-40, id)] });
+    await setDoc(shopRow(ctx, 'tape'), { ...tx, accountId: 'shop-chq', splits: [part(-60), part(-40, shop)] });
+    await setDoc(own(ctx, 'pens'), { ...tx, accountId: 'visa', businessId: id });
+  });
+  const refusal = () =>
+    lee.call('transferOwnership', { businessId: id, uid: kim.uid }).then(
+      () => null,
+      (e: { code?: string; message?: string }) => e
+    );
+  expect(await refusal()).toEqual(expect.objectContaining({ code: 'functions/failed-precondition', message: expect.stringMatching(/^2 transactions on your other businesses’ accounts are filed/) }));
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await updateDoc(shopRow(ctx, 'frames'), { businessId: shop });
+    await updateDoc(shopRow(ctx, 'glue'), { splits: [part(-60), part(-40)] });
+  });
+
+  // Nor while a transfer links it with Lee's own accounts or another of Lee's businesses: Kim couldn't read the other
+  // side, and Kim's app would unlink it as gone. An unlinked side, and a link inside the business whose side still
+  // says null (its partner re-filed since), don't count.
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await setDoc(row(ctx, 'draw'), { ...tx, transferId: 'pay', transferOwner: null });
+    await setDoc(own(ctx, 'pay'), { ...tx, accountId: 'chq', amountCents: 100, transferId: 'draw', transferOwner: id });
+    await setDoc(row(ctx, 'float'), { ...tx, transferId: 'till', transferOwner: shop });
+    await setDoc(shopRow(ctx, 'till'), { ...tx, accountId: 'shop-chq', amountCents: 100, transferId: 'float', transferOwner: id });
+    await setDoc(row(ctx, 'freed'), { ...tx, transferId: null, transferOwner: null });
+    await setDoc(row(ctx, 'out'), { ...tx, transferId: 'in', transferOwner: null });
+    await setDoc(row(ctx, 'in'), { ...tx, amountCents: 100, transferId: 'out' });
+  });
+  expect(await refusal()).toEqual(expect.objectContaining({ code: 'functions/failed-precondition', message: expect.stringMatching(/^2 transfers link Studio’s accounts with your own accounts/) }));
+  expect((await business(id)).ownerUid).toBe(lee.uid);
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    for (const r of [row(ctx, 'draw'), row(ctx, 'float')]) await updateDoc(r, { transferId: null, transferOwner: null });
+  });
+
   await lee.call('transferOwnership', { businessId: id, uid: kim.uid });
   const after = await business(id);
   expect(after).toEqual(expect.objectContaining({ ownerUid: kim.uid, ownerName: 'Kim', ownerNames: ['Kim', 'Kimberly Ho'], hst: null }));

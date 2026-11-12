@@ -10,7 +10,7 @@ import { businessOf, categoryGroupsFor, ruleId, rowsToRefile, ruleSide } from '@
 import { normalizePattern, rulePatternFor } from '@/lib/categorize';
 import { formatDay, monthsRange } from '@/lib/dates';
 import { GROUP_LABELS } from '@/lib/defaults';
-import { namesFor } from '@/lib/members';
+import { namesFor, sameMoneyRows } from '@/lib/members';
 import { formatMoney } from '@/lib/money';
 import { filterCategories, nextRow, suggestCategories } from '@/lib/quick-categorize';
 import type { Rule, RuleSide, Transaction } from '@/lib/types';
@@ -51,7 +51,7 @@ export function QuickCategorizeSheet({
 }) {
   const theme = useTheme();
   const { isCompact } = useBreakpoint();
-  const { store, categories, categoriesById, accountsById, businesses } = useFinance();
+  const { store, categories, categoriesById, accountsById, businesses, roleOf } = useFinance();
   const rules = useRules();
   const ownNames = useOwnNames();
   // Read here, not by the screen: the sheet is mounted only while open, so the half-year listener is too.
@@ -93,10 +93,11 @@ export function QuickCategorizeSheet({
       let rule: Filed['rule'] = null;
       if (remember && canRemember) {
         // As the full editor does: a rule for the merchant (with a business's money, in its space), and the rows
-        // like it on screen filed with it.
+        // like it on screen filed with it: only the same person's money (sameMoneyRows).
         const side = ruleSide(categoryId, categoriesById);
         const replaced = rules.find((r) => r.id === ruleId(pattern, side));
-        const refiled = rowsToRefile(queue, { id: row.id, categoryId: null }, pattern, owner, accountsById, businesses).map((t) => ({
+        const candidates = sameMoneyRows(queue, accountsById.get(row.accountId), accountsById, roleOf);
+        const refiled = rowsToRefile(candidates, { id: row.id, categoryId: null }, pattern, owner, accountsById, businesses).map((t) => ({
           id: t.id,
           categoryId: t.categoryId,
         }));

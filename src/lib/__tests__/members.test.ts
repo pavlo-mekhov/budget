@@ -15,9 +15,10 @@ import {
   partialRegistration,
   pendingInvites,
   registrantBusinesses,
+  sameMoneyRows,
   withFormerMembers,
 } from '../members';
-import type { BusinessAccess, Role } from '../types';
+import type { BusinessAccess, Role, Transaction } from '../types';
 
 const biz = (id: string, role: Role, patch: Partial<BusinessAccess> = {}): BusinessAccess => ({
   id,
@@ -115,6 +116,31 @@ describe('who may change what', () => {
     expect(moneyHolder(undefined, roleOf)).toBe('');
     expect(moneyHolder({ businessId: 'books' }, roleOf)).toBe('books');
     expect(moneyHolder({ businessId: 'reads' }, roleOf)).toBe('reads');
+  });
+
+  it('re-files with a rule only the same person’s money, on rows the user may change', () => {
+    const accountsById = new Map([
+      ['chq', { businessId: null }],
+      ['mine-chq', { businessId: 'mine' }],
+      ['books-visa', { businessId: 'books' }],
+      ['books-chq', { businessId: 'books' }],
+      ['reads-chq', { businessId: 'reads' }],
+    ]);
+    const row = (id: string, accountId: string, source: Transaction['source'] = 'manual') => ({ id, accountId, source });
+    const rows = [
+      row('own', 'chq'),
+      row('own-biz', 'mine-chq'),
+      // The shared business's owner's money, filed as no business's or the business's.
+      row('owners', 'books-visa'),
+      row('business', 'books-chq'),
+      row('read-only', 'reads-chq'),
+      row('mirror', 'books-chq', 'mirror'),
+    ];
+    const ids = (accountId: string) => sameMoneyRows(rows, accountsById.get(accountId), accountsById, roleOf).map((t) => t.id);
+    // The user's own rows never re-file the owner's of a business they keep the books for, nor the reverse.
+    expect(ids('chq')).toEqual(['own', 'own-biz']);
+    expect(ids('mine-chq')).toEqual(['own', 'own-biz']);
+    expect(ids('books-visa')).toEqual(['owners', 'business']);
   });
 
   it('recognises the owner’s e-Transfers on a shared business’s account, the user’s own elsewhere', () => {
