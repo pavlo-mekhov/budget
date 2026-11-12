@@ -217,6 +217,10 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
       assertRowId(id);
       commit({ ...state, transactions: state.transactions.filter((t) => t.id !== id) });
     },
+    async restoreTransaction(row) {
+      assertRowId(row.id);
+      commit({ ...state, transactions: [...state.transactions.filter((t) => t.id !== row.id), row] });
+    },
 
     watchInvoices: (cb) => watch(() => state.invoices ?? [], cb),
     watchInvoicePayments: (cb) => watch(() => state.invoicePayments ?? [], cb),

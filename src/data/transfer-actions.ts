@@ -112,9 +112,10 @@ export async function unlink(store: FinanceStore, t: Transaction, categories: Ca
 /**
  * Delete a transaction now, freeing the other side of a transfer as unlink does (only this side goes: an
  * added other side stays, as it may stand in for a row its account's statement skipped). Returns the undo:
- * the row added back as it was, with the same ID, and linked again to its other side, which gets back the
- * category it had just before. A linked row needs the server to read its other side, as unlink does; adding
- * an imported row back needs it too, as imports do. The row's createdAt is the time it's added back.
+ * the row written back whole as it was, with the same ID and createdAt (restoreTransaction), and linked again
+ * to its other side, which gets back the category it had just before. A linked row needs the server to read
+ * its other side, as unlink does. Putting the row back doesn't, so an unlinked row deleted offline can be put
+ * back offline too: addTransactions would look an imported row's ID up on the server first, and fail.
  *
  * `given` is the caller's copy, which may be older than the row: the editor keeps the one it opened with, so
  * a receipt the readReceipt function attached since, or an edit on another device, would be lost on Undo.
@@ -137,8 +138,7 @@ export async function deleteTransaction(store: FinanceStore, given: Transaction,
   if (otherId) await free(store, otherId, other, categories);
   await store.deleteTransaction(t.id);
   return async () => {
-    const { createdAt: _createdAt, ...row } = t;
-    await store.addTransactions([row]);
+    await store.restoreTransaction(t);
     // Not found: free only took its link, so that's all to put back.
     if (otherId) await store.updateTransaction(otherId, other ? { transferId: t.id, categoryId: other.categoryId } : { transferId: t.id });
   };

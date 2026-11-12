@@ -57,7 +57,7 @@ export interface FinanceStore {
   /**
    * Insert transactions, skipping IDs that already exist. With `batch`, the ones added are recorded
    * as one import (importId is its ID); none is recorded when every row was already there. Without
-   * it, a row's own importId stays (a deleted row added back still belongs to its import).
+   * it, a row's own importId stays.
    */
   addTransactions(transactions: NewTransaction[], batch?: NewImportBatch): Promise<{ added: number; skipped: number; importId: string | null }>;
   /** Deletes the transactions the import added, edited or not, then the import itself. */
@@ -66,6 +66,12 @@ export interface FinanceStore {
   /** Set a category on many transactions at once (used when a new rule is learned). */
   recategorize(ids: string[], categoryId: string | null): Promise<void>;
   deleteTransaction(id: string): Promise<void>;
+  /**
+   * Writes a just-deleted row back whole, by its ID, as it was read (its importId, receiptId, splits, link and
+   * createdAt kept): deleting one's undo. Unlike addTransactions it doesn't look the ID up first, so it's a
+   * background write that works offline, and one already there is overwritten.
+   */
+  restoreTransaction(row: Transaction): Promise<void>;
 
   /** Whether this account may read receipts: the owner turns it on per user (receiptReaders/{uid}). */
   canReadReceipts(): Promise<boolean>;

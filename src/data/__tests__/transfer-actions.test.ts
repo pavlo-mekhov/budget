@@ -89,9 +89,19 @@ describe('transfer actions', () => {
     const undo = await deleteTransaction(store, before, categories);
     expect((await byId()).has('coffee')).toBe(false);
     await undo();
-    const { createdAt: _a, ...back } = (await byId()).get('coffee')!;
-    const { createdAt: _b, ...was } = before;
-    expect(back).toEqual(was);
+    expect((await byId()).get('coffee')).toEqual(before);
+  });
+
+  it('deletes an unlinked row offline, and its undo puts it back offline too', async () => {
+    const { store, byId } = await setup([{ ...tx('coffee', 'chq', -450, 'TIM HORTONS'), categoryId: 'dining', importId: 'imp1', receiptId: 'r1', notes: 'with Sam' }]);
+    const before = (await byId()).get('coffee')!;
+    // As the Firestore store is offline: what reads the server fails, background writes still apply.
+    const unreachable = () => Promise.reject(new Error('Can’t reach the server'));
+    const offline = { ...store, getTransactionsOn: unreachable, addTransactions: unreachable };
+    const undo = await deleteTransaction(offline, before, categories);
+    expect((await byId()).has('coffee')).toBe(false);
+    await undo();
+    expect((await byId()).get('coffee')).toEqual(before);
   });
 
   it('puts back the row as it was when deleted, not as the caller last saw it', async () => {

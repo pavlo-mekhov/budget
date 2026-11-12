@@ -7,11 +7,16 @@ let mockNextWrite: () => Promise<void> = () => Promise.resolve();
 // The last listener a test's watch set up, to hand it snapshots.
 let mockSnapshot: ((snap: { docs: { id: string; data: () => object }[] }) => void) | null = null;
 let mockAutoId = 0;
+// What each setDoc wrote, and where.
+const mockSetDocs: { id: string; data: object }[] = [];
 jest.mock('firebase/firestore', () => ({
   collection: (...path: unknown[]) => ({ path }),
   // doc(collection) makes a new ID, as Firestore does.
   doc: (...path: unknown[]) => ({ path, id: path.length === 1 ? `auto${++mockAutoId}` : path[path.length - 1] }),
-  setDoc: () => mockNextWrite(),
+  setDoc: (ref: { id: string }, data: object) => {
+    mockSetDocs.push({ id: ref.id, data });
+    return mockNextWrite();
+  },
   updateDoc: () => mockNextWrite(),
   deleteDoc: () => mockNextWrite(),
   onSnapshot: (_q: unknown, next: typeof mockSnapshot) => {
@@ -73,6 +78,28 @@ describe('createFirestoreStore: background writes', () => {
     await store.updateProfile({ displayName: 'P' });
     await settle();
     expect(onRejected).not.toHaveBeenCalled();
+  });
+
+  it('puts a deleted row back whole, by its ID, without waiting for the server', async () => {
+    mockNextWrite = () => new Promise<void>(() => {});
+    mockSetDocs.length = 0;
+    const row = {
+      id: 't1',
+      accountId: 'chq',
+      date: '2026-10-01',
+      amountCents: -450,
+      description: 'TIM HORTONS',
+      categoryId: 'dining',
+      notes: 'with Sam',
+      source: 'csv' as const,
+      importId: 'imp1',
+      receiptId: 'r1',
+      transferId: undefined,
+      createdAt: 1000,
+    };
+    await expect(store.restoreTransaction(row)).resolves.toBeUndefined();
+    const { id: _id, transferId: _unset, ...data } = row;
+    expect(mockSetDocs).toEqual([{ id: 't1', data }]);
   });
 });
 

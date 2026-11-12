@@ -304,7 +304,7 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       const record = batch ? importRecord(batch, fresh, randomId(), now) : null;
       const ops = fresh.map((t) => (b: ReturnType<typeof writeBatch>) => {
         const { id, ...data } = t;
-        // A row added back (deleting one's undo) keeps the import it came from, as the memory store's does.
+        // A row added back without a batch keeps the import it came from, as the memory store's does.
         b.set(doc(col('transactions'), id), clean({ ...data, importId: record?.id ?? data.importId, createdAt: now }));
       });
       if (record) {
@@ -415,6 +415,11 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
     async deleteTransaction(id) {
       assertRowId(id);
       inBackground(deleteDoc(doc(col('transactions'), id)), 'delete the transaction');
+    },
+    async restoreTransaction({ id, ...data }) {
+      assertRowId(id);
+      // Queued after the delete it takes back, so it lands after it even offline.
+      inBackground(setDoc(doc(col('transactions'), id), clean(data)), 'put back the transaction');
     },
 
     watchInvoices: (cb, onError) => watchAll<Invoice>('invoices', cb, onError),
