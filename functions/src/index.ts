@@ -161,10 +161,11 @@ async function readClaimed(doc: DocumentReference, transaction: DocumentReferenc
 
 /**
  * Invoices and payments pushed by the user's own invoicing platform (README, "Invoice sync"). The URL names the
- * business (?b=<businessId>), and for one still in its owner's profile the user too (?u=<uid>&b=…): webhookTarget
- * says which. The request is theirs only if its X-Signature is the HMAC of `<X-Timestamp>.<raw body>` with that
- * business's secret, which the app wrote to businesses/{id}/secrets/webhook (a business in a space of its own) or
- * users/{uid}/webhookSecrets/{businessId} (firestore.rules let the app write it but never read it back). Every refusal
+ * business (?b=<businessId>), and for one still in its owner's profile the user too (?u=<uid>&b=…; without it, the
+ * owner its business document names, as after a rollback): webhookTarget says which. The request is theirs only if
+ * its X-Signature is the HMAC of `<X-Timestamp>.<raw body>` with that business's secret, which the app wrote to
+ * businesses/{id}/secrets/webhook (a business in a space of its own) or users/{uid}/webhookSecrets/{businessId}
+ * (firestore.rules let the app write it but never read it back). Every refusal
  * of the signature or timestamp is the same 401, so the response doesn't tell whether a user, a business or a secret exists.
  *
  * 2xx for anything stored or already there (a duplicate, or an update older than the stored one), so the platform
@@ -205,14 +206,16 @@ export const invoiceWebhook = onRequest({ region: REGION, maxInstances: 2, concu
   let base: string;
   try {
     // Both places at once: the business, its secret, and with ?u= the owner's secret and profile.
-    const [business, spaceSecret, userSecret, profile] = await db.getAll(
+    const [business, spaceSecret, ...named] = await db.getAll(
       db.doc(`businesses/${businessId}`),
       db.doc(`businesses/${businessId}/secrets/webhook`),
       ...(uid ? [db.doc(`users/${uid}/webhookSecrets/${businessId}`), db.doc(`users/${uid}`)] : [])
     );
-    const target = webhookTarget(uid, businessId, business.get('status'));
+    const target = webhookTarget(uid, businessId, business.get('status'), business.get('ownerUid'));
     if ('error' in target) return refuse(400, target.error);
     if ('unauthorized' in target) return unauthorized(target.unauthorized);
+    // Without ?u=, the owner the business document names (rolled back, or migrating again): their secret and profile now.
+    const [userSecret, profile] = target.kind === 'user' && !uid ? await db.getAll(db.doc(target.secretPath), db.doc(target.profilePath)) : named;
     const secret: unknown = (target.kind === 'space' ? spaceSecret : userSecret)?.get('secret');
     if (typeof secret !== 'string' || !secret) return unauthorized('no secret');
     if (!signatureMatches(secret, timestamp, raw, req.get('X-Signature'))) return unauthorized('signature');

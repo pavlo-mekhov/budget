@@ -153,13 +153,17 @@ export function missingBusinessCategories(categories: Category[]): Category[] {
 }
 
 /**
- * A new business's own categories, for its space (shared businesses): the T2125 ones, and the transfer ones the user
- * files moves between accounts with (`categories`' transfer group, the same IDs, so a transfer's two sides agree).
- * The personal ones for pay from and money into a business stay in the user's own space (missingBusinessCategories).
+ * A new business's own categories, for its space (shared businesses): the user's business and transfer ones as they
+ * are now (`categories`, the same IDs, so a transfer's two sides agree and money filed to a business category the
+ * user made, or changed, counts in the new business as in the others), then the T2125 ones they don't have. The
+ * personal ones for pay from and money into a business stay in the user's own space (missingBusinessCategories).
  */
 export function businessSpaceCategories(categories: Category[]): Category[] {
-  const transfers = categories.filter((c) => c.group === 'transfer' && !OWNER_CATEGORIES.some((o) => o.id === c.id));
-  return [...transfers, ...BUSINESS_CATEGORIES.map((c, i) => ({ ...c, monthlyLimitCents: null, order: transfers.length + i }))].map((c, i) => ({ ...c, order: i }));
+  const own = categories.filter((c) => (c.group === 'transfer' || c.group === 'business') && !OWNER_CATEGORIES.some((o) => o.id === c.id));
+  const have = new Set(own.map((c) => c.id));
+  // Numbered as missingBusinessCategories does: the user's keep their place, the rest come after.
+  const next = categories.reduce((max, c) => Math.max(max, c.order), -1) + 1;
+  return [...own, ...BUSINESS_CATEGORIES.filter((c) => !have.has(c.id)).map((c, i) => ({ ...c, monthlyLimitCents: null, order: next + i }))];
 }
 
 /** missingBusinessCategories, for the user's own space when their businesses have spaces of their own: only pay from and money into a business. */

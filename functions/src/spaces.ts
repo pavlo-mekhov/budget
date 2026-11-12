@@ -29,8 +29,10 @@ export function roleIn(business: DocumentSnapshot | null, uid: string): Role | n
  * Where an invoiceWebhook request goes. A business in a space of its own ('active') is found by ?b= alone: its secret
  * is businesses/{b}/secrets/webhook and its invoices go there, whatever ?u= says, so a URL made before the
  * migration (?u=&b=) keeps working after it. Any other business is still in its owner's profile (legacy, or migrating,
- * or rolled back): ?u= says whose, as before. `error` is a 400 (a malformed URL); `unauthorized` the 401 every other
- * refusal gets, so the response doesn't tell whether a business exists.
+ * or rolled back): ?u= says whose, as before. Without ?u=, the business document's `ownerUid` (`businessOwner`) does:
+ * a URL shown on layout 2 has no ?u=, and after a rollback (or while a new migration copies the business again) the
+ * owner's profile is where the business is, with its secret copied back there. `error` is a 400 (a malformed URL);
+ * `unauthorized` the 401 every other refusal gets, so the response doesn't tell whether a business exists.
  */
 export type WebhookTarget =
   | { kind: 'space'; businessId: string; base: string; secretPath: string }
@@ -38,12 +40,14 @@ export type WebhookTarget =
   | { error: string }
   | { unauthorized: string };
 
-export function webhookTarget(u: unknown, b: unknown, businessStatus: unknown): WebhookTarget {
+export function webhookTarget(u: unknown, b: unknown, businessStatus: unknown, businessOwner?: unknown): WebhookTarget {
   if (typeof b !== 'string' || !ID.test(b)) return { error: 'The URL needs ?b=<business>, as shown in the app.' };
   if (u !== undefined && (typeof u !== 'string' || !UID.test(u))) return { error: 'The URL’s ?u= isn’t a user, as shown in the app.' };
   if (businessStatus === 'active') return { kind: 'space', businessId: b, base: `businesses/${b}`, secretPath: `businesses/${b}/secrets/webhook` };
-  if (u === undefined) return { unauthorized: 'no such business' };
-  return { kind: 'user', uid: u, businessId: b, base: `users/${u}`, secretPath: `users/${u}/webhookSecrets/${b}`, profilePath: `users/${u}` };
+  // The caller still checks the business is in the profile, so a deleted one is refused all the same.
+  const uid = u ?? (typeof businessOwner === 'string' && UID.test(businessOwner) ? businessOwner : undefined);
+  if (uid === undefined) return { unauthorized: 'no such business' };
+  return { kind: 'user', uid, businessId: b, base: `users/${uid}`, secretPath: `users/${uid}/webhookSecrets/${b}`, profilePath: `users/${uid}` };
 }
 
 /** Commits `ops` in batches of BATCH_SIZE, one after another. */

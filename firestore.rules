@@ -303,16 +303,24 @@ service cloud.firestore {
 
       // Its money. A row is the business's, or (businessId null) the owner's own paid from the business's account.
       // Mirrors (m-… IDs, source 'mirror') are copies of a member's personal rows, written by a function only.
+      // The owner may also say a row is another business's (isValidTransaction checks it's a string): before shared
+      // businesses they could ("Belongs to" another of theirs), and the migration copies such rows with their tag,
+      // so refusing it would refuse every later edit of those rows too. A bookkeeper can't: whose a row is, among
+      // businesses they may not even see, isn't theirs to say. (Once members are invited, this may need to allow
+      // only the owner's own businesses.)
+      function rowOwnerAllowed(b) {
+        return isBizOwner(b) || request.resource.data.get('businessId', b) in [null, b];
+      }
       match /transactions/{t} {
         allow read: if canView(b);
         allow create: if canEdit(b) && !t.matches('m-.*')
           && isValidTransaction(request.resource.data)
           && request.resource.data.get('source', '') != 'mirror'
-          && request.resource.data.get('businessId', b) in [null, b];
+          && rowOwnerAllowed(b);
         allow update: if canEdit(b) && resource.data.get('source', '') != 'mirror'
           && isValidTransaction(request.resource.data)
           && request.resource.data.get('source', '') != 'mirror'
-          && request.resource.data.get('businessId', b) in [null, b];
+          && rowOwnerAllowed(b);
         allow delete: if canEdit(b) && resource.data.get('source', '') != 'mirror';
       }
 

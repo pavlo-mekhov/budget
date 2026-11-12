@@ -74,6 +74,18 @@ describe('createFirestoreStore: background writes', () => {
     await settle();
     expect(onRejected).not.toHaveBeenCalled();
   });
+
+  it('waits for a row moved here to be stored, as it’s then deleted from where it was', async () => {
+    const moved = { id: 't1', accountId: 'a1', date: '2026-10-01', amountCents: -100, description: 'x', categoryId: null, notes: '', source: 'csv' as const, createdAt: 1 };
+    mockNextWrite = rejection('permission-denied');
+    await expect(store.putTransaction(moved)).rejects.toMatchObject({ code: 'permission-denied' });
+    mockNextWrite = () => new Promise<void>(() => {});
+    const offline = store.putTransaction(moved);
+    jest.advanceTimersByTime(15_000);
+    await expect(offline).rejects.toThrow('Couldn’t reach the server');
+    mockNextWrite = () => Promise.resolve();
+    await expect(store.putTransaction(moved)).resolves.toBeUndefined();
+  });
 });
 
 describe('createFirestoreStore: the receipt log shows its own writes at once', () => {

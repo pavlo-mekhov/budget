@@ -161,6 +161,20 @@ describe('a business’s space', () => {
     await assertSucceeds(deleteDoc(space(OWNER, 'accounts/acme-chq')));
   });
 
+  it('lets the owner say a row is another of their businesses’, as before shared businesses, but not a bookkeeper', async () => {
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      // As the migration copies one tagged "Belongs to: Beta" on Acme's account.
+      await setDoc(doc(ctx.firestore() as unknown as Firestore, `businesses/${B}/transactions/tagged`), tx({ businessId: 'beta' }));
+    });
+    await assertSucceeds(setDoc(space(OWNER, 'transactions/t2'), tx({ businessId: 'beta' })));
+    await assertSucceeds(updateDoc(space(OWNER, 'transactions/tagged'), { categoryId: 'biz-sales' }));
+    await assertSucceeds(updateDoc(space(OWNER, 'transactions/t1'), { businessId: 'beta' }));
+    await assertFails(setDoc(space(OWNER, 'transactions/t3'), tx({ businessId: 5 })));
+    await assertFails(setDoc(space(OWNER, 'transactions/t4'), tx({ businessId: 'beta', source: 'mirror' })));
+    await assertFails(updateDoc(space(EDITOR, 'transactions/tagged'), { categoryId: 'biz-sales' }));
+    await assertFails(updateDoc(space(EDITOR, 'transactions/t2'), { businessId: 'gamma' }));
+  });
+
   it('takes a receipt record only for its own folder, pending', async () => {
     const receipt = (id: string, patch: Record<string, unknown> = {}) => ({ transactionId: 't1', path: `businesses/${B}/receipts/${id}`, contentType: 'image/jpeg', status: 'pending', createdAt: 1, ...patch });
     await assertSucceeds(setDoc(space(EDITOR, 'receipts/r1'), receipt('r1')));

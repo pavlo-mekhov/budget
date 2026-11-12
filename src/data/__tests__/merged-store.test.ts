@@ -224,6 +224,23 @@ describe('createMergedStore: writes go to the thing’s space', () => {
     for (const s of [root.personal, root.spaceFor('acme'), root.spaceFor('beta')]) expect(await cats(s)).not.toContain(transfer);
   });
 
+  it('moves a category between the business group and a personal one in every space it’s in', async () => {
+    const { root, store } = await setup();
+    const group = async (s: { watchCategories: MergedStore['watchCategories'] }, id: string) => (await latest<Category[]>(s.watchCategories)).find((c) => c.id === id)?.group;
+    // Watched, as the app does, so the store knows where each one is.
+    const bySpace = await latest<Map<string, Category[]>>(store.watchCategoriesBySpace);
+    const phone = bySpace.get(PERSONAL)!.find((c) => c.group === 'wants')!;
+    await store.saveCategory({ ...phone, group: 'business', t2125: { line: '9220', kind: 'expense' } });
+    expect(await group(store, phone.id)).toBe('business');
+    for (const s of [root.personal, root.spaceFor('acme'), root.spaceFor('beta')]) expect(await group(s, phone.id)).toBe('business');
+    // And back, with nothing watched: looked up.
+    const { t2125: _, ...meals } = mergeCategories(bySpace).find((c) => c.id === 'biz-meals')!;
+    await merged(root).saveCategory({ ...meals, group: 'wants' });
+    expect(await group(store, 'biz-meals')).toBe('wants');
+    expect(categoriesOfSpace(await latest<Map<string, Category[]>>(store.watchCategoriesBySpace), 'acme').find((c) => c.id === 'biz-meals')?.group).toBe('wants');
+    for (const s of [root.personal, root.spaceFor('acme'), root.spaceFor('beta')]) expect(await group(s, 'biz-meals')).toBe('wants');
+  });
+
   it('keeps a rule learned from a business’s money in its space', async () => {
     const { root, store } = await setup();
     await store.saveRule('STAPLES', 'biz-office', 'business', 'acme');
@@ -255,6 +272,14 @@ describe('createMergedStore: writes go to the thing’s space', () => {
     expect((await root.spaceFor('acme').getTransaction('coffee'))?.notes).toBe('a business coffee');
     expect(await root.personal.getTransaction('coffee')).toBeNull();
     await expect(store.updateTransaction('linked', { accountId: 'acme-chq' })).rejects.toThrow('Unlink this transfer first');
+  });
+
+  it('keeps a row where it was when the space it’s moving to refuses it', async () => {
+    const { root } = await setup();
+    const refusing = { ...root.spaceFor('acme'), putTransaction: () => Promise.reject(new Error('Missing or insufficient permissions.')) };
+    const store = createMergedStore(root.personal, new Map([['acme', refusing], ['beta', root.spaceFor('beta')]]), { layout: 2, roles: new Map([['acme', 'owner'], ['beta', 'owner']]) });
+    await expect(store.updateTransaction('coffee', { accountId: 'acme-chq' })).rejects.toThrow('insufficient permissions');
+    expect(await root.personal.getTransaction('coffee')).not.toBeNull();
   });
 
   it('moves an imported row to the user’s own account whole, over the old copy the migration left', async () => {

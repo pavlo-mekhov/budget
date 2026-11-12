@@ -38,7 +38,8 @@ export type SpaceStore = Omit<
   getTransaction(id: string): Promise<Transaction | null>;
   /**
    * Writes a row whole, by its ID, over any stored there: for a row moved here from another space, which keeps its
-   * importId and createdAt (addTransactions would skip it if an old copy has the ID, or stamp it as new).
+   * importId and createdAt (addTransactions would skip it if an old copy has the ID, or stamp it as new). Resolves
+   * only once stored (and rejects if it isn't), as the row is then deleted from where it was.
    */
   putTransaction(row: Transaction): Promise<void>;
 };

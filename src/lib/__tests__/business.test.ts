@@ -275,6 +275,21 @@ describe('shared businesses', () => {
     const space = businessSpaceCategories(own);
     expect(space.filter((c) => c.group === 'transfer').map((c) => c.id)).toEqual(['transfer', 'cc-payment']);
     expect(space.some((c) => c.id === 'biz-sales') && !space.some((c) => c.id.startsWith('owner-'))).toBe(true);
-    expect(space.map((c) => c.order)).toEqual(space.map((_, i) => i));
+    expect(new Set(space.map((c) => c.order)).size).toBe(space.length);
+  });
+
+  it('gives it the user’s business categories as they are now, their own included, and the T2125 ones they lack', () => {
+    const own: Category[] = [
+      ...defaultCategories(),
+      { id: 'software', name: 'Software', group: 'business', monthlyLimitCents: null, order: 40, t2125: { line: '8810', kind: 'expense' } },
+      { id: 'biz-meals', name: 'Client meals', group: 'business', monthlyLimitCents: null, order: 41, t2125: { line: '8523', kind: 'expense' }, hst: 'exempt' },
+    ];
+    const space = businessSpaceCategories(own);
+    expect(space.find((c) => c.id === 'software')).toEqual(own.at(-2));
+    expect(space.find((c) => c.id === 'biz-meals')).toEqual(own.at(-1));
+    expect(space.filter((c) => c.id === 'biz-meals')).toHaveLength(1);
+    expect(space.filter((c) => c.group === 'business')).toHaveLength(BUSINESS_CATEGORIES.length + 1);
+    // The defaults it lacks come after the user's.
+    expect(Math.min(...space.filter((c) => c.id === 'biz-sales').map((c) => c.order))).toBeGreaterThan(41);
   });
 });

@@ -124,6 +124,12 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
   const importSpace = new Map<string, SpaceKey>();
   const receiptSpace = new Map<string, SpaceKey>();
   const ruleSpaces = new Map<string, Set<SpaceKey>>();
+  /** The spaces each category is in, from the latest of every space's (null: not watched yet). */
+  let categoryIndex: Map<string, Set<SpaceKey>> | null = null;
+  const indexCategories = (bySpace: Map<SpaceKey, Category[]>) => {
+    categoryIndex = new Map();
+    for (const [key, categories] of bySpace) for (const c of categories) categoryIndex.set(c.id, new Set([...(categoryIndex.get(c.id) ?? []), key]));
+  };
 
   /**
    * Watch `subscribe` in every space (`only`: those), calling `emit` with each space's latest once every one has
@@ -253,8 +259,10 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
   }
 
   /**
-   * A row moved to an account in another space: written there, then deleted here. A linked transfer stays put, as
-   * its other side's owner would change under it; so does a split's or receipt's space, which stays with the row's old one.
+   * A row moved to an account in another space: written there, then deleted here once the server has stored it
+   * (putTransaction waits for it), so a write refused there doesn't lose the row; such a move needs a connection. A
+   * linked transfer stays put, as its other side's owner would change under it; so does a split's or receipt's space,
+   * which stays with the row's old one.
    */
   async function moveRow(id: string, from: SpaceKey, to: SpaceKey, patch: TransactionPatch) {
     const row = await storeOf(from).getTransaction(id);
@@ -289,7 +297,13 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
   }
 
   function watchCategoriesBySpace(cb: (bySpace: Map<SpaceKey, Category[]>) => void): Unsubscribe {
-    return watchEach<Category[]>((s, _k, next) => s.watchCategories(next), cb);
+    return watchEach<Category[]>(
+      (s, _k, next) => s.watchCategories(next),
+      (bySpace) => {
+        indexCategories(bySpace);
+        cb(bySpace);
+      }
+    );
   }
 
   function watchRulesBySpace(cb: (bySpace: Map<SpaceKey, Rule[]>) => void): Unsubscribe {
@@ -374,7 +388,15 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
     },
 
     async saveCategory(input) {
-      const targets = categorySpaces(input.group);
+      let targets = categorySpaces(input.group);
+      // A category already saved also goes to every other space it's in that the user may write to. Moved between
+      // the business group and a personal one, the copy its old group put there would otherwise keep the old group,
+      // and be the definition mergeCategories (and a business's categoriesOf) prefers for it.
+      if (input.id && layout === 2 && owned.length) {
+        if (!categoryIndex) indexCategories(await readEach<Category[]>((s, cb) => s.watchCategories(cb)));
+        const held = [...(categoryIndex?.get(input.id) ?? [])].filter((k) => k === PERSONAL || owned.includes(k));
+        targets = [...new Set([...targets, ...held])];
+      }
       if (targets.length === 1) return storeOf(targets[0]).saveCategory(input);
       // One ID in every space, so the definitions stay one category.
       const id = input.id ?? randomId();

@@ -47,6 +47,8 @@ const IN_LIMIT = 30; // Firestore allows 30 values in an 'in' filter
 
 /** How long setWebhookSecret waits for the server to confirm before saying it couldn't. */
 const SECRET_WRITE_MS = 15_000;
+/** How long putTransaction (a row moved between spaces) waits for the server to confirm before saying it couldn't. */
+const MOVE_WRITE_MS = 15_000;
 
 function chunked<T>(values: T[], size: number): T[][] {
   const chunks: T[][] = [];
@@ -279,7 +281,18 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
     },
     async putTransaction({ id, ...data }) {
       assertRowId(id);
-      inBackground(setDoc(doc(col('transactions'), id), clean(data)), 'move the transaction');
+      // Awaited, unlike other writes: a row moved here is deleted from where it was only once this is stored, so a
+      // refused or lost write can't take the row with it. A move between spaces needs a connection, like an import.
+      const write = setDoc(doc(col('transactions'), id), clean(data));
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Couldn’t reach the server, so the transaction wasn’t moved. Check your connection and try again.')), MOVE_WRITE_MS);
+      });
+      try {
+        await Promise.race([write, timeout]);
+      } finally {
+        clearTimeout(timer);
+      }
     },
     async getTransactionsOn(dates) {
       // Only one field filtered, so the automatic single-field index serves it (no composite index).

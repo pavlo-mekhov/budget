@@ -170,8 +170,16 @@ describe('webhookTarget', () => {
     expect(webhookTarget(['u1'], 'b1', 'active')).toEqual({ error: expect.any(String) });
   });
 
-  it('refuses a business that isn’t in a space of its own, without ?u=, as it refuses a bad signature', () => {
+  it('sends a rolled-back business without ?u= (a URL shown on layout 2) to the owner its document names', () => {
+    const user = { kind: 'user', uid: 'u1', businessId: 'b1', base: 'users/u1', secretPath: 'users/u1/webhookSecrets/b1', profilePath: 'users/u1' };
+    for (const status of ['migrating', 'rolledBack']) expect(webhookTarget(undefined, 'b1', status, 'u1')).toEqual(user);
+    // ?u= still says whose, as before.
+    expect(webhookTarget('u1', 'b1', 'rolledBack', 'u2')).toEqual(user);
+  });
+
+  it('refuses a business that isn’t in a space of its own, without ?u= or an owner, as it refuses a bad signature', () => {
     expect(webhookTarget(undefined, 'b1', undefined)).toEqual({ unauthorized: 'no such business' });
     expect(webhookTarget(undefined, 'b1', 'rolledBack')).toEqual({ unauthorized: 'no such business' });
+    expect(webhookTarget(undefined, 'b1', 'rolledBack', 'not/a/uid')).toEqual({ unauthorized: 'no such business' });
   });
 });
