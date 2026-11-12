@@ -1,3 +1,5 @@
+import { useEffect, useReducer } from 'react';
+
 import { businessSpaceCategories, missingBusinessCategories, missingOwnerCategories } from '@/lib/business';
 import { randomId } from '@/lib/hash';
 import { paymentCheckKey } from '@/lib/invoice-match';
@@ -80,4 +82,20 @@ const MIGRATION_STALE_MS = 10 * 60 * 1000;
 /** Is the shared-business migration running now (and not cut off, its progress left at "running")? */
 export function migrationRunning(status: { state: string; updatedAt: number } | null): boolean {
   return status?.state === 'running' && Date.now() - status.updatedAt < MIGRATION_STALE_MS;
+}
+
+/**
+ * migrationRunning, for a screen: it turns false by itself once a run that was cut off goes stale. Nothing else
+ * would re-render then (the progress document stops changing when the function is killed), and the pause over every
+ * screen would stay up, over the button that starts it again, until a reload.
+ */
+export function useMigrationRunning(status: { state: string; updatedAt: number } | null): boolean {
+  const staleAt = status?.state === 'running' ? status.updatedAt + MIGRATION_STALE_MS : null;
+  const [, recheck] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => {
+    if (staleAt === null || staleAt <= Date.now()) return;
+    const timer = setTimeout(recheck, staleAt - Date.now());
+    return () => clearTimeout(timer);
+  }, [staleAt]);
+  return migrationRunning(status);
 }

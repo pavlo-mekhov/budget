@@ -6,7 +6,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { APP_NAME } from '@/constants/app';
 import { Radius, Spacing } from '@/constants/theme';
 import { useAuth } from '@/data/auth';
-import { migrationRunning } from '@/data/business-actions';
+import { useMigrationRunning } from '@/data/business-actions';
 import { useFinance } from '@/data/finance';
 import { useOpenSharedFiles } from '@/data/pwa';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
@@ -28,6 +28,7 @@ export function AppShell() {
   const variant = hasSidebar ? 'sidebar' : 'bar';
   const { businesses, migration } = useFinance();
   const hasBusiness = businesses.length > 0;
+  const migrating = useMigrationRunning(migration);
   // Web: files shared to the app while signed out wait until now.
   useOpenSharedFiles();
 
@@ -78,7 +79,7 @@ export function AppShell() {
         </NavContainer>
       </TabList>
       <TabSlot style={styles.flex} />
-      {migration && migrationRunning(migration) ? <MigrationScreen step={migration.step} /> : null}
+      {migration && migrating ? <MigrationScreen step={migration.step} /> : null}
       <CommandPalette />
     </Tabs>
   );
