@@ -544,9 +544,13 @@ describe('invoice sync set-up', () => {
   });
 
   it('builds the function’s address for the user and business', () => {
-    expect(webhookUrl('mekhov-budget', 'uid 1', 'b1', 'northamerica-northeast2')).toBe(
+    expect(webhookUrl('mekhov-budget', 'b1', 'northamerica-northeast2', 'uid 1')).toBe(
       'https://northamerica-northeast2-mekhov-budget.cloudfunctions.net/invoiceWebhook?u=uid%201&b=b1'
     );
+  });
+
+  it('builds a shared business’s address from its ID alone', () => {
+    expect(webhookUrl('mekhov-budget', 'b 1', 'northamerica-northeast2')).toBe('https://northamerica-northeast2-mekhov-budget.cloudfunctions.net/invoiceWebhook?b=b%201');
   });
 
   it('reports what’s come in for a business', () => {

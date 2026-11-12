@@ -22,10 +22,14 @@ export function newWebhookSecret(random: Pick<Crypto, 'getRandomValues'> | null 
  * The address the platform posts to. Firebase prints a 2nd-gen HTTPS function's address at deploy, and its
  * docs show this cloudfunctions.net form; such a function also gets a Cloud Run address (…a.run.app). We
  * believe both reach it, but haven't confirmed it on this project: if `firebase deploy` prints another URL,
- * use that one with the same ?u=…&b=… on the end (README, "Invoice sync").
+ * use that one with the same ?b=… (and ?u=…) on the end (README, "Invoice sync").
+ *
+ * A business in a space of its own (shared businesses) is found by its ID alone. One still in the profile (legacy
+ * mode) needs whose it is too, `uid`; that address keeps working after the migration.
  */
-export function webhookUrl(projectId: string, uid: string, businessId: string, region: string): string {
-  return `https://${region}-${projectId}.cloudfunctions.net/invoiceWebhook?u=${encodeURIComponent(uid)}&b=${encodeURIComponent(businessId)}`;
+export function webhookUrl(projectId: string, businessId: string, region: string, uid?: string): string {
+  const user = uid === undefined ? '' : `u=${encodeURIComponent(uid)}&`;
+  return `https://${region}-${projectId}.cloudfunctions.net/invoiceWebhook?${user}b=${encodeURIComponent(businessId)}`;
 }
 
 /** What sync has brought in for a business: how many invoices, and the latest one's last change (ms; null: none yet). */

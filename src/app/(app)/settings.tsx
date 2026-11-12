@@ -2,7 +2,7 @@ import { router } from 'expo-router';
 import { useRef, useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
-import { useSheetConfirm } from '@/components/confirm';
+import { useConfirm, useSheetConfirm } from '@/components/confirm';
 import { groupColor, isLiability } from '@/components/finance';
 import { Icon } from '@/components/icon';
 import { InvoiceSyncCard } from '@/components/invoices';
@@ -11,29 +11,29 @@ import { ThemedText } from '@/components/themed-text';
 import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen, Sheet, TextField } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
 import { useAuth } from '@/data/auth';
+import { addBusiness, deleteBusiness, migrationRunning, saveRegistration, updateBusiness } from '@/data/business-actions';
 import { useFinance } from '@/data/finance';
 import { useTheme } from '@/hooks/use-theme';
-import { missingBusinessCategories } from '@/lib/business';
 import { toISODate } from '@/lib/dates';
 import { BUSINESS_CATEGORIES, GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import { defaultHstFor, QUICK_RATE_PERMILLE } from '@/lib/hst';
 import { OPEN_QUESTIONS } from '@/lib/open-questions';
 import { DEFAULT_TAX_SET_ASIDE_PERCENT, setAsidePercent } from '@/lib/tax-reserve';
-import { MAX_BUSINESSES, type Business, type Category, type CategoryGroup, type HstRegistration, type HstTreatment } from '@/lib/types';
+import { MAX_BUSINESSES, type Business, type Category, type CategoryGroup, type HstRegistration, type HstTreatment, type Role } from '@/lib/types';
 
 export default function SettingsScreen() {
   const { mode, signOut } = useAuth();
-  const { profile } = useFinance();
+  const { profile, businesses } = useFinance();
 
   return (
     <Screen title="Settings">
       <ProfileCard key={`${profile?.displayName ?? ''}|${(profile?.ownNames ?? []).join('|')}`} />
 
       <BusinessesCard />
-      {profile?.businesses?.length ? <HstCard key={JSON.stringify(profile.hst ?? null)} /> : null}
-      {profile?.businesses?.length ? <TaxSetAsideCard key={`${profile.taxSetAsidePercent ?? ''}|${profile.taxSavingsAccountId ?? ''}`} /> : null}
-      {profile?.businesses?.length ? <InvoiceSyncCard /> : null}
+      {businesses.length ? <HstCard key={JSON.stringify(profile?.hst ?? null)} /> : null}
+      {businesses.length ? <TaxSetAsideCard key={`${profile?.taxSetAsidePercent ?? ''}|${profile?.taxSavingsAccountId ?? ''}`} /> : null}
+      {businesses.length ? <InvoiceSyncCard /> : null}
       <CategoriesCard />
       <RulesCard />
       <OpenQuestionsCard />
@@ -87,27 +87,40 @@ function ProfileCard() {
 
 const splitNames = (s: string) => s.split(',').map((n) => n.trim()).filter(Boolean);
 
-/** A sole proprietor's businesses: their accounts and money stay out of the household budget. */
+const ROLE_LABELS: Record<Role, string> = { owner: 'Owner', editor: 'Bookkeeper', viewer: 'Accountant' };
+
+/**
+ * A sole proprietor's businesses: their accounts and money stay out of the household budget. On layout 2 each is a
+ * space of its own (shared businesses); in legacy mode they're in the profile, with the offer to move them.
+ */
 function BusinessesCard() {
-  const { profile, accounts, categories, store } = useFinance();
+  const finance = useFinance();
+  const { accounts, categories, businesses, shared } = finance;
   const [editing, setEditing] = useState<Business | 'new' | null>(null);
-  const businesses = profile?.businesses ?? [];
+  const owned = businesses.filter((b) => b.role === 'owner');
 
   return (
     <Card
       title="Businesses"
-      action={<Button size="sm" icon="add" label="Add" disabled={businesses.length >= MAX_BUSINESSES} onPress={() => setEditing('new')} />}>
+      action={<Button size="sm" icon="add" label="Add" disabled={owned.length >= MAX_BUSINESSES} onPress={() => setEditing('new')} />}>
       <ThemedText type="small" themeColor="textSecondary">
         If you run a business as a sole proprietor, add it here, then mark its accounts as the business’s on the Accounts tab.
         Its money stays out of your personal budget and is filed on the lines of the CRA’s T2125 form.
       </ThemedText>
+      {!shared && businesses.length ? <MoveToSharedBusinesses /> : null}
       {businesses.map((b, i) => (
         <View key={b.id}>
           {i > 0 ? <Divider /> : null}
-          <Pressable onPress={() => setEditing(b)} accessibilityRole="button" accessibilityLabel={`Edit ${b.name}`} style={styles.businessRow}>
+          <Pressable
+            onPress={() => b.role === 'owner' && setEditing(b)}
+            disabled={b.role !== 'owner'}
+            accessibilityRole="button"
+            accessibilityLabel={`Edit ${b.name}`}
+            style={styles.businessRow}>
             <View style={{ flex: 1, minWidth: 0 }}>
               <ThemedText numberOfLines={1}>{b.name}</ThemedText>
               <ThemedText type="small" themeColor="textSecondary">
+                {shared ? `${b.shared ? `Shared by ${b.ownerName} · ${ROLE_LABELS[b.role]}` : ROLE_LABELS.owner} · ` : ''}
                 {accounts.filter((a) => a.businessId === b.id).length} account
                 {accounts.filter((a) => a.businessId === b.id).length === 1 ? '' : 's'}
               </ThemedText>
@@ -118,23 +131,63 @@ function BusinessesCard() {
       <BusinessEditor
         business={editing === 'new' ? null : editing}
         visible={editing !== null}
+        shared={shared}
         onClose={() => setEditing(null)}
         onSave={async (b) => {
-          const exists = businesses.some((x) => x.id === b.id);
-          // The edit onto the stored business: the form has only the name, and the rest (webhookSecretAt) stays.
-          await store.updateProfile({ businesses: exists ? businesses.map((x) => (x.id === b.id ? { ...x, ...b } : x)) : [...businesses, b] });
-          // The T2125 categories come with the first business.
-          for (const c of missingBusinessCategories(categories)) await store.saveCategory(c);
+          // Only the name is in the form: the rest (webhookSecretAt, the revenue basis) stays.
+          if (businesses.some((x) => x.id === b.id)) await updateBusiness(finance, b.id, { name: b.name });
+          else await addBusiness(finance, b.name, categories);
         }}
-        onDelete={async (b) => {
-          // Its accounts go back to personal first, so none points at a business that's gone. Its invoice sync
-          // secret goes too (the function also refuses a business that's no longer in the profile).
-          for (const a of accounts.filter((x) => x.businessId === b.id)) await store.updateAccount(a.id, { businessId: null });
-          await store.deleteWebhookSecret(b.id);
-          await store.updateProfile({ businesses: businesses.filter((x) => x.id !== b.id) });
-        }}
+        onDelete={(b) => deleteBusiness(finance, b.id, accounts)}
       />
     </Card>
+  );
+}
+
+/**
+ * Legacy mode: the offer to move the businesses out of the profile into spaces of their own (migrateToSharedBusinesses),
+ * which sharing them needs. The function copies everything and leaves the old copies; the app switches over once it's
+ * done. Its progress comes from users/{uid}/meta/migration, so another tab or device shows it too.
+ */
+function MoveToSharedBusinesses() {
+  const { mode } = useAuth();
+  const { sharing, migration } = useFinance();
+  const [confirmDialog, confirm] = useConfirm();
+  const [error, setError] = useState<string | null>(null);
+  const running = migrationRunning(migration);
+  if (mode === 'demo') return null;
+
+  async function start() {
+    const ok = await confirm({
+      title: 'Move to shared businesses?',
+      message:
+        'Each business gets a space of its own, so you can later let a bookkeeper or accountant in. Your accounts, transactions, receipts and invoices are copied there; nothing is deleted. Note the Business tab’s totals and GST/HST returns first, to compare after. The app is paused while it runs, usually under a minute.',
+      confirmLabel: 'Move them',
+    });
+    if (!ok) return;
+    setError(null);
+    try {
+      await sharing.migrate();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'The move didn’t finish. Nothing was lost: try again.');
+    }
+  }
+
+  const counts = migration ? Object.entries(migration.counts).filter(([, n]) => n > 0).map(([kind, n]) => `${n} ${kind}`).join(', ') : '';
+  return (
+    <View style={{ gap: Spacing.two }}>
+      <Badge status="info" label="Move to shared businesses (needed to invite people)" />
+      {running ? (
+        <ThemedText type="small">
+          {migration?.step}
+          {counts ? ` · ${counts}` : ''}
+        </ThemedText>
+      ) : null}
+      {migration?.state === 'failed' ? <InlineError message={migration.error ?? 'The last try didn’t finish. Nothing was lost: try again.'} /> : null}
+      <InlineError message={error} />
+      <Button size="sm" label={running ? 'Moving…' : 'Move to shared businesses'} loading={running} disabled={running} onPress={start} style={{ alignSelf: 'flex-start' }} />
+      {confirmDialog}
+    </View>
   );
 }
 
@@ -146,7 +199,8 @@ const isISODate = (s: string) => /^\d{4}-\d{2}-\d{2}$/.test(s) && toISODate(Numb
  * cover all of their businesses.
  */
 function HstCard() {
-  const { profile, store } = useFinance();
+  const finance = useFinance();
+  const { profile, businesses } = finance;
   const stored = profile?.hst;
   const [registered, setRegistered] = useState(stored?.registered ?? false);
   const [method, setMethod] = useState<NonNullable<HstRegistration['method']>>(stored?.method ?? 'regular');
@@ -154,7 +208,7 @@ function HstCard() {
   const [period, setPeriod] = useState<NonNullable<HstRegistration['period']>>(stored?.period ?? 'annual');
   const [registeredFrom, setRegisteredFrom] = useState(stored?.registeredFrom ?? '');
   const [error, setError] = useState<string | null>(null);
-  const several = (profile?.businesses?.length ?? 0) > 1;
+  const several = businesses.length > 1;
 
   function save() {
     const from = registeredFrom.trim();
@@ -163,7 +217,7 @@ function HstCard() {
     // The settings stay while unregistered, so registering again brings them back. Null clears the date:
     // Firestore merges a map field by field, so leaving it out would keep the old one.
     const hst: HstRegistration = { registered, method, quickRate, period, registeredFrom: from || null };
-    return store.updateProfile({ hst }).catch((e) => setError(e instanceof Error ? e.message : 'Could not save.'));
+    return saveRegistration(finance, hst, businesses).catch((e) => setError(e instanceof Error ? e.message : 'Could not save.'));
   }
 
   const unchanged =
@@ -286,12 +340,22 @@ function TaxSetAsideCard() {
   );
 }
 
-function BusinessEditor(props:{ business: Business | null; visible: boolean; onClose: () => void; onSave: (b: Business) => Promise<void>; onDelete: (b: Business) => Promise<void> }) {
+interface BusinessEditorProps {
+  business: Business | null;
+  visible: boolean;
+  /** Shared businesses (layout 2): deleting one deletes its space. */
+  shared: boolean;
+  onClose: () => void;
+  onSave: (b: Business) => Promise<void>;
+  onDelete: (b: Business) => Promise<void>;
+}
+
+function BusinessEditor(props: BusinessEditorProps) {
   if (!props.visible) return null;
   return <BusinessForm key={props.business?.id ?? 'new'} {...props} />;
 }
 
-function BusinessForm({ business, visible, onClose, onSave, onDelete }: { business: Business | null; visible: boolean; onClose: () => void; onSave: (b: Business) => Promise<void>; onDelete: (b: Business) => Promise<void> }) {
+function BusinessForm({ business, visible, shared, onClose, onSave, onDelete }: BusinessEditorProps) {
   const [name, setName] = useState(business?.name ?? '');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -319,7 +383,9 @@ function BusinessForm({ business, visible, onClose, onSave, onDelete }: { busine
     if (!business) return;
     const ok = await confirm({
       title: `Delete ${business.name}?`,
-      message: 'Its accounts become personal again, and their money counts in your personal budget. No transactions are deleted.',
+      message: shared
+        ? 'Its accounts move back to your personal accounts with their transactions and receipts, and their money counts in your personal budget. Its synced invoices and settings are deleted.'
+        : 'Its accounts become personal again, and their money counts in your personal budget. No transactions are deleted.',
       confirmLabel: 'Delete business',
       destructive: true,
     });

@@ -35,7 +35,7 @@ export default function ImportScreen() {
   const navigation = useNavigation<NavigationProp<{ import: { account?: string; shared?: string } }>>();
   const theme = useTheme();
   const { isCompact } = useBreakpoint();
-  const { accounts, accountsById, categories, categoriesById, profile, rules, store } = useFinance();
+  const { accounts, accountsById, categories, categoriesById, profile, rules, store, businesses } = useFinance();
   const ownNames = useMemo(() => ownNamesOf(profile), [profile]);
   const imports = useImports();
   const [confirmDialog, confirm] = useConfirm();
@@ -338,7 +338,7 @@ export default function ImportScreen() {
   const statement = ofx ? ofx.statements[ofx.index] : null;
   // A business account's rows are filed by the rules learned from a business's money, a personal one's by
   // the personal rules: the same merchant can be a client lunch on one side and a coffee on the other.
-  const forBusiness = !!account && businessOf({ accountId: account.id }, accountsById, profile?.businesses ?? []) !== null;
+  const forBusiness = !!account && businessOf({ accountId: account.id }, accountsById, businesses) !== null;
   const sideRules = useMemo(() => rulesFor(forBusiness ? 'business' : 'personal', rules, categoriesById), [forBusiness, rules, categoriesById]);
   const fromOfx = useMemo(
     () => (statement && ofx && accountId ? buildOfxTransactions(statement, accountId, sideRules, validCategoryIds, ofx.invert, ownNames) : null),

@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type PropsWithChildren } from 'react';
 
 import { averageMonthlyIncome, computeSafeToSpend, summarizeMonth } from '@/lib/budget';
+import { accessibleBusinesses, legacyBusinesses } from '@/lib/business';
 import { expandSplits, householdTransactions, rowsAsSpent } from '@/lib/splits';
 import { balancesFrom, computedBalance, reconcileStatements, type AccountBalanceInfo } from '@/lib/reconcile';
 import { addDays, addMonths, monthKey, monthsRange, todayISO } from '@/lib/dates';
@@ -14,15 +15,35 @@ import { revenueBasisOf } from '@/lib/revenue-basis';
 import { findRecurring, recurringTotals, unlinkedTransfers } from '@/lib/subscriptions';
 import { taxReserve, taxReserveYears, taxYears } from '@/lib/tax-reserve';
 import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
-import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
+import type { Account, BusinessAccess, BusinessDoc, Category, DateRange, ImportBatch, Invoice, InvoicePayment, Profile, Role, Rule, Transaction } from '@/lib/types';
 
 import { useAuth } from './auth';
-import type { FinanceStore } from './store';
+import { categoriesOfSpace, createMergedStore, mergeCategories, mergeRules, type MergedStore } from './merged-store';
+import { PERSONAL, type SpaceKey } from './space-store';
+import type { FinanceRoot, FinanceStore, MigrationStatus, SharingStore } from './store';
 
 interface FinanceContextValue {
+  /** Every space the user can open, merged (merged-store.ts): what the screens read and write. */
   store: FinanceStore;
+  /** Shared businesses: adding, changing and deleting one, moving an account between spaces, the migration. */
+  sharing: SharingStore;
   ready: boolean;
   profile: Profile | null;
+  /**
+   * Businesses live in spaces of their own (Profile.layout 2, or none in the profile). False: legacy mode, the
+   * businesses still in the profile and their money under the user, exactly as before shared businesses.
+   */
+  shared: boolean;
+  /** The businesses the user can open, with their role in each. */
+  businesses: BusinessAccess[];
+  /** The user's role in a business; null where they have none. */
+  roleOf(businessId: string): Role | null;
+  /** The categories a business's money is filed with (its space's, then the personal ones); all of them in legacy mode. */
+  categoriesOf(businessId: string | null): Category[];
+  /** A space's learned rules (null: the user's own); all of them in legacy mode. */
+  rulesOf(businessId: string | null): Rule[];
+  /** The shared-business migration's progress; null before it's run, and in the demo. */
+  migration: MigrationStatus | null;
   accounts: Account[];
   categories: Category[];
   rules: Rule[];
@@ -35,25 +56,37 @@ interface FinanceContextValue {
 
 const FinanceContext = createContext<FinanceContextValue | null>(null);
 
-/** Live profile, accounts, categories and rules for the signed-in user. */
+/** A value as the session it came from saw it: signing in as someone else starts again from "loading". */
+type Of<T> = { root: FinanceRoot; value: T };
+const current = <T,>(tagged: Of<T> | null, root: FinanceRoot | null): T | null => (tagged && tagged.root === root ? tagged.value : null);
+
+/**
+ * Live profile, businesses, accounts, categories and rules for the signed-in user. The store is the user's own space
+ * merged with every business space they can open (createMergedStore), made again when that set changes; until the
+ * new one answers, the screens keep what the last one showed.
+ */
 export function FinanceProvider({ children }: PropsWithChildren) {
-  const { store, user } = useAuth();
-  const [profile, setProfile] = useState<Profile | null>(null);
-  const [accounts, setAccounts] = useState<Account[] | null>(null);
-  const [categories, setCategories] = useState<Category[] | null>(null);
-  const [rules, setRules] = useState<Rule[]>([]);
+  const { root, user } = useAuth();
+  const [profileOf, setProfile] = useState<Of<Profile | null> | null>(null);
+  const [docsOf, setDocs] = useState<Of<BusinessDoc[]> | null>(null);
+  const [migrationOf, setMigration] = useState<Of<MigrationStatus | null> | null>(null);
+  const [accountsOf, setAccounts] = useState<Of<Account[]> | null>(null);
+  const [categoriesOf, setCategories] = useState<Of<Map<SpaceKey, Category[]>> | null>(null);
+  const [rulesOf, setRules] = useState<Of<Map<SpaceKey, Rule[]>> | null>(null);
   const [setupError, setSetupError] = useState<string | null>(null);
   const [setupAttempt, setSetupAttempt] = useState(0);
   const displayName = user?.displayName ?? '';
   const typedName = user?.typedName;
+  const profile = current(profileOf, root);
 
   useEffect(() => {
-    if (!store) return;
+    if (!root) return;
+    const own = root.personal;
     let live = true;
-    store
+    own
       .ensureSetup(typedName ?? displayName)
       // Another open tab sees a new user at once, and may have set up the profile with the email's name first.
-      .then(() => (live && typedName ? store.updateProfile({ displayName: typedName }) : undefined))
+      .then(() => (live && typedName ? own.updateProfile({ displayName: typedName }) : undefined))
       .catch((e) => {
         console.error('Setup failed', e);
         if (live) setSetupError('Couldn’t finish setting up your account. Check your connection and try again.');
@@ -61,7 +94,7 @@ export function FinanceProvider({ children }: PropsWithChildren) {
     return () => {
       live = false;
     };
-  }, [store, displayName, typedName, setupAttempt]);
+  }, [root, displayName, typedName, setupAttempt]);
 
   const retrySetup = useCallback(() => {
     setSetupError(null);
@@ -69,22 +102,63 @@ export function FinanceProvider({ children }: PropsWithChildren) {
   }, []);
 
   useEffect(() => {
-    if (!store) return;
+    if (!root) return;
+    const subs = [root.personal.watchProfile((value) => setProfile({ root, value })), root.sharing.watchMigration((value) => setMigration({ root, value }))];
+    return () => subs.forEach((unsub) => unsub());
+  }, [root]);
+
+  // Legacy mode until the user's businesses are moved out of the profile; a user with none has nothing to move.
+  const shared = !!profile && (profile.layout === 2 || !profile.businesses?.length);
+  useEffect(() => {
+    if (!root || !shared) return;
+    return root.sharing.watchBusinesses((value) => setDocs({ root, value }));
+  }, [root, shared]);
+
+  const docs = current(docsOf, root);
+  const businesses = useMemo<BusinessAccess[]>(() => {
+    if (!root || !profile) return [];
+    return shared ? accessibleBusinesses(docs ?? [], root.uid) : legacyBusinesses(profile, root.uid);
+  }, [root, profile, shared, docs]);
+
+  // The spaces to merge, as a string: a new store only when the set, or the user's role in one, changes.
+  const spaceKey = shared ? businesses.map((b) => `${b.id}=${b.role}`).sort().join('|') : '';
+  const store = useMemo<MergedStore | null>(() => {
+    if (!root) return null;
+    const roles = new Map(spaceKey ? spaceKey.split('|').map((entry) => entry.split('=') as [string, Role]) : []);
+    const spaces = new Map([...roles.keys()].map((id) => [id, root.spaceFor(id)]));
+    return createMergedStore(root.personal, spaces, { layout: shared ? 2 : 1, roles, moveAccount: root.sharing.moveAccount });
+  }, [root, spaceKey, shared]);
+
+  useEffect(() => {
+    if (!store || !root) return;
     const subs = [
-      store.watchProfile(setProfile),
-      store.watchAccounts(setAccounts),
-      store.watchCategories(setCategories),
-      store.watchRules(setRules),
+      store.watchAccounts((value) => setAccounts({ root, value })),
+      store.watchCategoriesBySpace((value) => setCategories({ root, value })),
+      store.watchRulesBySpace((value) => setRules({ root, value })),
     ];
     return () => subs.forEach((unsub) => unsub());
-  }, [store]);
+  }, [store, root]);
+
+  const accounts = current(accountsOf, root);
+  const categoriesBySpace = current(categoriesOf, root);
+  const rulesBySpace = current(rulesOf, root);
+  const migration = current(migrationOf, root);
+  const categories = useMemo(() => (categoriesBySpace ? mergeCategories(categoriesBySpace) : null), [categoriesBySpace]);
+  const rules = useMemo(() => (rulesBySpace ? mergeRules(rulesBySpace) : []), [rulesBySpace]);
 
   const value = useMemo<FinanceContextValue | null>(() => {
-    if (!store) return null;
+    if (!store || !root) return null;
     return {
       store,
-      ready: profile !== null && accounts !== null && categories !== null,
+      sharing: root.sharing,
+      ready: profile !== null && accounts !== null && categories !== null && (!shared || docs !== null),
       profile,
+      shared,
+      businesses,
+      roleOf: (id) => businesses.find((b) => b.id === id)?.role ?? null,
+      categoriesOf: (id) => (shared && id && categoriesBySpace?.has(id) ? categoriesOfSpace(categoriesBySpace, id) : (categories ?? [])),
+      rulesOf: (id) => (shared && rulesBySpace ? (rulesBySpace.get(id && rulesBySpace.has(id) ? id : PERSONAL) ?? []) : rules),
+      migration,
       accounts: accounts ?? [],
       categories: categories ?? [],
       rules,
@@ -93,7 +167,7 @@ export function FinanceProvider({ children }: PropsWithChildren) {
       setupError,
       retrySetup,
     };
-  }, [store, profile, accounts, categories, rules, setupError, retrySetup]);
+  }, [store, root, profile, shared, businesses, docs, migration, accounts, categories, categoriesBySpace, rules, rulesBySpace, setupError, retrySetup]);
 
   if (!value) return null;
   return <FinanceContext.Provider value={value}>{children}</FinanceContext.Provider>;
@@ -190,9 +264,8 @@ export function useReceiptTaxes(transactions: Transaction[] | null): ReceiptTaxe
  * category totals; `rows` has them whole, for double charges and monthly bills (householdTransactions).
  */
 export function useBudgetTransactions(transactions: Transaction[] | null) {
-  const { accountsById, profile } = useFinance();
-  const businesses = profile?.businesses;
-  return useMemo(() => (transactions ? householdTransactions(transactions, accountsById, businesses ?? []) : null), [transactions, accountsById, businesses]);
+  const { accountsById, businesses } = useFinance();
+  return useMemo(() => (transactions ? householdTransactions(transactions, accountsById, businesses) : null), [transactions, accountsById, businesses]);
 }
 
 /**
@@ -242,8 +315,7 @@ const PLAN_HISTORY_MONTHS = 6;
  * for having no other side (unlinkedTransfers), so the tab can say so. Null while loading.
  */
 export function usePlan(horizonDays: number, withEveryday: boolean) {
-  const { accounts, accountsById, categories, profile } = useFinance();
-  const businesses = useMemo(() => profile?.businesses ?? [], [profile]);
+  const { accounts, accountsById, categories, profile, businesses } = useFinance();
   const registration = profile?.hst;
   const today = todayISO();
   const range = useMemo(() => {
@@ -333,10 +405,10 @@ export interface InvoiceData {
 
 /**
  * Every business's synced invoices and their payments; null while loading.
- * Only the profile's businesses': a deleted business's stay stored (the app can't delete them) but aren't shown.
+ * Only the user's businesses': in legacy mode a deleted business's stay stored (the app can't delete them) but aren't shown.
  */
 export function useInvoiceData(): InvoiceData | null {
-  const { store, profile } = useFinance();
+  const { store, businesses } = useFinance();
   const [invoices, setInvoices] = useState<Invoice[] | null>(null);
   const [payments, setPayments] = useState<InvoicePayment[] | null>(null);
   // The store whose watch failed: a new one (signing in again) starts afresh.
@@ -346,11 +418,10 @@ export function useInvoiceData(): InvoiceData | null {
     const subs = [store.watchInvoices(setInvoices, failed), store.watchInvoicePayments(setPayments, failed)];
     return () => subs.forEach((unsub) => unsub());
   }, [store]);
-  const businesses = profile?.businesses;
   const failed = failedStore === store;
   return useMemo(() => {
     if (!invoices || !payments) return null;
-    const ids = new Set((businesses ?? []).map((b) => b.id));
+    const ids = new Set(businesses.map((b) => b.id));
     const own = <T extends { businessId: string }>(rows: T[]) => rows.filter((r) => ids.has(r.businessId));
     return { invoices: own(invoices), payments: own(payments), failed };
   }, [invoices, payments, businesses, failed]);
@@ -365,7 +436,7 @@ const INVOICE_DEFAULT_DAYS = 90;
  * Null while loading.
  */
 export function useInvoiceReview(businessId: string | undefined) {
-  const { accountsById, categories, profile } = useFinance();
+  const { accountsById, categories, businesses } = useFinance();
   const data = useInvoiceData();
   const today = todayISO();
   const from = useMemo(() => {
@@ -378,8 +449,8 @@ export function useInvoiceReview(businessId: string | undefined) {
   }, [data, businessId, today]);
   // Nothing to start from yet: an empty range far in the future rather than a hook called conditionally.
   const transactions = useTransactions(from ? { from, to: '9999-12-31' } : { from: '9999-12-31', to: '9999-12-31' });
-  const businesses = profile?.businesses;
-  const dismissed = profile?.dismissedPaymentChecks;
+  // The business's own on layout 2; in legacy mode the profile's (every business's, by key).
+  const dismissed = businesses.find((b) => b.id === businessId)?.dismissedPaymentChecks;
   const review = useMemo(() => {
     if (!data || !transactions || !businessId) return null;
     return reviewInvoices({
@@ -388,7 +459,7 @@ export function useInvoiceReview(businessId: string | undefined) {
       payments: data.payments,
       transactions,
       accountsById,
-      businesses: businesses ?? [],
+      businesses,
       categories,
       dismissedPayments: dismissed,
       today,

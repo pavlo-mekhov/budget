@@ -107,12 +107,12 @@ export function CategoryPicker({
 export function TransactionRow({ transaction, onPress, showDate }: { transaction: Transaction; onPress: () => void; showDate?: boolean }) {
   const theme = useTheme();
   const { isWide } = useBreakpoint();
-  const { accountsById, categoriesById, profile } = useFinance();
+  const { accountsById, categoriesById, businesses } = useFinance();
   const [hovered, setHovered] = useState(false);
   const account = accountsById.get(transaction.accountId);
   // Personal money on a business's category needs one, as the budget counts it; a split, if any part does.
   const split = isSplit(transaction);
-  const needs = rowNeedsCategory(transaction, categoriesById, accountsById, profile?.businesses ?? []);
+  const needs = rowNeedsCategory(transaction, categoriesById, accountsById, businesses);
   const category = needs || split ? undefined : categoriesById.get(transaction.categoryId!);
   const isIncome = transaction.amountCents > 0;
 
@@ -191,8 +191,7 @@ export function TransactionEditor(props: TransactionEditorProps) {
 }
 
 function TransactionForm({ visible, transaction, onClose, defaultAccountId, siblings = [] }: TransactionEditorProps) {
-  const { store, accounts, accountsById, categories, categoriesById, profile } = useFinance();
-  const businesses = profile?.businesses ?? [];
+  const { store, accounts, accountsById, categories, categoriesById, businesses } = useFinance();
   const [confirmFooter, confirm] = useSheetConfirm();
   const [description, setDescription] = useState(transaction?.description ?? '');
   const [amount, setAmount] = useState(transaction ? centsToInput(transaction.amountCents) : '');
@@ -237,8 +236,8 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   };
   const matching = useMemo(() => {
     if (!transaction || !categoryChanged || !remember || cleanPattern.length < 3) return [];
-    return rowsToRefile(siblings, transaction, cleanPattern, owner || null, accountsById, profile?.businesses ?? []);
-  }, [categoryChanged, remember, cleanPattern, siblings, transaction, accountsById, profile?.businesses, owner]);
+    return rowsToRefile(siblings, transaction, cleanPattern, owner || null, accountsById, businesses);
+  }, [categoryChanged, remember, cleanPattern, siblings, transaction, accountsById, businesses, owner]);
 
   async function save() {
     const cents = parseUserMoney(amount);
@@ -273,8 +272,9 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
           ...splitPatch,
         });
         if (categoryChanged && remember && cleanPattern.length >= 3) {
-          // Saved for the side its category is on, next to the other side's rule for this merchant.
-          await store.saveRule(cleanPattern, categoryId!, ruleSide(categoryId!, categoriesById));
+          // Saved for the side its category is on, next to the other side's rule for this merchant; with a business's
+          // money, in its space (shared businesses).
+          await store.saveRule(cleanPattern, categoryId!, ruleSide(categoryId!, categoriesById), owner || null);
           if (matching.length) await store.recategorize(matching.map((t) => t.id), categoryId);
         }
       } else {
@@ -474,8 +474,7 @@ function toSplits(parts: PartDraft[], direction: 'out' | 'in'): Split[] {
 
 /** A row's parts, each with an amount, a category and (with a business) whose money it is. */
 function SplitParts({ parts, onChange, rowOwner, totalCents, onUnsplit }: { parts: PartDraft[]; onChange: (parts: PartDraft[]) => void; rowOwner: string; totalCents: number; onUnsplit: () => void }) {
-  const { profile, categoriesById } = useFinance();
-  const businesses = profile?.businesses ?? [];
+  const { categoriesById, businesses } = useFinance();
   const left = remainder(parts.map((p) => ({ amountCents: parseUserMoney(p.amount) ?? 0 })), totalCents);
   const update = (i: number, patch: Partial<PartDraft>) => onChange(parts.map((p, j) => (j === i ? { ...p, ...patch } : p)));
   return (
@@ -542,8 +541,8 @@ export function AccountEditor(props: AccountEditorProps) {
 }
 
 function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: AccountEditorProps) {
-  const { store, profile } = useFinance();
-  const businesses = profile?.businesses ?? [];
+  const { store, businesses, shared } = useFinance();
+  const [confirmFooter, confirm] = useSheetConfirm();
   const [name, setName] = useState(account?.name ?? '');
   const [institution, setInstitution] = useState(account?.institution ?? '');
   // '' = personal. A business deleted since shows as personal.
@@ -566,6 +565,17 @@ function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: Ac
     const cents = balance.trim() ? parseUserMoney(balance) : 0;
     if (cents == null) return setError('Balance should be a number, like 1250.00.');
     const balanceCents = editedBalanceToSave(account, editedBalanceCents(cents, balanceNegative), balanceTouched);
+    // Shared businesses: another owner means another space, and the account moves there with all its money.
+    const before = account?.businessId && businesses.some((b) => b.id === account.businessId) ? account.businessId : '';
+    if (account && shared && businessId !== before) {
+      const to = businesses.find((b) => b.id === businessId);
+      const ok = await confirm({
+        title: `Move ${account.name} to ${to ? to.name : 'your personal accounts'}?`,
+        message: `Its transactions, imports and receipts move with it${to ? `, and anyone ${to.name} is shared with will see them` : ''}. It takes a moment.`,
+        confirmLabel: 'Move it',
+      });
+      if (!ok) return;
+    }
     setSaving(true);
     try {
       const id = await store.saveAccount({
@@ -593,10 +603,12 @@ function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: Ac
       onClose={onClose}
       title={account ? 'Edit account' : 'Add account'}
       footer={
-        <>
-          <Button label="Cancel" onPress={onClose} />
-          <Button label="Save" variant="primary" onPress={save} loading={saving} />
-        </>
+        confirmFooter ?? (
+          <>
+            <Button label="Cancel" onPress={onClose} />
+            <Button label="Save" variant="primary" onPress={save} loading={saving} />
+          </>
+        )
       }>
       <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Everyday Chequing" />
       <TextField label="Bank or institution" value={institution} onChangeText={setInstitution} placeholder="e.g. TD, RBC, Wealthsimple" />

@@ -37,13 +37,12 @@ const balance = (cents: number) => (cents < 0 ? signed(cents) : money(cents));
  * estimate.
  */
 export default function PlanScreen() {
-  const { accounts, profile, store } = useFinance();
+  const { accounts, profile, store, businesses } = useFinance();
   const { isWide } = useBreakpoint();
   const [horizon, setHorizon] = useState<Horizon>(30);
   const [withEveryday, setWithEveryday] = useState(true);
   const plan = usePlan(horizon, withEveryday);
   const [error, setError] = useState<string | null>(null);
-  const businesses = profile?.businesses ?? [];
 
   if (accounts.length === 0) {
     return (

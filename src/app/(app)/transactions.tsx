@@ -23,8 +23,7 @@ export default function TransactionsScreen() {
   const navigation = useNavigation<NavigationProp<{ transactions: { filter?: string; month?: string } }>>();
   const theme = useTheme();
   const { isWide, isCompact } = useBreakpoint();
-  const { accounts, accountsById, categoriesById, profile } = useFinance();
-  const businesses = profile?.businesses;
+  const { accounts, accountsById, categoriesById, businesses } = useFinance();
   const [month, setMonth] = useState(() => (params.month && /^\d{4}-\d{2}$/.test(params.month) ? params.month : monthKey(todayISO())));
   const [filter, setFilter] = useState<Filter>(params.filter === 'uncategorized' ? 'uncategorized' : 'all');
   const [selectedAccountFilter, setAccountFilter] = useState<string>('all');

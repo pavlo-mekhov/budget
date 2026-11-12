@@ -1,11 +1,12 @@
 import { TabList, TabSlot, TabTrigger, Tabs, type TabListProps, type TabTriggerSlotProps } from 'expo-router/ui';
 import { forwardRef, useState, type ReactNode } from 'react';
-import { Pressable, ScrollView, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { APP_NAME } from '@/constants/app';
 import { Radius, Spacing } from '@/constants/theme';
 import { useAuth } from '@/data/auth';
+import { migrationRunning } from '@/data/business-actions';
 import { useFinance } from '@/data/finance';
 import { useOpenSharedFiles } from '@/data/pwa';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
@@ -23,7 +24,8 @@ import { Badge, Button } from './ui';
 export function AppShell() {
   const { hasSidebar } = useBreakpoint();
   const variant = hasSidebar ? 'sidebar' : 'bar';
-  const hasBusiness = !!useFinance().profile?.businesses?.length;
+  const { businesses, migration } = useFinance();
+  const hasBusiness = businesses.length > 0;
   // Web: files shared to the app while signed out wait until now.
   useOpenSharedFiles();
 
@@ -74,7 +76,29 @@ export function AppShell() {
         </NavContainer>
       </TabList>
       <TabSlot style={styles.flex} />
+      {migration && migrationRunning(migration) ? <MigrationScreen step={migration.step} /> : null}
     </Tabs>
+  );
+}
+
+/**
+ * Over every screen while the businesses are moved into spaces of their own (migrateToSharedBusinesses): a change
+ * made meanwhile might land in the old copy after it's been copied, and be left behind. On every device signed in,
+ * as it follows the migration's progress document.
+ */
+function MigrationScreen({ step }: { step: string }) {
+  const theme = useTheme();
+  return (
+    <View style={[StyleSheet.absoluteFill, styles.migrating, { backgroundColor: theme.background }]} accessibilityRole="alert" accessibilityLiveRegion="polite">
+      <ActivityIndicator color={theme.text} />
+      <ThemedText type="subtitle">Moving your businesses</ThemedText>
+      <ThemedText type="small" themeColor="textSecondary" style={{ textAlign: 'center' }}>
+        {step || 'Starting…'}
+      </ThemedText>
+      <ThemedText type="small" themeColor="textSecondary" style={{ textAlign: 'center', maxWidth: 420 }}>
+        Each business is getting a space of its own. Nothing is deleted, and the app picks up where you were once it’s done.
+      </ThemedText>
+    </View>
   );
 }
 
@@ -188,6 +212,7 @@ const NavItem = forwardRef<View, NavItemProps>(function NavItem(
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
+  migrating: { alignItems: 'center', justifyContent: 'center', gap: Spacing.three, padding: Spacing.four, zIndex: 10 },
   bar: {
     flexDirection: 'row',
     borderTopWidth: StyleSheet.hairlineWidth,

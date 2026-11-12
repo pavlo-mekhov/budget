@@ -228,6 +228,12 @@ export interface Transaction {
   /** The other side of this transfer between the user's own accounts. */
   transferId?: string | null;
   /**
+   * Whose money the other side of this linked transfer is: a business's ID, or null for personal. Written by every
+   * link (and the shared-business migration, for pairs whose sides it put in different spaces), so someone who can
+   * see only one side still tells a draw from a move between the business's own accounts. Unset: look the other side up.
+   */
+  transferOwner?: string | null;
+  /**
    * Its category before linking filed it as a transfer (null: uncategorized), put back on unlinking.
    * Written by every link; unset on links made before it existed.
    */
@@ -306,6 +312,12 @@ export interface Profile {
   dismissedPaymentChecks?: string[];
   /** The receipt log's categories (receipt-log.ts), in order. Unset: DEFAULT_RECEIPT_CATEGORIES. */
   receiptCategories?: ReceiptLogCategory[];
+  /**
+   * Where the user's businesses live. 2: each in its own space, businesses/{id} (shared businesses; `businesses`
+   * above is then the old copy, until cleanupLegacyBusinessData removes it). Unset or 1: in the profile and under
+   * users/{uid}, as before shared businesses (legacy), when `businesses` has any; with none, the same as 2.
+   */
+  layout?: 1 | 2;
   createdAt: number;
 }
 
@@ -319,6 +331,82 @@ export const MAX_DISMISSED_PAYMENT_CHECKS = 500;
 export function ownNamesOf(profile: Pick<Profile, 'displayName' | 'ownNames'> | null): string[] {
   return profile ? [profile.displayName, ...(profile.ownNames ?? [])].filter((n) => n.trim()) : [];
 }
+
+/**
+ * Shared businesses. A business is a space of its own, businesses/{id}, with the same collections as a user's
+ * (accounts, transactions, imports, categories, rules, receipts, invoices, invoicePayments). Its owner, and the
+ * people they let in, reach it from their own accounts. Only the Cloud Functions change who's a member.
+ */
+export type Role = 'owner' | 'editor' | 'viewer';
+
+/** Someone who can open a business, and how far (businesses/{id}.members[uid]). */
+export interface Member {
+  role: Role;
+  email: string | null;
+  name: string;
+  /** When they got access (ms). */
+  since: number;
+  /** The uid who let them in (the owner's own, for the owner). */
+  addedBy: string;
+}
+
+/** An invitation to a business (businesses/{id}/invites/{inviteId}), for the person with that email to accept. */
+export interface Invite {
+  id: string;
+  businessId: string;
+  /** Lowercase. Only someone signed in with this verified address can accept it. */
+  email: string;
+  role: Exclude<Role, 'owner'>;
+  businessName: string;
+  invitedBy: string;
+  invitedByName: string;
+  createdAt: number;
+  expiresAt: number;
+  status: 'pending' | 'accepted' | 'revoked';
+  acceptedBy?: string;
+}
+
+/**
+ * A business's document, businesses/{id}: its settings (as Business), whose it is and who else can open it.
+ * `members`, `memberUids`, `ownerUid`, `status` and the rest below `hst` are written by the functions only.
+ */
+export interface BusinessDoc extends Business {
+  ownerUid: string;
+  ownerName: string;
+  /** The owner's display name and other names, so anyone's import of an e-Transfer to or from them sees a transfer. */
+  ownerNames: string[];
+  members: Record<string, Member>;
+  /** The members' uids, for the "my businesses" query (Firestore can't query a map's keys). */
+  memberUids: string[];
+  /** The owner's GST/HST registration, copied from their profile (it's the person's, not the business's). Null: not registered. */
+  hst: HstRegistration | null;
+  /** How many businesses the owner's registration covers, so a member who sees fewer knows the return covers more. */
+  registrationCovers: number;
+  /** As Profile.dismissedPaymentChecks, for this business's payments (moved here from the profile). */
+  dismissedPaymentChecks?: string[];
+  /** 'migrating' while migrateToSharedBusinesses copies it, then 'active'; 'rolledBack' once copied back to the profile. */
+  status: 'migrating' | 'active' | 'rolledBack';
+  createdAt: number;
+  /** The uid whose profile it was copied from, when the migration made it. */
+  migratedFrom?: string;
+  schema: 1;
+}
+
+/**
+ * A business as the signed-in user sees it: its settings, their role in it, and whose it is. In legacy mode
+ * (Profile.layout unset, businesses in the profile) every business is the user's own: role 'owner', not shared.
+ */
+export type BusinessAccess = Business & {
+  role: Role;
+  ownerUid: string;
+  ownerName: string;
+  /** The owner's GST/HST registration. Null: not registered. */
+  hst: HstRegistration | null;
+  /** Someone else's business, shared with this user. */
+  shared: boolean;
+  /** Payment checks dismissed on the Invoices screen: the business's own on layout 2, the profile's in legacy mode. */
+  dismissedPaymentChecks?: string[];
+};
 
 export interface DateRange {
   /** inclusive, "YYYY-MM-DD" */

@@ -24,7 +24,7 @@ function widen({ from, to }: DateRange): DateRange {
  * leave the budget: a card payment isn't spending, and money from savings isn't income.
  */
 export function TransfersReview({ range }: { range: DateRange }) {
-  const { accounts, accountsById, categories, profile, store } = useFinance();
+  const { accounts, accountsById, categories, profile, store, businesses, shared } = useFinance();
   const wide = useMemo(() => widen(range), [range]);
   const transactions = useTransactions(wide);
   const [busy, setBusy] = useState<string | null>(null);
@@ -78,7 +78,7 @@ export function TransfersReview({ range }: { range: DateRange }) {
                 <Side t={item.pair.out} />
                 <Side t={item.pair.in} />
                 <View style={styles.actions}>
-                  <Button size="sm" variant="primary" icon="check" label="Link as a transfer" loading={busy === key} disabled={!!busy} onPress={() => run(key, () => linkPair(store, item.pair, accountsById, categories, profile?.businesses ?? []))} />
+                  <Button size="sm" variant="primary" icon="check" label="Link as a transfer" loading={busy === key} disabled={!!busy} onPress={() => run(key, () => linkPair(store, item.pair, accountsById, categories, businesses, { shared }))} />
                   <Button size="sm" variant="ghost" label="Not a transfer" disabled={!!busy} onPress={() => run(key, () => markNotPair(store, item.pair))} />
                 </View>
               </>
@@ -97,7 +97,7 @@ export function TransfersReview({ range }: { range: DateRange }) {
                     disabled={!!busy}
                     onChange={(id) => {
                       const target = accountsById.get(id);
-                      if (target) void run(key, () => addOtherSide(store, item.t, target, accountsById, categories, profile?.businesses ?? [])).then(() => setSideFor(null));
+                      if (target) void run(key, () => addOtherSide(store, item.t, target, accountsById, categories, businesses, { shared })).then(() => setSideFor(null));
                     }}
                   />
                 ) : null}

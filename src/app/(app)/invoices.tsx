@@ -8,6 +8,7 @@ import { ThemedText } from '@/components/themed-text';
 import { Badge, Button, Card, ChipGroup, Divider, EmptyState, InlineError, Screen } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
 import { useAuth } from '@/data/auth';
+import { dismissBusinessPaymentCheck } from '@/data/business-actions';
 import { useFinance, useInvoiceReview } from '@/data/finance';
 import {
   confirmMatch,
@@ -37,10 +38,9 @@ const METHOD_LABELS: Record<PaymentMethod, string> = { etransfer: 'e-Transfer', 
  */
 export default function InvoicesScreen() {
   const { mode } = useAuth();
-  const { profile, store } = useFinance();
+  const { profile, store, sharing, shared, businesses } = useFinance();
   const params = useLocalSearchParams<{ b?: string }>();
   const navigation = useNavigation<NavigationProp<{ invoices: { b?: string } }>>();
-  const businesses = useMemo(() => profile?.businesses ?? [], [profile]);
   const [selected, setSelected] = useState<string | null>(typeof params.b === 'string' ? params.b : null);
   // The Business tab's link can arrive while this screen is already mounted (as on the Transactions tab): a new
   // ?b= picks that business, during render.
@@ -178,7 +178,7 @@ export default function InvoicesScreen() {
                       </View>
                     ))}
                     <View style={styles.actions}>
-                      <Button size="sm" variant="ghost" label="Dismiss: no deposit here" disabled={!!busy} onPress={() => run(`p|${x.payment.id}`, () => dismissPaymentCheck(store, profile, x.payment))} />
+                      <Button size="sm" variant="ghost" label="Dismiss: no deposit here" disabled={!!busy} onPress={() => run(`p|${x.payment.id}`, () => (shared ? dismissBusinessPaymentCheck(sharing, business, x.payment) : dismissPaymentCheck(store, profile, x.payment)))} />
                     </View>
                   </>
                 )}

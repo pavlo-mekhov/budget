@@ -176,9 +176,14 @@ export function summarizeBusiness(
       // transfers are the owner's, as the business's money only moves between its own accounts or to them.
       // Linked with the other side not here (its date edited beyond MAX_TRANSFER_DAYS): counted as inside
       // the business. Draws and contributions aren't income or expenses, so leaving one out changes no tax
-      // line, while guessing "the owner's" would show a transfer between its own accounts as a draw.
+      // line, while guessing "the owner's" would show a transfer between its own accounts as a draw. A side that
+      // says whose the other is (transferOwner: shared businesses, where a member may not see the owner's side) is taken at its word.
       const other = t.transferId ? byId.get(t.transferId) : undefined;
-      const internal = t.transferId ? !other || owner(other) === businessId : category?.id === 'cc-payment';
+      const internal = t.transferId
+        ? t.transferOwner !== undefined
+          ? t.transferOwner === businessId
+          : !other || owner(other) === businessId
+        : category?.id === 'cc-payment';
       if (internal) continue;
       if (t.amountCents > 0) s.contributionsCents += t.amountCents;
       else s.drawsCents -= t.amountCents;

@@ -18,9 +18,9 @@ import { SaveErrorBanner } from '@/components/save-error';
 
 import { buildDemoData } from './demo-data';
 import { clearCacheAndReload, clearCacheAtStart, getFirebase, isFirebaseConfigured } from './firebase';
-import { createFirestoreStore } from './firestore-store';
-import { clearDemoData, createMemoryStore } from './memory-store';
-import type { FinanceStore } from './store';
+import { createFirestoreRoot } from './firestore-store';
+import { clearDemoData, createMemoryRoot } from './memory-store';
+import type { FinanceRoot } from './store';
 
 export interface AppUser {
   uid: string;
@@ -36,7 +36,8 @@ interface AuthContextValue {
   status: AuthStatus;
   user: AppUser | null;
   mode: 'firebase' | 'demo' | null;
-  store: FinanceStore | null;
+  /** The signed-in user's spaces and the shared-business calls; FinanceProvider merges them into one store. */
+  root: FinanceRoot | null;
   firebaseReady: boolean;
   signInWithEmail(email: string, password: string): Promise<void>;
   signUpWithEmail(name: string, email: string, password: string): Promise<void>;
@@ -132,9 +133,9 @@ export function AuthProvider({ children }: PropsWithChildren) {
   const status: AuthStatus = demo ? 'signedIn' : firebaseLoading ? 'loading' : firebaseUser ? 'signedIn' : 'signedOut';
 
   const uid = user?.uid;
-  const store = useMemo<FinanceStore | null>(() => {
+  const root = useMemo<FinanceRoot | null>(() => {
     if (!uid) return null;
-    if (demo) return createMemoryStore(() => buildDemoData());
+    if (demo) return createMemoryRoot(() => buildDemoData(), uid);
     // Not once signed out: the writes then wait for this user to sign in again.
     const stillSignedIn = () => getFirebase().auth.currentUser?.uid === uid;
     // On iOS and Android, Firestore queues writes in memory only (the web keeps them in IndexedDB), so closing
@@ -155,7 +156,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
       if (Platform.OS === 'web') setRejected(message);
       else Alert.alert('Not saved', message);
     };
-    return createFirestoreStore(getFirebase().db, uid, { onUnsynced, onRejected }, getFirebase().app);
+    return createFirestoreRoot(getFirebase().db, uid, { onUnsynced, onRejected }, getFirebase().app);
   }, [uid, demo]);
 
   const signInWithEmail = useCallback(async (email: string, password: string) => {
@@ -222,7 +223,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
       status,
       user,
       mode,
-      store,
+      root,
       firebaseReady: isFirebaseConfigured,
       signInWithEmail,
       signUpWithEmail,
@@ -231,7 +232,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
       enterDemo,
       signOut,
     }),
-    [status, user, mode, store, signInWithEmail, signUpWithEmail, signInWithGoogle, resetPassword, enterDemo, signOut]
+    [status, user, mode, root, signInWithEmail, signUpWithEmail, signInWithGoogle, resetPassword, enterDemo, signOut]
   );
 
   return (

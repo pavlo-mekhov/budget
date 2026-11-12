@@ -31,8 +31,7 @@ const NO_INVOICES: InvoiceData = { invoices: [], payments: [], failed: false };
  */
 export default function BusinessScreen() {
   const theme = useTheme();
-  const { accountsById, categories, profile, store } = useFinance();
-  const businesses = useMemo(() => profile?.businesses ?? [], [profile]);
+  const { accountsById, categories, categoriesOf, profile, store, businesses } = useFinance();
   // GST/HST registration is the user's, covering every business.
   const registration = profile?.hst;
   const registered = !!registration?.registered;
@@ -73,12 +72,14 @@ export default function BusinessScreen() {
     () => (registered && parts && receipts && invoices ? hstRows(parts, categories, accountsById, businesses, registration, year, receipts, invoices, payments) : null),
     [registered, registration, parts, receipts, invoices, payments, categories, accountsById, businesses, year]
   );
+  // Its own space's category definitions (shared businesses), then the personal ones.
+  const businessCategories = useMemo(() => (business ? categoriesOf(business.id) : categories), [business, categoriesOf, categories]);
   const summary = useMemo(
     () =>
       business && parts && invoices && (!registered || hst)
-        ? summarizeBusiness(parts, categories, accountsById, businesses, business.id, year, { hst: hst ?? undefined, invoices, payments })
+        ? summarizeBusiness(parts, businessCategories, accountsById, businesses, business.id, year, { hst: hst ?? undefined, invoices, payments })
         : null,
-    [business, registered, parts, hst, invoices, payments, categories, accountsById, businesses, year]
+    [business, registered, parts, hst, invoices, payments, businessCategories, accountsById, businesses, year]
   );
   const supplier = useMemo(
     () => (!registered && parts && invoices ? smallSupplier(parts, categories, accountsById, businesses, registration, year, todayISO(), invoices, payments) : null),

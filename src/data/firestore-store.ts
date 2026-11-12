@@ -35,7 +35,9 @@ import { assertRowId } from '@/lib/splits';
 import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
 import { rejectedWriteMessage } from '@/lib/write-errors';
 
-import type { FinanceStore } from './store';
+import { createFirestoreSharing } from './sharing';
+import { PERSONAL, spaceBase, type PersonalStore, type SpaceKey, type SpaceStore } from './space-store';
+import type { FinanceRoot } from './store';
 
 /** Where the Cloud Functions run (functions/src/index.ts), next to the database. */
 const FUNCTIONS_REGION = 'northamerica-northeast2';
@@ -89,15 +91,45 @@ export interface WriteNotices {
 }
 
 /**
- * All data lives under users/{uid}/… so security rules can simply require
- * request.auth.uid == uid. See firestore.rules.
+ * The signed-in user's session: their own space, any business's space by ID (one store each, made once), and the
+ * shared-business calls. FinanceProvider merges the spaces it can open (merged-store.ts).
  */
-export function createFirestoreStore(db: Firestore, uid: string, notices: WriteNotices = {}, app?: FirebaseApp): FinanceStore {
+export function createFirestoreRoot(db: Firestore, uid: string, notices: WriteNotices = {}, app?: FirebaseApp): FinanceRoot {
+  const spaces = new Map<string, SpaceStore>();
+  return {
+    uid,
+    personal: createFirestoreStore(db, uid, notices, app),
+    spaceFor(businessId) {
+      let store = spaces.get(businessId);
+      if (!store) spaces.set(businessId, (store = createFirestoreStore(db, uid, notices, app, businessId)));
+      return store;
+    },
+    sharing: createFirestoreSharing(db, uid, notices, app),
+  };
+}
+
+/**
+ * One space's store: the user's own data under users/{uid}, or with `space`, a business's under businesses/{id}
+ * (space-store.ts). Security rules let the user into the first, and into a business's as far as their role there
+ * allows. See firestore.rules. The profile and the receipt log are only ever the user's own.
+ */
+export function createFirestoreStore(db: Firestore, uid: string, notices: WriteNotices = {}, app?: FirebaseApp, space: SpaceKey = PERSONAL): PersonalStore {
   const userRef = doc(db, 'users', uid);
+  const base = spaceBase(uid, space);
+  const businessSpace = space !== PERSONAL;
   const col = (
     name: 'accounts' | 'categories' | 'rules' | 'transactions' | 'imports' | 'receipts' | 'invoices' | 'invoicePayments' | 'webhookSecrets' | 'receiptLog'
   ) =>
-    collection(db, 'users', uid, name);
+    collection(db, base, name);
+  // A business's space can close to the user (they're removed from it): its watches then show it as empty, rather
+  // than leave the merged view waiting for it. Their own space's watches are as they always were.
+  const spaceFailed = <T,>(what: string, cb: (rows: T[]) => void) =>
+    businessSpace
+      ? (e: unknown) => {
+          console.error(`Watching a business's ${what} failed`, e);
+          cb([]);
+        }
+      : undefined;
   const { onUnsynced, onRejected } = notices;
   let unsyncedNoticed = false;
 
@@ -192,6 +224,9 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       });
   }
 
+  /** A business's invoice sync secret: businesses/{id}/secrets/webhook in its own space, users/{uid}/webhookSecrets/{id} before. */
+  const secretRef = (businessId: string) => (businessSpace ? doc(db, base, 'secrets', 'webhook') : doc(col('webhookSecrets'), businessId));
+
   function receiptLogData(e: Omit<ReceiptLogEntry, 'id'>) {
     if (!isValidEntry(e)) throw new Error('That receipt can’t be saved: check the year and the amount.');
     return { year: e.year, categoryId: e.categoryId, cents: e.cents, createdAt: e.createdAt };
@@ -202,7 +237,8 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       const snap = await getDoc(userRef);
       if (snap.exists()) return;
       const batch = writeBatch(db);
-      const profile: Profile = { displayName, monthlyIncomeCents: null, targets: DEFAULT_TARGETS, createdAt: Date.now() };
+      // A new user's businesses start in spaces of their own (shared businesses): there's nothing to migrate.
+      const profile: Profile = { displayName, monthlyIncomeCents: null, targets: DEFAULT_TARGETS, layout: 2, createdAt: Date.now() };
       batch.set(userRef, profile);
       for (const c of defaultCategories()) {
         const { id, ...data } = c;
@@ -215,20 +251,25 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       return onSnapshot(userRef, (s) => cb(s.exists() ? (s.data() as Profile) : null));
     },
     watchAccounts(cb) {
-      return onSnapshot(query(col('accounts'), orderBy('createdAt')), (s) => cb(s.docs.map((d) => fromDoc<Account>(d))));
+      return onSnapshot(query(col('accounts'), orderBy('createdAt')), (s) => cb(s.docs.map((d) => fromDoc<Account>(d))), spaceFailed('accounts', cb));
     },
     watchCategories(cb) {
-      return onSnapshot(query(col('categories'), orderBy('order')), (s) => cb(s.docs.map((d) => fromDoc<Category>(d))));
+      return onSnapshot(query(col('categories'), orderBy('order')), (s) => cb(s.docs.map((d) => fromDoc<Category>(d))), spaceFailed('categories', cb));
     },
     watchRules(cb) {
-      return onSnapshot(col('rules'), (s) => cb(s.docs.map((d) => fromDoc<Rule>(d))));
+      return onSnapshot(col('rules'), (s) => cb(s.docs.map((d) => fromDoc<Rule>(d))), spaceFailed('rules', cb));
     },
     watchImports(cb) {
-      return onSnapshot(query(col('imports'), orderBy('createdAt', 'desc')), (s) => cb(s.docs.map((d) => fromDoc<ImportBatch>(d))));
+      return onSnapshot(query(col('imports'), orderBy('createdAt', 'desc')), (s) => cb(s.docs.map((d) => fromDoc<ImportBatch>(d))), spaceFailed('imports', cb));
     },
     watchTransactions(range: DateRange, cb) {
       const q = query(col('transactions'), where('date', '>=', range.from), where('date', '<=', range.to), orderBy('date', 'desc'));
-      return onSnapshot(q, (s) => cb(s.docs.map((d) => fromDoc<Transaction>(d))));
+      return onSnapshot(q, (s) => cb(s.docs.map((d) => fromDoc<Transaction>(d))), spaceFailed('transactions', cb));
+    },
+    async getTransaction(id) {
+      assertRowId(id);
+      const snap = await getDoc(doc(col('transactions'), id));
+      return snap.exists() ? ({ id: snap.id, ...snap.data() } as Transaction) : null;
     },
     async getTransactionsOn(dates) {
       // Only one field filtered, so the automatic single-field index serves it (no composite index).
@@ -356,7 +397,7 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       if (!app) throw new Error('Reading receipts needs a signed-in account.');
       assertRowId(transactionId);
       const receiptId = randomId();
-      const path = `users/${uid}/receipts/${receiptId}`;
+      const path = `${base}/receipts/${receiptId}`;
       try {
         await uploadBytes(ref(getStorage(app), path), file.blob, { contentType: file.contentType });
         // Awaited: the function reads it from the server. The function, not the app, links the transaction to
@@ -364,7 +405,7 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
         // earlier receipt linked.
         await setDoc(doc(col('receipts'), receiptId), { transactionId, path, contentType: file.contentType, status: 'pending', createdAt: Date.now() });
         // Longer than the function's own 300 s limit, so the app doesn't give up on a read that's still going.
-        const { data } = await httpsCallable(getFunctions(app, FUNCTIONS_REGION), 'readReceipt', { timeout: 310_000 })({ receiptId });
+        const { data } = await httpsCallable(getFunctions(app, FUNCTIONS_REGION), 'readReceipt', { timeout: 310_000 })(businessSpace ? { receiptId, businessId: space } : { receiptId });
         const result = parseReceiptResult((data as { result?: unknown } | null)?.result);
         if (!result) throw new Error('The receipt couldn’t be read. Try a clearer photo.');
         return { receiptId, result };
@@ -400,7 +441,7 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
     async receiptUrl(receiptId) {
       if (!app) return null;
       try {
-        return await getDownloadURL(ref(getStorage(app), `users/${uid}/receipts/${receiptId}`));
+        return await getDownloadURL(ref(getStorage(app), `${base}/receipts/${receiptId}`));
       } catch {
         return null;
       }
@@ -414,11 +455,12 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
     watchInvoicePayments: (cb, onError) => watchAll<InvoicePayment>('invoicePayments', cb, onError),
     invoiceWebhookUrl(businessId) {
       const projectId = db.app.options.projectId;
-      return projectId ? webhookUrl(projectId, uid, businessId, FUNCTIONS_REGION) : null;
+      // A business in a space of its own is found by its ID alone; one still in the profile, by whose it is too.
+      return projectId ? webhookUrl(projectId, businessId, FUNCTIONS_REGION, businessSpace ? undefined : uid) : null;
     },
     async setWebhookSecret(businessId, secret) {
       // Awaited, unlike other writes: a secret shown but never stored would make every request fail.
-      const write = setDoc(doc(col('webhookSecrets'), businessId), { secret, createdAt: Date.now() });
+      const write = setDoc(secretRef(businessId), { secret, createdAt: Date.now() });
       let timer: ReturnType<typeof setTimeout> | undefined;
       const timeout = new Promise<never>((_, reject) => {
         timer = setTimeout(
@@ -433,7 +475,7 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       }
     },
     async deleteWebhookSecret(businessId) {
-      inBackground(deleteDoc(doc(col('webhookSecrets'), businessId)), 'delete the invoice sync secret');
+      inBackground(deleteDoc(secretRef(businessId)), 'delete the invoice sync secret');
     },
 
     watchReceiptLog(cb, onError) {

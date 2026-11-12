@@ -156,4 +156,23 @@ describe('summarizeBusiness', () => {
     expect(s.onPersonalCategories).toEqual([]);
     expect([s.drawsCents, s.contributionsCents, s.revenueCents]).toEqual([100000, 300000, 0]);
   });
+
+  it('takes a side at its word on whose the other is, without the other side (a member of a shared business)', () => {
+    // The owner's personal sides aren't loaded: only the business's rows, each saying whose its other side is.
+    const s = year([
+      tx('draw', 'biz-chq', '2026-05-01', -400000, 'transfer', { transferId: 'personal-side', transferOwner: null }),
+      tx('put-in', 'biz-chq', '2026-05-02', 50000, 'transfer', { transferId: 'personal-in', transferOwner: null }),
+      tx('to-sav', 'biz-chq', '2026-05-03', -70000, 'transfer', { transferId: 'sav-side', transferOwner: 'acme' }),
+    ]);
+    expect([s.drawsCents, s.contributionsCents]).toEqual([400000, 50000]);
+    // Unset, the other side is looked up as before: missing, it's counted as inside the business.
+    expect(year([tx('draw', 'biz-chq', '2026-05-01', -400000, 'transfer', { transferId: 'personal-side' })]).drawsCents).toBe(0);
+    // Its word beats the lookup: a side moved to another space since still counts as the owner's.
+    expect(
+      year([
+        tx('draw', 'biz-chq', '2026-05-01', -400000, 'transfer', { transferId: 'other', transferOwner: null }),
+        tx('other', 'biz-sav', '2026-05-01', 400000, 'transfer', { transferId: 'draw' }),
+      ]).drawsCents
+    ).toBe(400000);
+  });
 });
