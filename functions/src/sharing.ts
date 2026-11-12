@@ -357,7 +357,7 @@ export const migrateToSharedBusinesses = onCall({ region: REGION, timeoutSeconds
 /**
  * Puts the caller's businesses back in their profile, as before the migration (README, "Shared businesses",
  * Rollback): every business space they own is copied back to users/{uid}, overwriting the old copies (so changes
- * made since are kept, and rows deleted since stay deleted), `profile.businesses` is rebuilt from the business
+ * made since are kept, and rows or a secret deleted since stay deleted), `profile.businesses` is rebuilt from the business
  * documents, and the profile goes back to layout 1. The spaces stay, 'rolledBack', until a migration starts again.
  *
  * Only on layout 2, and only the 'active' spaces: a 'migrating' one (a migration that failed) holds a partial copy,
@@ -436,7 +436,11 @@ export const rollbackSharedBusinesses = onCall({ region: REGION, timeoutSeconds:
     for (const inv of invoices) if (invoiceIsNewer(storedInvoices.get(inv.id), inv.get('updatedAt'))) ops.push((batch) => batch.set(db.doc(`${base}/invoices/${inv.id}`), inv.data()));
     const paid = new Set(myPayments.docs.map((d) => d.id));
     for (const p of payments) if (!paid.has(p.id)) ops.push((batch) => batch.set(db.doc(`${base}/invoicePayments/${p.id}`), p.data()));
-    if (secret.exists) ops.push((batch) => batch.set(db.doc(`${base}/webhookSecrets/${b}`), secret.data()!));
+    // The space's secret replaces the old copy; with none (deleted since, a leaked one say), the old copy goes too,
+    // or the legacy webhook would take the secret that was revoked.
+    const secretRef = db.doc(`${base}/webhookSecrets/${b}`);
+    if (secret.exists) ops.push((batch) => batch.set(secretRef, secret.data()!));
+    else deletes.push((batch) => batch.delete(secretRef));
   }
 
   // transferOwner is written only on layout 2: legacy mode looks the other side up, and an account's owner changed
