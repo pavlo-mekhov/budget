@@ -114,16 +114,59 @@ describe('memory store imports', () => {
   });
 });
 
+describe('memory store bulk writes', () => {
+  it('updates many rows at once, a later patch to a row winning, and tells the screens once', async () => {
+    const { store, transactions } = await setup();
+    await store.addTransactions([tx('a'), tx('b'), tx('c')]);
+    const seen: Transaction[][] = [];
+    const unsubscribe = store.watchTransactions({ from: '2026-01-01', to: '2026-12-31' }, (rows) => seen.push(rows));
+    await transactions();
+    seen.length = 0;
+    await store.updateTransactions([
+      { id: 'a', patch: { notDuplicate: true, notes: 'first' } },
+      { id: 'b', patch: { notDuplicate: true } },
+      { id: 'a', patch: { notes: 'second' } },
+    ]);
+    const rows = new Map((await transactions()).map((t) => [t.id, t]));
+    unsubscribe();
+    expect([rows.get('a'), rows.get('b'), rows.get('c')].map((t) => [t?.notDuplicate, t?.notes])).toEqual([
+      [true, 'second'],
+      [true, ''],
+      [undefined, ''],
+    ]);
+    expect(seen).toHaveLength(1);
+  });
+
+  it('frees the other side of a transfer when its row goes with an undone import', async () => {
+    const { store, transactions } = await setup();
+    await store.addTransactions([{ ...tx('v', '2026-09-03', 'visa'), amountCents: 100, transferId: 'a', categoryId: 'cc-payment', categoryBeforeTransfer: 'dining' }]);
+    const first = await store.addTransactions([{ ...tx('a'), transferId: 'v' }], batch('sep.csv'));
+    await store.undoImport(first.importId!);
+    expect(await transactions()).toEqual([expect.objectContaining({ id: 'v', transferId: null, categoryId: 'dining' })]);
+  });
+
+  it('frees the other side of a transfer when its row goes with a deleted account', async () => {
+    const { store, transactions } = await setup();
+    await store.addTransactions([{ ...tx('v', '2026-09-03', 'visa'), amountCents: 100, transferId: 'a', categoryId: 'gifts', categoryBeforeTransfer: 'dining' }, { ...tx('a'), transferId: 'v' }]);
+    await store.deleteAccount('chq');
+    // A category chosen since linking stays.
+    expect(await transactions()).toEqual([expect.objectContaining({ id: 'v', transferId: null, categoryId: 'gifts' })]);
+  });
+});
+
 describe('memory store writes to split parts', () => {
   it('refuses a part’s ID (from expandSplits): it names no stored row', async () => {
     const { store } = await setup();
     await expect(store.updateTransaction('costco#0', { notDuplicate: true })).rejects.toThrow(/part of a split/);
+    await expect(store.updateTransactions([{ id: 'a', patch: {} }, { id: 'costco#0', patch: { notDuplicate: true } }])).rejects.toThrow(/part of a split/);
     await expect(store.recategorize(['a', 'costco#1'], 'groceries')).rejects.toThrow(/part of a split/);
     await expect(store.deleteTransaction('costco#0')).rejects.toThrow(/part of a split/);
   });
 });
 
 describe('receipt log', () => {
+  afterEach(() => jest.restoreAllMocks());
+
   it('adds, edits and deletes entries, oldest first, and puts back a deleted one by its ID', async () => {
     const { store } = await setup();
     const a = await store.addReceiptLogEntry({ year: 2026, categoryId: 'gas', cents: 4000 });
@@ -143,6 +186,19 @@ describe('receipt log', () => {
     expect(log[0]).toEqual(removed);
   });
 
+  it('keeps entries added in the same millisecond in the order they were added', async () => {
+    const { store } = await setup();
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1000);
+    try {
+      for (const categoryId of ['a', 'b', 'c', 'd', 'e']) await store.addReceiptLogEntry({ year: 2026, categoryId, cents: 100 });
+    } finally {
+      now.mockRestore();
+    }
+    const log = await latest(store.watchReceiptLog);
+    expect(log.map((e) => e.categoryId)).toEqual(['a', 'b', 'c', 'd', 'e']);
+    expect(new Set(log.map((e) => e.createdAt)).size).toBe(5);
+  });
+
   it('overwrites by ID, so the same import twice adds nothing', async () => {
     const { store } = await setup();
     const rows = [
@@ -152,5 +208,25 @@ describe('receipt log', () => {
     await store.putReceiptLogEntries(rows);
     await store.putReceiptLogEntries(rows);
     expect(await latest(store.watchReceiptLog)).toHaveLength(2);
+  });
+});
+
+describe('memory store: your data', () => {
+  it('exports the demo’s data as JSON', async () => {
+    const { store } = await setup();
+    await store.addTransactions([tx('a')]);
+    const exported = JSON.parse(await store.exportMyData());
+    expect(exported).toMatchObject({ demo: true, profile: { displayName: 'Test' } });
+    expect(exported.transactions.map((t: Transaction) => t.id)).toEqual(['a']);
+    expect(exported.accounts.map((a: Account) => a.id)).toEqual(['chq', 'visa']);
+  });
+
+  it('deletes it all, from this browser too', async () => {
+    const { store, transactions } = await setup();
+    await store.addTransactions([tx('a')]);
+    await store.deleteMyData();
+    expect(await transactions()).toEqual([]);
+    expect(await latest(store.watchProfile)).toBeNull();
+    expect(globalThis.localStorage?.getItem('budget-demo-v1') ?? null).toBeNull();
   });
 });

@@ -9,6 +9,7 @@ import { APP_NAME } from '@/constants/app';
 import { Spacing } from '@/constants/theme';
 import { authErrorMessage, useAuth } from '@/data/auth';
 import { useTheme } from '@/hooks/use-theme';
+import { MAX_NAME_LENGTH } from '@/lib/types';
 
 type Mode = 'signIn' | 'signUp' | 'reset';
 
@@ -73,7 +74,7 @@ export default function SignInScreen() {
                   {heading}
                 </ThemedText>
                 {mode === 'signUp' ? (
-                  <TextField label="Name" value={name} onChangeText={setName} autoComplete="name" placeholder="What should we call you?" />
+                  <TextField label="Name" value={name} onChangeText={setName} autoComplete="name" placeholder="What should we call you?" maxLength={MAX_NAME_LENGTH} />
                 ) : null}
                 <TextField
                   label="Email"

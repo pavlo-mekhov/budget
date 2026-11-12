@@ -15,6 +15,7 @@ With no Firebase config, the sign-in screen offers **demo mode**: four months of
 
 ```bash
 npm test             # unit tests for money, dates, CSV import, categorizing, budget math
+npm run test:rules   # firestore.rules and storage.rules against the emulators (needs Java 21)
 npm run typecheck
 npm run lint
 ```
@@ -47,15 +48,27 @@ firebase functions:secrets:set ANTHROPIC_API_KEY
 # 3. Say who may read receipts: in the Firebase console (Firestore -> Data), add a document
 #    receiptReaders/<your uid> (any fields, or none). Your uid is under Authentication -> Users -> User UID.
 #    One document per user; delete it to turn reading off again.
-# 4. Deploy the function and the Storage rules (CI deploys hosting and Firestore only). The first deploy of
-#    storage.rules asks to let Storage rules read Firestore (they check receiptReaders): say yes.
+# 4. Deploy the function and the Storage rules. Once CI deploys keylessly (see Deploys), merging does this; until
+#    then, by hand. The first deploy of storage.rules asks to let Storage rules read Firestore (they check
+#    receiptReaders): say yes (scripts/setup-github-deploy.sh grants it too, as CI can't answer).
 npm ci --prefix functions
 firebase deploy --only functions,storage
 ```
 
 The function runs in `northamerica-northeast2`, next to the database. In demo mode, receipts can't be read.
 
-Sign-up is open and every read is a paid call on your API key, so only users with a `receiptReaders/{uid}` document can read receipts: the app shows "Read a receipt" only to them, Storage rules let only them upload, and the function reads only for them (anyone else gets "Reading receipts isn't turned on for this account"). The app can't write those documents; changing the list needs no deploy. On top of that, each receipt is read once (the function claims it, `pending` to `reading`, before calling Claude; it links a transaction's first receipt at the claim, and a replacement only in the same write that saves it as `read`, so a refused or failed replacement leaves the earlier receipt linked, and an earlier receipt that finishes reading after its replacement doesn't take the transaction back), each user gets at most 30 reads per UTC day (counted in `users/{uid}/meta/receiptReads`, which the app can't write), and at most 3 instances run at once.
+Sign-up is open and every read is a paid call on your API key, so only users with a `receiptReaders/{uid}` document can read receipts: the app shows "Read a receipt" only to them, Storage rules let only them upload, and the function reads only for them (anyone else gets "Reading receipts isn't turned on for this account"). The app can't write those documents; changing the list needs no deploy. On top of that, each receipt is read once (the function claims it, `pending` to `reading`, before calling Claude; it links a transaction's first receipt at the claim, and a replacement only in the same write that saves it as `read`, so a refused or failed replacement leaves the earlier receipt linked, and an earlier receipt that finishes reading after its replacement doesn't take the transaction back), each user gets at most 30 reads per UTC day (counted in `users/{uid}/meta/receiptReads`, which the app can't write), and at most 3 instances run at once, each reading 4 receipts at a time (a read can hold about 40 MB, and each instance has 512 MiB).
+
+**Receipts are deleted with their transaction.** A Firestore trigger, `cleanUpReceipts`, runs when a transaction is deleted (on its own, with its account, or by undoing its import) and deletes its receipts' documents and files, except one another row still links. A daily `sweepReceipts` (04:00 Toronto time) deletes, once they're a day old, receipt documents whose transaction is gone (the trigger failed, or the transaction was deleted before the trigger was deployed or during a read) with their files, and files under `users/{uid}/receipts/` that no document names (an upload whose document couldn't be written; the app deletes those itself when it can). A read that finishes after its transaction was deleted still returns what it read to the app and saves it on the receipt (linked to nothing), until the receipt goes the way of its transaction. Both deploy with the other functions (`firebase deploy --only functions`); the first deploy of a Firestore trigger may ask to enable Eventarc, and the schedule needs Cloud Scheduler, which the CLI turns on.
+
+### Your data (download and delete)
+
+Settings → Your data has **Download all my data (JSON)** and **Delete my account and data**, through two callable functions (`functions/src/index.ts`, in `northamerica-northeast2`):
+
+- `exportMyData` returns the profile, every document of every collection under `users/{uid}` (found by listing them, so new collections are included), and the names, types and sizes of the user's files in Storage (not the files: view a receipt in the app). Invoice sync secrets are left out, as the app never shows them again. The browser saves it as `budget-data-<date>.json` (other platforms get the share sheet). An export over 30 MB is refused with a message (Cloud Run answers with at most 32 MiB); nobody's data is near that yet.
+- `deleteMyData` deletes everything under `users/{uid}` (`recursiveDelete`), every file under `users/{uid}/` in Storage, the user's `receiptReaders` document, and then the sign-in itself. It only works within 5 minutes of signing in, so the dialog asks for the password again (or Google's popup) and for `DELETE` typed out, waits a moment for writes still on their way, calls the function, and signs out. If it fails part way, what's gone stays gone and the account is still there to try again.
+
+In demo mode, the download is the demo's data from this browser, and deleting clears it and leaves the demo. Deploy with `firebase deploy --only functions` (they need no secret).
 
 ### Invoice sync (for the invoicing platform)
 
@@ -152,16 +165,88 @@ Deploy the function with `firebase deploy --only functions:invoiceWebhook,firest
 
 ### Deploys
 
-Merging a PR into `main` deploys automatically ([.github/workflows/deploy.yml](.github/workflows/deploy.yml)). The workflow builds the web app, publishes it to <https://mekhov-budget.web.app>, and deploys the Firestore rules and indexes. Every PR runs lint, typecheck, tests and a web build first.
+Merging a PR into `main` deploys automatically ([.github/workflows/deploy.yml](.github/workflows/deploy.yml)). The workflow builds the web app, publishes it to <https://mekhov-budget.web.app>, and deploys the Firestore rules and indexes, the Storage rules and the Cloud Functions, all in one `firebase deploy`, so a PR that changes several of them is never left half-deployed. Every PR runs lint, typecheck, tests and a web build first, and the security rules' tests (tests/rules) against the emulators; the deploy waits for them.
 
-The workflow reads the `EXPO_PUBLIC_FIREBASE_*` values from GitHub repository variables (`gh variable set -f .env`). It deploys with the `github-deploy` service account, whose JSON key is stored in the `FIREBASE_SERVICE_ACCOUNT` secret.
+The workflow reads the `EXPO_PUBLIC_*` values from GitHub repository variables (`gh variable set -f .env`).
+
+**Keyless deploys.** The workflow signs in to Google Cloud with Workload Identity Federation: GitHub gives the run a short-lived token, and Google trusts it only for this repo (matched by its ID, which a recreated repo wouldn't have) on `main`, so a PR's run, a fork or a leaked log can't deploy. There's no key to leak or rotate. It deploys as `github-deployer`, which can deploy and nothing else: no access to the data in Firestore or Storage, nor to the Claude API key's value. Set up once, as the project owner:
+
+```bash
+bash scripts/setup-github-deploy.sh               # the account, its roles, the identity pool; then sets the repo variables
+# after the next merge has deployed (its run shows no "old JSON key" warning):
+bash scripts/setup-github-deploy.sh --retire-key  # deletes the FIREBASE_SERVICE_ACCOUNT secret and the old account's keys
+```
+
+Until the script has run, the workflow falls back to the old `github-deploy` account's JSON key in the `FIREBASE_SERVICE_ACCOUNT` secret, and deploys only hosting and Firestore with it (functions and Storage rules stay deployed by hand, as before). The roles are listed, with why each is needed, at the top of the script. If a deploy ever stops on a missing permission, the error names it: add the role to the script and run it again (it's idempotent).
+
+Every action the workflow uses is pinned to a commit, with its version in a comment. To update one, look up the new release's commit (`git ls-remote https://github.com/<owner>/<action> refs/tags/<tag>`) and change both.
 
 To deploy by hand:
 
 ```bash
 npm run deploy:rules     # after editing firestore.rules or firestore.indexes.json
 npm run deploy:web       # build to dist/ and publish to https://mekhov-budget.web.app
+firebase deploy --only functions,storage
 ```
+
+### Content-Security-Policy
+
+Every page is served with a `Content-Security-Policy-Report-Only` header (`firebase.json`): browsers report what the policy would block, but block nothing yet. It allows only what the app uses:
+
+| Directive | Allows | For |
+|---|---|---|
+| `script-src` | the site; `apis.google.com`; reCAPTCHA on `www.google.com` and `www.gstatic.com` | the app and its lazily loaded chunks (pdf.js); Google sign-in; App Check |
+| `style-src` | the site, `'unsafe-inline'` | React Native Web writes its styles into `<style>` elements as it renders, and `index.html` has the inline reset. Scripts need no `'unsafe-inline'` or `'unsafe-eval'`: the export has no inline scripts, and pdf.js runs without `eval` |
+| `connect-src` | the site, `blob:`, `data:`, `*.googleapis.com`, `*.cloudfunctions.net`, reCAPTCHA | Firestore, Auth, Storage, App Check, `readReceipt`; reading a picked file |
+| `img-src` | the site, `data:`, `blob:`, `firebasestorage.googleapis.com` | receipt previews and stored receipts |
+| `frame-src` | the site, `mekhov-budget.firebaseapp.com`, `accounts.google.com`, reCAPTCHA | the Auth iframe and Google sign-in; App Check |
+| `worker-src`, `manifest-src` | the site | the service worker and the manifest |
+| `object-src`, `frame-ancestors` | nothing | no plugins; no other site may frame the app |
+
+Checked by serving the web export with the policy enforced and using the app in demo mode (every tab, the service worker, importing a Neo PDF): nothing was blocked. Firebase itself (sign-in, Firestore, receipts, App Check) can only be checked live, which is what the report-only week is for.
+
+Reports go to the `cspReport` Cloud Function (`report-uri` and `Reporting-Endpoints`), which logs each violation cut down to its directive, the blocked origin and the page's path:
+
+```bash
+firebase functions:log --only cspReport
+```
+
+**Switching to enforcing**, after a week of normal use (sign in with Google and with a password, read a receipt, import a PDF, download a CSV, on the phone and the computer) with no reports except ones caused by browser extensions (blocked `chrome-extension:` or `moz-extension:` sources, or inline scripts on pages you didn't change): in `firebase.json`, rename the header's key from `Content-Security-Policy-Report-Only` to `Content-Security-Policy`, keeping the value, and merge. Keep watching the log for a few days. If something breaks, rename it back and merge: the next deploy undoes it. If a report shows something the app really needs (a new Google endpoint, say), add that origin to the right directive first.
+
+### App Check
+
+[App Check](https://firebase.google.com/docs/app-check) makes the web app prove each request to Firestore, Storage and `readReceipt` comes from this site (with reCAPTCHA Enterprise), so the project's public config can't be used from a script elsewhere. It's off until a site key is set, and nothing is refused until enforcement is turned on. Web only: on iOS/Android the app sends no token, so turning enforcement on would lock those builds out.
+
+1. **Register the site.** Firebase console → App Check → Apps → *Budget Web* → reCAPTCHA Enterprise. It creates a score-based key (or create one in Google Cloud console → Security → reCAPTCHA, website, domains `mekhov-budget.web.app` and `mekhov-budget.firebaseapp.com`, no checkbox challenge, and paste it). Save.
+2. **Send tokens.** Put the key in `.env` as `EXPO_PUBLIC_APPCHECK_SITE_KEY` and in the repo variable of the same name (`gh variable set EXPO_PUBLIC_APPCHECK_SITE_KEY --body <key>`), then merge anything (or run the workflow) to deploy a build that sends tokens. On `localhost` the dev build uses a debug token instead: the browser console prints it the first time; add it under App Check → Apps → *Budget Web* → ⋮ → Manage debug tokens.
+3. **Watch for a week.** App Check → APIs shows, for Cloud Firestore, Cloud Storage and Cloud Functions, how many requests were verified. Wait until nearly all are (requests from builds before step 2, open in a tab, show as unverified).
+4. **Enforce.** In App Check → APIs, click *Enforce* for Cloud Firestore and for Cloud Storage. For the callables (`readReceipt`, `exportMyData`, `deleteMyData`), set `ENFORCE_APP_CHECK=true` in `functions/.env` and merge (the function is redeployed with it). The invoice webhook isn't affected: the invoicing platform calls it directly, not from the app. To undo, unenforce in the console, or set it back to `false`.
+
+### Backups
+
+Firestore holds records the CRA can ask for up to six years later, so it's backed up three ways. Set up once, as the project owner (needs billing admin on the billing account for the alert):
+
+```bash
+bash scripts/enable-backups.sh            # BUDGET_AMOUNT=40 bash scripts/enable-backups.sh for another alert amount
+```
+
+- **Point-in-time recovery**, 7 days: the database as it was at any minute in the last week. For a bad import, bulk edit or deploy noticed soon. Delete protection is turned on too.
+- **Daily backups**, kept 14 weeks (Firestore's maximum). For something noticed later.
+- **Monthly exports** of every document, on the 1st, to `gs://mekhov-budget-firestore-exports` in Toronto. The bucket's retention policy keeps each export at least 6 years (nobody can delete one sooner, the owner included), and a lifecycle rule deletes it after 7. The policy isn't locked; locking (Bucket → Protection) makes it permanent, even against the project owner. Nothing alerts when an export fails, so check now and then that `gcloud storage ls gs://mekhov-budget-firestore-exports` lists this month's folder (the script's last lines say how to find out why if it doesn't).
+- **Receipt files** in Storage are kept 30 days after being deleted (soft delete), up from 7.
+- **A budget alert** emails the billing admins at 50%, 90% and 100% of the monthly amount (25 by default, in the billing account's currency). It only alerts; nothing is stopped.
+
+All of this costs cents a month at this database's size. To restore, always into a new database first, then check it and copy what's needed back (each command's `--help` has the details):
+
+```bash
+gcloud firestore backups list --project mekhov-budget
+gcloud firestore databases restore --source-backup=<backup name from the list> --destination-database=restored --project mekhov-budget
+# from a monthly export: make the new database, then import into it
+gcloud firestore databases create --database=restored --location=northamerica-northeast2 --project mekhov-budget
+gcloud firestore import gs://mekhov-budget-firestore-exports/<export folder> --database=restored --project mekhov-budget
+```
+
+A point-in-time copy is exported with `--snapshot-time` (a minute within the last 7 days, e.g. `gcloud firestore export gs://mekhov-budget-firestore-exports --snapshot-time=2026-11-10T12:00:00Z --project mekhov-budget`), then imported the same way.
 
 ### Installable web app (PWA)
 
@@ -203,7 +288,7 @@ Design rules the code sticks to:
 - **Balances are worked out, and statements reconciled** (`src/lib/reconcile.ts`). An account's balance now is its last known one (entered, or a statement's) plus the transactions dated after that day; net worth sums these. Each OFX/PDF import keeps its statement balance, and consecutive statements are checked: a PDF's opening balance should be the closing balance of the PDF before it; otherwise the earlier balance plus the transactions dated between should be the later one. A PDF's balance is as of its period's end, or its latest transaction date if later; this assumes Neo puts rows on a statement by transaction date (the synthetic fixture does), so the rows after a statement are the ones dated after it. Check that against real statements. A gap shows on the Accounts tab as "Off by $X between …": a row is missing or doubled.
 - **A transaction can be split** into parts (`src/lib/splits.ts`), each with its own category and owner: a Costco run that's groceries and household, or a receipt that's partly supplies for the business. The parts add up to the row's amount; the budget and the Business tab count the parts (`expandSplits`). A linked transfer isn't split.
 - **Receipts** are read by Claude in a Cloud Function: merchant, date, totals, tax and lines. The app checks the answer again (`src/lib/receipts.ts`) and can split the transaction by the receipt: lines are grouped by category, and tax and rounding are spread in proportion so the parts add up exactly. Photos are converted to JPEG in the browser first (HEIC from phones included).
-- **The receipt log** (Receipts; `src/lib/receipt-log.ts`, brought over from Tracktable) tallies paper receipts by year and category (Gas, Food, Materials and Personal to start; rename, re-key or add up to 9 under Categories) for the totals at tax time. It's open to every user, the demo included, and needs no bank account: unlike reading a receipt with Claude, nothing in it costs a paid call. On a keyboard it's Tracktable's flow: a category's key, the amount, Enter; ↑/↓ step back through recent entries to edit them, Esc cancels, Shift+Del deletes (with Undo). On a phone: tap a category, type, Save. Summary shows totals by year and category and downloads a CSV. Entries live in `users/{uid}/receiptLog` and the categories in the profile's `receiptCategories`, both checked by the rules. **Moving from Tracktable:** in Tracktable, Export → CSV (all years, all categories), then Receipts → Import here. Identical rows get IDs from their year, category, amount and place among their twins, so importing the same file again changes nothing and a newer export adds only the new receipts; categories match by name and unknown ones are added. On phones Receipts is in the tab bar (Settings moved to the gear on the Overview to make room), and long-pressing the installed app's icon opens it (a manifest shortcut). The year-end pack lists the year's logged receipts by category, beside the T2125 rather than added to it, since one paid by a card whose statement is imported is already counted there.
+- **The receipt log** (Receipts; `src/lib/receipt-log.ts`, brought over from Tracktable) tallies paper receipts by year and category (Gas, Food, Materials and Personal to start; rename, re-key or add up to 9 under Categories) for the totals at tax time. It's open to every user, the demo included, and needs no bank account: unlike reading a receipt with Claude, nothing in it costs a paid call. On a keyboard it's Tracktable's flow: a category's key, the amount, Enter; ↑/↓ step back through recent entries to edit them, Esc cancels, Shift+Del deletes (with Undo). On a phone: tap a category, type, Save. Summary shows totals by year and category and downloads a CSV. Entries live in `users/{uid}/receiptLog` and the categories in the profile's `receiptCategories`, both checked by the rules. **Moving from Tracktable:** in Tracktable, Export → CSV (all years, all categories), then Receipts → Import here. Identical rows get IDs from their year, category, amount and place among their twins, so importing the same file again changes nothing and a newer export adds only the new receipts; categories match by name and unknown ones are added. The CSV downloaded from Summary imports back too: its entries carry an ID column, so receipts already in the log are known by it rather than added again. On phones Receipts is in the tab bar (Settings moved to the gear on the Overview to make room), and long-pressing the installed app's icon opens it (a manifest shortcut). The year-end pack lists the year's logged receipts by category, beside the T2125 rather than added to it, since one paid by a card whose statement is imported is already counted there.
 - **Imports can be undone.** Each import is recorded under `users/{uid}/imports` and stamps the rows it added with its `importId`. Undo (Import history on the Import screen) deletes those rows, edited or not. An OFX import also keeps the account fields it changed (balance, statement balance, last 4 digits), and undo puts back the ones nobody has changed since.
 - **Column settings are remembered per account.** After an import, the account keeps the mapping with the file's layout signature (column count plus the header row, or what each column holds when there's no header, as in CIBC and TD exports). The next file with that signature starts from those settings; another account's are borrowed with "Flip signs" guessed again.
 

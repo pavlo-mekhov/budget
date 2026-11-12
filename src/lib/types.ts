@@ -48,6 +48,18 @@ export interface Account {
   createdAt: number;
 }
 
+/**
+ * firestore.rules rejects a longer CSV layout signature or more description columns in an import profile. A file
+ * whose header runs longer isn't remembered (see importProfileFits).
+ */
+export const MAX_IMPORT_SIGNATURE_LENGTH = 2000;
+export const MAX_DESCRIPTION_COLUMNS = 50;
+
+/** Whether firestore.rules takes this import profile; a longer one is left unsaved, and the next file is guessed again. */
+export function importProfileFits(profile: ImportProfile): boolean {
+  return profile.signature.length <= MAX_IMPORT_SIGNATURE_LENGTH && profile.mapping.descriptionColumns.length <= MAX_DESCRIPTION_COLUMNS;
+}
+
 export interface BalanceAnchor {
   cents: number;
   /** The day the balance is as of, "YYYY-MM-DD". */
@@ -141,8 +153,11 @@ export interface Business {
   revenueBasisFrom?: string | null;
 }
 
-/** firestore.rules rejects a longer list of businesses: it checks each one by its index, as rules can't loop. */
-export const MAX_BUSINESSES = 20;
+/**
+ * firestore.rules rejects a longer list of businesses: it checks each one by its index, as rules can't loop, and
+ * more would take the check past the 1,000 expressions a rule may evaluate.
+ */
+export const MAX_BUSINESSES = 10;
 
 /** 'cash': revenue is the business's deposits. 'invoices': its synced invoices, by issue date (accrual), with the deposits that pay them left out. */
 export type RevenueBasis = 'cash' | 'invoices';
@@ -272,6 +287,15 @@ export type NewTransaction = Omit<Transaction, 'createdAt'>;
 /** firestore.rules rejects a longer transaction description. */
 export const MAX_DESCRIPTION_LENGTH = 500;
 
+/** firestore.rules rejects longer notes on a transaction. */
+export const MAX_NOTES_LENGTH = 2000;
+
+/** firestore.rules rejects a longer list of transactions said not to be a transaction's other side; the oldest are dropped first. */
+export const MAX_NOT_TRANSFER_WITH = 100;
+
+/** firestore.rules rejects a longer name: the user's own, an account's or its institution's, a category's or a business's. */
+export const MAX_NAME_LENGTH = 100;
+
 /** A learned "merchant text → category" rule. */
 export interface Rule {
   id: string;
@@ -313,6 +337,11 @@ export interface Profile {
   dismissedCapitalChecks?: string[];
   /** The receipt log's categories (receipt-log.ts), in order. Unset: DEFAULT_RECEIPT_CATEGORIES. */
   receiptCategories?: ReceiptLogCategory[];
+  /**
+   * When links to deleted transactions were last freed (freeDanglingTransferLinks): once per account, as deletes
+   * have freed the other side since. Unset: not yet.
+   */
+  transferLinksCheckedAt?: number;
   createdAt: number;
 }
 
@@ -324,6 +353,16 @@ export const MAX_DISMISSED_PAYMENT_CHECKS = 500;
 
 /** firestore.rules rejects a longer list of rows the user said are expenses, not capital; the oldest are dropped first. */
 export const MAX_DISMISSED_CAPITAL_CHECKS = 500;
+
+/** firestore.rules rejects more of the user's other names (Profile.ownNames), each at most MAX_NAME_LENGTH. */
+export const MAX_OWN_NAMES = 10;
+
+/** Why firestore.rules would refuse these as the user's other names (Profile.ownNames), or null when it takes them. */
+export function ownNamesProblem(names: string[]): string | null {
+  if (names.length > MAX_OWN_NAMES) return `Give at most ${MAX_OWN_NAMES} names.`;
+  if (names.some((n) => n.length > MAX_NAME_LENGTH)) return `Keep each name to ${MAX_NAME_LENGTH} characters.`;
+  return null;
+}
 
 /** The names an e-Transfer to or from the user can show: the display name and any others they gave. */
 export function ownNamesOf(profile: Pick<Profile, 'displayName' | 'ownNames'> | null): string[] {
