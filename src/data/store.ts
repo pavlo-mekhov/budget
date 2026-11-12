@@ -56,7 +56,8 @@ export interface FinanceStore {
 
   /**
    * Insert transactions, skipping IDs that already exist. With `batch`, the ones added are recorded
-   * as one import (importId is its ID); none is recorded when every row was already there.
+   * as one import (importId is its ID); none is recorded when every row was already there. Without
+   * it, a row's own importId stays (a deleted row added back still belongs to its import).
    */
   addTransactions(transactions: NewTransaction[], batch?: NewImportBatch): Promise<{ added: number; skipped: number; importId: string | null }>;
   /** Deletes the transactions the import added, edited or not, then the import itself. */

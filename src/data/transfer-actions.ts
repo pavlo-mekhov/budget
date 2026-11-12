@@ -78,26 +78,55 @@ function datesAround(date: string): string[] {
   return Array.from({ length: 2 * MAX_TRANSFER_DAYS + 1 }, (_, i) => new Date(Date.parse(`${date}T00:00:00Z`) + (i - MAX_TRANSFER_DAYS) * 86_400_000).toISOString().slice(0, 10));
 }
 
+/** The linked other side of `t`, read from the server. Not found if its date was edited since. */
+async function linkedSide(store: FinanceStore, t: Transaction): Promise<Transaction | undefined> {
+  return (await store.getTransactionsOn(datesAround(t.date))).find((o) => o.id === t.transferId);
+}
+
 /**
- * Undo a link, before deleting a side or when the user unlinks it. Both sides are freed, never deleted: a
- * side this app created may since stand in for a statement's row (that import skipped the row as its twin),
- * so it stays as a row of its own. Each side gets back the category it had before the link if it's still
- * filed as a transfer, or as pay from a business, as linking files it (a category the user chose since stays). A created side had none before, so it keeps
- * its transfer category and stays out of the budget, which counts the money once, through the original's
- * category. Reading the other side needs the server, as imports do.
+ * Frees a linked side (`row`, as read; undefined if not found, when it's freed all the same, keeping its
+ * category): it gets back the category it had before the link if it's still filed as a transfer, or as pay
+ * from a business, as linking files it (a category the user chose since stays).
+ */
+function free(store: FinanceStore, id: string, row: Transaction | undefined, categories: Category[]) {
+  const filedByLink = new Set([...categories.filter((c) => c.group === 'transfer').map((c) => c.id), 'owner-draw']);
+  const before = row?.categoryBeforeTransfer;
+  const restore = before !== undefined && !!row?.categoryId && filedByLink.has(row.categoryId);
+  return store.updateTransaction(id, restore ? { transferId: null, categoryId: before } : { transferId: null });
+}
+
+/**
+ * Undo a link, when the user unlinks it. Both sides are freed (see free), never deleted: a side this app
+ * created may since stand in for a statement's row (that import skipped the row as its twin), so it stays as
+ * a row of its own. A created side had no category before, so it keeps its transfer category and stays out
+ * of the budget, which counts the money once, through the original's category. Reading the other side needs
+ * the server, as imports do.
  */
 export async function unlink(store: FinanceStore, t: Transaction, categories: Category[]) {
   const otherId = t.transferId;
   if (!otherId) return;
-  // Not found if its date was edited since: it's freed all the same, keeping its category.
-  const other = (await store.getTransactionsOn(datesAround(t.date))).find((o) => o.id === otherId);
-  const filedByLink = new Set([...categories.filter((c) => c.group === 'transfer').map((c) => c.id), 'owner-draw']);
-  const free = (id: string, row: Transaction | undefined) => {
-    const before = row?.categoryBeforeTransfer;
-    const restore = before !== undefined && !!row?.categoryId && filedByLink.has(row.categoryId);
-    return store.updateTransaction(id, restore ? { transferId: null, categoryId: before } : { transferId: null });
+  const other = await linkedSide(store, t);
+  await Promise.all([free(store, t.id, t, categories), free(store, otherId, other, categories)]);
+}
+
+/**
+ * Delete a transaction now, freeing the other side of a transfer as unlink does (only this side goes: an
+ * added other side stays, as it may stand in for a row its account's statement skipped). Returns the undo:
+ * the row added back as it was, with the same ID, and linked again to its other side, which gets back the
+ * category it had just before. A linked row needs the server to read its other side, as unlink does; adding
+ * an imported row back needs it too, as imports do. The row's createdAt is the time it's added back.
+ */
+export async function deleteTransaction(store: FinanceStore, t: Transaction, categories: Category[]): Promise<() => Promise<void>> {
+  const otherId = t.transferId;
+  const other = otherId ? await linkedSide(store, t) : undefined;
+  if (otherId) await free(store, otherId, other, categories);
+  await store.deleteTransaction(t.id);
+  return async () => {
+    const { createdAt: _createdAt, ...row } = t;
+    await store.addTransactions([row]);
+    // Not found: free only took its link, so that's all to put back.
+    if (otherId) await store.updateTransaction(otherId, other ? { transferId: t.id, categoryId: other.categoryId } : { transferId: t.id });
   };
-  await Promise.all([free(t.id, t), free(otherId, other)]);
 }
 
 /*

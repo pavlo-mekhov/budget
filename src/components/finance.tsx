@@ -5,7 +5,7 @@ import { Pressable, StyleSheet, View } from 'react-native';
 import { Spacing, type Theme } from '@/constants/theme';
 import { useFinance } from '@/data/finance';
 import { undoRule } from '@/data/rule-actions';
-import { isCreatedSide, unlink } from '@/data/transfer-actions';
+import { deleteTransaction, isCreatedSide, unlink } from '@/data/transfer-actions';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useShortcuts } from '@/hooks/use-shortcuts';
 import { useTheme } from '@/hooks/use-theme';
@@ -328,21 +328,16 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
     }
   }
 
-  /** Deleted once the undo toast goes: until then it's only hidden from the list, so Undo loses nothing. */
-  function remove() {
+  /** Deleted now, so it's gone everywhere at once and stays gone; Undo adds it back (deleteTransaction). */
+  async function remove() {
     if (!transaction) return;
-    const t = transaction;
-    undo({
-      message: `Deleted “${t.description}”`,
-      hides: [t.id],
-      commit: async () => {
-        // Free the other side of a transfer, then delete only this one: an added other side stays, as it may
-        // stand in for a row its account's statement skipped.
-        await unlink(store, t, categories);
-        await store.deleteTransaction(t.id);
-      },
-    });
-    onClose();
+    try {
+      const putBack = await deleteTransaction(store, transaction, categories);
+      onClose();
+      undo({ message: `Deleted “${transaction.description}”`, undo: putBack });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not delete.');
+    }
   }
 
   async function unlinkTransfer() {

@@ -304,7 +304,8 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       const record = batch ? importRecord(batch, fresh, randomId(), now) : null;
       const ops = fresh.map((t) => (b: ReturnType<typeof writeBatch>) => {
         const { id, ...data } = t;
-        b.set(doc(col('transactions'), id), clean({ ...data, importId: record?.id, createdAt: now }));
+        // A row added back (deleting one's undo) keeps the import it came from, as the memory store's does.
+        b.set(doc(col('transactions'), id), clean({ ...data, importId: record?.id ?? data.importId, createdAt: now }));
       });
       if (record) {
         const { id, ...data } = record;

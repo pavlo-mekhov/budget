@@ -9,9 +9,9 @@ import { SharedReceiptBanner } from '@/components/shared-receipt';
 import { ThemedText } from '@/components/themed-text';
 import { TransfersReview } from '@/components/transfers';
 import { Button, Card, ChipGroup, Divider, EmptyState, Loading, Screen, SkeletonRows, TextField } from '@/components/ui';
-import { useHiddenByUndo } from '@/components/undo-toast';
 import { Spacing } from '@/constants/theme';
 import { useFinance, useTransactions } from '@/data/finance';
+import { afterSheetsClose } from '@/hooks/use-back-to-close';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useShortcuts } from '@/hooks/use-shortcuts';
 import { useTheme } from '@/hooks/use-theme';
@@ -37,13 +37,15 @@ export default function TransactionsScreen() {
   const [selectedAccountFilter, setAccountFilter] = useState<string>('all');
   // Tabs stay mounted, so the filter can outlive its account (deleted on the Accounts tab).
   const accountFilter = accountsById.has(selectedAccountFilter) ? selectedAccountFilter : 'all';
-  const [search, setSearch] = useState('');
+  // Tabs mount when first shown, so a link can be what mounts this one: its search counts from the start.
+  const [search, setSearch] = useState(params.q ?? '');
   const [editing, setEditing] = useState<Transaction | null>(null);
   const [creating, setCreating] = useState(false);
+  // A link asked for a new row ("Add a transaction" in the palette): its sheet opens once the link is done.
+  const [newAsked, setNewAsked] = useState(params.new === '1');
   // The quick categorize sheet, and the row it starts at. The key opens it afresh each time.
   const [quick, setQuick] = useState<{ startId: string | null; key: number } | null>(null);
   const searchRef = useRef<TextInput>(null);
-  const hidden = useHiddenByUndo();
 
   // Deep links from the Overview ("Categorize now") can arrive while this tab is
   // already mounted. Adjust state during render when the params change
@@ -57,7 +59,7 @@ export default function TransactionsScreen() {
       setFilter('all');
       setAccountFilter('all');
     }
-    if (params.new === '1' && accounts.length) setCreating(true);
+    if (params.new === '1') setNewAsked(true);
     if (params.filter === 'uncategorized') {
       setFilter('uncategorized');
       // The Overview counted these across every account, so an account filter or search left from an
@@ -69,14 +71,24 @@ export default function TransactionsScreen() {
   }
   // Clear them once read, so repeating the same link after changing the filter or month still counts as a change.
   useEffect(() => {
-    if (params.filter || params.month || params.q !== undefined || params.new)
+    if (params.filter || params.month || params.q !== undefined || params.new) {
       navigation.setParams({ filter: undefined, month: undefined, q: undefined, new: undefined });
-  }, [params.filter, params.month, params.q, params.new, navigation]);
+      return;
+    }
+    if (!newAsked) return;
+    // The params are cleared now. The sheet's history entry (useBackToClose) has to go on top of the router's
+    // for this page: Expo Router pushes the page's entry, and replaces it for setParams (which would drop ours),
+    // in a microtask after the navigation container's 'state' effect. That effect is a parent's, so it runs
+    // after this one, and a timeout comes after both. Pushed before them, Back would leave the sheet open over
+    // the page before. Not cleared on cleanup: the timeout's own setNewAsked runs this again.
+    setTimeout(() => {
+      setNewAsked(false);
+      if (accounts.length) setCreating(true);
+    }, 0);
+  }, [params.filter, params.month, params.q, params.new, navigation, newAsked, accounts.length]);
 
   const range = useMemo(() => monthRange(month), [month]);
-  const loaded = useTransactions(range);
-  // A row deleted with Undo still on offer is gone from the list already.
-  const transactions = useMemo(() => (loaded && hidden.size ? loaded.filter((t) => !hidden.has(t.id)) : loaded), [loaded, hidden]);
+  const transactions = useTransactions(range);
   // Half a year of rows, for the categories a merchant was filed under before (quick categorize's suggestions).
   const history = useTransactions(useMemo(() => monthsRange(month, 6), [month]));
 
@@ -277,7 +289,8 @@ export default function TransactionsScreen() {
           history={history ?? []}
           onEditRow={(t) => {
             setQuick(null);
-            setEditing(t);
+            // Once the quick sheet's history entry is off, so the editor's goes where it was.
+            afterSheetsClose(() => setEditing(t));
           }}
         />
       ) : null}

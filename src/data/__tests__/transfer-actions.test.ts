@@ -9,6 +9,7 @@ import type { Account, NewTransaction, Transaction } from '@/lib/types';
 import { createMemoryStore } from '../memory-store';
 import {
   addOtherSide,
+  deleteTransaction,
   linkPair,
   markNotPair,
   markNotTransfer,
@@ -80,6 +81,36 @@ describe('transfer actions', () => {
     await undoOneSided(store, one);
     rows = await byId();
     expect([rows.get('one')?.categoryId, rows.get('one')?.noOtherSide]).toEqual([one.categoryId, false]);
+  });
+
+  it('deletes a row at once, and its undo adds it back as it was', async () => {
+    const { store, byId } = await setup([{ ...tx('coffee', 'chq', -450, 'TIM HORTONS'), categoryId: 'dining', importId: 'imp1', receiptId: 'r1', notes: 'with Sam' }]);
+    const before = (await byId()).get('coffee')!;
+    const undo = await deleteTransaction(store, before, categories);
+    expect((await byId()).has('coffee')).toBe(false);
+    await undo();
+    const { createdAt: _a, ...back } = (await byId()).get('coffee')!;
+    const { createdAt: _b, ...was } = before;
+    expect(back).toEqual(was);
+  });
+
+  it('deletes a linked side, freeing the other, and its undo links them again', async () => {
+    const { store, byId } = await setup([
+      { ...tx('loblaws', 'chq', -5000, 'LOBLAWS'), categoryId: 'groceries' },
+      { ...tx('refund', 'visa', 5000, 'AMAZON REFUND'), date: '2026-10-03' },
+    ]);
+    await linkPair(store, findTransferPairs([...(await byId()).values()])[0], accountsById, categories, []);
+    let rows = await byId();
+    const undo = await deleteTransaction(store, rows.get('refund')!, categories);
+    rows = await byId();
+    expect(rows.has('refund')).toBe(false);
+    expect([rows.get('loblaws')?.transferId, rows.get('loblaws')?.categoryId]).toEqual([null, 'groceries']);
+    await undo();
+    rows = await byId();
+    expect([rows.get('loblaws'), rows.get('refund')].map((t) => [t?.transferId, t?.categoryId])).toEqual([
+      ['refund', 'cc-payment'],
+      ['loblaws', 'cc-payment'],
+    ]);
   });
 
   it('links a card payment, filing both sides as one, and unlinks it putting the categories back', async () => {
@@ -179,8 +210,7 @@ describe('transfer actions', () => {
 
     it('survives deleting the original, as the editor does', async () => {
       const { store, byId, savBalance } = await imported();
-      await unlink(store, (await byId()).get('chq-row')!, categories);
-      await store.deleteTransaction('chq-row');
+      await deleteTransaction(store, (await byId()).get('chq-row')!, categories);
       const rows = await byId();
       expect(rows.has('chq-row')).toBe(false);
       expect([...rows.values()]).toEqual([expect.objectContaining({ accountId: 'sav', source: 'transfer', transferId: null })]);
