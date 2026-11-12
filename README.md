@@ -220,7 +220,7 @@ bash scripts/enable-backups.sh            # BUDGET_AMOUNT=40 bash scripts/enable
 
 - **Point-in-time recovery**, 7 days: the database as it was at any minute in the last week. For a bad import, bulk edit or deploy noticed soon. Delete protection is turned on too.
 - **Daily backups**, kept 14 weeks (Firestore's maximum). For something noticed later.
-- **Monthly exports** of every document, on the 1st, to `gs://mekhov-budget-firestore-exports` in Toronto. The bucket's retention policy keeps each export at least 6 years (nobody can delete one sooner, the owner included), and a lifecycle rule deletes it after 7. The policy isn't locked; locking (Bucket → Protection) makes it permanent, even against the project owner.
+- **Monthly exports** of every document, on the 1st, to `gs://mekhov-budget-firestore-exports` in Toronto. The bucket's retention policy keeps each export at least 6 years (nobody can delete one sooner, the owner included), and a lifecycle rule deletes it after 7. The policy isn't locked; locking (Bucket → Protection) makes it permanent, even against the project owner. Nothing alerts when an export fails, so check now and then that `gcloud storage ls gs://mekhov-budget-firestore-exports` lists this month's folder (the script's last lines say how to find out why if it doesn't).
 - **Receipt files** in Storage are kept 30 days after being deleted (soft delete), up from 7.
 - **A budget alert** emails the billing admins at 50%, 90% and 100% of the monthly amount (25 by default, in the billing account's currency). It only alerts; nothing is stopped.
 

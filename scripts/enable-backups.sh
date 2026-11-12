@@ -12,9 +12,10 @@
 #      something noticed late.
 #   3. A monthly export of every document to a Cloud Storage bucket that won't let an export be deleted for
 #      6 years (its retention policy), and deletes it after 7: the long-term copy, beyond the backups' 14 weeks.
-#      The bucket is in the database's region (Toronto) and project, so Firestore can write to it with no grant.
-#      A Cloud Scheduler job starts the export on the 1st of each month as firestore-exporter, an account that
-#      can only start exports and imports.
+#      The bucket is in the database's region (Toronto) and project, so Firestore's own service agent can write
+#      to it with no grant. A Cloud Scheduler job starts the export on the 1st of each month as firestore-exporter,
+#      an account that can only start exports and imports, and manage this one bucket: Firestore refuses an export
+#      unless the account asking for it is Storage Admin on the bucket it goes to.
 #   4. A longer soft delete (30 days) on the receipts bucket, so a deleted receipt file can be brought back.
 #   5. A monthly budget alert on the billing account (50%, 90% and 100%), emailed to its billing admins.
 #
@@ -64,6 +65,10 @@ gcloud iam service-accounts describe "$EXPORTER" --project "$PROJECT" >/dev/null
   || gcloud iam service-accounts create firestore-exporter --display-name="Monthly Firestore export" --project "$PROJECT"
 gcloud projects add-iam-policy-binding "$PROJECT" --member="serviceAccount:$EXPORTER" \
   --role=roles/datastore.importExportAdmin --condition=None --quiet >/dev/null
+# On the export bucket only. Its retention policy still keeps any export from being deleted before 6 years.
+gcloud storage buckets add-iam-policy-binding "$EXPORT_BUCKET" --member="serviceAccount:$EXPORTER" \
+  --role=roles/storage.admin --quiet >/dev/null
+echo "firestore-exporter can start exports and write them to $EXPORT_BUCKET"
 
 # The bucket alone as the prefix: each export goes to a folder named by its start time.
 EXPORT_URI="https://firestore.googleapis.com/v1/projects/$PROJECT/databases/$DATABASE:exportDocuments"
@@ -104,3 +109,6 @@ fi
 
 echo "Done. Check in a day: gcloud firestore backups list --project $PROJECT"
 echo "To test the export now: gcloud scheduler jobs run $EXPORT_JOB --location=$REGION --project $PROJECT"
+echo "  then, a few minutes later, a dated folder should be listed: gcloud storage ls $EXPORT_BUCKET"
+echo "  if not, the job's last error (empty when the export started): gcloud scheduler jobs describe $EXPORT_JOB --location=$REGION --project $PROJECT --format='value(status)'"
+echo "  and the export's own (one that started but failed): gcloud firestore operations list --project $PROJECT"

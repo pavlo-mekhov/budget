@@ -35,13 +35,15 @@ SECRET=ANTHROPIC_API_KEY
 # Predefined roles, project-wide:
 #   firebasehosting.admin          hosting
 #   firebaserules.admin            Firestore and Storage rules
+#   firebasestorage.viewer         Storage rules: firebase.json names no bucket, so the CLI looks up the default one
+#                                  (firebasestorage.defaultBucket.get); it can't read or list the files
 #   datastore.indexAdmin           Firestore indexes (not the data)
 #   serviceusage.serviceUsageConsumer  the CLI checks the APIs it needs are on
 #   cloudfunctions.admin           deploy functions; admin, not developer, because a new HTTPS or callable function
 #                                  is made public (the CLI refuses to create one without cloudfunctions.functions.setIamPolicy)
 #   run.viewer                     2nd-gen functions are Cloud Run services: the CLI reads their invoker policy
 #   artifactregistry.reader        the CLI checks the function images' cleanup policy after a deploy
-ROLES="roles/firebasehosting.admin roles/firebaserules.admin roles/datastore.indexAdmin roles/serviceusage.serviceUsageConsumer roles/cloudfunctions.admin roles/run.viewer roles/artifactregistry.reader"
+ROLES="roles/firebasehosting.admin roles/firebaserules.admin roles/firebasestorage.viewer roles/datastore.indexAdmin roles/serviceusage.serviceUsageConsumer roles/cloudfunctions.admin roles/run.viewer roles/artifactregistry.reader"
 # A custom role for the rest, narrower than the predefined ones that hold it (run.admin, secretmanager.admin):
 #   run.services.*IamPolicy        make a new function's Cloud Run service public, as the function says
 #   secretmanager.secrets.get, .getIamPolicy, versions.get, .list
@@ -75,6 +77,11 @@ if [ "$(gh api "repos/$REPO" --jq .id)" != "$REPO_ID" ]; then
   echo "$REPO's ID isn't $REPO_ID: was the repo recreated? Update REPO_ID first." >&2
   exit 1
 fi
+
+# Keyless sign-in swaps GitHub's token for a Google one (Security Token Service), then for the deploy account's
+# (Service Account Credentials, often off in a Firebase project). Already-enabled APIs are left as they are.
+gcloud services enable iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com \
+  cloudresourcemanager.googleapis.com --project "$PROJECT"
 
 gcloud iam service-accounts describe "$SA" --project "$PROJECT" >/dev/null 2>&1 \
   || gcloud iam service-accounts create github-deployer --display-name="GitHub Actions deploy (keyless)" --project "$PROJECT"
