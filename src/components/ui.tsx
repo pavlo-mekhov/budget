@@ -30,6 +30,7 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { MaxContentWidth, Radius, Spacing } from '@/constants/theme';
 import { useBackToClose } from '@/hooks/use-back-to-close';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
+import { useShortcuts } from '@/hooks/use-shortcuts';
 import { useTheme } from '@/hooks/use-theme';
 import { formatMoney } from '@/lib/money';
 import type { Currency } from '@/lib/types';
@@ -193,6 +194,8 @@ export function Button({
   size = 'md',
   accessibilityLabel,
   style,
+  textColor,
+  shortcut,
 }: {
   label?: string;
   onPress?: () => void;
@@ -203,16 +206,22 @@ export function Button({
   size?: 'sm' | 'md';
   accessibilityLabel?: string;
   style?: StyleProp<ViewStyle>;
+  /** The label's colour, for a button on a dark surface (the undo toast). */
+  textColor?: string;
+  /** Its keyboard shortcut ("N", "Ctrl+Enter"), shown beside the label where there's likely a keyboard. */
+  shortcut?: string;
 }) {
   const theme = useTheme();
+  const { isCompact } = useBreakpoint();
   const [hovered, setHovered] = useState(false);
+  const showShortcut = !!shortcut && !!label && Platform.OS === 'web' && !isCompact;
   const bg = {
     primary: theme.primary,
     secondary: theme.surfaceRaised,
     ghost: 'transparent',
     danger: theme.critical,
   }[variant];
-  const fg = { primary: theme.onPrimary, secondary: theme.text, ghost: theme.text, danger: '#ffffff' }[variant];
+  const fg = textColor ?? { primary: theme.onPrimary, secondary: theme.text, ghost: theme.text, danger: '#ffffff' }[variant];
   const inactive = disabled || loading;
   // A small button keeps its look, but not its small target.
   const slop = size === 'sm' ? (label ? SM_BUTTON_SLOP : SM_ICON_BUTTON_SLOP) : NO_SLOP;
@@ -227,6 +236,7 @@ export function Button({
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel ?? label}
       accessibilityState={{ disabled: !!inactive, busy: !!loading }}
+      {...(shortcut && Platform.OS === 'web' ? ({ 'aria-keyshortcuts': shortcut.replace(/Ctrl\+/g, 'Control+') } as object) : null)}
       style={({ pressed }) => [
         styles.button,
         size === 'sm' && styles.buttonSm,
@@ -234,8 +244,8 @@ export function Button({
         !label && size === 'sm' && styles.buttonIconOnlySm,
         { backgroundColor: bg },
         variant === 'secondary' && { borderWidth: 1, borderColor: theme.borderStrong },
-        variant === 'ghost' && hovered && { backgroundColor: theme.backgroundElement },
-        (pressed || (hovered && variant !== 'ghost')) && { opacity: 0.85 },
+        variant === 'ghost' && hovered && !textColor && { backgroundColor: theme.backgroundElement },
+        (pressed || (hovered && (variant !== 'ghost' || !!textColor))) && { opacity: 0.85 },
         inactive && { opacity: 0.45 },
         style,
       ]}>
@@ -244,6 +254,11 @@ export function Button({
       {label ? (
         <ThemedText type={size === 'sm' ? 'smallBold' : 'heading'} style={{ color: fg, fontSize: size === 'sm' ? 13 : 14 }}>
           {label}
+        </ThemedText>
+      ) : null}
+      {showShortcut ? (
+        <ThemedText type="caption" style={[styles.shortcut, { color: fg, borderColor: fg }]}>
+          {shortcut}
         </ThemedText>
       ) : null}
     </Pressable>
@@ -514,6 +529,8 @@ const SWIPE_CLOSE_VELOCITY = 900;
  *
  * `dirty`: the sheet holds edits that aren't saved. Closing it by the backdrop, Esc, Back, a swipe or the close
  * button then asks "Discard changes?" first. The sheet's own Cancel button still closes it at once.
+ *
+ * `onSubmit`: what Ctrl+Enter (⌘↵ on a Mac) does, from anywhere in the sheet: its Save.
  */
 export function Sheet({
   visible,
@@ -529,6 +546,7 @@ export function Sheet({
   children: ReactNode;
   footer?: ReactNode;
   dirty?: boolean;
+  onSubmit?: () => void;
 }) {
   const theme = useTheme();
   const { isCompact } = useBreakpoint();
@@ -540,6 +558,7 @@ export function Sheet({
   /** Closing other than by the sheet's own buttons. */
   const dismiss = () => (dirty ? setAskingDiscard(true) : onClose());
   useBackToClose(visible, dismiss);
+  useShortcuts({ 'Mod+Enter': () => (askingDiscard ? undefined : onSubmit?.()) }, visible && !!onSubmit, { overModals: true });
 
   // How far a bottom sheet is dragged down from where it rests. Each opening starts at rest.
   const drag = useSharedValue(0);
@@ -751,6 +770,7 @@ const styles = StyleSheet.create({
   buttonSm: { minHeight: SM_BUTTON_HEIGHT, paddingHorizontal: 12, borderRadius: Radius.sm },
   buttonIconOnly: { width: 44, paddingHorizontal: 0 },
   buttonIconOnlySm: { width: SM_BUTTON_HEIGHT },
+  shortcut: { opacity: 0.6, borderWidth: StyleSheet.hairlineWidth, borderRadius: 4, paddingHorizontal: 4, lineHeight: 16 },
   inputWrap: {
     flexDirection: 'row',
     alignItems: 'center',
