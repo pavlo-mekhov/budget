@@ -1,5 +1,5 @@
 import { router } from 'expo-router';
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
 import { useConfirm, useSheetConfirm } from '@/components/confirm';
@@ -15,7 +15,7 @@ import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen, Sheet, Te
 import { Spacing } from '@/constants/theme';
 import { authErrorMessage, useAuth } from '@/data/auth';
 import { addBusiness, deleteBusiness, saveRegistration, updateBusiness, useMigrationRunning } from '@/data/business-actions';
-import { useFinance, useRuleCopies, useRules } from '@/data/finance';
+import { useFinance, useRuleCopies, useRulesOf } from '@/data/finance';
 import { useTheme } from '@/hooks/use-theme';
 import { ruleSide } from '@/lib/business';
 import { todayISO, toISODate } from '@/lib/dates';
@@ -328,7 +328,8 @@ function HstCard() {
  * and the account it's kept in (an asset in CAD, as the amounts are).
  */
 function TaxSetAsideCard() {
-  const { profile, accounts, store } = useFinance();
+  // The user's own accounts only (ownAccounts): a business shared with them is someone else's money.
+  const { profile, ownAccounts: accounts, store } = useFinance();
   const storedPercent = setAsidePercent(profile?.taxSetAsidePercent);
   const storedAccount = profile?.taxSavingsAccountId ?? null;
   const [percent, setPercent] = useState(String(storedPercent));
@@ -456,11 +457,17 @@ function BusinessForm({ business, visible, shared, onClose, onSave, onDelete }: 
 
 function CategoriesCard() {
   const theme = useTheme();
-  const { categories, store, shared, businesses } = useFinance();
+  const { categories: all, categoriesOf, store, shared, businesses } = useFinance();
   const [editing, setEditing] = useState<Category | 'new' | null>(null);
   // A business category's definition (its T2125 line) is its owner's: someone who owns no business sees those of the
   // businesses shared with them, and can't change them (firestore.rules).
   const lockBusiness = shared && businesses.length > 0 && !businesses.some((b) => b.role === 'owner');
+  // The user's own (categoriesOf(null)), then the business categories only a business shared with them has, which
+  // show but can't be changed here: a save would write a copy into the user's own businesses, not change its owner's.
+  const own = useMemo(() => categoriesOf(null), [categoriesOf]);
+  const ownIds = useMemo(() => new Set(own.map((c) => c.id)), [own]);
+  const categories = useMemo(() => [...own, ...all.filter((c) => c.group === 'business' && !ownIds.has(c.id))].sort((a, b) => a.order - b.order), [own, ownIds, all]);
+  const locked = (c: Category) => c.group === 'business' && (lockBusiness || !ownIds.has(c.id));
 
   return (
     <Card title="Categories" action={<Button size="sm" icon="add" label="Add" onPress={() => setEditing('new')} />}>
@@ -473,7 +480,7 @@ function CategoriesCard() {
         return (
           <View key={g} style={{ gap: 4 }}>
             <ThemedText type="label">{GROUP_LABELS[g]}</ThemedText>
-            {lockBusiness && g === 'business' && list.length ? (
+            {g === 'business' && list.some(locked) ? (
               <ThemedText type="caption">Each business’s owner defines its categories.</ThemedText>
             ) : null}
             <View style={styles.categoryWrap}>
@@ -481,7 +488,7 @@ function CategoriesCard() {
                 <Pressable
                   key={c.id}
                   onPress={() => setEditing(c)}
-                  disabled={lockBusiness && g === 'business'}
+                  disabled={locked(c)}
                   hitSlop={CATEGORY_CHIP_SLOP}
                   accessibilityRole="button"
                   accessibilityLabel={`Edit ${c.name}`}
@@ -489,7 +496,7 @@ function CategoriesCard() {
                   <TouchSlop slop={CATEGORY_CHIP_SLOP} />
                   <View style={[styles.dot, { backgroundColor: groupColor(theme, g) }]} />
                   <ThemedText type="small">{c.name}</ThemedText>
-                  {lockBusiness && g === 'business' ? null : <Icon name="edit" size={12} color={theme.textMuted} />}
+                  {locked(c) ? null : <Icon name="edit" size={12} color={theme.textMuted} />}
                 </Pressable>
               ))}
             </View>
@@ -637,14 +644,14 @@ function CategoryForm({ category, visible, nextOrder, groups, onClose, onDelete 
 
 function RulesCard() {
   const { categoriesById, store, roleOf } = useFinance();
-  const rules = useRules();
+  const rulesOf = useRulesOf();
   const copiesOf = useRuleCopies();
   const undo = useUndo();
   // The user's own rules: their personal ones and those of the businesses they own, the only ones the store deletes.
   // A business shared with them keeps its rules (its owner's), which an accountant can't delete and a bookkeeper
   // shouldn't from here, where one row stands for every copy of a rule ID.
   const ownCopiesOf = (id: string) => copiesOf(id).filter(({ businessId }) => businessId === null || roleOf(businessId) === 'owner');
-  const sorted = rules.filter((r) => ownCopiesOf(r.id).length > 0).sort((a, b) => a.pattern.localeCompare(b.pattern));
+  const sorted = [...rulesOf(null)].sort((a, b) => a.pattern.localeCompare(b.pattern));
   // One tap deletes; Undo saves it again, on the side its category is on (as the editor saved it), in each space
   // it was deleted from.
   const remove = (r: Rule) => {

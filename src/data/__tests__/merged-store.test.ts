@@ -5,7 +5,7 @@ import { findTransferPairs } from '@/lib/transfers';
 import type { Account, BusinessDoc, Category, ImportBatch, Invoice, Rule, Transaction } from '@/lib/types';
 
 import { buildDemoData } from '../demo-data';
-import { categoriesOfSpace, createMergedStore, mergeCategories, mergeRules, type MergedStore } from '../merged-store';
+import { categoriesOfSpace, createMergedStore, mergeCategories, mergeRules, personSpaces, type MergedStore } from '../merged-store';
 import { clearDemoData, createMemoryRoot, type Seed } from '../memory-store';
 import { PERSONAL } from '../space-store';
 import type { FinanceRoot } from '../store';
@@ -146,6 +146,41 @@ describe('createMergedStore: reading', () => {
     const acme = categoriesOfSpace(bySpace, 'acme');
     expect(acme.some((c) => c.id === 'groceries') && acme.some((c) => c.id === 'biz-meals')).toBe(true);
     expect(await latest<Category[]>(store.watchCategories)).toEqual(all);
+  });
+
+  it('keeps each person’s categories and rules to their own money', () => {
+    const category = (id: string, group: Category['group'], name = id): Category => ({ id, name, group, monthlyLimitCents: null, order: 0 });
+    const rule = (id: string, categoryId: string): Rule => ({ id, pattern: id.toUpperCase(), categoryId, createdAt: 1 });
+    // The user owns 'mine' and keeps the books of 'books', someone else's; their own space still has a copy of a
+    // business category from before their business moved to its space.
+    const categories = new Map<string, Category[]>([
+      [PERSONAL, [category('groceries', 'needs'), category('biz-software', 'business', 'Software subs')]],
+      ['mine', [category('biz-meals', 'business'), category('biz-software', 'business', 'Software subs')]],
+      ['books', [category('biz-meals', 'business'), category('biz-studio', 'business')]],
+    ]);
+    const owned = new Set(['mine']);
+    const ids = (list: Category[]) => list.map((c) => c.id).sort();
+    // The user's own money: their space's and their businesses', never the shared business's.
+    expect(ids(mergeCategories(personSpaces(categories, null, owned)))).toEqual(['biz-meals', 'biz-software', 'groceries']);
+    expect(ids(mergeCategories(personSpaces(categories, 'mine', owned)))).toEqual(['biz-meals', 'biz-software', 'groceries']);
+    // The shared business's: its owner's, with the user's personal ones as before, but not the user's business ones.
+    expect(ids(categoriesOfSpace(categories, 'books', true))).toEqual(['biz-meals', 'biz-studio', 'groceries']);
+    expect(ids(categoriesOfSpace(categories, 'mine'))).toEqual(['biz-meals', 'biz-software', 'groceries']);
+
+    const rules = new Map<string, Rule[]>([
+      [PERSONAL, [rule('coffee', 'groceries')]],
+      ['mine', [rule('business--adobe', 'biz-software')]],
+      ['books', [rule('business--rent', 'biz-studio')]],
+    ]);
+    const ruleIds = (business: string | null) => mergeRules(personSpaces(rules, business, owned)).map((r) => r.id).sort();
+    // A bookkeeper's own ADOBE rule doesn't file the business's statement, and its rules don't file theirs.
+    expect(ruleIds('books')).toEqual(['business--rent']);
+    expect(ruleIds(null)).toEqual(['business--adobe', 'coffee']);
+    expect(ruleIds('mine')).toEqual(['business--adobe', 'coffee']);
+    // With no business of anyone else's, the user's own are every space's, as before shared businesses.
+    expect(mergeRules(personSpaces(new Map([[PERSONAL, rules.get(PERSONAL)!], ['mine', rules.get('mine')!]]), null, owned))).toEqual(
+      mergeRules(new Map([[PERSONAL, rules.get(PERSONAL)!], ['mine', rules.get('mine')!]]))
+    );
   });
 
   it('keeps the latest of a rule saved in several spaces', () => {

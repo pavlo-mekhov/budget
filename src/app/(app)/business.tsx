@@ -33,7 +33,7 @@ const NO_INVOICES: InvoiceData = { invoices: [], payments: [], failed: false };
  */
 export default function BusinessScreen() {
   const theme = useTheme();
-  const { accountsById, categories, categoriesOf, profile, store, businesses } = useFinance();
+  const { accountsById, ownAccounts, categories, categoriesOf, profile, store, businesses } = useFinance();
   const [selected, setSelected] = useState<string | null>(null);
   const business = businesses.find((b) => b.id === selected) ?? businesses[0];
   // GST/HST registration is a person's, covering every business they own: for the user's own businesses theirs, for
@@ -100,9 +100,10 @@ export default function BusinessScreen() {
 
   // The set-aside is the person's, across every business. The tax savings account picked in Settings
   // counts while it's still there and is an asset in CAD, as the amounts are; its balance is the one now
-  // (the stored one until the transactions since have loaded).
+  // (the stored one until the transactions since have loaded). Only one of the user's own accounts (ownAccounts): one
+  // picked before its business was handed on to someone else is that person's money now.
   const savingsId = profile?.taxSavingsAccountId;
-  const savingsAccount = savingsId ? accountsById.get(savingsId) : undefined;
+  const savingsAccount = savingsId ? ownAccounts.find((a) => a.id === savingsId) : undefined;
   const savings = savingsAccount && savingsAccount.currency === 'CAD' && !isLiability(savingsAccount) ? savingsAccount : undefined;
   // Only that account's balance: no other account's history, nor statements.
   const balanceIds = useMemo(() => (savings ? [savings.id] : []), [savings]);
@@ -171,7 +172,8 @@ export default function BusinessScreen() {
     try {
       // A split row's parts are re-filed inside its splits.
       // Not a mirror: the business's copy of someone's own row, which only they re-file.
-      const mapped = toBusinessCategories(summary.onPersonalCategories.filter((t) => !isMirror(t)), categories);
+      // On the business's own categories (its owner's), not another person's with the same purpose.
+      const mapped = toBusinessCategories(summary.onPersonalCategories.filter((t) => !isMirror(t)), businessCategories);
       await store.updateTransactions(categoryWrites(mapped, transactions));
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Couldn’t re-file them.');
@@ -180,10 +182,11 @@ export default function BusinessScreen() {
     }
   }
 
-  // Where "It's capital" files a purchase: the built-in equipment category, else any business capital one.
+  // Where "It's capital" files a purchase: the built-in equipment category, else any business capital one, of the
+  // business's own categories (its owner's).
   const capitalCategory =
-    categories.find((c) => c.id === 'biz-equipment' && c.group === 'business' && c.t2125?.kind === 'capital') ??
-    categories.find((c) => c.group === 'business' && c.t2125?.kind === 'capital');
+    businessCategories.find((c) => c.id === 'biz-equipment' && c.group === 'business' && c.t2125?.kind === 'capital') ??
+    businessCategories.find((c) => c.group === 'business' && c.t2125?.kind === 'capital');
 
   /** Capital or expense? "It's capital" moves the row (or part) to the capital category; "It's an expense" stops asking. */
   function answerCapital(t: Transaction, to: 'capital' | 'expense') {

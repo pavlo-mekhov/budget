@@ -6,6 +6,8 @@ import { Spacing } from '@/constants/theme';
 import { useFinance, useTransactions } from '@/data/finance';
 import { discardSharedReceipt, keepSharedReceipt, useSharedReceipt } from '@/data/pwa';
 import { addDays, formatDay, todayISO } from '@/lib/dates';
+import { accountEditable } from '@/lib/members';
+import { isMirror } from '@/lib/mirrors';
 import { formatMoney } from '@/lib/money';
 import { likelyReceiptRows } from '@/lib/receipts';
 import type { Transaction } from '@/lib/types';
@@ -24,14 +26,19 @@ const RECENT_DAYS = 14;
  * receipt's amount and category are kept for tax time.
  */
 export function SharedReceiptBanner({ onOpenRow }: { onOpenRow: (row: Transaction) => void }) {
-  const { store, accountsById } = useFinance();
+  const { store, accountsById, roleOf } = useFinance();
   const shared = useSharedReceipt();
   const undo = useUndo();
   const [canRead, setCanRead] = useState<boolean | null>(null);
   const today = todayISO();
   const range = useMemo(() => ({ from: addDays(today, -RECENT_DAYS), to: today }), [today]);
   const recent = useTransactions(range);
-  const likely = useMemo(() => likelyReceiptRows(recent ?? []), [recent]);
+  // Only rows the user can attach it to: not a mirror (its payer's), nor a row of a business where they're the
+  // accountant, which open read-only and would take the short list's places from rows they can change.
+  const likely = useMemo(
+    () => likelyReceiptRows((recent ?? []).filter((t) => !isMirror(t) && accountEditable(accountsById.get(t.accountId), roleOf))),
+    [recent, accountsById, roleOf]
+  );
 
   useEffect(() => {
     if (!shared) return;

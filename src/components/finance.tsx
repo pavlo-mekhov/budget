@@ -3,7 +3,7 @@ import { useMemo, useRef, useState } from 'react';
 import { Linking, Pressable, StyleSheet, View } from 'react-native';
 
 import { Spacing, type Theme } from '@/constants/theme';
-import { useFinance, useRules } from '@/data/finance';
+import { useFinance, useRulesOf } from '@/data/finance';
 import { undoRule } from '@/data/rule-actions';
 import { deleteTransaction, isCreatedSide, unlink } from '@/data/transfer-actions';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
@@ -16,7 +16,7 @@ import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { rowCurrency } from '@/lib/mirrors';
 import { centsToInput, formatMoney, parseUserMoney } from '@/lib/money';
 import { businessOf, categoryFitsOwner, categoryGroupsFor, ownerPatch, ruleId, rowsToRefile, ruleSide } from '@/lib/business';
-import { accountEditable, moveTargets, ownerChoices, READ_ONLY_NOTE, sameMoneyRows } from '@/lib/members';
+import { accountEditable, filingBusiness, moveTargets, ownerChoices, READ_ONLY_NOTE, sameMoneyRows } from '@/lib/members';
 import { isSplit, MAX_SPLITS, remainder, rowNeedsCategory, splitProblem } from '@/lib/splits';
 import { MAX_DESCRIPTION_LENGTH, MAX_NAME_LENGTH, MAX_NOTES_LENGTH, type Account, type Category, type CategoryGroup, type Split, type Transaction } from '@/lib/types';
 
@@ -97,14 +97,21 @@ export function CategoryPicker({
   onChange,
   allowNone = true,
   groups = GROUP_ORDER,
+  businessId,
 }: {
   value: string | null;
   onChange: (id: string | null) => void;
   allowNone?: boolean;
   groups?: CategoryGroup[];
+  /**
+   * Whose categories are offered (filingBusiness): a business's, or null for the user's own. A business shared with
+   * the user is filed with its owner's, and the user's own money never with those.
+   */
+  businessId: string | null;
 }) {
   const theme = useTheme();
-  const { categories } = useFinance();
+  const { categoriesOf } = useFinance();
+  const categories = useMemo(() => categoriesOf(businessId), [categoriesOf, businessId]);
   return (
     <View style={{ gap: Spacing.three }}>
       {allowNone ? (
@@ -272,7 +279,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   // to: within the business, for a bookkeeper; among the user's own, for their own money (moveTargets).
   const from = transaction ? accountsById.get(transaction.accountId) : undefined;
   const accounts = useMemo(() => moveTargets(allAccounts, from, roleOf), [allAccounts, from, roleOf]);
-  const rules = useRules();
+  const rulesOf = useRulesOf();
   const undo = useUndo();
   const [confirmFooter, confirm] = useSheetConfirm();
   const [description, setDescription] = useState(transaction?.description ?? '');
@@ -321,6 +328,9 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   // Whose the money can be, given the account's business and the user's role in it (ownerChoices).
   const accountBusiness = businesses.find((b) => b.id === (accountId ? accountsById.get(accountId)?.businessId : undefined));
   const choices = ownerChoices(accountBusiness, businesses, owner);
+  // Whose categories and rules file money of this owner on this account: never another person's (filingBusiness).
+  const filingFor = (o: string) => filingBusiness(o, accountId ? accountsById.get(accountId) : undefined, roleOf);
+  const filing = filingFor(owner);
   // A category the new owner can't use goes (a business's meals on personal money would count nowhere).
   const keepCategoryFor = (next: string) => {
     if (!categoryFitsOwner(categoryId, next || null, categoriesById)) setCategoryId(null);
@@ -378,11 +388,11 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
         });
         if (categoryChanged && remember && cleanPattern.length >= 3) {
           // Saved for the side its category is on, next to the other side's rule for this merchant; with a business's
-          // money, in its space (shared businesses).
+          // money, in its space (shared businesses), and the rule it replaces is found among the same person's.
           const side = ruleSide(categoryId!, categoriesById);
-          const replaced = rules.find((r) => r.id === ruleId(cleanPattern, side));
+          const replaced = rulesOf(filing).find((r) => r.id === ruleId(cleanPattern, side));
           const refiled = matching.map((t) => ({ id: t.id, categoryId: t.categoryId }));
-          await store.saveRule(cleanPattern, categoryId!, side, owner || null);
+          await store.saveRule(cleanPattern, categoryId!, side, filing);
           if (refiled.length) await store.recategorize(refiled.map((t) => t.id), categoryId);
           const name = categoriesById.get(categoryId!)?.name ?? 'that category';
           // The edit itself stays; Undo takes back the rule and what it re-filed.
@@ -390,7 +400,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
             message: refiled.length
               ? `Remembered ${cleanPattern} as ${name}, and filed ${refiled.length} more like it`
               : `Remembered ${cleanPattern} as ${name}`,
-            undo: () => undoRule(store, cleanPattern, side, replaced, refiled, owner || null),
+            undo: () => undoRule(store, cleanPattern, side, replaced, refiled, filing),
           });
         }
       } else {
@@ -527,11 +537,11 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
       ) : null}
       {businesses.length ? <ChipGroup label="Belongs to" options={choices} value={owner} onChange={pickOwner} /> : null}
       {parts ? (
-        <SplitParts parts={parts} onChange={setParts} rowOwner={owner} choices={choices} totalCents={parseUserMoney(amount) ?? 0} onUnsplit={() => setParts(null)} />
+        <SplitParts parts={parts} onChange={setParts} rowOwner={owner} choices={choices} filingFor={filingFor} totalCents={parseUserMoney(amount) ?? 0} onUnsplit={() => setParts(null)} />
       ) : (
       <View style={{ gap: 6 }}>
         <ThemedText type="smallBold">Category</ThemedText>
-        <CategoryPicker value={categoryId} onChange={setCategoryId} groups={categoryGroupsFor(owner || null)} />
+        <CategoryPicker value={categoryId} onChange={setCategoryId} groups={categoryGroupsFor(owner || null)} businessId={filing} />
         {/* A linked transfer is one movement of money; it isn't split. */}
         {transaction && !transaction.transferId ? (
           <Button
@@ -632,6 +642,7 @@ function SplitParts({
   onChange,
   rowOwner,
   choices,
+  filingFor,
   totalCents,
   onUnsplit,
 }: {
@@ -640,6 +651,8 @@ function SplitParts({
   rowOwner: string;
   /** Whose a part can be, as for the row (ownerChoices). */
   choices: { value: string; label: string }[];
+  /** Whose categories file a part of this owner (filingBusiness, on the row's account). */
+  filingFor: (owner: string) => string | null;
   totalCents: number;
   onUnsplit: () => void;
 }) {
@@ -676,7 +689,7 @@ function SplitParts({
                 }}
               />
             ) : null}
-            <CategoryPicker value={p.categoryId} onChange={(categoryId) => update(i, { categoryId })} groups={categoryGroupsFor(partOwner || null)} />
+            <CategoryPicker value={p.categoryId} onChange={(categoryId) => update(i, { categoryId })} groups={categoryGroupsFor(partOwner || null)} businessId={filingFor(partOwner)} />
           </View>
         );
       })}

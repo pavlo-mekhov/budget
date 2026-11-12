@@ -2,7 +2,7 @@ import { useMemo, useRef, useState } from 'react';
 import { Platform, StyleSheet, View, type TextInput } from 'react-native';
 
 import { Radius, Spacing } from '@/constants/theme';
-import { useFinance, useOwnNames, useRules, useTransactions } from '@/data/finance';
+import { useFinance, useOwnNames, useRulesOf, useTransactions } from '@/data/finance';
 import { undoRule } from '@/data/rule-actions';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
@@ -10,7 +10,7 @@ import { businessOf, categoryGroupsFor, ruleId, rowsToRefile, ruleSide } from '@
 import { normalizePattern, rulePatternFor } from '@/lib/categorize';
 import { formatDay, monthsRange } from '@/lib/dates';
 import { GROUP_LABELS } from '@/lib/defaults';
-import { namesFor, sameMoneyRows } from '@/lib/members';
+import { filingBusiness, moneyHolder, namesFor, sameMoneyRows } from '@/lib/members';
 import { formatMoney } from '@/lib/money';
 import { filterCategories, nextRow, suggestCategories } from '@/lib/quick-categorize';
 import type { Rule, RuleSide, Transaction } from '@/lib/types';
@@ -22,8 +22,8 @@ import { Button, ChipGroup, InlineError, Sheet, TextField } from './ui';
 interface Filed {
   row: Transaction;
   categoryId: string;
-  /** The rule learned with it, to take back too. */
-  rule: { pattern: string; side: RuleSide; replaced: Rule | undefined; refiled: { id: string; categoryId: string | null }[]; owner: string | null } | null;
+  /** The rule learned with it, to take back too; `businessId`: the space it was saved in (filingBusiness). */
+  rule: { pattern: string; side: RuleSide; replaced: Rule | undefined; refiled: { id: string; categoryId: string | null }[]; businessId: string | null } | null;
 }
 
 /**
@@ -51,8 +51,8 @@ export function QuickCategorizeSheet({
 }) {
   const theme = useTheme();
   const { isCompact } = useBreakpoint();
-  const { store, categories, categoriesById, accountsById, businesses, roleOf } = useFinance();
-  const rules = useRules();
+  const { store, categoriesOf, categoriesById, accountsById, businesses, roleOf } = useFinance();
+  const rulesOf = useRulesOf();
   const ownNames = useOwnNames();
   // Read here, not by the screen: the sheet is mounted only while open, so the half-year listener is too.
   // Until it arrives, suggestions come from the rules alone.
@@ -75,11 +75,20 @@ export function QuickCategorizeSheet({
 
   const owner = row ? businessOf(row, accountsById, businesses) : null;
   const groups = categoryGroupsFor(owner);
-  const allowed = useMemo(() => categories.filter((c) => groups.includes(c.group)), [categories, groups]);
+  // The categories and rules of the person whose money it is (filingBusiness), and how that person's own rows were
+  // filed: a bookkeeper's own and the business's they keep the books of never suggest for each other.
+  const filing = row ? filingBusiness(owner, accountsById.get(row.accountId), roleOf) : null;
+  const rules = useMemo(() => rulesOf(filing), [rulesOf, filing]);
+  const allowed = useMemo(() => categoriesOf(filing).filter((c) => groups.includes(c.group)), [categoriesOf, filing, groups]);
+  const sameMoney = useMemo(() => {
+    if (!row || !history) return [];
+    const holder = moneyHolder(accountsById.get(row.accountId), roleOf);
+    return history.filter((t) => moneyHolder(accountsById.get(t.accountId), roleOf) === holder);
+  }, [row, history, accountsById, roleOf]);
   // On a business's account shared with the user, the owner's names are the ones whose e-Transfers are transfers.
   const suggested = useMemo(
-    () => (row ? suggestCategories(row, allowed, rules, history ?? [], namesFor(accountsById.get(row.accountId), businesses, ownNames)) : []),
-    [row, allowed, rules, history, ownNames, accountsById, businesses]
+    () => (row ? suggestCategories(row, allowed, rules, sameMoney, namesFor(accountsById.get(row.accountId), businesses, ownNames)) : []),
+    [row, allowed, rules, sameMoney, ownNames, accountsById, businesses]
   );
   const shown = filterCategories(allowed, query);
   const pattern = row ? normalizePattern(rulePatternFor(row.description)) : '';
@@ -101,9 +110,9 @@ export function QuickCategorizeSheet({
           id: t.id,
           categoryId: t.categoryId,
         }));
-        await store.saveRule(pattern, categoryId, side, owner);
+        await store.saveRule(pattern, categoryId, side, filing);
         if (refiled.length) await store.recategorize(refiled.map((t) => t.id), categoryId);
-        rule = { pattern, side, replaced, refiled, owner };
+        rule = { pattern, side, replaced, refiled, businessId: filing };
       }
       setLast({ row, categoryId, rule });
       setHandled((h) => new Set([...h, row.id]));
@@ -129,7 +138,7 @@ export function QuickCategorizeSheet({
     setError(null);
     try {
       await store.updateTransaction(was.id, { categoryId: was.categoryId });
-      if (rule) await undoRule(store, rule.pattern, rule.side, rule.replaced, rule.refiled, rule.owner);
+      if (rule) await undoRule(store, rule.pattern, rule.side, rule.replaced, rule.refiled, rule.businessId);
       // Back to that row.
       setHandled((h) => new Set([...h].filter((id) => id !== was.id && !rule?.refiled.some((r) => r.id === id))));
       setFrom(order.indexOf(was.id));

@@ -2,6 +2,7 @@ import {
   accessLabel,
   accountEditable,
   editableBusinesses,
+  filingBusiness,
   inviteEmail,
   joinParams,
   landsOnBusiness,
@@ -116,6 +117,20 @@ describe('who may change what', () => {
     expect(moneyHolder(undefined, roleOf)).toBe('');
     expect(moneyHolder({ businessId: 'books' }, roleOf)).toBe('books');
     expect(moneyHolder({ businessId: 'reads' }, roleOf)).toBe('reads');
+  });
+
+  it('files money with the categories and rules of the person whose it is', () => {
+    // A row filed to a business: that business's, whoever's account it's on (a personal purchase for a business the
+    // user keeps the books of is filed with its owner's).
+    expect(filingBusiness('books', { businessId: null }, roleOf)).toBe('books');
+    expect(filingBusiness('mine', { businessId: 'mine' }, roleOf)).toBe('mine');
+    // The owner's own money on a shared business's account is theirs, not the user's.
+    expect(filingBusiness('', { businessId: 'books' }, roleOf)).toBe('books');
+    expect(filingBusiness(null, { businessId: 'reads' }, roleOf)).toBe('reads');
+    // The user's own money, on any of their own accounts.
+    expect(filingBusiness(null, { businessId: null }, roleOf)).toBeNull();
+    expect(filingBusiness('', { businessId: 'mine' }, roleOf)).toBeNull();
+    expect(filingBusiness(null, undefined, roleOf)).toBeNull();
   });
 
   it('re-files with a rule only the same person’s money, on rows the user may change', () => {

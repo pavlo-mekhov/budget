@@ -35,7 +35,7 @@ import {
 } from '@/lib/types';
 
 import { useAuth } from './auth';
-import { categoriesOfSpace, createMergedStore, mergeCategories, mergeRules, type MergedStore } from './merged-store';
+import { categoriesOfSpace, createMergedStore, mergeCategories, mergeRules, personSpaces, type MergedStore } from './merged-store';
 import { PERSONAL, type SpaceKey } from './space-store';
 import type { FinanceRoot, FinanceStore, MigrationStatus, SharingStore } from './store';
 import { OWN_SPACE, SharedWatch, TransactionCache, type SpaceId } from './transaction-cache';
@@ -57,7 +57,11 @@ interface FinanceContextValue {
   businesses: BusinessAccess[];
   /** The user's role in a business; null where they have none. */
   roleOf(businessId: string): Role | null;
-  /** The categories a business's money is filed with (its space's, then the personal ones); all of them in legacy mode. */
+  /**
+   * The categories money is filed with: a business's (its space's, then the personal ones), or with null the user's
+   * own (their personal space's and their businesses'), never another person's; all of them in legacy mode.
+   * `categories` has every space's, to name any row's.
+   */
   categoriesOf(businessId: string | null): Category[];
   /** The shared-business migration's progress; null before it's run, and in the demo. */
   migration: MigrationStatus | null;
@@ -82,9 +86,10 @@ interface FinanceContextValue {
 const FinanceContext = createContext<FinanceContextValue | null>(null);
 /**
  * The learned rules, apart from the rest: only importing and filing a transaction use them, so saving one
- * (which filing a transaction often does) doesn't redraw every screen. `bySpace`: each space's own (null in legacy mode).
+ * (which filing a transaction often does) doesn't redraw every screen. `bySpace`: each space's own (null in legacy
+ * mode); `owned`: the businesses the user owns, whose rules are theirs (useRulesOf).
  */
-const RulesContext = createContext<{ rules: Rule[]; bySpace: Map<SpaceKey, Rule[]> | null }>({ rules: [], bySpace: null });
+const RulesContext = createContext<{ rules: Rule[]; bySpace: Map<SpaceKey, Rule[]> | null; owned: ReadonlySet<string> }>({ rules: [], bySpace: null, owned: new Set() });
 
 /** What the provider shares between every screen's hooks: transactions by range, and the synced invoices. */
 interface SharedData {
@@ -274,7 +279,8 @@ export function FinanceProvider({ children }: PropsWithChildren) {
   const migration = current(migrationOf, root);
   const categories = useMemo(() => (categoriesBySpace ? mergeCategories(categoriesBySpace) : null), [categoriesBySpace]);
   const rules = useMemo(() => (rulesBySpace ? mergeRules(rulesBySpace) : []), [rulesBySpace]);
-  const rulesValue = useMemo(() => ({ rules, bySpace: shared ? rulesBySpace : null }), [rules, rulesBySpace, shared]);
+  const owned = useMemo(() => new Set(businesses.filter((b) => b.role === 'owner').map((b) => b.id)), [businesses]);
+  const rulesValue = useMemo(() => ({ rules, bySpace: shared ? rulesBySpace : null, owned }), [rules, rulesBySpace, shared, owned]);
 
   // Each on its own input: a change to the accounts mustn't rebuild the categories' map, and the other way round.
   const accountList = useMemo(() => accounts ?? [], [accounts]);
@@ -290,9 +296,14 @@ export function FinanceProvider({ children }: PropsWithChildren) {
   );
   const ownAccounts = useMemo(() => ownAccountsOf(accountList, businesses), [accountList, businesses]);
   const categoriesById = useMemo(() => new Map(categoryList.map((c) => [c.id, c])), [categoryList]);
+  // The user's own: what their own money is filed with (categoriesOf(null)), without the businesses' shared with them.
+  const ownCategories = useMemo(
+    () => (shared && categoriesBySpace ? mergeCategories(personSpaces(categoriesBySpace, null, owned)) : categoryList),
+    [shared, categoriesBySpace, owned, categoryList]
+  );
   const categoriesOfBusiness = useCallback(
-    (id: string | null) => (shared && id && categoriesBySpace?.has(id) ? categoriesOfSpace(categoriesBySpace, id) : categoryList),
-    [shared, categoriesBySpace, categoryList]
+    (id: string | null) => (shared && id && categoriesBySpace?.has(id) ? categoriesOfSpace(categoriesBySpace, id, !owned.has(id)) : ownCategories),
+    [shared, categoriesBySpace, owned, ownCategories]
   );
   const roleOf = useCallback((id: string) => businesses.find((b) => b.id === id)?.role ?? null, [businesses]);
 
@@ -375,10 +386,15 @@ export function useRuleCopies(): (id: string) => { rule: Rule; businessId: strin
   );
 }
 
-/** A space's own learned rules (null: the user's own); in legacy mode, all of them. */
-export function useRulesOf(businessId: string | null): Rule[] {
-  const { rules, bySpace } = useContext(RulesContext);
-  return bySpace ? (bySpace.get(businessId && bySpace.has(businessId) ? businessId : PERSONAL) ?? []) : rules;
+/**
+ * The learned rules that file money of `businessId` (a business, or null: the user's own), as a function of it: a
+ * business's shared with the user, its space's (its owner's); otherwise the user's own, of their personal space and
+ * the businesses they own (personSpaces). In legacy mode, all of them. A bookkeeper's own rules never file the
+ * business's money they keep the books of, nor its rules theirs.
+ */
+export function useRulesOf(): (businessId: string | null) => Rule[] {
+  const { rules, bySpace, owned } = useContext(RulesContext);
+  return useCallback((businessId: string | null) => (bySpace ? mergeRules(personSpaces(bySpace, businessId, owned)) : rules), [rules, bySpace, owned]);
 }
 
 
@@ -642,8 +658,9 @@ export function usePlan(horizonDays: number, withEveryday: boolean) {
   const invoices = onInvoices ? invoiceData : NO_INVOICES;
 
   // The tax savings account counts while it's an asset in CAD, as on the Business tab; its money is kept
-  // for tax, so it's out of the forecast's total and pays the tax first.
-  const savingsAccount = profile?.taxSavingsAccountId ? accountsById.get(profile.taxSavingsAccountId) : undefined;
+  // for tax, so it's out of the forecast's total and pays the tax first. Only one of the user's own accounts: one
+  // picked before its business was handed on to someone else is that person's money now.
+  const savingsAccount = profile?.taxSavingsAccountId ? accounts.find((a) => a.id === profile.taxSavingsAccountId) : undefined;
   const savings = savingsAccount && savingsAccount.currency === 'CAD' && savingsAccount.type !== 'credit' && savingsAccount.type !== 'loan' ? savingsAccount : undefined;
   const dismissed = profile?.dismissedRecurring;
   // The balances now of the forecast's accounts and the tax savings account: no other account, nor statements.

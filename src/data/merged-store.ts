@@ -114,9 +114,27 @@ export function mergeRules(bySpace: Map<SpaceKey, Rule[]>): Rule[] {
   return [...byId.values()];
 }
 
-/** The categories a business's money is filed with: its own space's, then the personal ones it doesn't have. */
-export function categoriesOfSpace(bySpace: Map<SpaceKey, Category[]>, space: SpaceKey): Category[] {
-  return mergeCategories(new Map([[space, bySpace.get(space) ?? []], [PERSONAL, bySpace.get(PERSONAL) ?? []]]));
+/**
+ * The categories a business's money is filed with: its own space's, then the personal ones it doesn't have. For a
+ * business shared with the user (`shared`), not the user's own business categories (copies their own businesses'
+ * migration left in their space): its owner's are all in its space, and the user's would file its money on lines
+ * its owner doesn't have.
+ */
+export function categoriesOfSpace(bySpace: Map<SpaceKey, Category[]>, space: SpaceKey, shared = false): Category[] {
+  const personal = bySpace.get(PERSONAL) ?? [];
+  return mergeCategories(new Map([[space, bySpace.get(space) ?? []], [PERSONAL, shared ? personal.filter((c) => c.group !== 'business') : personal]]));
+}
+
+/**
+ * One person's spaces of `bySpace`: a business shared with the user (`business`, one not in `owned`) alone, else the
+ * user's own (personal and the businesses they own). Categories and learned rules are a person's: someone who keeps
+ * the books of another's business as well as their own keeps two people's, and one's rules and categories mustn't
+ * file the other's money.
+ */
+export function personSpaces<T>(bySpace: Map<SpaceKey, T>, business: string | null, owned: ReadonlySet<string>): Map<SpaceKey, T> {
+  const theirs = business && !owned.has(business) ? bySpace.get(business) : undefined;
+  if (business && theirs) return new Map([[business, theirs]]);
+  return new Map([...bySpace].filter(([key]) => key === PERSONAL || owned.has(key)));
 }
 
 const byCreatedAt = (a: { createdAt: number }, b: { createdAt: number }) => a.createdAt - b.createdAt;

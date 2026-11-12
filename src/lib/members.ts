@@ -127,6 +127,16 @@ export function moneyHolder(account: Pick<Account, 'businessId'> | undefined, ro
 }
 
 /**
+ * Whose categories and learned rules file money on `account` that's `owner`'s (businessOf: a business, or null for
+ * personal): that business, else a business shared with the user whose account it's on (moneyHolder: there, money
+ * filed as no business's is its owner's own), else null, the user's own. The provider's categoriesOf and useRulesOf
+ * take it, and a rule learned from the row is saved there.
+ */
+export function filingBusiness(owner: string | null | undefined, account: Pick<Account, 'businessId'> | undefined, roleOf: (businessId: string) => Role | null): string | null {
+  return owner || moneyHolder(account, roleOf) || null;
+}
+
+/**
  * The rows a rule just learned from a row on `account` may re-file along with it (rowsToRefile takes these): ones the
  * user may change (accountEditable; not a mirror, which only its payer changes) that hold the same person's money
  * (moneyHolder). businessOf can't tell them apart: on a shared business's account, a row filed as no business's is
