@@ -250,24 +250,32 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
     return layout === 2 && spaces.size && 'businessId' in data ? { ...data, businessId: null } : data;
   }
 
-  /** Moves the account to the space its new owner's money is kept in, if that's another one. */
-  async function moveIfOwnerChanged(id: string, from: SpaceKey, businessId: string | null | undefined) {
-    const to = spaceForBusiness(businessId);
-    if (to === from) return;
+  /**
+   * Moves the account to the space its new owner's money is kept in, if an edit with these fields changes it to
+   * another one (layout 2), and answers the space the account is in after.
+   */
+  async function moveIfOwnerChanged(id: string, from: SpaceKey, data: { businessId?: string | null }): Promise<SpaceKey> {
+    if (layout !== 2 || !spaces.size || !('businessId' in data)) return from;
+    const to = spaceForBusiness(data.businessId);
+    if (to === from) return from;
     if (!moveAccount) throw new Error('Moving an account to another owner isn’t available here.');
     await moveAccount(id, asOwner(from), asOwner(to));
+    accountSpace.set(id, to);
+    return to;
   }
 
   /**
    * A row moved to an account in another space: written there, then deleted here once the server has stored it
    * (putTransaction waits for it), so a write refused there doesn't lose the row; such a move needs a connection. A
-   * linked transfer stays put, as its other side's owner would change under it; so does a split's or receipt's space,
-   * which stays with the row's old one.
+   * linked transfer stays put, as its other side's owner would change under it; so does a row with a receipt, whose
+   * document and file are in the row's space and would stay behind (moveAccount and deleteBusiness, which move a
+   * space's receipts with their rows, look for them only there). A split's space stays with the row's old one.
    */
   async function moveRow(id: string, from: SpaceKey, to: SpaceKey, patch: TransactionPatch) {
     const row = await storeOf(from).getTransaction(id);
     if (!row) throw new Error('That transaction isn’t there any more.');
     if (row.transferId) throw new Error('Unlink this transfer first: a linked transfer can’t move between your own and a business’s accounts.');
+    if (row.receiptId) throw new Error('This transaction has a receipt attached: it can’t move between your own and a business’s accounts, or to another business’s.');
     // Whole, by ID: an old copy the migration left in the user's space has the same ID, and an import's dedupe
     // would skip the row for it.
     await storeOf(to).putTransaction({ ...row, ...patch });
@@ -373,15 +381,17 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
         accountSpace.set(created, key);
         return created;
       }
-      const from = await accountSpaceOf(id);
-      await storeOf(from).saveAccount({ id, ...accountFields(data, from) });
-      if (layout === 2 && spaces.size && 'businessId' in data) await moveIfOwnerChanged(id, from, data.businessId);
+      // Moved first, then edited where it is now. Written before the move, the edit could still be on its way to the
+      // server while the moveAccount function copies the account and deletes it: the copy would miss it, or the write
+      // would fail on the deleted account.
+      const key = await moveIfOwnerChanged(id, await accountSpaceOf(id), data);
+      await storeOf(key).saveAccount({ id, ...accountFields(data, key) });
       return id;
     },
     async updateAccount(id, patch) {
-      const from = await accountSpaceOf(id);
-      await storeOf(from).updateAccount(id, accountFields(patch, from));
-      if (layout === 2 && spaces.size && 'businessId' in patch) await moveIfOwnerChanged(id, from, patch.businessId);
+      // As saveAccount: moved first, then edited.
+      const key = await moveIfOwnerChanged(id, await accountSpaceOf(id), patch);
+      await storeOf(key).updateAccount(id, accountFields(patch, key));
     },
     async deleteAccount(id) {
       await storeOf(await accountSpaceOf(id)).deleteAccount(id);

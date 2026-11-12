@@ -266,12 +266,45 @@ describe('createMergedStore: writes go to the thing’s space', () => {
     expect((await latest<Account[]>(root.personal.watchAccounts)).map((a) => [a.id, a.businessId])).toEqual([['chq', null]]);
   });
 
+  it('saves an account’s other edits with a change of owner to the space it moves to', async () => {
+    const { root } = await setup();
+    // As Firestore's: a write resolves at once and reaches the server later, here after the move has run.
+    const late = { ...root.personal, saveAccount: (a: Parameters<typeof root.personal.saveAccount>[0]) => (setTimeout(() => root.personal.saveAccount(a).catch(() => {})), Promise.resolve(a.id!)) };
+    const store = createMergedStore(late, new Map([['acme', root.spaceFor('acme')], ['beta', root.spaceFor('beta')]]), {
+      layout: 2,
+      roles: new Map([['acme', 'owner'], ['beta', 'owner']]),
+      moveAccount: root.sharing.moveAccount,
+    });
+    await store.saveAccount({ id: 'chq', name: 'Studio Chequing', institution: '', type: 'chequing', currency: 'CAD', balanceCents: 0, balanceUpdatedAt: null, businessId: 'acme' });
+    const acme = await latest<Account[]>(root.spaceFor('acme').watchAccounts);
+    expect(acme.find((a) => a.id === 'chq')).toEqual(expect.objectContaining({ name: 'Studio Chequing' }));
+    expect(acme.find((a) => a.id === 'chq')).toEqual(expect.not.objectContaining({ businessId: expect.anything() }));
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(await latest<Account[]>(root.personal.watchAccounts)).toEqual([]);
+    // Edited after, in the space it's in now.
+    await store.updateAccount('chq', { name: 'Acme Chequing' });
+    expect((await latest<Account[]>(root.spaceFor('acme').watchAccounts)).find((a) => a.id === 'chq')?.name).toBe('Acme Chequing');
+    expect(await latest<Account[]>(root.personal.watchAccounts)).toEqual([]);
+  });
+
   it('moves a row to an account in another space, but not a linked transfer', async () => {
     const { root, store } = await setup({ transactions: [row('coffee', 'chq'), row('linked', 'chq', -100, { transferId: 'x' })] });
     await store.updateTransaction('coffee', { accountId: 'acme-chq', notes: 'a business coffee' });
     expect((await root.spaceFor('acme').getTransaction('coffee'))?.notes).toBe('a business coffee');
     expect(await root.personal.getTransaction('coffee')).toBeNull();
     await expect(store.updateTransaction('linked', { accountId: 'acme-chq' })).rejects.toThrow('Unlink this transfer first');
+  });
+
+  it('keeps a row with a receipt in its space, with the receipt', async () => {
+    const { root, store } = await setup({ transactions: [row('lunch', 'chq', -2000, { receiptId: 'r1' })] });
+    await expect(store.updateTransaction('lunch', { accountId: 'acme-chq' })).rejects.toThrow('has a receipt attached');
+    expect(await root.personal.getTransaction('lunch')).toEqual(row('lunch', 'chq', -2000, { receiptId: 'r1' }));
+    expect(await root.spaceFor('acme').getTransaction('lunch')).toBeNull();
+    // Within its space it moves as before.
+    await store.saveAccount({ name: 'Visa', institution: '', type: 'credit', currency: 'CAD', balanceCents: 0, balanceUpdatedAt: null, businessId: null });
+    const visa = (await latest<Account[]>(root.personal.watchAccounts)).find((a) => a.name === 'Visa')!.id;
+    await store.updateTransaction('lunch', { accountId: visa });
+    expect((await root.personal.getTransaction('lunch'))?.accountId).toBe(visa);
   });
 
   it('keeps a row where it was when the space it’s moving to refuses it', async () => {
