@@ -42,7 +42,7 @@ const bytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
 
 beforeAll(async () => {
   env = await initializeTestEnvironment({
-    projectId: 'demo-budget-mirrors',
+    projectId: 'demo-budget',
     firestore: { rules: readFileSync('firestore.rules', 'utf8') },
     storage: { rules: readFileSync('storage.rules', 'utf8') },
   });

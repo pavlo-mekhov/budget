@@ -76,4 +76,13 @@ describe('mirrors in the merged store', () => {
     expect(acme.find((t) => t.id === 'sale')?.categoryId).toBe('biz-sales');
     expect(acme.find((t) => t.id === 'm-sam-tools')?.categoryId).toBe('biz-office');
   });
+
+  it('deletes a category a mirror uses, leaving the mirror to its payer’s row', async () => {
+    const { root, store } = await setup();
+    await store.deleteCategory('biz-office');
+    const personal = await latest<Transaction[]>((cb) => root.personal.watchTransactions({ from: '2026-01-01', to: '2026-12-31' }, cb));
+    const acme = await latest<Transaction[]>((cb) => root.spaceFor('acme').watchTransactions({ from: '2026-01-01', to: '2026-12-31' }, cb));
+    expect(personal.find((t) => t.id === 'staples')?.categoryId).toBeNull();
+    expect(acme.find((t) => t.id === 'm-sam-tools')?.categoryId).toBe('biz-office');
+  });
 });
