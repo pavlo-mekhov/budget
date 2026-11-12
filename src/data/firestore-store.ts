@@ -166,6 +166,12 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
   const logOverlay = new Map<string, { entry: ReceiptLogEntry | null; token: object }>();
   let logSnapshot: ReceiptLogEntry[] | null = null;
   const logWatchers = new Set<(entries: ReceiptLogEntry[]) => void>();
+  /**
+   * The last createdAt given to an entry added here. Two adds in the same millisecond would tie, and sortEntries
+   * would then order them by their random IDs, so ↑ could edit the older one. Each add is stamped at least 1 ms
+   * after the one before.
+   */
+  let lastCreatedAt = 0;
 
   function currentLog(): ReceiptLogEntry[] {
     const byId = new Map((logSnapshot ?? []).map((e) => [e.id, e]));
@@ -474,7 +480,8 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
     },
     async addReceiptLogEntry(entry) {
       const ref = doc(col('receiptLog'));
-      const data = receiptLogData({ ...entry, createdAt: Date.now() });
+      const data = receiptLogData({ ...entry, createdAt: Math.max(Date.now(), lastCreatedAt + 1) });
+      lastCreatedAt = data.createdAt;
       trackLog(ref.id, { id: ref.id, ...data }, setDoc(ref, data), 'save the receipt');
       return ref.id;
     },

@@ -78,7 +78,7 @@ export default function ReceiptsScreen() {
             categories={categories}
             entries={entries}
           />
-          <ImportSheet visible={sheet === 'import'} onClose={() => setSheet(null)} categories={categories} />
+          <ImportSheet visible={sheet === 'import'} onClose={() => setSheet(null)} categories={categories} entries={entries} />
         </>
       )}
     </Screen>

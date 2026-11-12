@@ -126,6 +126,24 @@ describe('createFirestoreStore: the receipt log shows its own writes at once', (
     expect(latest).toEqual([]);
   });
 
+  it('keeps two entries added in the same millisecond in the order they were added', async () => {
+    const store = createFirestoreStore({} as Firestore, 'u1', {});
+    let latest: string[] = [];
+    store.watchReceiptLog((entries) => (latest = entries.map((e) => e.categoryId)));
+    mockSnapshot!({ docs: [] });
+    mockNextWrite = () => new Promise<void>(() => {});
+    // auto9 then auto10: by ID alone, the second would sort first.
+    mockAutoId = 8;
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1000);
+    try {
+      await store.addReceiptLogEntry({ year: 2026, categoryId: 'gas', cents: 100 });
+      await store.addReceiptLogEntry({ year: 2026, categoryId: 'food', cents: 200 });
+    } finally {
+      now.mockRestore();
+    }
+    expect(latest).toEqual(['gas', 'food']);
+  });
+
   it('refuses an entry the rules would refuse, before writing', async () => {
     const store = createFirestoreStore({} as Firestore, 'u1', {});
     await expect(store.addReceiptLogEntry({ year: 2026, categoryId: 'gas', cents: 0 })).rejects.toThrow(/can’t be saved/);
