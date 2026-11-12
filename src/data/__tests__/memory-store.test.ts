@@ -192,6 +192,19 @@ describe('receipt log', () => {
     expect(log[0]).toEqual(removed);
   });
 
+  it('keeps entries added in the same millisecond in the order they were added', async () => {
+    const { store } = await setup();
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1000);
+    try {
+      for (const categoryId of ['a', 'b', 'c', 'd', 'e']) await store.addReceiptLogEntry({ year: 2026, categoryId, cents: 100 });
+    } finally {
+      now.mockRestore();
+    }
+    const log = await latest(store.watchReceiptLog);
+    expect(log.map((e) => e.categoryId)).toEqual(['a', 'b', 'c', 'd', 'e']);
+    expect(new Set(log.map((e) => e.createdAt)).size).toBe(5);
+  });
+
   it('overwrites by ID, so the same import twice adds nothing', async () => {
     const { store } = await setup();
     const rows = [
