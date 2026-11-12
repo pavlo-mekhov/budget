@@ -28,11 +28,16 @@ export function sameData(a: unknown, b: unknown): boolean {
 /**
  * `next`, with every part that holds the same data as in `prev` replaced by prev's object, and prev itself when
  * nothing changed. Array items with a string `id` are matched by it (a list can be reordered or have one added);
- * other items by position.
+ * other items by position. A Map's values are matched by key, and prev kept when every one is (a watch that answers
+ * each space's list, by space, builds a new Map on every change, even when only another value changed).
  */
 export function reuse<T>(prev: T | null | undefined, next: T): T {
   if (prev === null || prev === undefined) return next;
   if (sameData(prev, next)) return prev;
+  if (prev instanceof Map && next instanceof Map) {
+    const out = new Map([...next].map(([k, v]) => [k, reuse(prev.get(k), v)]));
+    return (out.size === prev.size && [...out].every(([k, v]) => prev.has(k) && prev.get(k) === v) ? prev : out) as T;
+  }
   if (Array.isArray(prev) && Array.isArray(next)) {
     const byId = new Map<unknown, unknown>();
     for (const item of prev) if (isPlainObject(item) && typeof item.id === 'string') byId.set(item.id, item);

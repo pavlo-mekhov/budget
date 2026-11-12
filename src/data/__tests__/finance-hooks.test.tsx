@@ -3,11 +3,11 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { addDays, addMonths, monthKey, todayISO } from '@/lib/dates';
 import { MATCH_MARGIN_DAYS } from '@/lib/invoice-match';
 import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
-import type { Account, DateRange, Transaction } from '@/lib/types';
+import type { Account, BusinessAccess, DateRange, Transaction } from '@/lib/types';
 
-import { businessYearRange, FinanceProvider, planRange, useAccountBalances, useBalancesNow, useMonthOverview, useTransactions } from '../finance';
+import { businessYearRange, FinanceProvider, planRange, useAccountBalances, useBalancesNow, useFinance, useMonthOverview, useTransactions } from '../finance';
 import { createMemoryRoot } from '../memory-store';
-import type { FinanceRoot } from '../store';
+import type { FinanceRoot, FinanceStore } from '../store';
 
 let mockRoot: FinanceRoot | null = null;
 jest.mock('../auth', () => ({ useAuth: () => ({ root: mockRoot, user: null }) }));
@@ -136,6 +136,96 @@ describe('finance hooks share their data', () => {
     expect(balances!.get('chq')!.now!.cents).toBe(10000 - 500);
     expect(savings!.get('chq')!.cents).toBe(10000 - 500);
     act(() => r.unmount());
+  });
+});
+
+describe('the provider’s store', () => {
+  afterEach(() => {
+    mockRoot = null;
+  });
+
+  it('adds the other side of a transfer in a business’s space, with its original in the user’s, in one write', async () => {
+    const root = createMemoryRoot(
+      () => ({
+        accounts: [account('chq', null)],
+        categories: [],
+        rules: [],
+        transactions: [row('pay', 'chq', today, 3000)],
+        businesses: [{ id: 'acme', name: 'Acme', accounts: [account('acme-chq', null)], categories: [], transactions: [] }],
+      }),
+      'u1'
+    );
+    await root.personal.ensureSetup('Pat');
+    mockRoot = root;
+    let store: FinanceStore | null = null;
+    function Store() {
+      store = useFinance().store;
+      return null;
+    }
+    const r = await render(<Store />);
+    const { createdAt: _, ...side } = row('pay-side', 'acme-chq', today, -3000);
+    await act(() => store!.addTransferSide({ ...side, transferId: 'pay' }, { id: 'pay', patch: { transferId: 'pay-side' } }));
+    expect(await root.spaceFor('acme').getTransaction('pay-side')).toEqual(expect.objectContaining({ transferId: 'pay' }));
+    expect((await root.personal.getTransaction('pay'))?.transferId).toBe('pay-side');
+    act(() => r.unmount());
+  });
+});
+
+describe('the provider’s businesses', () => {
+  afterEach(() => {
+    mockRoot = null;
+  });
+
+  /** Renders a screen that reads the businesses, and what it saw last: the list and the profile. */
+  async function watchBusinesses(root: FinanceRoot) {
+    mockRoot = root;
+    const seen: { businesses: BusinessAccess[]; income: number | null | undefined }[] = [];
+    function Businesses() {
+      const { businesses, profile } = useFinance();
+      seen.push({ businesses, income: profile?.monthlyIncomeCents });
+      return null;
+    }
+    const r = await render(<Businesses />);
+    const settle = async (write: Promise<void>) => {
+      await act(() => write);
+      for (let i = 0; i < 5; i++) await act(async () => undefined);
+    };
+    return { last: () => seen[seen.length - 1], settle, unmount: () => act(() => r.unmount()) };
+  }
+
+  it('keeps the same list across a profile write that leaves it as it was, and makes a new one when a business changes', async () => {
+    const root = createMemoryRoot(() => ({ accounts: [], categories: [], rules: [], transactions: [], businesses: [{ id: 'acme', name: 'Acme', accounts: [], categories: [], transactions: [] }] }), 'u1');
+    await root.personal.ensureSetup('Pat');
+    const { last, settle, unmount } = await watchBusinesses(root);
+    const before = last().businesses;
+    expect(before.map((b) => b.name)).toEqual(['Acme']);
+
+    await settle(root.personal.updateProfile({ monthlyIncomeCents: 500000 }));
+    expect(last().income).toBe(500000);
+    expect(last().businesses).toBe(before);
+
+    await settle(root.sharing.updateBusiness('acme', { name: 'Acme Ltd' }));
+    expect(last().businesses).not.toBe(before);
+    expect(last().businesses.map((b) => b.name)).toEqual(['Acme Ltd']);
+    unmount();
+  });
+
+  it('keeps the same list across a profile write in legacy mode, where the businesses are in the profile', async () => {
+    const root = createMemoryRoot(() => ({ accounts: [], categories: [], rules: [], transactions: [] }), 'u1');
+    await root.personal.ensureSetup('Pat');
+    await root.personal.updateProfile({ layout: 1, businesses: [{ id: 'old', name: 'Old Co' }] });
+    const { last, settle, unmount } = await watchBusinesses(root);
+    const before = last().businesses;
+    expect(before.map((b) => [b.name, b.role])).toEqual([['Old Co', 'owner']]);
+
+    await settle(root.personal.updateProfile({ monthlyIncomeCents: 500000 }));
+    expect(last().income).toBe(500000);
+    expect(last().businesses).toBe(before);
+
+    await settle(root.personal.updateProfile({ businesses: [{ id: 'old', name: 'Old Co Ltd' }] }));
+    expect(last().businesses).not.toBe(before);
+    expect(last().businesses.map((b) => b.name)).toEqual(['Old Co Ltd']);
+    unmount();
   });
 });
 

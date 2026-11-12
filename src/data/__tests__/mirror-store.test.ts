@@ -51,7 +51,7 @@ async function setup() {
   });
   const root = createMemoryRoot(seed, 'pat');
   await root.personal.ensureSetup('Pat');
-  const store = createMergedStore(root.personal, new Map([['acme', root.spaceFor('acme')]]), { layout: 2, roles: new Map([['acme', 'owner']]), viewer: 'pat' });
+  const store = createMergedStore(root.personal, new Map([['acme', root.spaceFor('acme')]]), { layout: 2, roles: new Map([['acme', 'owner']]), across: root.across, viewer: 'pat' });
   const ids = async () => (await latest<Transaction[]>((cb) => store.watchTransactions({ from: '2026-01-01', to: '2026-12-31' }, cb))).map((t) => t.id).sort();
   return { root, store, ids };
 }

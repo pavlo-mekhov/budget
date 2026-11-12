@@ -158,13 +158,13 @@ describe('createMergedStore: reading', () => {
     const { root } = await setup({ invoices: [invoice('old', 'acme')] });
     const store = merged(root);
     expect(await latest<Invoice[]>(store.watchInvoices)).toEqual([]);
-    const legacy = createMergedStore(root.personal, new Map(), { layout: 1, roles: new Map() });
+    const legacy = createMergedStore(root.personal, new Map(), { layout: 1, roles: new Map(), across: root.across });
     expect((await latest<Invoice[]>(legacy.watchInvoices)).map((i) => i.id)).toEqual(['old']);
   });
 
   it('answers empty for invoices on layout 2 with no business', async () => {
     const { root } = await setup();
-    const none = createMergedStore(root.personal, new Map(), { layout: 2, roles: new Map() });
+    const none = createMergedStore(root.personal, new Map(), { layout: 2, roles: new Map(), across: root.across });
     expect(await latest<Invoice[]>(none.watchInvoices)).toEqual([]);
   });
 });
@@ -275,6 +275,7 @@ describe('createMergedStore: writes go to the thing’s space', () => {
       layout: 2,
       roles: new Map([['acme', 'owner'], ['beta', 'owner']]),
       moveAccount: root.sharing.moveAccount,
+      across: root.across,
     });
     await store.saveAccount({ id: 'chq', name: 'Studio Chequing', institution: '', type: 'chequing', currency: 'CAD', balanceCents: 0, balanceUpdatedAt: null, businessId: 'acme' });
     const acme = await latest<Account[]>(root.spaceFor('acme').watchAccounts);
@@ -311,7 +312,7 @@ describe('createMergedStore: writes go to the thing’s space', () => {
   it('keeps a row where it was when the space it’s moving to refuses it', async () => {
     const { root } = await setup();
     const refusing = { ...root.spaceFor('acme'), putTransaction: () => Promise.reject(new Error('Missing or insufficient permissions.')) };
-    const store = createMergedStore(root.personal, new Map([['acme', refusing], ['beta', root.spaceFor('beta')]]), { layout: 2, roles: new Map([['acme', 'owner'], ['beta', 'owner']]) });
+    const store = createMergedStore(root.personal, new Map([['acme', refusing], ['beta', root.spaceFor('beta')]]), { layout: 2, roles: new Map([['acme', 'owner'], ['beta', 'owner']]), across: root.across });
     await expect(store.updateTransaction('coffee', { accountId: 'acme-chq' })).rejects.toThrow('insufficient permissions');
     expect(await root.personal.getTransaction('coffee')).not.toBeNull();
   });

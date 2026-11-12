@@ -18,7 +18,7 @@ import { BATCH_SIZE, commitAll, copyFile, deleteFile, moveAccountDocs, roleIn } 
 /** Next to the Firestore database (Toronto). */
 const REGION = 'northamerica-northeast2';
 /** The most businesses one person owns (MAX_BUSINESSES in src/lib/types.ts). */
-const MAX_BUSINESSES = 20;
+const MAX_BUSINESSES = 10;
 /** Transactions read per page while copying. */
 const PAGE = 1000;
 /** A migration that says it's running but hasn't moved in this long was cut off: another may start. */
@@ -105,6 +105,16 @@ async function copyInvoices(db: Firestore, from: string, to: string, b: string) 
 /** Deletes a business's space: its documents (recursively) and its receipt files. */
 async function deleteSpace(db: Firestore, businessId: string) {
   await db.recursiveDelete(db.doc(`businesses/${businessId}`));
+  await getStorage().bucket().deleteFiles({ prefix: `businesses/${businessId}/` });
+}
+
+/**
+ * Empties a business's space (its collections, recursively, and its receipt files) but keeps its document. The
+ * webhook finds the owner of a business that isn't active by the document's ownerUid (webhookTarget): with the
+ * document gone, a URL with only ?b= would be refused, and the platform doesn't send an event again after a 401.
+ */
+async function emptySpace(db: Firestore, businessId: string) {
+  for (const collection of await db.doc(`businesses/${businessId}`).listCollections()) await db.recursiveDelete(collection);
   await getStorage().bucket().deleteFiles({ prefix: `businesses/${businessId}/` });
 }
 
@@ -280,13 +290,14 @@ export const migrateToSharedBusinesses = onCall({ region: REGION, timeoutSeconds
     // 1. A document per business, 'migrating'. One rolled back before, or left 'migrating' by a run that failed,
     // starts again from nothing: the copy only sets, so a row, import or account deleted or moved since would
     // otherwise stay in the space and come back once it's active. A rolled-back one's invoices and payments are
-    // copied back first: the webhook may have stored some there while the rollback ran.
+    // copied back first: the webhook may have stored some there while the rollback ran. Its document stays, not
+    // active, until step 3 writes it again (emptySpace), so the webhook still stores into the owner's profile.
     await progress('running', 'Setting up your businesses');
     for (const b of businesses) {
       const existing = await db.doc(`businesses/${b.id}`).get();
       if (existing.exists && existing.get('ownerUid') !== uid) throw new Error(`Business ${b.id} belongs to someone else.`);
       if (existing.get('status') === 'rolledBack') await copyInvoices(db, `businesses/${b.id}`, `users/${uid}`, b.id);
-      if (existing.get('status') === 'rolledBack' || existing.get('status') === 'migrating') await deleteSpace(db, b.id);
+      if (existing.get('status') === 'rolledBack' || existing.get('status') === 'migrating') await emptySpace(db, b.id);
     }
 
     // 2. Everything the user has.

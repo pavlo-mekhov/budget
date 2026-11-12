@@ -59,8 +59,8 @@ export function openCommandPalette() {
 
 function Palette({ onClose }: { onClose: () => void }) {
   const theme = useTheme();
-  const { profile, accounts } = useFinance();
-  const hasBusiness = !!profile?.businesses?.length;
+  const { businesses, accounts } = useFinance();
+  const hasBusiness = businesses.length > 0;
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState(0);
 

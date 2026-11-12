@@ -27,8 +27,11 @@ export interface MergedOptions {
   moveAccount?: (accountId: string, from: string | null, to: string | null) => Promise<void>;
   /** The signed-in user's uid: their own rows' mirrors in a business (lib/mirrors.ts) are left out, as their rows count. */
   viewer?: string;
-  /** Writes across spaces in one batch (FinanceRoot.across): the two sides of a transfer between them. */
-  across?: CrossSpaceWrites;
+  /**
+   * Writes across spaces in one batch (FinanceRoot.across): the two sides of a transfer between them. Required, so
+   * a store can't be made that writes such a pair as two separate writes, or can't add one at all.
+   */
+  across: CrossSpaceWrites;
   /**
    * Watches one space's transactions in a range. The provider passes its per-space TransactionCache, so every merged
    * store of a session shares one listener per space and range. Unset: the space store's own watch.
@@ -508,15 +511,13 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
       const inSpaces = new Set(placed.map((w) => w.space));
       if (inSpaces.size === 1) return storeOf(placed[0].space).updateTransactions(writes);
       // The two sides of a transfer between the user's money and a business's: one batch, as within a space.
-      if (across) return across.updateTransactions(placed);
-      for (const key of inSpaces) await storeOf(key).updateTransactions(placed.filter((w) => w.space === key));
+      return across.updateTransactions(placed);
     },
     async addTransferSide(side, original) {
       if (!spaces.size) return personal.addTransferSide(side, original);
       const [sideSpace, originalSpace] = await Promise.all([accountSpaceOf(side.accountId), txSpaceOf(original.id)]);
       if (sideSpace === originalSpace) await storeOf(sideSpace).addTransferSide(side, original);
-      else if (across) await across.addTransferSide(side, sideSpace, original, originalSpace);
-      else throw new Error('A transfer between your own and a business’s accounts can’t be added here.');
+      else await across.addTransferSide(side, sideSpace, original, originalSpace);
       txSpace.set(side.id, sideSpace);
     },
     async restoreTransaction(row, relink) {
@@ -525,11 +526,7 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
       const rowSpace = await accountSpaceOf(row.accountId);
       const relinkSpace = relink ? await txSpaceOf(relink.id) : rowSpace;
       if (!relink || relinkSpace === rowSpace) await storeOf(rowSpace).restoreTransaction(row, relink);
-      else if (across) await across.restoreTransaction(row, rowSpace, relink, relinkSpace);
-      else {
-        await storeOf(rowSpace).restoreTransaction(row);
-        await storeOf(relinkSpace).updateTransactions([relink]);
-      }
+      else await across.restoreTransaction(row, rowSpace, relink, relinkSpace);
       txSpace.set(row.id, rowSpace);
     },
     async recategorize(ids, categoryId) {

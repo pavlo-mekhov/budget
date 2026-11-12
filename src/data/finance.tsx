@@ -126,6 +126,20 @@ function keep<T>(root: FinanceRoot, set: (update: (prev: Of<T> | null) => Of<T>)
 }
 
 /**
+ * `value`, with every part holding the same data as the last one returned kept as that object, and that one itself
+ * when nothing changed (reuse): for a value built from several snapshots, made anew whenever any of them changes.
+ * Held in state, not a ref, as a render mustn't read a ref; a new value is set during render, so React renders again
+ * at once with the kept one, before any child sees it.
+ */
+function useStable<T>(value: T): T {
+  const [held, setHeld] = useState({ value, stable: value });
+  if (held.value === value) return held.stable;
+  const stable = reuse(held.stable, value);
+  setHeld({ value, stable });
+  return stable;
+}
+
+/**
  * A space's rows through the per-space cache (TransactionCache keyed by space), so every merged store of a session
  * shares one listener per space and range: a new merged store, made when a business is added, starts from the rows
  * already loaded. Answers on a microtask with what's loaded, then on every change.
@@ -201,12 +215,14 @@ export function FinanceProvider({ children }: PropsWithChildren) {
   }, [root, shared]);
 
   const docs = current(docsOf, root);
-  // Made again only when the profile or the business documents change: both keep their objects across snapshots
-  // with nothing new in them (keep), and screens and cached results compare this list by identity.
-  const businesses = useMemo<BusinessAccess[]>(() => {
+  // Built again on every change to the profile or the business documents, most of which (a dismissed bill, the
+  // income, another member's invite) leave the list as it was; useStable then keeps the last list, as screens and
+  // cached results compare it by identity.
+  const built = useMemo<BusinessAccess[]>(() => {
     if (!root || !profile) return [];
     return shared ? accessibleBusinesses(docs ?? [], root.uid) : legacyBusinesses(profile, root.uid);
   }, [root, profile, shared, docs]);
+  const businesses = useStable(built);
 
   // Every space's transactions, one listener per space and range, for the whole session (watchThrough).
   const spaceCache = useMemo(() => (root ? new TransactionCache((space, range, cb) => (space === PERSONAL ? root.personal : root.spaceFor(space)).watchTransactions(range, cb)) : null), [root]);
@@ -218,7 +234,7 @@ export function FinanceProvider({ children }: PropsWithChildren) {
     if (!root || !spaceCache) return null;
     const roles = new Map(spaceKey ? spaceKey.split('|').map((entry) => entry.split('=') as [string, Role]) : []);
     const spaces = new Map([...roles.keys()].map((id) => [id, root.spaceFor(id)]));
-    return createMergedStore(root.personal, spaces, { layout: shared ? 2 : 1, roles, moveAccount: root.sharing.moveAccount, watchTransactions: watchThrough(spaceCache), viewer: root.uid });
+    return createMergedStore(root.personal, spaces, { layout: shared ? 2 : 1, roles, moveAccount: root.sharing.moveAccount, across: root.across, watchTransactions: watchThrough(spaceCache), viewer: root.uid });
   }, [root, spaceCache, spaceKey, shared]);
 
   useEffect(() => {
@@ -328,6 +344,22 @@ function useSharedData(): SharedData {
 /** The learned rules (RulesContext), every space's together. */
 export function useRules(): Rule[] {
   return useContext(RulesContext).rules;
+}
+
+/**
+ * Where a rule is kept, to save it back after deleting it: each copy of it with the business whose space holds it
+ * (null: the user's own). Shared businesses can have it in more than one (the migration's copies), and deleting it
+ * takes every one; in legacy mode it's in the user's own.
+ */
+export function useRuleCopies(): (id: string) => { rule: Rule; businessId: string | null }[] {
+  const { rules, bySpace } = useContext(RulesContext);
+  return useCallback(
+    (id: string) =>
+      bySpace
+        ? [...bySpace].flatMap(([key, list]) => list.filter((r) => r.id === id).map((rule) => ({ rule, businessId: key === PERSONAL ? null : key })))
+        : rules.filter((r) => r.id === id).map((rule) => ({ rule, businessId: null })),
+    [rules, bySpace]
+  );
 }
 
 /** A space's own learned rules (null: the user's own); in legacy mode, all of them. */
