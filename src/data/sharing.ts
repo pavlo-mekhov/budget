@@ -1,10 +1,10 @@
 import type { FirebaseApp } from 'firebase/app';
 import { collection, doc, onSnapshot, query, updateDoc, where, writeBatch, type Firestore } from 'firebase/firestore';
-import { getFunctions, httpsCallable } from 'firebase/functions';
 
 import type { BusinessDoc } from '@/lib/types';
 import { rejectedWriteMessage } from '@/lib/write-errors';
 
+import { loadFunctions } from './firebase-lazy';
 import type { WriteNotices } from './firestore-store';
 import type { MigrationStatus, SharingStore } from './store';
 
@@ -32,6 +32,7 @@ export function createFirestoreSharing(db: Firestore, uid: string, notices: Writ
   const call = async <T>(name: string, data: object, timeout: number, fallback: string): Promise<T> => {
     if (!app) throw new Error('This needs a signed-in account.');
     try {
+      const { getFunctions, httpsCallable } = await loadFunctions();
       const { data: result } = await httpsCallable(getFunctions(app, FUNCTIONS_REGION), name, { timeout })(data);
       return result as T;
     } catch (e) {

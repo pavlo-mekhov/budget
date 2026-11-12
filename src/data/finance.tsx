@@ -321,6 +321,22 @@ export function useRules(): Rule[] {
   return useContext(RulesContext).rules;
 }
 
+/**
+ * Where a rule is kept, to save it back after deleting it: each copy of it with the business whose space holds it
+ * (null: the user's own). Shared businesses can have it in more than one (the migration's copies), and deleting it
+ * takes every one; in legacy mode it's in the user's own.
+ */
+export function useRuleCopies(): (id: string) => { rule: Rule; businessId: string | null }[] {
+  const { rules, bySpace } = useContext(RulesContext);
+  return useCallback(
+    (id: string) =>
+      bySpace
+        ? [...bySpace].flatMap(([key, list]) => list.filter((r) => r.id === id).map((rule) => ({ rule, businessId: key === PERSONAL ? null : key })))
+        : rules.filter((r) => r.id === id).map((rule) => ({ rule, businessId: null })),
+    [rules, bySpace]
+  );
+}
+
 /** A space's own learned rules (null: the user's own); in legacy mode, all of them. */
 export function useRulesOf(businessId: string | null): Rule[] {
   const { rules, bySpace } = useContext(RulesContext);

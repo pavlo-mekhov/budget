@@ -14,7 +14,7 @@ import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen, Sheet, Te
 import { Spacing } from '@/constants/theme';
 import { authErrorMessage, useAuth } from '@/data/auth';
 import { addBusiness, deleteBusiness, migrationRunning, saveRegistration, updateBusiness } from '@/data/business-actions';
-import { useFinance, useRules } from '@/data/finance';
+import { useFinance, useRuleCopies, useRules } from '@/data/finance';
 import { useTheme } from '@/hooks/use-theme';
 import { ruleSide } from '@/lib/business';
 import { todayISO, toISODate } from '@/lib/dates';
@@ -616,12 +616,20 @@ function CategoryForm({ category, visible, nextOrder, onClose, onDelete }: Categ
 function RulesCard() {
   const { categoriesById, store } = useFinance();
   const rules = useRules();
+  const copiesOf = useRuleCopies();
   const undo = useUndo();
   const sorted = [...rules].sort((a, b) => a.pattern.localeCompare(b.pattern));
-  // One tap deletes; Undo saves it again, on the side its category is on (as the editor saved it).
+  // One tap deletes; Undo saves it again, on the side its category is on (as the editor saved it), in each space
+  // it was deleted from.
   const remove = (r: Rule) => {
+    const copies = copiesOf(r.id);
     store.deleteRule(r.id).catch(() => undefined);
-    undo({ message: `Deleted the rule for ${r.pattern}`, undo: () => store.saveRule(r.pattern, r.categoryId, ruleSide(r.categoryId, categoriesById)) });
+    undo({
+      message: `Deleted the rule for ${r.pattern}`,
+      undo: async () => {
+        await Promise.all(copies.map(({ rule, businessId }) => store.saveRule(rule.pattern, rule.categoryId, ruleSide(rule.categoryId, categoriesById), businessId)));
+      },
+    });
   };
   return (
     <Card title="Learned rules">
