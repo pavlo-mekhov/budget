@@ -325,3 +325,49 @@ describe('smallSupplier', () => {
     expect(s.latest).toEqual({ from: '2025-Q2', to: '2026-Q1', cents: 200000 });
   });
 });
+
+describe('ITCs: from receipts, estimated, and software billed from abroad', () => {
+  const receipts: ReceiptTaxes = new Map([['r-read', { taxCents: 1300, currency: 'CAD' }]]);
+  const txs = [
+    tx('paper', 'biz-chq', '2026-02-01', -11300, 'biz-office', { receiptId: 'r-read' }),
+    tx('chairs', 'biz-chq', '2026-02-02', -22600, 'biz-office'),
+    tx('lunch', 'biz-chq', '2026-02-03', -11300, 'biz-meals'),
+    tx('adobe', 'biz-visa', '2026-02-04', -5650, 'biz-licences', { description: 'ADOBE *CREATIVE CLOUD 800-833-6687' }),
+    tx('openai', 'biz-visa', '2026-02-05', -2825, 'biz-licences', { description: 'OPENAI *CHATGPT SUBSCR', receiptId: 'r-openai' }),
+    // A Canadian vendor on the same line keeps its estimate.
+    tx('cpa', 'biz-visa', '2026-02-06', -11300, 'biz-licences', { description: 'CPA ONTARIO DUES' }),
+  ];
+
+  it('estimates no HST on software billed from abroad, unless its receipt shows some', () => {
+    const rows = rowsFor(txs, regular, new Map([...receipts, ['r-openai', { taxCents: 325, currency: 'CAD' }]]));
+    expect(['adobe', 'openai', 'cpa'].map((id) => [id, rows.byId.get(id)?.taxCents, rows.byId.get(id)?.itcCents, rows.byId.get(id)?.taxFrom])).toEqual([
+      ['adobe', 0, 0, 'foreign'],
+      ['openai', 325, 325, 'receipt'],
+      ['cpa', 1300, 1300, 'estimate'],
+    ]);
+    // Only on the licences line: a purchase from Microsoft filed as office expenses is estimated as before.
+    expect(rowsFor([tx('ms', 'biz-chq', '2026-02-01', -11300, 'biz-office', { description: 'MICROSOFT STORE' })]).byId.get('ms')?.taxFrom).toBe('estimate');
+  });
+
+  it('splits line 106 into what receipts back and what’s estimated, adding up to it', () => {
+    const r = annual(txs, regular, receipts);
+    // Paper $13 from its receipt; the chairs $26, half the lunch's $13 and the CPA's $13 estimated; Adobe and OpenAI none.
+    expect([r.line106Cents, r.itcFromReceiptsCents, r.itcEstimatedCents, r.itcNotClaimedCents]).toEqual([1300 + 2600 + 650 + 1300, 1300, 2600 + 650 + 1300, 0]);
+    expect([r.fromReceipts, r.estimated, r.foreignSoftware]).toEqual([1, 3, 2]);
+  });
+
+  it('claims only from receipts read when the user says so, leaving the estimates in the costs', () => {
+    const receiptsOnly: HstRegistration = { registered: true, itcSource: 'receipts' };
+    const r = annual(txs, receiptsOnly, receipts);
+    expect([r.line106Cents, r.itcFromReceiptsCents, r.itcEstimatedCents, r.itcNotClaimedCents]).toEqual([1300, 1300, 0, 2600 + 650 + 1300]);
+    const rows = rowsFor(txs, receiptsOnly, receipts);
+    expect([rows.byId.get('chairs')?.taxCents, rows.byId.get('chairs')?.itcCents, rows.byId.get('chairs')?.offT2125Cents]).toEqual([2600, 0, 0]);
+    const s = summarizeBusiness(expandSplits(txs), categories, accountsById, businesses, 'acme', '2026', { hst: rows });
+    // Office: paper less its ITC, the chairs with their HST.
+    expect(s.lines.find((l) => l.line === '8810')?.amountCents).toBe(10000 + 22600);
+  });
+
+  it('is the same as before for the estimate setting unset or set', () => {
+    expect(lines(annual(txs, { registered: true, itcSource: 'estimate' }, receipts))).toEqual(lines(annual(txs, regular, receipts)));
+  });
+});

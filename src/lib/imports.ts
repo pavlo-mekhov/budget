@@ -1,3 +1,5 @@
+import { addDays, daysBetween } from './dates';
+import { MAX_TRANSFER_DAYS } from './transfers';
 import {
   MAX_FILE_NAME_LENGTH,
   type Account,
@@ -32,7 +34,17 @@ export function importRecord(batch: NewImportBatch, added: Pick<NewTransaction, 
     createdAt,
     ...(batch.accountChange && { accountChange: batch.accountChange }),
     ...(batch.statementBalance && { statementBalance: batch.statementBalance }),
+    ...(batch.statementRows && Object.keys(batch.statementRows).length > 0 && { statementRows: batch.statementRows }),
   };
+}
+
+/**
+ * The transfer sides whose statementRowId undoing this import clears: those it marked that still hold its
+ * mark. An import that added no rows has no record, so its marks stay, as nothing of it can be undone.
+ */
+export function statementRowsToClear(record: Pick<ImportBatch, 'statementRows'>, sides: Pick<Transaction, 'id' | 'statementRowId'>[]): string[] {
+  const marks = record.statementRows ?? {};
+  return sides.filter((t) => t.statementRowId != null && marks[t.id] === t.statementRowId).map((t) => t.id);
 }
 
 type AccountFields = Pick<Account, ImportedAccountField>;
@@ -84,7 +96,7 @@ export function accountRestore(
 const IMPORTED: ReadonlySet<Transaction['source']> = new Set(['csv', 'ofx', 'pdf', 'transfer']);
 
 /**
- * IDs of incoming rows already imported into the account from another kind of file. Each format hashes
+ * `twins`: IDs of incoming rows already imported into the account from another kind of file. Each format hashes
  * different things into its IDs (CSV the row, OFX the bank's FITID), so moving an account from CSV to
  * OFX, or back, would add the days the files share a second time.
  *
@@ -92,19 +104,74 @@ const IMPORTED: ReadonlySet<Transaction['source']> = new Set(['csv', 'ofx', 'pdf
  * descriptions differ between formats, so they aren't compared. Each stored row pairs once, so two
  * equal coffees in the file skip only as many as were imported before. Rows whose own ID is already
  * stored are left to the ID check.
+ *
+ * The other side of a transfer added here (source 'transfer') has the date of the side it was added
+ * from, and the statement can show the money arriving a day or few later, as findTransferPairs allows.
+ * So once same-day twins are paired, it also pairs with a row up to MAX_TRANSFER_DAYS away, the closest
+ * dates first. `stored` must then hold those days too (crossFormatLookupDates).
+ *
+ * `statementRows` maps each added side paired here to the incoming row it was found to be, for the import
+ * to save on it as statementRowId. A side with one is that statement row and pairs with no other: the next
+ * statement's rows are within reach of it too, and one of them can be a real transfer for the same amount.
+ * An incoming row with its ID (the same statement imported again) is a twin. Undoing the import that saved
+ * the mark clears it (ImportBatch.statementRows), so the side pairs afresh with the next file.
  */
-export function findCrossFormatRows(incoming: NewTransaction[], stored: Transaction[]): Set<string> {
+export function findCrossFormatRows(incoming: NewTransaction[], stored: Transaction[]): { twins: Set<string>; statementRows: Map<string, string> } {
   const key = (t: Pick<NewTransaction, 'accountId' | 'date' | 'amountCents'>) => `${t.accountId}|${t.date}|${t.amountCents}`;
   const storedIds = new Set(stored.map((s) => s.id));
-  const pool = new Map<string, number>();
+  const found = new Set(stored.flatMap((s) => (s.statementRowId ? [s.statementRowId] : [])));
+  const pool = new Map<string, Transaction[]>();
   const format = incoming[0]?.source;
-  for (const s of stored) if (IMPORTED.has(s.source) && s.source !== format) pool.set(key(s), (pool.get(key(s)) ?? 0) + 1);
+  // Added sides last, so a same-day twin uses up a file's row before one that could pair days away.
+  const candidates = stored
+    .filter((s) => IMPORTED.has(s.source) && s.source !== format && !s.statementRowId)
+    .sort((a, b) => Number(a.source === 'transfer') - Number(b.source === 'transfer'));
+  for (const s of candidates) pool.set(key(s), [...(pool.get(key(s)) ?? []), s]);
   const twins = new Set<string>();
+  const used = new Set<string>();
+  const statementRows = new Map<string, string>();
   for (const t of incoming) {
-    const left = pool.get(key(t)) ?? 0;
-    if (storedIds.has(t.id) || !left) continue;
-    pool.set(key(t), left - 1);
+    if (storedIds.has(t.id)) continue;
+    if (found.has(t.id)) {
+      twins.add(t.id);
+      continue;
+    }
+    const left = pool.get(key(t));
+    if (!left?.length) continue;
+    const s = left.shift()!;
+    used.add(s.id);
+    if (s.source === 'transfer') statementRows.set(s.id, t.id);
     twins.add(t.id);
   }
-  return twins;
+
+  const near: { t: NewTransaction; s: Transaction; days: number }[] = [];
+  for (const s of candidates) {
+    if (s.source !== 'transfer' || used.has(s.id)) continue;
+    for (const t of incoming) {
+      if (twins.has(t.id) || storedIds.has(t.id) || t.accountId !== s.accountId || t.amountCents !== s.amountCents) continue;
+      const days = Math.abs(daysBetween(s.date, t.date));
+      if (days <= MAX_TRANSFER_DAYS) near.push({ t, s, days });
+    }
+  }
+  near.sort((a, b) => a.days - b.days || a.t.date.localeCompare(b.t.date) || a.t.id.localeCompare(b.t.id) || a.s.id.localeCompare(b.s.id));
+  for (const { t, s } of near) {
+    if (twins.has(t.id) || used.has(s.id)) continue;
+    used.add(s.id);
+    statementRows.set(s.id, t.id);
+    twins.add(t.id);
+  }
+  return { twins, statementRows };
+}
+
+/**
+ * The days to load stored transactions for before findCrossFormatRows (and findRemappedRows, whose days
+ * these include): every day in the file and MAX_TRANSFER_DAYS either side, where the other side of a
+ * transfer added here can be.
+ */
+export function crossFormatLookupDates(incoming: Pick<NewTransaction, 'date'>[]): string[] {
+  const days = new Set<string>();
+  for (const date of new Set(incoming.map((t) => t.date))) {
+    for (let d = -MAX_TRANSFER_DAYS; d <= MAX_TRANSFER_DAYS; d++) days.add(addDays(date, d));
+  }
+  return [...days];
 }

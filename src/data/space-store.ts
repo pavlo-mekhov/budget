@@ -1,6 +1,6 @@
-import type { Transaction } from '@/lib/types';
+import type { NewTransaction, Transaction } from '@/lib/types';
 
-import type { FinanceStore } from './store';
+import type { FinanceStore, TransactionPatch } from './store';
 
 /**
  * A space is where a set of accounts and their money lives: the user's own (users/{uid}) or a business's
@@ -33,6 +33,8 @@ export type SpaceStore = Omit<
   | 'updateReceiptLogEntry'
   | 'deleteReceiptLogEntry'
   | 'putReceiptLogEntries'
+  | 'exportMyData'
+  | 'deleteMyData'
 > & {
   /** One transaction by ID, or null where there's none: for a write to a row the merged store hasn't seen yet. */
   getTransaction(id: string): Promise<Transaction | null>;
@@ -46,3 +48,16 @@ export type SpaceStore = Omit<
 
 /** The user's own space, with what's theirs alone. */
 export type PersonalStore = FinanceStore & SpaceStore;
+
+/**
+ * Writes that span spaces in one batch (Firestore allows a batch across any documents the rules let through), so the
+ * two sides of a transfer between the user's own money and a business's are linked or freed together, as within one.
+ */
+export interface CrossSpaceWrites {
+  /** As FinanceStore.updateTransactions, each write in the space given. */
+  updateTransactions(writes: { space: SpaceKey; id: string; patch: TransactionPatch }[]): Promise<void>;
+  /** As FinanceStore.addTransferSide, with the new side in one space and the original in another. Needs the server. */
+  addTransferSide(side: NewTransaction, sideSpace: SpaceKey, original: { id: string; patch: TransactionPatch }, originalSpace: SpaceKey): Promise<void>;
+  /** As FinanceStore.restoreTransaction, with the row put back in one space and its other side relinked in another. */
+  restoreTransaction(row: Transaction, rowSpace: SpaceKey, relink: { id: string; patch: TransactionPatch }, relinkSpace: SpaceKey): Promise<void>;
+}

@@ -9,7 +9,7 @@ import { categoriesOfSpace, createMergedStore, mergeCategories, mergeRules, type
 import { clearDemoData, createMemoryRoot, type Seed } from '../memory-store';
 import { PERSONAL } from '../space-store';
 import type { FinanceRoot } from '../store';
-import { linkPair, unlink } from '../transfer-actions';
+import { addOtherSide, deleteTransaction, freeDanglingTransferLinks, linkPair, unlink } from '../transfer-actions';
 
 const account = (id: string, patch: Partial<Account> = {}): Account => ({
   id,
@@ -89,6 +89,7 @@ const merged = (root: FinanceRoot, ids = ['acme', 'beta'], roles: Record<string,
     layout: 2,
     roles: new Map(ids.map((id) => [id, roles[id] ?? 'owner'])),
     moveAccount: root.sharing.moveAccount,
+    across: root.across,
   });
 
 beforeEach(() => clearDemoData());
@@ -355,6 +356,63 @@ describe('createMergedStore: writes go to the thing’s space', () => {
     expect(linked.get('pay')?.transferId).toBe('out');
     expect(linked.get('pay')).not.toHaveProperty('transferOwner');
     expect(linked.get('out')).not.toHaveProperty('transferOwner');
+  });
+});
+
+describe('createMergedStore: writes across spaces', () => {
+  it('reads rows by ID and every linked row from every space, without the old copies', async () => {
+    const { store } = await setup({
+      accounts: [account('chq'), account('acme-chq', { businessId: 'acme', name: 'old copy' })],
+      transactions: [row('pay', 'chq', 300, { transferId: 'sale' }), row('sale', 'acme-chq', 1, { description: 'old copy' })],
+    });
+    await store.updateTransaction('sale', { transferId: 'pay' });
+    expect((await store.getTransactionsById(['pay', 'sale', 'gone'])).map((t) => [t.id, t.amountCents])).toEqual([
+      ['pay', 300],
+      ['sale', 5000],
+    ]);
+    expect((await store.getLinkedTransactions()).map((t) => t.id).sort()).toEqual(['pay', 'sale']);
+  });
+
+  it('updates rows in several spaces in one write', async () => {
+    const { root, store } = await setup();
+    await store.updateTransactions([
+      { id: 'coffee', patch: { notes: 'mine' } },
+      { id: 'sale', patch: { notes: 'acme' } },
+    ]);
+    expect((await root.personal.getTransaction('coffee'))?.notes).toBe('mine');
+    expect((await root.spaceFor('acme').getTransaction('sale'))?.notes).toBe('acme');
+  });
+
+  it('adds the other side of a transfer in another space, linked both ways with whose each side is', async () => {
+    const { root, store } = await setup({ transactions: [row('pay', 'chq', 3000)] });
+    const accountsById = new Map((await latest<Account[]>(store.watchAccounts)).map((a) => [a.id, a]));
+    const categories = mergeCategories(await latest<Map<string, Category[]>>(store.watchCategoriesBySpace));
+    const pay = (await root.personal.getTransaction('pay'))!;
+    await addOtherSide(store, pay, accountsById.get('acme-chq')!, accountsById, categories, [{ id: 'acme' }, { id: 'beta' }], { shared: true });
+    const added = (await latest<Transaction[]>(root.spaceFor('acme').watchTransactions.bind(null, RANGE))).find((t) => t.transferId === 'pay');
+    expect(added).toEqual(expect.objectContaining({ accountId: 'acme-chq', amountCents: -3000, transferOwner: null }));
+    expect(await root.personal.getTransaction('pay')).toEqual(expect.objectContaining({ transferId: added!.id, transferOwner: 'acme' }));
+  });
+
+  it('deletes a side and puts it back with its other side, in another space, relinked as it was', async () => {
+    const { root, store } = await setup({ transactions: [row('pay', 'chq', 5000, { transferId: 'sale', transferOwner: 'acme' })] });
+    await root.spaceFor('acme').updateTransaction('sale', { transferId: 'pay', transferOwner: null, categoryId: 'transfer' });
+    const categories = mergeCategories(await latest<Map<string, Category[]>>(store.watchCategoriesBySpace));
+    const undo = await deleteTransaction(store, (await root.personal.getTransaction('pay'))!, categories, async () => true);
+    expect(await root.personal.getTransaction('pay')).toBeNull();
+    expect((await root.spaceFor('acme').getTransaction('sale'))?.transferId).toBeNull();
+    await (undo as () => Promise<void>)();
+    expect((await root.personal.getTransaction('pay'))?.transferId).toBe('sale');
+    expect(await root.spaceFor('acme').getTransaction('sale')).toEqual(expect.objectContaining({ transferId: 'pay', transferOwner: null, categoryId: 'transfer' }));
+  });
+
+  it('frees a link left in another space when the account its other side was on is deleted', async () => {
+    const { root, store } = await setup({ transactions: [row('pay', 'chq', 5000, { transferId: 'sale', transferOwner: 'acme' })] });
+    await root.spaceFor('acme').updateTransaction('sale', { transferId: 'pay' });
+    await store.deleteAccount('acme-chq');
+    expect((await root.personal.getTransaction('pay'))?.transferId).toBeNull();
+    // Nothing left to free.
+    expect(await freeDanglingTransferLinks(store, [])).toBe(0);
   });
 });
 

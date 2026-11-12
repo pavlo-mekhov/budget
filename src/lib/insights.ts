@@ -54,7 +54,7 @@ interface InsightInput {
   /** The same rows whole, as the bank charged them, for double charges. Defaults to `transactions` (nothing split). */
   rows?: Transaction[];
   categories: Category[];
-  profile: Profile;
+  profile: Pick<Profile, 'monthlyIncomeCents' | 'targets'>;
   month: string;
   recurring: RecurringCharge[];
   /** See summarizeMonth. */

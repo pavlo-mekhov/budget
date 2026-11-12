@@ -2,10 +2,10 @@ import { FieldValue, getFirestore, type DocumentReference, type DocumentSnapshot
 import { getStorage } from 'firebase-admin/storage';
 import { HttpsError, onCall, type CallableRequest } from 'firebase-functions/https';
 import { logger } from 'firebase-functions/logger';
-import { defineBoolean } from 'firebase-functions/params';
 
 import { ID, UID } from './invoice-webhook';
 import { acceptProblem, INVITE_MS, isMemberRole, joinUrl, MAX_MEMBERS, MAX_PENDING_INVITES, memberName, normalizeEmail, ownerNamesOf, type MemberRole, type StoredInvite } from './members';
+import { enforceAppCheck } from './params';
 import { invoiceIsNewer, ownerMember, planMigration, type Doc, type MigrationSnapshot, type ProfileBusiness } from './migration-plan';
 import { BATCH_SIZE, commitAll, copyFile, deleteFile, moveAccountDocs, roleIn } from './spaces';
 
@@ -26,7 +26,7 @@ const STALE_RUN_MS = 10 * 60 * 1000;
 /** Storage copies at once. */
 const FILE_COPIES = 5;
 
-const MOVE_OPTIONS = { region: REGION, timeoutSeconds: 540, memory: '512MiB' as const, maxInstances: 3 };
+const MOVE_OPTIONS = { region: REGION, timeoutSeconds: 540, memory: '512MiB' as const, maxInstances: 3, enforceAppCheck };
 
 const COLLECTIONS = ['accounts', 'transactions', 'imports', 'receipts', 'categories', 'rules', 'invoices', 'invoicePayments'] as const;
 
@@ -113,7 +113,7 @@ async function deleteSpace(db: Firestore, businessId: string) {
  * user whose businesses are still in the profile moves them first (migrateToSharedBusinesses); for anyone else this
  * makes their profile layout 2. The app writes its categories next (only the owner may: firestore.rules).
  */
-export const createBusiness = onCall({ region: REGION, maxInstances: 3 }, async (request) => {
+export const createBusiness = onCall({ region: REGION, maxInstances: 3, enforceAppCheck }, async (request) => {
   const uid = signedIn(request);
   const name: unknown = request.data?.name;
   if (typeof name !== 'string' || !name.trim() || name.trim().length > 100) throw new HttpsError('invalid-argument', 'Give the business a name of up to 100 characters.');
@@ -213,7 +213,7 @@ type MigrationState = { state: 'running' | 'done' | 'failed' | 'rolledBack'; ste
  * is finished by running it again. Progress goes to users/{uid}/meta/migration (the app shows it, and pauses).
  * The profile switches to layout 2 only once every business's copy is checked; until then the app reads the old ones.
  */
-export const migrateToSharedBusinesses = onCall({ region: REGION, timeoutSeconds: 540, memory: '1GiB', maxInstances: 3 }, async (request) => {
+export const migrateToSharedBusinesses = onCall({ region: REGION, timeoutSeconds: 540, memory: '1GiB', maxInstances: 3, enforceAppCheck }, async (request) => {
   const uid = signedIn(request);
   const db = getFirestore();
   const profileRef = db.doc(`users/${uid}`);
@@ -366,7 +366,7 @@ export const migrateToSharedBusinesses = onCall({ region: REGION, timeoutSeconds
  * and the user's own space is still the only full one. A second call (a retry once the first has finished) finds
  * layout 1 and answers what the first did, changing nothing.
  */
-export const rollbackSharedBusinesses = onCall({ region: REGION, timeoutSeconds: 540, memory: '1GiB', maxInstances: 3 }, async (request) => {
+export const rollbackSharedBusinesses = onCall({ region: REGION, timeoutSeconds: 540, memory: '1GiB', maxInstances: 3, enforceAppCheck }, async (request) => {
   const uid = signedIn(request);
   const db = getFirestore();
   const bucket = getStorage().bucket();
@@ -511,7 +511,7 @@ async function legacyCopies(db: Firestore, base: string, b: string, del: (kind: 
  * categories and their rules) and the profile's `businesses`. Rows on personal accounts filed to a business stay.
  * Any of those invoices or payments the space lacks is copied there first.
  */
-export const cleanupLegacyBusinessData = onCall({ region: REGION, timeoutSeconds: 540, memory: '512MiB', maxInstances: 3 }, async (request) => {
+export const cleanupLegacyBusinessData = onCall({ region: REGION, timeoutSeconds: 540, memory: '512MiB', maxInstances: 3, enforceAppCheck }, async (request) => {
   const uid = signedIn(request);
   const db = getFirestore();
   const bucket = getStorage().bucket();
@@ -548,14 +548,7 @@ export const cleanupLegacyBusinessData = onCall({ region: REGION, timeoutSeconds
 
 // ---- Members (README, "Members and roles") ----
 
-/**
- * Whether the member callables refuse a request without a valid App Check token. Off unless set: the app doesn't send
- * one everywhere yet, and turning it on before it does would lock everyone out. `ENFORCE_APP_CHECK=true` in
- * functions/.env (or the deploy's params) turns it on.
- */
-const ENFORCE_APP_CHECK = defineBoolean('ENFORCE_APP_CHECK', { default: false, description: 'Refuse member calls without an App Check token.' });
-
-const MEMBER_OPTIONS = { region: REGION, maxInstances: 3, enforceAppCheck: ENFORCE_APP_CHECK };
+const MEMBER_OPTIONS = { region: REGION, maxInstances: 3, enforceAppCheck };
 
 const uidOf = (value: unknown): string => {
   if (typeof value !== 'string' || !UID.test(value)) throw new HttpsError('invalid-argument', 'No member given.');

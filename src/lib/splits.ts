@@ -77,7 +77,9 @@ export function rowsAsSpent<T extends Transaction>(parts: T[], rows: T[], spendi
   for (const p of parts) {
     if (!p.categoryId || !spending(p.categoryId)) continue;
     const id = rowIdOf(p.id);
-    byRow.set(id, [...(byRow.get(id) ?? []), p]);
+    const list = byRow.get(id);
+    if (list) list.push(p);
+    else byRow.set(id, [p]);
   }
   return rows.flatMap((t) => {
     const spent = byRow.get(t.id);

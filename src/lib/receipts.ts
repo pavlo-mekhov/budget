@@ -1,4 +1,4 @@
-import type { Split } from './types';
+import type { Split, Transaction } from './types';
 
 /**
  * A receipt as read by the readReceipt function (functions/src/receipt.ts asks for this shape), checked
@@ -149,4 +149,18 @@ export function receiptParts(
   }
   const sign = rowAmountCents < 0 ? -1 : 1;
   return groups.map(([categoryId], i) => ({ amountCents: sign * floors[i], categoryId }));
+}
+
+/** How many rows a shared receipt is offered for. */
+export const LIKELY_RECEIPT_ROWS = 5;
+
+/**
+ * The rows a receipt shared to the app is most likely for: money out with no receipt attached, newest first (a
+ * receipt is usually shared soon after paying). A linked transfer isn't a purchase.
+ */
+export function likelyReceiptRows<T extends Pick<Transaction, 'id' | 'date' | 'amountCents' | 'receiptId' | 'transferId' | 'createdAt'>>(rows: T[]): T[] {
+  return rows
+    .filter((t) => t.amountCents < 0 && !t.receiptId && !t.transferId)
+    .sort((a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt)
+    .slice(0, LIKELY_RECEIPT_ROWS);
 }

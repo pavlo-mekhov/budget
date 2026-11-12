@@ -1,14 +1,20 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { initializeApp } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
 import { getFirestore, type DocumentReference } from 'firebase-admin/firestore';
 import { getStorage } from 'firebase-admin/storage';
+import { onDocumentDeleted } from 'firebase-functions/firestore';
 import { HttpsError, onCall, onRequest } from 'firebase-functions/https';
 import { logger } from 'firebase-functions/logger';
 import { defineSecret } from 'firebase-functions/params';
+import { onSchedule } from 'firebase-functions/scheduler';
 
-import { invoiceWrite, MAX_BODY_BYTES, parseWebhookEvent, signatureMatches, storedId, timestampFresh } from './invoice-webhook';
+import { isReportContentType, MAX_REPORT_BYTES, parseCspReports } from './csp-report';
+import { authenticateWebhook, invoiceWrite, MAX_BODY_BYTES, parseWebhookEvent, storedId, timestampFresh } from './invoice-webhook';
 import { mediaTypeOf, RECEIPT_PROMPT, RECEIPT_SCHEMA } from './receipt';
-import { roleIn, webhookTarget } from './spaces';
+import { enforceAppCheck } from './params';
+import { roleIn, spaceReceiptFileOf, webhookTarget } from './spaces';
+import { exportFields, oldEnough, receiptLeftBehind, signedInRecently } from './user-data';
 
 initializeApp();
 
@@ -32,6 +38,7 @@ export {
 
 /** Set with `firebase functions:secrets:set ANTHROPIC_API_KEY`. */
 const anthropicKey = defineSecret('ANTHROPIC_API_KEY');
+
 
 /** Next to the Firestore database (Toronto). */
 const REGION = 'northamerica-northeast2';
@@ -60,8 +67,13 @@ type MediaType = NonNullable<ReturnType<typeof mediaTypeOf>>;
  * called. A transaction's first receipt is linked to it at the claim (so reopening it shows the read going on, or
  * why it failed); a replacement only once it's read, so a refused or failed one leaves the earlier receipt linked.
  * Of overlapping reads, the receipt claimed last stays linked, whichever finishes last.
+ *
+ * Each read holds the file (up to 10 MB), its base64 (a third more) and the request body built from that, about
+ * 40 MB at most, so an instance takes 4 reads at a time (Cloud Run's default would be 80): 160 MB of reads on top
+ * of the runtime's own fits 512 MiB. A 13th read at once (3 instances of 4) waits for a slot or is turned away
+ * before anything is claimed or counted, so it can just be tried again; one user rarely has more than a few going.
  */
-export const readReceipt = onCall({ region: REGION, secrets: [anthropicKey], memory: '512MiB', timeoutSeconds: 300, maxInstances: 3 }, async (request) => {
+export const readReceipt = onCall({ region: REGION, secrets: [anthropicKey], memory: '512MiB', timeoutSeconds: 300, maxInstances: 3, concurrency: 4, enforceAppCheck }, async (request) => {
   const uid = request.auth?.uid;
   if (!uid) throw new HttpsError('unauthenticated', 'Sign in to read receipts.');
   const receiptId: unknown = request.data?.receiptId;
@@ -162,14 +174,17 @@ async function readClaimed(doc: DocumentReference, transaction: DocumentReferenc
   }
   // One write: saved as read, and linked (a replacement only now) unless the linked receipt was claimed later. Reads
   // on one transaction can overlap and finish in any order, so the last claimed wins, not the last to finish.
+  // The transaction may have been deleted during the read: the result is still saved, and linked to nothing. Its
+  // receipts go with it (cleanUpReceipts), this one too if it's already gone; the caller gets the result either way.
   await doc.firestore.runTransaction(async (tx) => {
     const [own, row] = await tx.getAll(doc, transaction);
-    const linked: unknown = row.get('receiptId');
+    if (!own.exists) return;
+    const linked: unknown = row.exists ? row.get('receiptId') : undefined;
     const other = typeof linked === 'string' && linked !== doc.id && ID.test(linked) ? await tx.get(doc.parent.doc(linked)) : null;
     // A missing or unreadable linked receipt counts as older.
     const otherAt: unknown = other?.get('readingAt');
     tx.update(doc, { status: 'read', result, readAt: Date.now() });
-    if (!(typeof otherAt === 'number' && otherAt > Number(own.get('readingAt')))) tx.update(transaction, { receiptId: doc.id });
+    if (row.exists && !(typeof otherAt === 'number' && otherAt > Number(own.get('readingAt')))) tx.update(transaction, { receiptId: doc.id });
   });
   return { result };
 }
@@ -220,23 +235,22 @@ export const invoiceWebhook = onRequest({ region: REGION, maxInstances: 2, concu
   // Where it's stored: the business's space, or (legacy) under its owner.
   let base: string;
   try {
-    // Both places at once: the business, its secret, and with ?u= the owner's secret and profile.
-    const [business, spaceSecret, ...named] = await db.getAll(
-      db.doc(`businesses/${businessId}`),
-      db.doc(`businesses/${businessId}/secrets/webhook`),
-      ...(uid ? [db.doc(`users/${uid}/webhookSecrets/${businessId}`), db.doc(`users/${uid}`)] : [])
-    );
+    // The business first, to know where its secret is (webhookTarget). Then the secret, and the owner's profile only
+    // for a request signed with it (authenticateWebhook): a business in a space of its own is its document, which
+    // has just been read, so there's no profile to check.
+    const business = await db.doc(`businesses/${businessId}`).get();
     const target = webhookTarget(uid, businessId, business.get('status'), business.get('ownerUid'));
     if ('error' in target) return refuse(400, target.error);
     if ('unauthorized' in target) return unauthorized(target.unauthorized);
-    // Without ?u=, the owner the business document names (rolled back, or migrating again): their secret and profile now.
-    const [userSecret, profile] = target.kind === 'user' && !uid ? await db.getAll(db.doc(target.secretPath), db.doc(target.profilePath)) : named;
-    const secret: unknown = (target.kind === 'space' ? spaceSecret : userSecret)?.get('secret');
-    if (typeof secret !== 'string' || !secret) return unauthorized('no secret');
-    if (!signatureMatches(secret, timestamp, raw, req.get('X-Signature'))) return unauthorized('signature');
-    // A business deleted in the app keeps nothing coming in, even if its secret was left behind.
-    const businesses: unknown = target.kind === 'user' ? profile?.get('businesses') : null;
-    if (target.kind === 'user' && (!Array.isArray(businesses) || !businesses.some((b) => b?.id === businessId))) return unauthorized('no such business');
+    const auth = await authenticateWebhook({
+      businessId,
+      timestamp,
+      rawBody: raw,
+      signature: req.get('X-Signature'),
+      readSecret: async () => (await db.doc(target.secretPath).get()).get('secret'),
+      readBusinesses: async () => (target.kind === 'user' ? (await db.doc(target.profilePath).get()).get('businesses') : [{ id: businessId }]),
+    });
+    if (!auth.ok) return unauthorized(auth.reason);
     base = target.base;
   } catch (e) {
     logger.error('invoiceWebhook couldn’t read the secret', { message: e instanceof Error ? e.message : String(e) });
@@ -283,4 +297,190 @@ export const invoiceWebhook = onRequest({ region: REGION, maxInstances: 2, concu
     logger.error('invoiceWebhook couldn’t store an event', { type: event.type, message: e instanceof Error ? e.message : String(e) });
     refuse(500, 'Try again later.');
   }
+});
+
+/**
+ * Where browsers send Content-Security-Policy violation reports (firebase.json's report-uri and Reporting-Endpoints),
+ * so a week of the policy in report-only mode shows, in the function's logs, what enforcing it would break (README,
+ * "Content-Security-Policy"). Each violation is logged cut down to its directive, the blocked origin and the page's
+ * path (src/csp-report.ts): no query strings, no headers, no IP. Anyone can post here, as with any report endpoint,
+ * so it does nothing but log, answers 204 whatever it gets, and runs on one instance (what a flood can cost).
+ * Reports come from the site's own pages but to this other origin: `cors` answers the Reporting API's preflight.
+ */
+export const cspReport = onRequest({ region: REGION, maxInstances: 1, timeoutSeconds: 10, invoker: 'public', cors: true }, (req, res) => {
+  if (req.method !== 'POST') {
+    res.set('Allow', 'POST');
+    res.status(405).end();
+    return;
+  }
+  const raw = req.rawBody;
+  if (isReportContentType(req.get('Content-Type')) && raw?.length && raw.length <= MAX_REPORT_BYTES) {
+    for (const violation of parseCspReports(raw.toString('utf8'))) logger.warn('CSP violation', violation);
+  }
+  res.status(204).end();
+});
+
+/**
+ * A receipt document and its file, unless it's still in use: its transaction is there again (re-imported, say) or
+ * another row links it (receiptLeftBehind). The file goes first, so a failure leaves a document for the sweep to
+ * find again, not a file nothing names. The path is the one storage.rules and firestore.rules allow, not the field.
+ * `base` is the space the receipt is in: users/{uid}, or a business's, businesses/{b}.
+ */
+async function deleteReceiptIfLeftBehind(base: string, receipt: DocumentReference, transactionId: unknown): Promise<boolean> {
+  const db = receipt.firestore;
+  const transactionExists = typeof transactionId === 'string' && ID.test(transactionId) && (await db.doc(`${base}/transactions/${transactionId}`).get()).exists;
+  const linkedElsewhere = !transactionExists && !(await db.collection(`${base}/transactions`).where('receiptId', '==', receipt.id).limit(1).get()).empty;
+  if (!receiptLeftBehind({ transactionExists, linkedElsewhere })) return false;
+  await getStorage().bucket().file(`${base}/receipts/${receipt.id}`).delete({ ignoreNotFound: true });
+  await receipt.delete();
+  return true;
+}
+
+/** A deleted transaction's receipts in its space (cleanUpReceipts, cleanUpBusinessReceipts). */
+async function cleanUpReceiptsOf(base: string, transactionId: string) {
+  const receipts = await getFirestore().collection(`${base}/receipts`).where('transactionId', '==', transactionId).get();
+  let deleted = 0;
+  for (const r of receipts.docs) if (await deleteReceiptIfLeftBehind(base, r.ref, transactionId)) deleted++;
+  if (deleted) logger.info('cleanUpReceipts deleted a transaction’s receipts', { deleted });
+}
+
+/**
+ * A deleted transaction's receipts go with it, document and file: deleted on its own, with its account, or by
+ * undoing its import (each of those deletes the rows, which fires this once per row). Not retried: one that fails
+ * is left for sweepReceipts. At most 5 instances, since undoing a big import fires this once per row at once.
+ */
+export const cleanUpReceipts = onDocumentDeleted({ document: 'users/{uid}/transactions/{transactionId}', region: REGION, maxInstances: 5 }, async (event) => {
+  await cleanUpReceiptsOf(`users/${event.params.uid}`, event.params.transactionId);
+});
+
+/** The same for a business's space (shared businesses): its rows' receipts are kept there. */
+export const cleanUpBusinessReceipts = onDocumentDeleted({ document: 'businesses/{businessId}/transactions/{transactionId}', region: REGION, maxInstances: 5 }, async (event) => {
+  await cleanUpReceiptsOf(`businesses/${event.params.businessId}`, event.params.transactionId);
+});
+
+/**
+ * Once a day, what's been left behind for a day (ORPHAN_AFTER_MS): receipt documents whose transaction is gone
+ * (after a cleanUpReceipts that failed, a transaction deleted before it was deployed, or one deleted while its
+ * receipt was uploading or being read), with their files; and files under users/{uid}/receipts/ or a business's
+ * businesses/{b}/receipts/ that no document names (an upload whose document then couldn't be written). Every
+ * receipt is read once a day: few enough not to matter.
+ */
+export const sweepReceipts = onSchedule({ schedule: 'every day 04:00', timeZone: 'America/Toronto', region: REGION, timeoutSeconds: 540, memory: '512MiB', maxInstances: 1 }, async () => {
+  const now = Date.now();
+  const db = getFirestore();
+  let documents = 0;
+  const receipts = await db.collectionGroup('receipts').select('transactionId', 'createdAt').get();
+  for (const r of receipts.docs) {
+    const space = r.ref.parent.parent;
+    // Only users/{uid}/receipts/{id} and businesses/{b}/receipts/{id}: no other collection is called receipts, but a
+    // collection group would take one.
+    if (!space || !['users', 'businesses'].includes(space.parent.id) || space.parent.parent || !oldEnough(r.get('createdAt'), now)) continue;
+    if (await deleteReceiptIfLeftBehind(space.path, r.ref, r.get('transactionId'))) documents++;
+  }
+
+  let files = 0;
+  const all = (await Promise.all(['users/', 'businesses/'].map((prefix) => getStorage().bucket().getFiles({ prefix })))).flatMap(([found]) => found);
+  const old = all.flatMap((file) => {
+    const of = spaceReceiptFileOf(file.name);
+    return of && oldEnough(file.metadata.timeCreated, now) ? [{ file, ...of }] : [];
+  });
+  for (let i = 0; i < old.length; i += 100) {
+    const chunk = old.slice(i, i + 100);
+    const docs = await db.getAll(...chunk.map((c) => db.doc(`${c.base}/receipts/${c.receiptId}`)));
+    for (const [j, d] of docs.entries()) {
+      if (d.exists) continue;
+      await chunk[j].file.delete({ ignoreNotFound: true });
+      files++;
+    }
+  }
+  logger.info('sweepReceipts finished', { documents, files });
+});
+
+/**
+ * Cloud Run answers with at most 32 MiB, and the callable protocol wraps the result, so a bigger export would fail
+ * on the way out. Years of a budget's rows are a few MB; this says so rather than failing without a reason.
+ */
+const MAX_EXPORT_BYTES = 30 * 1024 * 1024;
+
+/**
+ * Everything stored for the signed-in user, as JSON: the profile (users/{uid}) and every document of every
+ * collection under it, found by listing them, so a collection added later is in it without a change here (the
+ * app keeps nothing deeper than that), and the names and sizes of their files in Storage (the files themselves
+ * are viewed in the app). With them, each business the user owns (shared businesses): its document, its
+ * collections and its files, the same way. An invoice sync secret is left out (exportFields, and a business's
+ * `secrets`). An export holds a user's data in memory, so an instance makes 2 at a time.
+ */
+export const exportMyData = onCall({ region: REGION, memory: '512MiB', timeoutSeconds: 120, maxInstances: 2, concurrency: 2, enforceAppCheck }, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError('unauthenticated', 'Sign in to download your data.');
+  const db = getFirestore();
+  const user = db.doc(`users/${uid}`);
+  const [profile, collections, [files], owned] = await Promise.all([
+    user.get(),
+    user.listCollections(),
+    getStorage().bucket().getFiles({ prefix: `users/${uid}/` }),
+    db.collection('businesses').where('ownerUid', '==', uid).get(),
+  ]);
+  const fileList = (list: typeof files) =>
+    list.map((f) => ({ path: f.name, contentType: f.metadata.contentType ?? null, bytes: Number(f.metadata.size) || 0, createdAt: f.metadata.timeCreated ?? null }));
+  /** Every collection under a document, by name; `skip`: left out. */
+  const collectionsOf = async (list: typeof collections, skip: string[] = []) => {
+    const data: Record<string, Record<string, unknown>[]> = {};
+    for (const c of [...list].sort((a, b) => a.id.localeCompare(b.id))) {
+      if (skip.includes(c.id)) continue;
+      const snap = await c.get();
+      data[c.id] = snap.docs.map((d) => ({ id: d.id, ...exportFields(c.id, d.data()) }));
+    }
+    return data;
+  };
+  const businesses = [];
+  for (const b of owned.docs) {
+    const [inside, [bizFiles]] = await Promise.all([b.ref.listCollections(), getStorage().bucket().getFiles({ prefix: `businesses/${b.id}/` })]);
+    businesses.push({ id: b.id, business: exportFields('business', b.data()), collections: await collectionsOf(inside, ['secrets']), files: fileList(bizFiles) });
+  }
+  const result = {
+    exportedAt: new Date().toISOString(),
+    uid,
+    profile: profile.exists ? exportFields('profile', profile.data() ?? {}) : null,
+    collections: await collectionsOf(collections),
+    files: fileList(files),
+    businesses,
+  };
+  if (Buffer.byteLength(JSON.stringify(result)) > MAX_EXPORT_BYTES) {
+    throw new HttpsError('resource-exhausted', 'Your data is too big to download in one go. Ask the app’s owner for a copy.');
+  }
+  return result;
+});
+
+/**
+ * Delete the signed-in user's account and everything stored for them: every document under users/{uid}, every
+ * file under users/{uid}/ in Storage, every business they own (businesses/{b}, its documents and files: until
+ * businesses can be shared, there's no one else to hand one to), their receiptReaders entry, and last the sign-in
+ * itself, so a failure part way leaves an account that can try again (what's already gone stays gone). Only right
+ * after signing in again (signedInRecently), so a session left open somewhere can't do it. It can't be undone: the
+ * app has it typed out.
+ */
+export const deleteMyData = onCall({ region: REGION, memory: '512MiB', timeoutSeconds: 540, maxInstances: 2, enforceAppCheck }, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError('unauthenticated', 'Sign in to delete your account.');
+  if (!signedInRecently(request.auth?.token.auth_time, Date.now())) throw new HttpsError('failed-precondition', 'Sign in again, then delete your account within 5 minutes.');
+  const db = getFirestore();
+  try {
+    for (const b of (await db.collection('businesses').where('ownerUid', '==', uid).get()).docs) {
+      await db.recursiveDelete(b.ref);
+      await getStorage().bucket().deleteFiles({ prefix: `businesses/${b.id}/` });
+    }
+    await db.recursiveDelete(db.doc(`users/${uid}`));
+    await getStorage().bucket().deleteFiles({ prefix: `users/${uid}/` });
+    await db.doc(`receiptReaders/${uid}`).delete();
+    await getAuth()
+      .deleteUser(uid)
+      .catch((e: unknown) => {
+        if ((e as { code?: unknown })?.code !== 'auth/user-not-found') throw e;
+      });
+  } catch (e) {
+    logger.error('deleteMyData couldn’t delete everything', { message: e instanceof Error ? e.message : String(e) });
+    throw new HttpsError('internal', 'Not everything could be deleted. Try again: what’s already gone stays gone.');
+  }
+  return { deleted: true };
 });

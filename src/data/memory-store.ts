@@ -3,13 +3,14 @@ import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
 import { sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
-import { accountRestore, importRecord } from '@/lib/imports';
+import { accountRestore, importRecord, statementRowsToClear } from '@/lib/imports';
 import { assertRowId } from '@/lib/splits';
-import type { Account, BusinessDoc, Category, DateRange, ImportBatch, Invite, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
+import { freePartners, SIDE_TAKEN } from '@/lib/transfers';
+import { MAX_NAME_LENGTH, type Account, type BusinessDoc, type Category, type DateRange, type ImportBatch, type Invite, type Invoice, type InvoicePayment, type Profile, type Rule, type Transaction } from '@/lib/types';
 
 import { createMergedStore } from './merged-store';
-import { PERSONAL, type PersonalStore, type SpaceKey, type SpaceStore } from './space-store';
-import type { FinanceRoot, FinanceStore, SharingStore } from './store';
+import { PERSONAL, type CrossSpaceWrites, type PersonalStore, type SpaceKey, type SpaceStore } from './space-store';
+import type { FinanceRoot, FinanceStore, SharingStore, TransactionPatch } from './store';
 
 /** One space's data (space-store.ts): the user's own, or a business's. */
 interface SpaceState {
@@ -168,6 +169,15 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
 
   function spaceStore(key: SpaceKey): SpaceStore {
     const s = () => spaceOf(key);
+    /**
+     * The space's transactions left once `gone` are deleted, with the other sides linked to them freed as unlinking
+     * frees them (freePartners), as the Firestore store does.
+     */
+    function withoutRows(gone: (t: Transaction) => boolean): Transaction[] {
+      const deleted = s().transactions.filter(gone);
+      const freed = new Map(freePartners(deleted, s().transactions, s().categories).map((f) => [f.id, f.patch]));
+      return s().transactions.flatMap((t) => (gone(t) ? [] : [freed.has(t.id) ? { ...t, ...freed.get(t.id) } : t]));
+    }
     return {
       watchAccounts: (cb) => watch(() => [...s().accounts].sort((a, b) => a.createdAt - b.createdAt), cb),
       watchCategories: (cb) => watch(() => [...s().categories].sort((a, b) => a.order - b.order), cb),
@@ -184,6 +194,13 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
       async getTransactionsOn(dates) {
         const days = new Set(dates);
         return s().transactions.filter((t) => days.has(t.date));
+      },
+      async getTransactionsById(ids) {
+        const wanted = new Set(ids);
+        return s().transactions.filter((t) => wanted.has(t.id));
+      },
+      async getLinkedTransactions() {
+        return s().transactions.filter((t) => t.transferId);
       },
       async getTransaction(id) {
         return s().transactions.find((t) => t.id === id) ?? null;
@@ -208,7 +225,7 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
       async deleteAccount(id) {
         update(key, {
           accounts: s().accounts.filter((a) => a.id !== id),
-          transactions: s().transactions.filter((t) => t.accountId !== id),
+          transactions: withoutRows((t) => t.accountId === id),
           imports: s().imports.filter((b) => b.accountId !== id),
         });
       },
@@ -258,11 +275,35 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
           restore.unset.forEach((k) => delete restored[k]);
           return restored;
         });
-        update(key, { accounts, transactions: s().transactions.filter((t) => t.importId !== id), imports: s().imports.filter((b) => b.id !== id) });
+        // The added transfer sides it found to be its rows aren't those rows any more.
+        const clear = new Set(record ? statementRowsToClear(record, s().transactions) : []);
+        const transactions = withoutRows((t) => t.importId === id).map((t) => {
+          if (!clear.has(t.id)) return t;
+          const cleared = { ...t };
+          delete cleared.statementRowId;
+          return cleared;
+        });
+        update(key, { accounts, transactions, imports: s().imports.filter((b) => b.id !== id) });
       },
       async updateTransaction(id, patch) {
         assertRowId(id);
         update(key, { transactions: s().transactions.map((t) => (t.id === id ? { ...t, ...patch } : t)) });
+      },
+      async updateTransactions(writes) {
+        writes.forEach((w) => assertRowId(w.id));
+        // In order, so a later patch to the same row wins, as with separate writes.
+        const patches = new Map<string, TransactionPatch>();
+        for (const { id, patch } of writes) patches.set(id, { ...patches.get(id), ...patch });
+        update(key, { transactions: s().transactions.map((t) => (patches.has(t.id) ? { ...t, ...patches.get(t.id) } : t)) });
+      },
+      async addTransferSide(side, original) {
+        assertRowId(original.id);
+        const existing = s().transactions.find((t) => t.id === side.id);
+        if (existing?.transferId && existing.transferId !== side.transferId) throw new Error(SIDE_TAKEN);
+        const transactions = existing
+          ? s().transactions.map((t) => (t.id === side.id ? { ...t, transferId: side.transferId } : t))
+          : [...s().transactions, { ...side, createdAt: Date.now() }];
+        update(key, { transactions: transactions.map((t) => (t.id === original.id ? { ...t, ...original.patch } : t)) });
       },
       async recategorize(ids, categoryId) {
         ids.forEach(assertRowId);
@@ -283,6 +324,14 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
       async deleteTransaction(id) {
         assertRowId(id);
         update(key, { transactions: s().transactions.filter((t) => t.id !== id) });
+      },
+      async restoreTransaction(row, relink) {
+        assertRowId(row.id);
+        if (relink) assertRowId(relink.id);
+        const others = s()
+          .transactions.filter((t) => t.id !== row.id)
+          .map((t) => (t.id === relink?.id ? { ...t, ...relink.patch } : t));
+        update(key, { transactions: [...others, row] });
       },
 
       watchInvoices: (cb) => watch(() => s().invoices ?? [], cb),
@@ -338,7 +387,7 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
         docs[b.id] = doc;
       }
       commit({
-        profile: { displayName, monthlyIncomeCents: null, targets: DEFAULT_TARGETS, layout: 2, createdAt: now },
+        profile: { displayName: displayName.slice(0, MAX_NAME_LENGTH), monthlyIncomeCents: null, targets: DEFAULT_TARGETS, layout: 2, createdAt: now },
         spaces,
         businesses: withCovers(docs),
         receiptLog,
@@ -370,6 +419,16 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
       const byId = new Map((state.receiptLog ?? []).map((e) => [e.id, e]));
       for (const e of entries) byId.set(e.id, e);
       commit({ ...state, receiptLog: [...byId.values()] });
+    },
+
+    async exportMyData() {
+      return JSON.stringify({ exportedAt: new Date().toISOString(), demo: true, ...state }, null, 2);
+    },
+    async deleteMyData() {
+      clearDemoData();
+      // Not commit: that would save the emptied state again. The app exits the demo next (useAuth's deleteMyData).
+      state = { profile: null, spaces: {}, businesses: {} };
+      queueMicrotask(() => listeners.forEach((l) => l()));
     },
   };
 
@@ -444,6 +503,47 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
     },
   };
 
+  const across: CrossSpaceWrites = {
+    async updateTransactions(writes) {
+      writes.forEach((w) => assertRowId(w.id));
+      // In order, so a later patch to the same row wins, as with separate writes; one commit, as one batch.
+      const patches = new Map<string, Map<string, TransactionPatch>>();
+      for (const { space, id, patch } of writes) {
+        const inSpace = patches.get(space) ?? new Map<string, TransactionPatch>();
+        inSpace.set(id, { ...inSpace.get(id), ...patch });
+        patches.set(space, inSpace);
+      }
+      const next = { ...state.spaces };
+      for (const [space, byId] of patches) {
+        const s = spaceOf(space);
+        next[space] = { ...s, transactions: s.transactions.map((t) => (byId.has(t.id) ? { ...t, ...byId.get(t.id) } : t)) };
+      }
+      commit({ ...state, spaces: next });
+    },
+    async addTransferSide(side, sideSpace, original, originalSpace) {
+      assertRowId(original.id);
+      const target = spaceOf(sideSpace);
+      const existing = target.transactions.find((t) => t.id === side.id);
+      if (existing?.transferId && existing.transferId !== side.transferId) throw new Error(SIDE_TAKEN);
+      const sideRows = existing
+        ? target.transactions.map((t) => (t.id === side.id ? { ...t, transferId: side.transferId } : t))
+        : [...target.transactions, { ...side, createdAt: Date.now() }];
+      const next = { ...state.spaces, [sideSpace]: { ...target, transactions: sideRows } };
+      const source = next[originalSpace] ?? EMPTY_SPACE;
+      next[originalSpace] = { ...source, transactions: source.transactions.map((t) => (t.id === original.id ? { ...t, ...original.patch } : t)) };
+      commit({ ...state, spaces: next });
+    },
+    async restoreTransaction(row, rowSpace, relink, relinkSpace) {
+      assertRowId(row.id);
+      assertRowId(relink.id);
+      const target = spaceOf(rowSpace);
+      const next = { ...state.spaces, [rowSpace]: { ...target, transactions: [...target.transactions.filter((t) => t.id !== row.id), row] } };
+      const other = next[relinkSpace] ?? EMPTY_SPACE;
+      next[relinkSpace] = { ...other, transactions: other.transactions.map((t) => (t.id === relink.id ? { ...t, ...relink.patch } : t)) };
+      commit({ ...state, spaces: next });
+    },
+  };
+
   const spaces = new Map<string, SpaceStore>();
   return {
     uid,
@@ -453,6 +553,7 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
       if (!store) spaces.set(businessId, (store = spaceStore(businessId)));
       return store;
     },
+    across,
     sharing,
   };
 }
@@ -460,5 +561,5 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
 /** The user's own space as one store, with no business spaces (legacy mode): what the tests of a single store use. */
 export function createMemoryStore(seed: () => Seed): FinanceStore {
   const root = createMemoryRoot(seed);
-  return createMergedStore(root.personal, new Map(), { layout: 1, roles: new Map(), moveAccount: root.sharing.moveAccount });
+  return createMergedStore(root.personal, new Map(), { layout: 1, roles: new Map(), moveAccount: root.sharing.moveAccount, across: root.across });
 }

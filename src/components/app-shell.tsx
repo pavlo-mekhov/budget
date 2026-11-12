@@ -11,9 +11,11 @@ import { migrationRunning } from '@/data/business-actions';
 import { useFinance } from '@/data/finance';
 import { useOpenSharedFiles } from '@/data/pwa';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
+import { isMac, keyLabel } from '@/hooks/use-shortcuts';
 import { useTheme } from '@/hooks/use-theme';
 import { landsOnBusiness } from '@/lib/members';
 
+import { CommandPalette, openCommandPalette } from './command-palette';
 import { Icon, type IconName } from './icon';
 import { ThemedText } from './themed-text';
 import { Badge, Button } from './ui';
@@ -88,6 +90,7 @@ export function AppShell() {
       </TabList>
       <TabSlot style={styles.flex} />
       {migration && migrationRunning(migration) ? <MigrationScreen step={migration.step} /> : null}
+      <CommandPalette />
     </Tabs>
   );
 }
@@ -125,7 +128,13 @@ function NavContainer({ variant, children, style: _ignored, ...rest }: TabListPr
         accessibilityRole="tablist"
         style={[
           styles.bar,
-          { backgroundColor: theme.surface, borderTopColor: theme.border, paddingBottom: Math.max(insets.bottom, 6) },
+          {
+            backgroundColor: theme.surface,
+            borderTopColor: theme.border,
+            paddingBottom: Math.max(insets.bottom, 6),
+            paddingLeft: insets.left,
+            paddingRight: insets.right,
+          },
         ]}>
         {children}
       </View>
@@ -133,7 +142,8 @@ function NavContainer({ variant, children, style: _ignored, ...rest }: TabListPr
   }
 
   return (
-    <View {...rest} style={[styles.sidebar, { backgroundColor: theme.surface, borderRightColor: theme.border }]}>
+    // A phone held sideways has its notch on the left.
+    <View {...rest} style={[styles.sidebar, { backgroundColor: theme.surface, borderRightColor: theme.border, paddingLeft: insets.left, width: SIDEBAR_WIDTH + insets.left }]}>
       <ScrollView contentContainerStyle={styles.sidebarScroll}>
         <View style={styles.brand}>
           <View style={[styles.logo, { backgroundColor: theme.primary }]}>
@@ -141,6 +151,20 @@ function NavContainer({ variant, children, style: _ignored, ...rest }: TabListPr
           </View>
           <ThemedText type="subtitle">{APP_NAME}</ThemedText>
         </View>
+        <Pressable
+          onPress={openCommandPalette}
+          accessibilityRole="button"
+          accessibilityLabel="Go to or do something"
+          {...({ 'aria-keyshortcuts': isMac ? 'Meta+K' : 'Control+K' } as object)}
+          style={({ pressed }) => [styles.jump, { borderColor: theme.borderStrong, backgroundColor: theme.surfaceRaised }, pressed && { opacity: 0.8 }]}>
+          <Icon name="search" size={16} color={theme.textSecondary} />
+          <ThemedText type="small" themeColor="textSecondary" style={{ flex: 1 }}>
+            Go to or do…
+          </ThemedText>
+          <ThemedText type="caption" themeColor="textMuted">
+            {keyLabel('Mod+k')}
+          </ThemedText>
+        </Pressable>
         <View accessibilityRole="tablist" style={styles.sidebarItems}>
           {children}
         </View>
@@ -221,6 +245,8 @@ const NavItem = forwardRef<View, NavItemProps>(function NavItem(
   );
 });
 
+const SIDEBAR_WIDTH = 232;
+
 const styles = StyleSheet.create({
   flex: { flex: 1 },
   migrating: { alignItems: 'center', justifyContent: 'center', gap: Spacing.three, padding: Spacing.four, zIndex: 10 },
@@ -231,10 +257,11 @@ const styles = StyleSheet.create({
   },
   barItem: { flex: 1, alignItems: 'center', gap: 2, minHeight: 52, justifyContent: 'center' },
   barIcon: { width: 56, height: 30, borderRadius: Radius.pill, alignItems: 'center', justifyContent: 'center' },
-  sidebar: { width: 232, borderRightWidth: StyleSheet.hairlineWidth },
+  sidebar: { width: SIDEBAR_WIDTH, borderRightWidth: StyleSheet.hairlineWidth },
   sidebarScroll: { flexGrow: 1, paddingVertical: Spacing.four, paddingHorizontal: Spacing.three, gap: Spacing.four },
   brand: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: Spacing.two },
   logo: { width: 32, height: 32, borderRadius: 9, alignItems: 'center', justifyContent: 'center' },
+  jump: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, minHeight: 40, paddingHorizontal: 12, borderRadius: Radius.md, borderWidth: 1 },
   sidebarItems: { gap: 2, flexGrow: 1 },
   sideItem: {
     flexDirection: 'row',

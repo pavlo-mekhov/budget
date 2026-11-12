@@ -85,6 +85,21 @@ export function TaxSetAsideCard({
         ) : null}
       </View>
 
+      {reserve.unconfirmed.count ? (
+        <View style={styles.attention}>
+          <View style={{ flex: 1, minWidth: 180, gap: 2 }}>
+            <ThemedText type="smallBold" tabular>
+              Deposits not matched to an invoice: {reserve.unconfirmed.count}, {money(reserve.unconfirmed.cents)}
+            </ThemedText>
+            <ThemedText type="small">
+              Left out above, as the invoices they likely pay already count. Confirm them on the Invoices screen: one that isn’t an invoice payment
+              then counts as a sale, and adds to this.
+            </ThemedText>
+          </View>
+          <Button size="sm" label="Open invoices" onPress={() => router.navigate('/invoices')} />
+        </View>
+      ) : null}
+
       {savings && savingsName ? (
         <View style={{ alignItems: 'flex-start' }}>
           <Badge
@@ -136,7 +151,7 @@ export function YearEndPackCard({ year, today, quarterly, build }: { year: strin
     <Card title="Year-end pack">
       <ThemedText type="small">
         One CSV file for your accountant: each business’s T2125 summary, the GST/HST return{quarterly ? ' and its quarters' : ''}, expenses over{' '}
-        {money(MISSING_RECEIPT_OVER_CENTS)} with no receipt, the paper receipts you logged, the rows still to file, and every business transaction in {year}.
+        {money(MISSING_RECEIPT_OVER_CENTS)} with no receipt, the paper receipts you logged, the rows still to file or check, and every business transaction in {year}.
         {today.slice(0, 4) === year ? ` ${year} isn’t over, so it covers the year so far.` : ''}
       </ThemedText>
       <Button

@@ -8,21 +8,24 @@ import { Icon } from '@/components/icon';
 import { InvoiceSyncCard } from '@/components/invoices';
 import { InvitationsCard, MembersSheet } from '@/components/members';
 import { InstallCard } from '@/components/pwa';
+import { saveJson } from '@/components/save-csv';
 import { ThemedText } from '@/components/themed-text';
-import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen, Sheet, TextField } from '@/components/ui';
+import { useUndo } from '@/components/undo-toast';
+import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen, Sheet, TextField, TouchSlop, touchSlop } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
-import { useAuth } from '@/data/auth';
+import { authErrorMessage, useAuth } from '@/data/auth';
 import { addBusiness, deleteBusiness, migrationRunning, saveRegistration, updateBusiness } from '@/data/business-actions';
-import { useFinance } from '@/data/finance';
+import { useFinance, useRules } from '@/data/finance';
 import { useTheme } from '@/hooks/use-theme';
-import { toISODate } from '@/lib/dates';
+import { ruleSide } from '@/lib/business';
+import { todayISO, toISODate } from '@/lib/dates';
 import { BUSINESS_CATEGORIES, GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import { defaultHstFor, QUICK_RATE_PERMILLE } from '@/lib/hst';
 import { OPEN_QUESTIONS } from '@/lib/open-questions';
 import { accessLabel } from '@/lib/members';
 import { DEFAULT_TAX_SET_ASIDE_PERCENT, setAsidePercent } from '@/lib/tax-reserve';
-import { MAX_BUSINESSES, type Business, type BusinessAccess, type Category, type CategoryGroup, type HstRegistration, type HstTreatment } from '@/lib/types';
+import { MAX_BUSINESSES, MAX_NAME_LENGTH, ownNamesProblem, type Business, type BusinessAccess, type Category, type CategoryGroup, type HstRegistration, type HstTreatment, type Rule } from '@/lib/types';
 
 export default function SettingsScreen() {
   const { mode, signOut } = useAuth();
@@ -44,6 +47,7 @@ export default function SettingsScreen() {
       <RulesCard />
       <OpenQuestionsCard />
       <InstallCard />
+      <YourDataCard />
 
       <Card title="Session">
         {mode === 'demo' ? <Badge status="info" label="Exiting demo deletes the sample data from this browser" /> : null}
@@ -58,11 +62,12 @@ function ProfileCard() {
   const { profile, store } = useFinance();
   const [name, setName] = useState(profile?.displayName ?? '');
   const [otherNames, setOtherNames] = useState((profile?.ownNames ?? []).join(', '));
+  const namesProblem = ownNamesProblem(splitNames(otherNames));
 
   return (
     <Card title="Profile">
       <View style={styles.inline}>
-        <TextField label="Your name" value={name} onChangeText={setName} style={{ flexGrow: 1, flexBasis: 220 }} />
+        <TextField label="Your name" value={name} onChangeText={setName} maxLength={MAX_NAME_LENGTH} style={{ flexGrow: 1, flexBasis: 220 }} />
         <Button
           label="Save"
           disabled={name.trim() === (profile?.displayName ?? '')}
@@ -75,12 +80,13 @@ function ProfileCard() {
           value={otherNames}
           onChangeText={setOtherNames}
           placeholder="e.g. your legal name"
+          error={namesProblem}
           hint="Separate them with commas. An e-Transfer to or from any of your names counts as a transfer, not income or spending. Add a business under Businesses instead, so the pay you take from it counts as income."
           style={{ flexGrow: 1, flexBasis: 220 }}
         />
         <Button
           label="Save"
-          disabled={splitNames(otherNames).join('|') === (profile?.ownNames ?? []).join('|')}
+          disabled={!!namesProblem || splitNames(otherNames).join('|') === (profile?.ownNames ?? []).join('|')}
           onPress={() => store.updateProfile({ ownNames: splitNames(otherNames) })}
         />
       </View>
@@ -219,6 +225,7 @@ function HstCard() {
   const [quickRate, setQuickRate] = useState<NonNullable<HstRegistration['quickRate']>>(stored?.quickRate ?? 'services');
   const [period, setPeriod] = useState<NonNullable<HstRegistration['period']>>(stored?.period ?? 'annual');
   const [registeredFrom, setRegisteredFrom] = useState(stored?.registeredFrom ?? '');
+  const [itcSource, setItcSource] = useState<NonNullable<HstRegistration['itcSource']>>(stored?.itcSource ?? 'estimate');
   const [error, setError] = useState<string | null>(null);
   const several = businesses.length > 1;
 
@@ -228,7 +235,7 @@ function HstCard() {
     setError(null);
     // The settings stay while unregistered, so registering again brings them back. Null clears the date:
     // Firestore merges a map field by field, so leaving it out would keep the old one.
-    const hst: HstRegistration = { registered, method, quickRate, period, registeredFrom: from || null };
+    const hst: HstRegistration = { registered, method, quickRate, period, registeredFrom: from || null, itcSource };
     return saveRegistration(finance, hst, businesses).catch((e) => setError(e instanceof Error ? e.message : 'Could not save.'));
   }
 
@@ -237,7 +244,8 @@ function HstCard() {
     method === (stored?.method ?? 'regular') &&
     quickRate === (stored?.quickRate ?? 'services') &&
     period === (stored?.period ?? 'annual') &&
-    registeredFrom.trim() === (stored?.registeredFrom ?? '');
+    registeredFrom.trim() === (stored?.registeredFrom ?? '') &&
+    itcSource === (stored?.itcSource ?? 'estimate');
 
   return (
     <Card title="GST/HST">
@@ -291,6 +299,22 @@ function HstCard() {
             autoCapitalize="none"
             hint="The day registration took effect: HST is worked out on money from then. Leave it blank if you’ve been registered all along."
           />
+          <ChipGroup
+            label="Input tax credits (ITCs)"
+            options={[
+              { value: 'estimate', label: 'Estimate where there’s no receipt' },
+              { value: 'receipts', label: 'Claim only from receipts that were read' },
+            ]}
+            value={itcSource}
+            onChange={setItcSource}
+          />
+          <ThemedText type="caption">
+            {itcSource === 'receipts'
+              ? 'Only purchases with a receipt read count toward your ITCs; the rest count with their HST, as a cost. The return shows what’s left unclaimed.'
+              : 'A purchase with no receipt read is taken to include 13% HST, and claimed. The return shows how much is backed by receipts and how much is estimated.'}{' '}
+            Software billed from abroad (Adobe, Microsoft, OpenAI and the like) gets no estimate either way. Ask your accountant which to use: the CRA
+            expects a receipt or invoice behind each ITC.
+          </ThemedText>
         </>
       ) : null}
       <InlineError message={error} />
@@ -408,6 +432,7 @@ function BusinessForm({ business, visible, shared, onClose, onSave, onDelete }: 
     <Sheet
       visible={visible}
       onClose={onClose}
+      dirty={name !== (business?.name ?? '')}
       title={business ? 'Edit business' : 'Add business'}
       footer={
         confirmFooter ?? (
@@ -423,7 +448,7 @@ function BusinessForm({ business, visible, shared, onClose, onSave, onDelete }: 
           </>
         )
       }>
-      <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Mekhov Consulting" />
+      <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Mekhov Consulting" maxLength={MAX_NAME_LENGTH} />
       <InlineError message={error} />
     </Sheet>
   );
@@ -457,9 +482,11 @@ function CategoriesCard() {
                   key={c.id}
                   onPress={() => setEditing(c)}
                   disabled={lockBusiness && g === 'business'}
+                  hitSlop={CATEGORY_CHIP_SLOP}
                   accessibilityRole="button"
                   accessibilityLabel={`Edit ${c.name}`}
                   style={({ pressed }) => [styles.categoryChip, { borderColor: theme.borderStrong, backgroundColor: theme.surfaceRaised }, pressed && { opacity: 0.8 }]}>
+                  <TouchSlop slop={CATEGORY_CHIP_SLOP} />
                   <View style={[styles.dot, { backgroundColor: groupColor(theme, g) }]} />
                   <ThemedText type="small">{c.name}</ThemedText>
                   {lockBusiness && g === 'business' ? null : <Icon name="edit" size={12} color={theme.textMuted} />}
@@ -506,7 +533,11 @@ const T2125_LINES = BUSINESS_CATEGORIES.flatMap((c) => (c.t2125 ? [{ t2125: { de
 const HST_TREATMENTS: { value: HstTreatment; label: string; hint: string }[] = [
   { value: 'taxable', label: 'Taxable', hint: '13% HST is in its money: collected on sales, claimed back as an ITC on costs.' },
   { value: 'zero-rated', label: 'Zero-rated', hint: 'Taxable at 0%, like most exports: no HST, but its sales count toward the $30,000 small-supplier limit.' },
-  { value: 'exempt', label: 'Exempt or no HST', hint: 'No HST and no ITC: interest and bank charges, insurance, wages, property taxes.' },
+  {
+    value: 'exempt',
+    label: 'Exempt or no HST',
+    hint: 'No HST and no ITC: interest and bank charges, insurance, wages, property taxes, or a vendor that charges none (software billed from abroad).',
+  },
 ];
 
 function CategoryForm({ category, visible, nextOrder, groups, onClose, onDelete }: CategoryEditorProps) {
@@ -519,6 +550,7 @@ function CategoryForm({ category, visible, nextOrder, groups, onClose, onDelete 
   const [hst, setHst] = useState<HstTreatment | null>(category?.hst ?? null);
   const shownHst = hst ?? (line ? defaultHstFor(line) : null);
   const [error, setError] = useState<string | null>(null);
+  const dirty = name !== (category?.name ?? '') || group !== (category?.group ?? 'wants') || line !== (category?.t2125?.line ?? null) || hst !== (category?.hst ?? null);
   // Each save of a new category creates a document, so a double tap mustn't save twice.
   const saving = useRef(false);
 
@@ -566,6 +598,7 @@ function CategoryForm({ category, visible, nextOrder, groups, onClose, onDelete 
     <Sheet
       visible={visible}
       onClose={onClose}
+      dirty={dirty}
       title={category ? 'Edit category' : 'New category'}
       footer={
         confirmFooter ?? (
@@ -576,7 +609,7 @@ function CategoryForm({ category, visible, nextOrder, groups, onClose, onDelete 
           </>
         )
       }>
-      <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Pet care" autoFocus />
+      <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Pet care" autoFocus maxLength={MAX_NAME_LENGTH} />
       <ChipGroup label="Group" options={groups.map((g) => ({ value: g, label: GROUP_LABELS[g] }))} value={group} onChange={setGroup} />
       {group === 'business' ? (
         <>
@@ -603,8 +636,15 @@ function CategoryForm({ category, visible, nextOrder, groups, onClose, onDelete 
 }
 
 function RulesCard() {
-  const { rules, categoriesById, store } = useFinance();
+  const { categoriesById, store } = useFinance();
+  const rules = useRules();
+  const undo = useUndo();
   const sorted = [...rules].sort((a, b) => a.pattern.localeCompare(b.pattern));
+  // One tap deletes; Undo saves it again, on the side its category is on (as the editor saved it).
+  const remove = (r: Rule) => {
+    store.deleteRule(r.id).catch(() => undefined);
+    undo({ message: `Deleted the rule for ${r.pattern}`, undo: () => store.saveRule(r.pattern, r.categoryId, ruleSide(r.categoryId, categoriesById)) });
+  };
   return (
     <Card title="Learned rules">
       <ThemedText type="small" themeColor="textSecondary">
@@ -624,7 +664,7 @@ function RulesCard() {
                 <ThemedText type="small" themeColor="textSecondary" style={{ flex: 1 }} numberOfLines={1}>
                   → {categoriesById.get(r.categoryId)?.name ?? 'Deleted category'}
                 </ThemedText>
-                <Button size="sm" variant="ghost" icon="delete" accessibilityLabel={`Delete rule ${r.pattern}`} onPress={() => store.deleteRule(r.id)} />
+                <Button size="sm" variant="ghost" icon="delete" accessibilityLabel={`Delete rule ${r.pattern}`} onPress={() => remove(r)} />
               </View>
             </View>
           ))}
@@ -647,10 +687,118 @@ function OpenQuestionsCard() {
   );
 }
 
+/** The category chips are small, so their touch area reaches past them. */
+const CATEGORY_CHIP_HEIGHT = 34;
+const CATEGORY_CHIP_SLOP = touchSlop(CATEGORY_CHIP_HEIGHT);
+
+/** What the user types to delete everything: a slip of the finger can't. */
+const DELETE_WORD = 'DELETE';
+
+/** A copy of everything stored for the user, or all of it deleted with the account (the exportMyData and deleteMyData functions). */
+function YourDataCard() {
+  const { mode } = useAuth();
+  const { store } = useFinance();
+  const [exporting, setExporting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const demo = mode === 'demo';
+
+  async function download() {
+    setExporting(true);
+    setError(null);
+    try {
+      await saveJson(`budget-${demo ? 'demo-' : ''}data-${todayISO()}.json`, await store.exportMyData());
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Couldn’t get your data.');
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  return (
+    <Card title="Your data">
+      <ThemedText type="small" themeColor="textSecondary">
+        {demo
+          ? 'The demo’s sample data is kept in this browser only. Download it as a file, or delete it and leave the demo.'
+          : 'Download everything stored for you as one file: settings, accounts, transactions, categories, rules, imports, receipts and what was read off them, the receipt log, and synced invoices. Or delete your account and all of it.'}
+      </ThemedText>
+      <View style={styles.inline}>
+        <Button icon="download" label="Download all my data (JSON)" loading={exporting} onPress={download} />
+        <Button icon="delete" variant="danger" label={demo ? 'Delete the demo data' : 'Delete my account and data'} onPress={() => setDeleting(true)} />
+      </View>
+      <InlineError message={error} />
+      {deleting ? <DeleteMyDataSheet onClose={() => setDeleting(false)} /> : null}
+    </Card>
+  );
+}
+
+/** Deleting everything can't be undone, so it's a dialog: the word typed out, and the password (or Google) again. */
+function DeleteMyDataSheet({ onClose }: { onClose: () => void }) {
+  const { mode, user, reauthWith, deleteMyData } = useAuth();
+  // The businesses the user owns in spaces of their own go too (deleteMyData): named, so it's not a surprise.
+  const { businesses, shared } = useFinance();
+  const owned = businesses.filter((b) => b.role === 'owner');
+  const [typed, setTyped] = useState('');
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const demo = mode === 'demo';
+  const ready = typed.trim().toUpperCase() === DELETE_WORD && (reauthWith !== 'password' || password.length > 0);
+
+  async function run() {
+    if (!ready) return;
+    setBusy(true);
+    setError(null);
+    try {
+      // On success this signs out (or leaves the demo), and the screen goes with it.
+      await deleteMyData(password);
+    } catch (e) {
+      setError(authErrorMessage(e));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Sheet
+      visible
+      onClose={busy ? () => undefined : onClose}
+      title={demo ? 'Delete the demo data?' : 'Delete your account?'}
+      footer={
+        <>
+          <Button label="Cancel" onPress={onClose} disabled={busy} />
+          <Button label={demo ? 'Delete and exit' : 'Delete everything'} variant="danger" loading={busy} disabled={!ready} onPress={run} />
+        </>
+      }>
+      <ThemedText themeColor="textSecondary">
+        {demo
+          ? 'This deletes the sample data and your changes to it from this browser, and leaves the demo. It can’t be undone.'
+          : `This deletes your account${user?.email ? ` (${user.email})` : ''} and everything stored for it: settings, accounts, transactions, categories, rules, imports, receipts and their files, the receipt log, and synced invoices and payments.${shared && owned.length ? ` Your ${owned.length === 1 ? 'business' : 'businesses'} (${owned.map((b) => b.name).join(', ')}) ${owned.length === 1 ? 'is' : 'are'} deleted too, with everything in ${owned.length === 1 ? 'it' : 'them'}.` : ''} Your invoicing platform’s sync for it stops working. It can’t be undone, so download your data first if you want a copy.`}
+      </ThemedText>
+      <TextField label={`Type ${DELETE_WORD} to confirm`} value={typed} onChangeText={setTyped} autoCapitalize="characters" autoCorrect={false} autoComplete="off" />
+      {reauthWith === 'password' ? (
+        <TextField
+          label="Your password"
+          value={password}
+          onChangeText={setPassword}
+          secureTextEntry
+          autoComplete="current-password"
+          hint="To check it’s you, sign in once more."
+          onSubmitEditing={run}
+        />
+      ) : reauthWith === 'google' ? (
+        <ThemedText type="small" themeColor="textSecondary">
+          To check it’s you, Google asks you to sign in once more.
+        </ThemedText>
+      ) : null}
+      <InlineError message={error} />
+    </Sheet>
+  );
+}
+
 const styles = StyleSheet.create({
   inline: { flexDirection: 'row', alignItems: 'flex-end', gap: Spacing.two, flexWrap: 'wrap' },
   categoryWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
-  categoryChip: { flexDirection: 'row', alignItems: 'center', gap: 6, minHeight: 34, paddingHorizontal: 10, borderRadius: 999, borderWidth: 1 },
+  categoryChip: { flexDirection: 'row', alignItems: 'center', gap: 6, minHeight: CATEGORY_CHIP_HEIGHT, paddingHorizontal: 10, borderRadius: 999, borderWidth: 1 },
   dot: { width: 8, height: 8, borderRadius: 4 },
   ruleRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, paddingVertical: 4 },
   businessRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two },
