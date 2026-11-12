@@ -1,5 +1,5 @@
 import { useIsFocused } from 'expo-router';
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
 import { Spacing, type Theme } from '@/constants/theme';
@@ -226,6 +226,9 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   const [pattern, setPattern] = useState(transaction ? rulePatternFor(transaction.description) : '');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  // A ref as well as state: a second click can land before the re-render that disables Delete.
+  const removing = useRef(false);
+  const [deleting, setDeleting] = useState(false);
   // What the form opened with, so closing it by accident (the backdrop, Esc, Back) can ask before losing edits.
   const draft = JSON.stringify([description, amount, direction, date, accountId, categoryId, notes, pickedOwner, parts]);
   const [opened] = useState(draft);
@@ -329,14 +332,23 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   }
 
   /** Deleted now, so it's gone everywhere at once and stays gone; Undo adds it back (deleteTransaction). */
+  /*
+   * One at a time: a second delete would read the other side of a transfer after the first freed it, and its
+   * Undo, which replaces the first's, would link that side back with the category it was freed to.
+   */
   async function remove() {
-    if (!transaction) return;
+    if (!transaction || removing.current) return;
+    removing.current = true;
+    setDeleting(true);
     try {
       const putBack = await deleteTransaction(store, transaction, categories);
       onClose();
       undo({ message: `Deleted “${transaction.description}”`, undo: putBack });
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not delete.');
+    } finally {
+      removing.current = false;
+      setDeleting(false);
     }
   }
 
@@ -365,7 +377,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
       title={transaction ? 'Edit transaction' : 'Add transaction'}
       footer={
         <>
-          {transaction ? <Button label="Delete" icon="delete" variant="ghost" onPress={remove} style={{ marginRight: 'auto' }} /> : null}
+          {transaction ? <Button label="Delete" icon="delete" variant="ghost" onPress={remove} loading={deleting} style={{ marginRight: 'auto' }} /> : null}
           <Button label="Cancel" onPress={onClose} />
           <Button label="Save" variant="primary" onPress={save} loading={saving} shortcut="Mod+Enter" />
         </>

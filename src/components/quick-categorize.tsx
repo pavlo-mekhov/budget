@@ -186,6 +186,9 @@ export function QuickCategorizeSheet({
             value={query}
             onChangeText={setQuery}
             onSubmitEditing={pickFirst}
+            // Enter keeps focus here for the next row. React Native Web reads only blurOnSubmit, native only submitBehavior.
+            submitBehavior="submit"
+            blurOnSubmit={false}
             placeholder="Type to filter, Enter picks the first"
             autoFocus={Platform.OS === 'web' && !isCompact}
             autoCorrect={false}
