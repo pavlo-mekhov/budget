@@ -524,20 +524,18 @@ export function useInvoiceData(needed = true): InvoiceData | null {
 
 /** How far back the Invoices screen loads deposits when there's nothing synced to start from. */
 const INVOICE_DEFAULT_DAYS = 90;
-/** How far back the Invoices screen checks payments against deposits, unless asked for all of them. */
-const INVOICE_REVIEW_MONTHS = 12;
 
 /**
- * A business's invoices checked against its deposits (reviewInvoices). Loads transactions from the earliest day a
- * deposit for its invoices could be on (the first invoice's issue date or the first payment's window), but no
- * further back than INVOICE_REVIEW_MONTHS unless `allPayments`: the payments whose deposit could be before that
- * aren't checked (review.older), and `since` is the day it loads from then. Null while loading.
+ * A business's invoices checked against its deposits (reviewInvoices). Loads transactions from the earliest
+ * day a deposit for its invoices could be on: the first invoice's issue date or the first payment's window.
+ * Not bounded to recent months: confirmed matches and the senders learned from them come from these rows.
+ * Null while loading.
  */
-export function useInvoiceReview(businessId: string | undefined, allPayments = false) {
+export function useInvoiceReview(businessId: string | undefined) {
   const { accountsById, categories, profile } = useFinance();
   const data = useInvoiceData();
   const today = todayISO();
-  const first = useMemo(() => {
+  const from = useMemo(() => {
     if (!data || !businessId) return null;
     const days = [
       ...data.invoices.filter((i) => i.businessId === businessId).map((i) => i.issueDate),
@@ -545,9 +543,6 @@ export function useInvoiceReview(businessId: string | undefined, allPayments = f
     ].sort();
     return days[0] ?? addDays(today, -INVOICE_DEFAULT_DAYS);
   }, [data, businessId, today]);
-  const windowStart = `${addMonths(monthKey(today), -INVOICE_REVIEW_MONTHS)}-01`;
-  const since = first && !allPayments && first < windowStart ? windowStart : null;
-  const from = since ?? first;
   // Nothing to start from yet: an empty range far in the future rather than a hook called conditionally.
   const transactions = useTransactions(from ? { from, to: LAST_DAY } : NO_RANGE);
   const businesses = profile?.businesses;
@@ -564,10 +559,9 @@ export function useInvoiceReview(businessId: string | undefined, allPayments = f
       categories,
       dismissedPayments: dismissed,
       today,
-      since: since ?? undefined,
     });
-  }, [data, transactions, businessId, accountsById, businesses, categories, dismissed, today, since]);
-  return review && data ? { review, data, since } : null;
+  }, [data, transactions, businessId, accountsById, businesses, categories, dismissed, today]);
+  return review && data ? { review, data } : null;
 }
 
 /**

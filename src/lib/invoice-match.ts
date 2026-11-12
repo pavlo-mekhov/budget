@@ -107,8 +107,6 @@ export interface InvoiceReview {
   cash: PaymentTotals;
   /** Card payments and ones with no method that nothing matched: they aren't flagged (see the top of this file). */
   unflagged: { card: PaymentTotals; other: PaymentTotals };
-  /** Payments not checked because their deposit could be before `since` (none without it). */
-  older: number;
 }
 
 export interface InvoiceReviewInput {
@@ -123,11 +121,6 @@ export interface InvoiceReviewInput {
   /** Payments the user said need no deposit, by paymentCheckKey (Profile.dismissedPaymentChecks). */
   dismissedPayments?: string[];
   today: string;
-  /**
-   * The first day `transactions` cover, when they don't go back to the business's first invoice: a payment whose
-   * deposit could be before it isn't checked (InvoiceReview.older), as its deposit may just not be loaded.
-   */
-  since?: string;
 }
 
 /** Each invoice with what's been paid on it and what's owed, newest first. A payment is on its own business's invoice. */
@@ -268,7 +261,7 @@ function groupBy<K, T>(items: T[], key: (item: T) => K): Map<K, T[]> {
  * window, each deposit's sender and each client's name are worked out once.
  */
 export function reviewInvoices(input: InvoiceReviewInput): InvoiceReview {
-  const { businessId, accountsById, businesses, today, since } = input;
+  const { businessId, accountsById, businesses, today } = input;
   const categoriesById = new Map(input.categories.map((c) => [c.id, c]));
   const invoices = input.invoices.filter((i) => i.businessId === businessId);
   const invoicesById = new Map(invoices.map((i) => [i.id, i]));
@@ -330,9 +323,7 @@ export function reviewInvoices(input: InvoiceReviewInput): InvoiceReview {
   };
 
   const open = owned.filter((t) => !t.invoicePaymentIds?.length && isBusinessDeposit(t, businessId, accountsById, businesses, categoriesById));
-  const unmatched = payments.filter((p) => !matchedIds.has(p.id) && p.method !== 'cash');
-  // A payment whose deposit could be before the rows loaded can't be checked: it isn't flagged, or matched.
-  const pending = since ? unmatched.filter((p) => windowOf(p).from >= since) : unmatched;
+  const pending = payments.filter((p) => !matchedIds.has(p.id) && p.method !== 'cash');
   const cash = payments.filter((p) => p.method === 'cash' && !matchedIds.has(p.id));
   const sameMoney = (t: Transaction, p: InvoicePayment) =>
     t.amountCents === p.amountCents && currencyOf(t) === currencyOfPayment(p) && !t.notInvoiceMatch?.includes(`payment:${p.id}`);
@@ -513,7 +504,6 @@ export function reviewInvoices(input: InvoiceReviewInput): InvoiceReview {
     unmatchedDeposits,
     cash: totals(cash),
     unflagged: { card: totals(unflagged.filter((p) => p.method === 'card')), other: totals(unflagged.filter((p) => p.method === 'other')) },
-    older: unmatched.length - pending.length,
   };
 
   function totals(list: InvoicePayment[]): PaymentTotals {

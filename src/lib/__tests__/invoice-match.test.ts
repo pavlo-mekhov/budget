@@ -63,9 +63,9 @@ const pay = (id: string, invoiceId: string, amountCents: number, date: string, m
 
 /** reviewInvoices as it was before it was made fast: every test checks the two agree. */
 function sameAsBefore(input: InvoiceReviewInput) {
-  const { older, ...result } = reviewInvoices(input);
+  const result = reviewInvoices(input);
   expect(result).toEqual(referenceReviewInvoices(input));
-  return { ...result, older };
+  return result;
 }
 
 const review = (patch: Partial<InvoiceReviewInput>) =>
@@ -617,23 +617,4 @@ describe('reviewInvoices at scale', () => {
     expect(took).toBeLessThan(3000);
   });
 
-  it('leaves out payments whose deposit could be before the rows loaded, and counts them', () => {
-    const input = {
-      businessId: 'acme',
-      accountsById,
-      businesses,
-      categories,
-      today: '2026-10-25',
-      invoices: [inv('inv1', 1000), inv('inv2', 2000)],
-      payments: [pay('p1', 'inv1', 1000, '2026-09-03'), pay('p2', 'inv2', 2000, '2026-09-20')],
-      transactions: [tx('t2', '2026-09-21', 2000, 'E-TRANSFER RYAN XU')],
-    };
-    const all = reviewInvoices(input);
-    expect(all.older).toBe(0);
-    expect(all.paidNoDeposit.map((x) => x.payment.id)).toEqual(['p1']);
-    const recent = reviewInvoices({ ...input, since: '2026-09-01' });
-    expect(recent.older).toBe(1);
-    expect(recent.paidNoDeposit).toEqual([]);
-    expect(recent.suggestions.map((x) => x.payments[0].id)).toEqual(['p2']);
-  });
 });
