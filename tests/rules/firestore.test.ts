@@ -209,6 +209,13 @@ describe('transactions', () => {
     await assertSucceeds(setDoc(doc(db, path('transactions', 'xfer-1')), { ...imported, source: 'transfer', transferId: 'csv-1', categoryId: 'transfer' }));
   });
 
+  test('an added transfer side can be marked as a statement’s row, and the mark cleared on undo', async () => {
+    await assertSucceeds(setDoc(doc(db, path('transactions', 'xfer-2')), { ...imported, source: 'transfer', transferId: 'csv-1', categoryId: 'transfer' }));
+    await assertSucceeds(updateDoc(doc(db, path('transactions', 'xfer-2')), { statementRowId: 'pdf-0123456789abcdef' }));
+    await assertSucceeds(updateDoc(doc(db, path('transactions', 'xfer-2')), { statementRowId: deleteField() }));
+    await assertFails(updateDoc(doc(db, path('transactions', 'xfer-2')), { statementRowId: 'x'.repeat(129) }));
+  });
+
   test('a row with every field at its largest is accepted, and then split into MAX_SPLITS parts', async () => {
     await assertSucceeds(
       setDoc(doc(db, path('transactions', 't1')), {
@@ -430,6 +437,13 @@ describe('imports', () => {
     await assertSucceeds(setDoc(doc(db, path('imports', 'i')), record));
     await assertFails(updateDoc(doc(db, path('imports', 'i')), { count: 13 }));
     await assertSucceeds(deleteDoc(doc(db, path('imports', 'i'))));
+  });
+
+  test('an import that paired added transfer sides keeps their marks, for undo to clear', async () => {
+    const statementRows = Object.fromEntries(Array.from({ length: 5000 }, (_, i) => [`xfer-${i}`, `pdf-${i}`]));
+    await assertSucceeds(setDoc(doc(db, path('imports', 'i')), { ...record, statementRows }));
+    await assertFails(setDoc(doc(db, path('imports', 'j')), { ...record, statementRows: { ...statementRows, 'xfer-extra': 'pdf-extra' } }));
+    await assertFails(setDoc(doc(db, path('imports', 'k')), { ...record, statementRows: ['xfer-1'] }));
   });
 
   test.each([
