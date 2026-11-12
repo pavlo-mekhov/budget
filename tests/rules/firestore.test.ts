@@ -1,0 +1,518 @@
+/**
+ * firestore.rules against the Firestore emulator (`npm run test:rules`). Documents are built with the app's
+ * own defaults and MAX_* constants where it has them, so the rules and the app can't drift apart unnoticed.
+ */
+import { readFileSync } from 'fs';
+import { resolve } from 'path';
+
+import { assertFails, assertSucceeds, initializeTestEnvironment, type RulesTestContext, type RulesTestEnvironment } from '@firebase/rules-unit-testing';
+import { deleteDoc, deleteField, doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
+
+import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
+import { randomId } from '@/lib/hash';
+import { MAX_INVOICE_PAYMENT_IDS, MAX_NOT_INVOICE_MATCH } from '@/lib/invoice-match';
+import { DEFAULT_RECEIPT_CATEGORIES, MAX_RECEIPT_CATEGORIES } from '@/lib/receipt-log';
+import { MAX_SPLITS } from '@/lib/splits';
+import {
+  MAX_BUSINESSES,
+  MAX_DESCRIPTION_COLUMNS,
+  MAX_DESCRIPTION_LENGTH,
+  MAX_DISMISSED_PAYMENT_CHECKS,
+  MAX_DISMISSED_RECURRING,
+  MAX_FILE_NAME_LENGTH,
+  MAX_IMPORT_SIGNATURE_LENGTH,
+  MAX_NAME_LENGTH,
+  MAX_NOT_TRANSFER_WITH,
+  MAX_NOTES_LENGTH,
+  MAX_OWN_NAMES,
+  type Business,
+  type Profile,
+  type Split,
+} from '@/lib/types';
+
+let env: RulesTestEnvironment;
+let db: ReturnType<RulesTestContext['firestore']>;
+
+const UID = 'alice';
+const OTHER = 'mallory';
+const ID_128 = 'x'.repeat(128);
+
+const path = (...parts: string[]) => ['users', UID, ...parts].join('/');
+
+/** Writes `data` past the rules, as a document stored before them. */
+async function seed(at: string, data: Record<string, unknown>) {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await setDoc(doc(ctx.firestore(), at), data);
+  });
+}
+
+beforeAll(async () => {
+  env = await initializeTestEnvironment({
+    projectId: 'demo-budget',
+    firestore: { rules: readFileSync(resolve(__dirname, '../../firestore.rules'), 'utf8') },
+  });
+});
+
+beforeEach(async () => {
+  await env.clearFirestore();
+  db = env.authenticatedContext(UID).firestore();
+});
+
+afterAll(async () => {
+  await env.cleanup();
+});
+
+describe('owner-only access', () => {
+  const collections = ['transactions', 'accounts', 'categories', 'rules', 'imports', 'receipts', 'receiptLog', 'invoices', 'invoicePayments'];
+
+  test.each(collections)('%s: nobody else reads or deletes', async (name) => {
+    await seed(path(name, 'a'), { any: 1 });
+    const other = env.authenticatedContext(OTHER).firestore();
+    const anonymous = env.unauthenticatedContext().firestore();
+    await assertFails(getDoc(doc(other, path(name, 'a'))));
+    await assertFails(getDoc(doc(anonymous, path(name, 'a'))));
+    await assertFails(deleteDoc(doc(other, path(name, 'a'))));
+  });
+
+  test('nobody else reads, writes or deletes the profile', async () => {
+    await seed(path(), { displayName: 'Alice', createdAt: 1 });
+    const other = env.authenticatedContext(OTHER).firestore();
+    await assertFails(getDoc(doc(other, path())));
+    await assertFails(setDoc(doc(other, path()), { displayName: 'Mallory' }, { merge: true }));
+    await assertFails(deleteDoc(doc(other, path())));
+    await assertSucceeds(getDoc(doc(db, path())));
+  });
+
+  test('nobody writes into another user’s collections, even a valid document', async () => {
+    const other = env.authenticatedContext(OTHER).firestore();
+    await assertFails(setDoc(doc(other, path('rules', 'r')), { pattern: 'LOBLAWS', categoryId: 'groceries', createdAt: 1 }));
+    await assertFails(setDoc(doc(env.unauthenticatedContext().firestore(), path('rules', 'r')), { pattern: 'LOBLAWS', categoryId: 'groceries', createdAt: 1 }));
+  });
+
+  test('anything outside users/{uid} is refused, and so is users/{uid}/meta', async () => {
+    await assertFails(setDoc(doc(db, 'anything/else'), { a: 1 }));
+    await assertFails(getDoc(doc(db, path('meta', 'receiptReads'))));
+    await assertFails(setDoc(doc(db, path('meta', 'receiptReads')), { count: 0 }));
+  });
+});
+
+describe('profile', () => {
+  const business = (i: number): Business => ({
+    id: randomId(),
+    name: 'B'.repeat(MAX_NAME_LENGTH),
+    webhookSecretAt: Date.now(),
+    revenueBasis: 'invoices',
+    revenueBasisFrom: `${2020 + (i % 5)}-01-01`,
+  });
+
+  test('ensureSetup’s new profile is accepted', async () => {
+    const profile: Profile = { displayName: 'Alice', monthlyIncomeCents: null, targets: DEFAULT_TARGETS, createdAt: Date.now() };
+    await assertSucceeds(setDoc(doc(db, path()), profile));
+  });
+
+  /** Every field at its largest, as the app writes them: Settings saves one at a time, with a merging write. */
+  const largest: Required<Profile> = {
+    displayName: 'A'.repeat(MAX_NAME_LENGTH),
+    monthlyIncomeCents: 600000,
+    targets: DEFAULT_TARGETS,
+    ownNames: Array.from({ length: MAX_OWN_NAMES }, () => 'N'.repeat(MAX_NAME_LENGTH)),
+    businesses: Array.from({ length: MAX_BUSINESSES }, (_, i) => business(i)),
+    hst: { registered: true, method: 'quick', quickRate: 'services', period: 'quarterly', registeredFrom: '2025-07-01' },
+    taxSetAsidePercent: 25,
+    taxSavingsAccountId: randomId(),
+    dismissedRecurring: Array.from({ length: MAX_DISMISSED_RECURRING }, (_, i) => `${'M'.repeat(MAX_DESCRIPTION_LENGTH - 4)}${i}`),
+    dismissedPaymentChecks: Array.from({ length: MAX_DISMISSED_PAYMENT_CHECKS }, (_, i) => `${ID_128}:${ID_128.slice(0, 120)}${i}`),
+    receiptCategories: Array.from({ length: MAX_RECEIPT_CATEGORIES }, (_, i) => ({ ...DEFAULT_RECEIPT_CATEGORIES[0], id: `c-${i}`, label: 'L'.repeat(30) })),
+    transferLinksCheckedAt: Date.now(),
+    createdAt: Date.now(),
+  };
+
+  test.each(Object.keys(largest) as (keyof Profile)[])('%s at its largest is accepted, beside every other field at its largest', async (key) => {
+    await seed(path(), largest);
+    const { [key]: value } = largest;
+    await assertSucceeds(setDoc(doc(db, path()), { [key]: value }, { merge: true }));
+    await env.clearFirestore();
+    await assertSucceeds(setDoc(doc(db, path()), { [key]: value }, { merge: true }));
+  });
+
+  test('Settings’ merging writes are accepted, even with no profile yet', async () => {
+    await assertSucceeds(setDoc(doc(db, path()), { taxSetAsidePercent: 30 }, { merge: true }));
+    await assertSucceeds(setDoc(doc(db, path()), { businesses: [business(0)] }, { merge: true }));
+    await assertSucceeds(setDoc(doc(db, path()), { ownNames: ['Pavel Mekhov'] }, { merge: true }));
+  });
+
+  test('the fields sibling PRs add (itcSource, dismissedCapitalChecks, transferLinksCheckedAt) are accepted', async () => {
+    await seed(path(), { displayName: 'Alice', createdAt: 1 });
+    await assertSucceeds(setDoc(doc(db, path()), { hst: { registered: true, itcSource: 'receipts' } }, { merge: true }));
+    await assertSucceeds(setDoc(doc(db, path()), { dismissedCapitalChecks: Array.from({ length: 500 }, () => ID_128) }, { merge: true }));
+    await assertSucceeds(setDoc(doc(db, path()), { transferLinksCheckedAt: Date.now() }, { merge: true }));
+    await assertFails(setDoc(doc(db, path()), { hst: { registered: true, itcSource: 'guess' } }, { merge: true }));
+    await assertFails(setDoc(doc(db, path()), { dismissedCapitalChecks: Array.from({ length: 501 }, () => 't') }, { merge: true }));
+    await assertFails(setDoc(doc(db, path()), { transferLinksCheckedAt: 'today' }, { merge: true }));
+  });
+
+  test('an older profile, with a business still holding gstRegistered, stays updatable', async () => {
+    await seed(path(), {
+      displayName: 'Alice',
+      monthlyIncomeCents: 412345.5,
+      targets: { needs: 50, wants: 30, savings: 20 },
+      businesses: [{ id: 'acme', name: 'Acme', gstRegistered: true }],
+      createdAt: 1700000000000,
+    });
+    await assertSucceeds(setDoc(doc(db, path()), { displayName: 'Alice M.' }, { merge: true }));
+  });
+
+  test.each([
+    ['an unknown field', { notes: 'x' }],
+    ['a name over MAX_NAME_LENGTH', { displayName: 'A'.repeat(MAX_NAME_LENGTH + 1) }],
+    ['more than MAX_OWN_NAMES other names', { ownNames: Array.from({ length: MAX_OWN_NAMES + 1 }, () => 'N') }],
+    ['other names longer than the cap allows', { ownNames: Array.from({ length: MAX_OWN_NAMES }, () => 'N'.repeat(MAX_NAME_LENGTH + 1)) }],
+    ['a target that isn’t a number', { targets: { needs: '50', wants: 30, savings: 20 } }],
+    ['an unknown target', { targets: { needs: 50, wants: 30, savings: 20, fun: 1 } }],
+    ['more than MAX_BUSINESSES businesses', { businesses: Array.from({ length: MAX_BUSINESSES + 1 }, (_, i) => business(i)) }],
+    ['a business with an unknown field', { businesses: [{ ...business(0), logo: 'x'.repeat(1000) }] }],
+    ['a business with a long ID and name', { businesses: [{ ...business(0), id: ID_128, name: 'B'.repeat(MAX_NAME_LENGTH + 1) }] }],
+    ['a business whose name isn’t a string', { businesses: [{ ...business(0), name: 1 }] }],
+    ['a business with no ID', { businesses: [{ name: 'Acme' }] }],
+    ['a business’s revenue basis mid-year', { businesses: [{ ...business(0), revenueBasisFrom: '2026-03-01' }] }],
+    ['too many dismissed merchants', { dismissedRecurring: Array.from({ length: MAX_DISMISSED_RECURRING + 1 }, () => 'X') }],
+    ['dismissed merchants too long in all', { dismissedRecurring: ['X'.repeat(MAX_DISMISSED_RECURRING * MAX_DESCRIPTION_LENGTH + 1)] }],
+    ['too many dismissed payment checks', { dismissedPaymentChecks: Array.from({ length: MAX_DISMISSED_PAYMENT_CHECKS + 1 }, () => 'a:b') }],
+    ['an unknown GST/HST field', { hst: { registered: true, number: '123' } }],
+    ['a tax set-aside over 100', { taxSetAsidePercent: 101 }],
+    ['a receipt category with a long name', { receiptCategories: [{ id: 'food', label: 'F'.repeat(31), key: 'f' }] }],
+  ])('%s is refused', async (_, patch) => {
+    await seed(path(), { displayName: 'Alice', createdAt: 1 });
+    await assertFails(setDoc(doc(db, path()), patch, { merge: true }));
+  });
+});
+
+describe('transactions', () => {
+  const imported = {
+    accountId: 'acct1',
+    date: '2026-10-03',
+    amountCents: -4599,
+    description: 'LOBLAWS #1234',
+    categoryId: 'groceries',
+    notes: '',
+    source: 'csv',
+    importId: 'imp1',
+    createdAt: Date.now(),
+  };
+
+  test('an imported row, a manual one and a transfer’s other side are accepted', async () => {
+    await assertSucceeds(setDoc(doc(db, path('transactions', 'csv-1')), imported));
+    const { importId: _, ...manual } = imported;
+    await assertSucceeds(setDoc(doc(db, path('transactions', 'manual-1')), { ...manual, source: 'manual', businessId: null, notes: 'Lunch' }));
+    await assertSucceeds(setDoc(doc(db, path('transactions', 'xfer-1')), { ...imported, source: 'transfer', transferId: 'csv-1', categoryId: 'transfer' }));
+  });
+
+  test('a row with every field at its largest is accepted, and then split into MAX_SPLITS parts', async () => {
+    await assertSucceeds(
+      setDoc(doc(db, path('transactions', 't1')), {
+        ...imported,
+        description: 'D'.repeat(MAX_DESCRIPTION_LENGTH),
+        notes: 'N'.repeat(MAX_NOTES_LENGTH),
+        notDuplicate: true,
+        transferId: ID_128,
+        categoryBeforeTransfer: ID_128,
+        businessId: ID_128,
+        receiptId: randomId(),
+        notTransfer: false,
+        notTransferWith: Array.from({ length: MAX_NOT_TRANSFER_WITH }, () => ID_128),
+        noOtherSide: false,
+        invoicePaymentIds: Array.from({ length: MAX_INVOICE_PAYMENT_IDS }, () => ID_128),
+        invoiceIds: Array.from({ length: MAX_INVOICE_PAYMENT_IDS }, () => ID_128),
+        notInvoicePayment: false,
+        notInvoiceMatch: Array.from({ length: MAX_NOT_INVOICE_MATCH }, () => `invoice:${ID_128}`),
+      })
+    );
+    const splits: Split[] = Array.from({ length: MAX_SPLITS }, (_, i) => ({ amountCents: -100 - i, categoryId: ID_128, businessId: i % 2 ? null : ID_128 }));
+    // As the editor saves a split: every field it shows, with the parts.
+    await assertSucceeds(
+      updateDoc(doc(db, path('transactions', 't1')), { description: 'E'.repeat(MAX_DESCRIPTION_LENGTH), amountCents: -4599, date: '2026-10-04', categoryId: null, notes: 'M'.repeat(MAX_NOTES_LENGTH), businessId: ID_128, splits })
+    );
+  });
+
+  test('a field stored before the rules that they’d refuse today doesn’t block other changes, but can’t be rewritten', async () => {
+    await seed(path('transactions', 'legacy'), { ...imported, notes: 'N'.repeat(MAX_NOTES_LENGTH + 1) });
+    await assertSucceeds(updateDoc(doc(db, path('transactions', 'legacy')), { categoryId: 'dining' }));
+    await assertFails(updateDoc(doc(db, path('transactions', 'legacy')), { notes: 'N'.repeat(MAX_NOTES_LENGTH + 2) }));
+    await assertSucceeds(updateDoc(doc(db, path('transactions', 'legacy')), { notes: 'Shorter' }));
+  });
+
+  test('a row holding fields no longer written (learnedPayerNameId, postedDate) stays updatable', async () => {
+    await seed(path('transactions', 'old'), { ...imported, learnedPayerNameId: 'name1', postedDate: '2026-10-04' });
+    await assertSucceeds(updateDoc(doc(db, path('transactions', 'old')), { categoryId: 'dining', notes: 'Edited' }));
+    await assertSucceeds(updateDoc(doc(db, path('transactions', 'old')), { learnedPayerNameId: null, invoicePaymentIds: [] }));
+  });
+
+  test('a row from before createdAt, source and notes stays updatable', async () => {
+    await seed(path('transactions', 'oldest'), { accountId: 'acct1', date: '2025-01-02', amountCents: 100, description: 'X', categoryId: null });
+    await assertSucceeds(updateDoc(doc(db, path('transactions', 'oldest')), { categoryId: 'income' }));
+  });
+
+  test('the readReceipt function’s receiptId and an undo’s cleared split are accepted', async () => {
+    await seed(path('transactions', 't'), { ...imported, receiptId: randomId(), splits: [{ amountCents: -4599, categoryId: 'groceries' }] });
+    await assertSucceeds(updateDoc(doc(db, path('transactions', 't')), { splits: [], categoryId: 'groceries' }));
+  });
+
+  test.each([
+    ['an unknown field', { extra: 'x' }],
+    ['a description over MAX_DESCRIPTION_LENGTH', { description: 'D'.repeat(MAX_DESCRIPTION_LENGTH + 1) }],
+    ['notes over MAX_NOTES_LENGTH', { notes: 'N'.repeat(MAX_NOTES_LENGTH + 1) }],
+    ['an unknown source', { source: 'plaid' }],
+    ['a long ID', { categoryId: 'x'.repeat(129) }],
+    ['an amount that isn’t a whole number of cents', { amountCents: 1.5 }],
+    ['a bad date', { date: '2026-1-3' }],
+    ['more than MAX_SPLITS parts', { splits: Array.from({ length: MAX_SPLITS + 1 }, () => ({ amountCents: 1, categoryId: null })) }],
+    ['a part with an unknown field', { splits: [{ amountCents: 1, categoryId: null, memo: 'x' }] }],
+    ['a part whose amount isn’t cents', { splits: [{ amountCents: '1', categoryId: null }] }],
+    ['more than MAX_NOT_TRANSFER_WITH not-pairs', { notTransferWith: Array.from({ length: MAX_NOT_TRANSFER_WITH + 1 }, () => 'a') }],
+    ['not-pairs too long in all', { notTransferWith: ['x'.repeat(MAX_NOT_TRANSFER_WITH * 128 + 1)] }],
+    ['too many invoice payments', { invoicePaymentIds: Array.from({ length: MAX_INVOICE_PAYMENT_IDS + 1 }, () => 'p') }],
+    ['too many not-invoice matches', { notInvoiceMatch: Array.from({ length: MAX_NOT_INVOICE_MATCH + 1 }, () => 'invoice:i') }],
+    ['a flag that isn’t a boolean', { notTransfer: 'yes' }],
+  ])('%s is refused', async (_, patch) => {
+    await seed(path('transactions', 't'), imported);
+    await assertFails(setDoc(doc(db, path('transactions', 't')), { ...imported, ...patch }));
+    await assertFails(updateDoc(doc(db, path('transactions', 't')), patch));
+  });
+
+  test('a row missing its account, date, amount or description is refused', async () => {
+    const { description: _, ...rest } = imported;
+    await assertFails(setDoc(doc(db, path('transactions', 't')), rest));
+  });
+});
+
+describe('accounts', () => {
+  const account = {
+    name: 'Everyday Chequing',
+    institution: 'CIBC',
+    type: 'chequing',
+    currency: 'CAD',
+    balanceCents: 123456,
+    balanceUpdatedAt: null,
+    businessId: null,
+    createdAt: Date.now(),
+  };
+
+  test('a new account is accepted, and one with every field at its largest', async () => {
+    await assertSucceeds(setDoc(doc(db, path('accounts', 'a')), account));
+    await assertSucceeds(
+      setDoc(doc(db, path('accounts', 'b')), {
+        ...account,
+        name: 'N'.repeat(MAX_NAME_LENGTH),
+        institution: 'I'.repeat(MAX_NAME_LENGTH),
+        businessId: ID_128,
+        balanceUpdatedAt: Date.now(),
+        accountNumberLast4: '1234',
+        balanceAnchor: { cents: 100, date: '2026-10-31', source: 'pdf' },
+        importProfile: {
+          signature: 'S'.repeat(MAX_IMPORT_SIGNATURE_LENGTH),
+          mapping: {
+            hasHeader: true,
+            dateColumn: 0,
+            dateFormat: 'MDY',
+            descriptionColumns: Array.from({ length: MAX_DESCRIPTION_COLUMNS }, (_, i) => i + 100),
+            amountMode: 'split',
+            amountColumn: -1,
+            debitColumn: 2,
+            creditColumn: 3,
+            invertAmounts: false,
+          },
+        },
+      })
+    );
+  });
+
+  test('an import’s patch and its undo (unsetting fields) are accepted', async () => {
+    await seed(path('accounts', 'a'), account);
+    await assertSucceeds(
+      updateDoc(doc(db, path('accounts', 'a')), { accountNumberLast4: '9876', balanceAnchor: { cents: 5000, date: '2026-10-31', source: 'ofx' } })
+    );
+    await assertSucceeds(updateDoc(doc(db, path('accounts', 'a')), { accountNumberLast4: deleteField(), balanceAnchor: deleteField(), balanceCents: 1 }));
+  });
+
+  test('an older account, missing fields added since, stays updatable', async () => {
+    await seed(path('accounts', 'old'), { name: 'Visa', institution: 'TD', type: 'credit', balanceCents: 10.5, balanceUpdatedAt: null, createdAt: 1 });
+    await assertSucceeds(updateDoc(doc(db, path('accounts', 'old')), { name: 'TD Visa' }));
+  });
+
+  test('a new account missing a field is refused', async () => {
+    const { currency: _, ...rest } = account;
+    await assertFails(setDoc(doc(db, path('accounts', 'a')), rest));
+  });
+
+  test.each([
+    ['an unknown field', { color: 'red' }],
+    ['a long name', { name: 'N'.repeat(MAX_NAME_LENGTH + 1) }],
+    ['a long institution', { institution: 'I'.repeat(MAX_NAME_LENGTH + 1) }],
+    ['an unknown type', { type: 'crypto' }],
+    ['an unknown currency', { currency: 'EUR' }],
+    ['a long account number', { accountNumberLast4: '12345' }],
+    ['a balance anchor with an unknown field', { balanceAnchor: { cents: 1, date: '2026-10-31', source: 'pdf', note: 'x' } }],
+    ['a CSV balance anchor', { balanceAnchor: { cents: 1, date: '2026-10-31', source: 'csv' } }],
+    ['a long CSV signature', { importProfile: { signature: 'S'.repeat(MAX_IMPORT_SIGNATURE_LENGTH + 1), mapping: {} } }],
+    ['an import profile with an unknown field', { importProfile: { signature: 's', mapping: {}, extra: 1 } }],
+    ['a CSV mapping with an unknown field', { importProfile: { signature: 's', mapping: { notes: 'x' } } }],
+    ['too many description columns', { importProfile: { signature: 's', mapping: { descriptionColumns: Array.from({ length: MAX_DESCRIPTION_COLUMNS + 1 }, () => 1) } } }],
+  ])('%s is refused', async (_, patch) => {
+    await seed(path('accounts', 'a'), account);
+    await assertFails(setDoc(doc(db, path('accounts', 'b')), { ...account, ...patch }));
+    await assertFails(updateDoc(doc(db, path('accounts', 'a')), patch));
+  });
+});
+
+describe('categories', () => {
+  test('every default category is accepted, as ensureSetup writes it', async () => {
+    for (const { id, ...data } of defaultCategories()) await assertSucceeds(setDoc(doc(db, path('categories', id)), data));
+  });
+
+  test('the editors’ merging saves are accepted, on an older category too', async () => {
+    await seed(path('categories', 'dining'), { name: 'Dining', group: 'wants', monthlyLimitCents: null, order: 3 });
+    await assertSucceeds(setDoc(doc(db, path('categories', 'dining')), { name: 'Dining out', group: 'wants', monthlyLimitCents: 30000, order: 3 }, { merge: true }));
+    await assertSucceeds(
+      setDoc(doc(db, path('categories', 'biz-meals')), { name: 'Meals', group: 'business', monthlyLimitCents: null, order: 40, t2125: { line: '8523', kind: 'expense', deductiblePercent: 50 }, hst: 'taxable' })
+    );
+  });
+
+  test.each([
+    ['an unknown field', { icon: 'x' }],
+    ['a long name', { name: 'N'.repeat(MAX_NAME_LENGTH + 1) }],
+    ['an unknown group', { group: 'fun' }],
+    ['an unknown GST/HST treatment', { hst: 'zero' }],
+    ['a T2125 line with an unknown field', { t2125: { line: '8810', kind: 'expense', note: 'x' } }],
+    ['a long T2125 line', { t2125: { line: '8'.repeat(11), kind: 'expense' } }],
+    ['an unknown T2125 kind', { t2125: { line: '8810', kind: 'other' } }],
+  ])('%s is refused', async (_, patch) => {
+    await assertFails(setDoc(doc(db, path('categories', 'c')), { name: 'C', group: 'needs', monthlyLimitCents: null, order: 1, ...patch }));
+  });
+
+  test('a new category without a name or group is refused', async () => {
+    await assertFails(setDoc(doc(db, path('categories', 'c')), { monthlyLimitCents: 100 }, { merge: true }));
+  });
+});
+
+describe('learned rules', () => {
+  test('a rule as saveRule writes it is accepted', async () => {
+    await assertSucceeds(setDoc(doc(db, path('rules', 'loblaws')), { pattern: 'P'.repeat(MAX_DESCRIPTION_LENGTH), categoryId: 'groceries', createdAt: Date.now() }));
+  });
+
+  test.each([
+    ['an unknown field', { side: 'business' }],
+    ['a long pattern', { pattern: 'P'.repeat(MAX_DESCRIPTION_LENGTH + 1) }],
+    ['no category', { categoryId: null }],
+  ])('%s is refused', async (_, patch) => {
+    await assertFails(setDoc(doc(db, path('rules', 'r')), { pattern: 'LOBLAWS', categoryId: 'groceries', createdAt: 1, ...patch }));
+  });
+});
+
+describe('imports', () => {
+  const record = {
+    accountId: 'acct1',
+    format: 'pdf',
+    fileName: 'F'.repeat(MAX_FILE_NAME_LENGTH),
+    count: 12,
+    from: '2026-10-01',
+    to: '2026-10-31',
+    createdAt: Date.now(),
+    accountChange: {
+      before: { balanceCents: 100, balanceUpdatedAt: null, balanceAnchor: null, accountNumberLast4: null },
+      after: { balanceCents: 200, balanceUpdatedAt: Date.now(), balanceAnchor: { cents: 200, date: '2026-10-31', source: 'pdf' }, accountNumberLast4: '1234' },
+    },
+    statementBalance: { cents: 200, date: '2026-10-31', openingCents: 100 },
+  };
+
+  test('an import record is accepted, and can’t be changed afterwards', async () => {
+    await assertSucceeds(setDoc(doc(db, path('imports', 'i')), record));
+    await assertFails(updateDoc(doc(db, path('imports', 'i')), { count: 13 }));
+    await assertSucceeds(deleteDoc(doc(db, path('imports', 'i'))));
+  });
+
+  test.each([
+    ['an unknown field', { extra: 1 }],
+    ['a long file name', { fileName: 'F'.repeat(MAX_FILE_NAME_LENGTH + 1) }],
+    ['an unknown format', { format: 'qif' }],
+    ['a range that isn’t dates', { from: 'x'.repeat(1000) }],
+    ['an account change with a bad anchor', { accountChange: { before: {}, after: { balanceAnchor: { cents: 1, date: '2026-10-31', source: 'pdf', x: 1 } } } }],
+  ])('%s is refused', async (_, patch) => {
+    await assertFails(setDoc(doc(db, path('imports', 'i')), { ...record, ...patch }));
+  });
+});
+
+describe('receipt log', () => {
+  const entry = { year: 2026, categoryId: 'food', cents: 1234, createdAt: Date.now() };
+
+  test('an entry is accepted, and its edit', async () => {
+    await assertSucceeds(setDoc(doc(db, path('receiptLog', 'e')), entry));
+    await assertSucceeds(updateDoc(doc(db, path('receiptLog', 'e')), { cents: 999, categoryId: 'fuel' }));
+  });
+
+  test.each([
+    ['an unknown field', { note: 'x' }],
+    ['a zero amount', { cents: 0 }],
+    ['a year out of range', { year: 1800 }],
+    ['a bad category ID', { categoryId: 'Food!' }],
+  ])('%s is refused', async (_, patch) => {
+    await assertFails(setDoc(doc(db, path('receiptLog', 'e')), { ...entry, ...patch }));
+  });
+});
+
+describe('receipts', () => {
+  const receipt = (id: string) => ({ transactionId: 'csv-1', path: `users/${UID}/receipts/${id}`, contentType: 'image/jpeg', status: 'pending', createdAt: Date.now() });
+
+  test('a pending receipt is accepted; the app can’t change it afterwards', async () => {
+    await assertSucceeds(setDoc(doc(db, path('receipts', 'r1')), receipt('r1')));
+    await assertFails(updateDoc(doc(db, path('receipts', 'r1')), { status: 'pending' }));
+  });
+
+  test.each([
+    ['another file’s path', { path: `users/${UID}/receipts/other` }],
+    ['a status other than pending', { status: 'read' }],
+    ['an unknown field', { result: {} }],
+    ['an unknown file type', { contentType: 'text/html' }],
+    ['a long transaction ID', { transactionId: 'x'.repeat(129) }],
+  ])('%s is refused', async (_, patch) => {
+    await assertFails(setDoc(doc(db, path('receipts', 'r1')), { ...receipt('r1'), ...patch }));
+  });
+});
+
+describe('invoice sync', () => {
+  test('invoices and payments are read-only', async () => {
+    await seed(path('invoices', 'acme:1'), { id: '1', businessId: 'acme' });
+    await seed(path('invoicePayments', 'acme:p1'), { id: 'p1', businessId: 'acme' });
+    await assertSucceeds(getDoc(doc(db, path('invoices', 'acme:1'))));
+    await assertSucceeds(getDoc(doc(db, path('invoicePayments', 'acme:p1'))));
+    await assertFails(setDoc(doc(db, path('invoices', 'acme:2')), { id: '2', businessId: 'acme' }));
+    await assertFails(updateDoc(doc(db, path('invoices', 'acme:1')), { status: 'paid' }));
+    await assertFails(deleteDoc(doc(db, path('invoices', 'acme:1'))));
+    await assertFails(setDoc(doc(db, path('invoicePayments', 'acme:p2')), { id: 'p2' }));
+    await assertFails(deleteDoc(doc(db, path('invoicePayments', 'acme:p1'))));
+  });
+
+  test('a webhook secret is write-only', async () => {
+    const secret = { secret: 'a'.repeat(64), createdAt: Date.now() };
+    await assertSucceeds(setDoc(doc(db, path('webhookSecrets', 'acme')), secret));
+    await assertSucceeds(setDoc(doc(db, path('webhookSecrets', 'acme')), { ...secret, secret: 'b'.repeat(64) }));
+    await assertFails(getDoc(doc(db, path('webhookSecrets', 'acme'))));
+    await assertSucceeds(deleteDoc(doc(db, path('webhookSecrets', 'acme'))));
+  });
+
+  test.each([
+    ['a secret that isn’t 64 hex digits', { secret: 'A'.repeat(64), createdAt: 1 }],
+    ['an unknown field', { secret: 'a'.repeat(64), createdAt: 1, note: 'x' }],
+    ['no createdAt', { secret: 'a'.repeat(64) }],
+  ])('%s is refused', async (_, data) => {
+    await assertFails(setDoc(doc(db, path('webhookSecrets', 'acme')), data));
+  });
+});
+
+describe('receiptReaders', () => {
+  test('a user sees only whether their own exists, and writes none', async () => {
+    await seed(`receiptReaders/${OTHER}`, {});
+    await assertSucceeds(getDoc(doc(db, `receiptReaders/${UID}`)));
+    await assertFails(getDoc(doc(db, `receiptReaders/${OTHER}`)));
+    await assertFails(setDoc(doc(db, `receiptReaders/${UID}`), {}));
+  });
+});

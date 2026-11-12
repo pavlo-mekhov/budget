@@ -4,10 +4,10 @@ import { categorize } from '@/lib/categorize';
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { findCrossFormatRows } from '@/lib/imports';
 import { findOneSidedTransfers, findTransferPairs, SIDE_TAKEN } from '@/lib/transfers';
-import type { Account, NewTransaction, Transaction } from '@/lib/types';
+import { MAX_NOT_TRANSFER_WITH, type Account, type NewTransaction, type Transaction } from '@/lib/types';
 
 import { createMemoryStore } from '../memory-store';
-import { addOtherSide, freeDanglingTransferLinks, linkPair, markNotPair, markNotTransfer, markOneSided, unlink } from '../transfer-actions';
+import { addOtherSide, freeDanglingTransferLinks, linkPair, markNotPair, markNotTransfer, markOneSided, notPairedWith, unlink } from '../transfer-actions';
 
 const account = (id: string, type: Account['type']): Account => ({ id, name: id, institution: '', type, currency: 'CAD', balanceCents: 0, balanceUpdatedAt: null, createdAt: 0 });
 const accounts = [account('chq', 'chequing'), account('visa', 'credit'), account('sav', 'savings'), account('tfsa', 'tfsa')];
@@ -388,5 +388,17 @@ describe('money between the user and their business', () => {
       ['biz', 'transfer'],
     ]));
     expect(household(rows).incomeCents).toBe(250000);
+  });
+});
+
+describe('notPairedWith', () => {
+  it('adds the other side once, keeping at most MAX_NOT_TRANSFER_WITH (firestore.rules refuses more), the oldest dropped', () => {
+    expect(notPairedWith({}, 'a')).toEqual(['a']);
+    expect(notPairedWith({ notTransferWith: ['a', 'b'] }, 'a')).toEqual(['b', 'a']);
+    const full = Array.from({ length: MAX_NOT_TRANSFER_WITH }, (_, i) => `t${i}`);
+    const next = notPairedWith({ notTransferWith: full }, 'new');
+    expect(next).toHaveLength(MAX_NOT_TRANSFER_WITH);
+    expect(next[0]).toBe('t1');
+    expect(next.at(-1)).toBe('new');
   });
 });

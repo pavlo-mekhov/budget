@@ -23,7 +23,7 @@ import { buildPdfTransactions, looksLikePdf, NeoStatementError, parseNeoStatemen
 import { accountFor, accountLast4, buildOfxTransactions, decodeBankFile, looksLikeOfx, lossyUtf8Text, parseOfx, type OfxStatement } from '@/lib/ofx';
 import { readPdfText } from '@/lib/pdf-text';
 import { pickSharedFile, receiptTypeOf } from '@/lib/pwa';
-import { ownNamesOf, type BalanceAnchor, type ImportBatch } from '@/lib/types';
+import { importProfileFits, ownNamesOf, type BalanceAnchor, type ImportBatch } from '@/lib/types';
 
 const MAX_BYTES = 5 * 1024 * 1024;
 const HISTORY_SHOWN = 5;
@@ -425,8 +425,8 @@ export default function ImportScreen() {
       );
       if (patch) {
         if (Object.keys(patch).length) await store.updateAccount(accountId, patch);
-      } else if (mapping && signature) {
-        // The next file of this layout starts from these settings.
+      } else if (mapping && signature && importProfileFits({ signature, mapping })) {
+        // The next file of this layout starts from these settings (unless its header is too long to keep).
         await store.updateAccount(accountId, { importProfile: { signature, mapping } });
       }
       setResult({ ...added, remapped: remapped.size, crossFormat: crossFormat.size });
@@ -451,7 +451,7 @@ export default function ImportScreen() {
       title: 'Undo this import?',
       message:
         `This deletes the ${plural(batch.count, 'transaction')} that ${batch.fileName} added to ${accountName}, including any you’ve ` +
-        'edited since (category, notes, date or amount). Transactions that were already there before this import stay. ' +
+        'edited since (category, notes, date or amount), and any receipts attached to them. Transactions that were already there before this import stay. ' +
         (batch.accountChange ? `It also puts back the balance or account number it changed on ${accountName}, unless they’ve changed since. ` : '') +
         'This can’t be undone.',
       confirmLabel: `Delete ${plural(batch.count, 'transaction')}`,

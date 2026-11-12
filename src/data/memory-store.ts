@@ -6,7 +6,7 @@ import { sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
 import { accountRestore, importRecord } from '@/lib/imports';
 import { assertRowId } from '@/lib/splits';
 import { freePartners, SIDE_TAKEN } from '@/lib/transfers';
-import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
+import { MAX_NAME_LENGTH, type Account, type Category, type DateRange, type ImportBatch, type Invoice, type InvoicePayment, type Profile, type Rule, type Transaction } from '@/lib/types';
 
 import type { FinanceStore, TransactionPatch } from './store';
 
@@ -64,6 +64,12 @@ export function clearDemoData() {
 export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>): FinanceStore {
   let state: State = load() ?? { profile: null, accounts: [], categories: [], rules: [], transactions: [], imports: [] };
   const listeners = new Set<() => void>();
+  /**
+   * The last createdAt given to a receipt-log entry. Two adds in the same millisecond would tie, and sortEntries
+   * would then order them by their random IDs, so ↑ could edit the older one. Each add is stamped at least 1 ms
+   * after the one before.
+   */
+  let lastCreatedAt = 0;
 
   const commit = (next: State) => {
     state = next;
@@ -96,7 +102,7 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
       if (state.profile) return;
       const seeded = seed();
       commit({
-        profile: { displayName, monthlyIncomeCents: null, targets: DEFAULT_TARGETS, createdAt: Date.now() },
+        profile: { displayName: displayName.slice(0, MAX_NAME_LENGTH), monthlyIncomeCents: null, targets: DEFAULT_TARGETS, createdAt: Date.now() },
         imports: [],
         ...seeded,
         categories: seeded.categories.length ? seeded.categories : defaultCategories(),
@@ -258,7 +264,8 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
     watchReceiptLog: (cb) => watch(() => sortEntries(state.receiptLog ?? []), cb),
     async addReceiptLogEntry(entry) {
       const id = randomId();
-      commit({ ...state, receiptLog: [...(state.receiptLog ?? []), { ...entry, id, createdAt: Date.now() }] });
+      lastCreatedAt = Math.max(Date.now(), lastCreatedAt + 1);
+      commit({ ...state, receiptLog: [...(state.receiptLog ?? []), { ...entry, id, createdAt: lastCreatedAt }] });
       return id;
     },
     async updateReceiptLogEntry(id, patch) {
@@ -271,6 +278,16 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
       const byId = new Map((state.receiptLog ?? []).map((e) => [e.id, e]));
       for (const e of entries) byId.set(e.id, e);
       commit({ ...state, receiptLog: [...byId.values()] });
+    },
+
+    async exportMyData() {
+      return JSON.stringify({ exportedAt: new Date().toISOString(), demo: true, ...state }, null, 2);
+    },
+    async deleteMyData() {
+      clearDemoData();
+      // Not commit: that would save the emptied state again. The app exits the demo next (useAuth's deleteMyData).
+      state = { profile: null, accounts: [], categories: [], rules: [], transactions: [], imports: [] };
+      queueMicrotask(() => listeners.forEach((l) => l()));
     },
   };
 }

@@ -168,9 +168,6 @@ describe('receipt log', () => {
   afterEach(() => jest.restoreAllMocks());
 
   it('adds, edits and deletes entries, oldest first, and puts back a deleted one by its ID', async () => {
-    // A millisecond apart: two added in the same one would tie on createdAt, and sort by their random IDs.
-    let now = 1_000;
-    jest.spyOn(Date, 'now').mockImplementation(() => ++now);
     const { store } = await setup();
     const a = await store.addReceiptLogEntry({ year: 2026, categoryId: 'gas', cents: 4000 });
     await store.addReceiptLogEntry({ year: 2026, categoryId: 'food', cents: 1250 });
@@ -189,6 +186,19 @@ describe('receipt log', () => {
     expect(log[0]).toEqual(removed);
   });
 
+  it('keeps entries added in the same millisecond in the order they were added', async () => {
+    const { store } = await setup();
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1000);
+    try {
+      for (const categoryId of ['a', 'b', 'c', 'd', 'e']) await store.addReceiptLogEntry({ year: 2026, categoryId, cents: 100 });
+    } finally {
+      now.mockRestore();
+    }
+    const log = await latest(store.watchReceiptLog);
+    expect(log.map((e) => e.categoryId)).toEqual(['a', 'b', 'c', 'd', 'e']);
+    expect(new Set(log.map((e) => e.createdAt)).size).toBe(5);
+  });
+
   it('overwrites by ID, so the same import twice adds nothing', async () => {
     const { store } = await setup();
     const rows = [
@@ -198,5 +208,25 @@ describe('receipt log', () => {
     await store.putReceiptLogEntries(rows);
     await store.putReceiptLogEntries(rows);
     expect(await latest(store.watchReceiptLog)).toHaveLength(2);
+  });
+});
+
+describe('memory store: your data', () => {
+  it('exports the demo’s data as JSON', async () => {
+    const { store } = await setup();
+    await store.addTransactions([tx('a')]);
+    const exported = JSON.parse(await store.exportMyData());
+    expect(exported).toMatchObject({ demo: true, profile: { displayName: 'Test' } });
+    expect(exported.transactions.map((t: Transaction) => t.id)).toEqual(['a']);
+    expect(exported.accounts.map((a: Account) => a.id)).toEqual(['chq', 'visa']);
+  });
+
+  it('deletes it all, from this browser too', async () => {
+    const { store, transactions } = await setup();
+    await store.addTransactions([tx('a')]);
+    await store.deleteMyData();
+    expect(await transactions()).toEqual([]);
+    expect(await latest(store.watchProfile)).toBeNull();
+    expect(globalThis.localStorage?.getItem('budget-demo-v1') ?? null).toBeNull();
   });
 });
