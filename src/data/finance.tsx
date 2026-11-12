@@ -204,15 +204,17 @@ export function useMonthOverview(month: string) {
   const range = useMemo(() => monthsRange(month, 4), [month]);
   const raw = useTransactions(range);
   const budget = useBudgetTransactions(raw);
+  // Which days each account's files covered, so a month an import skipped part of isn't a month of no pay.
+  const imports = useImports();
 
   return useMemo(() => {
-    if (!budget || !profile) return null;
+    if (!budget || !profile || !imports) return null;
     const { parts: transactions, rows } = budget;
     const today = todayISO();
     const spendingGroupIds = new Set(categories.filter((c) => c.group === 'needs' || c.group === 'wants').map((c) => c.id));
     // Mid-month, only some paycheques have landed; budget from typical income instead.
     const isCurrent = month === monthKey(today);
-    const expected = isCurrent ? averageMonthlyIncome(transactions, categories, [1, 2, 3].map((n) => addMonths(month, -n))) : null;
+    const expected = isCurrent ? averageMonthlyIncome(transactions, categories, [1, 2, 3].map((n) => addMonths(month, -n)), imports) : null;
     const summary = summarizeMonth(transactions, categories, profile, month, expected);
     // By row: a bill split in parts is still one charge a month. Not the merchants the user said aren't
     // recurring on the Plan tab (by the same merchant key).
@@ -228,7 +230,7 @@ export function useMonthOverview(month: string) {
       safe: computeSafeToSpend(summary, upcomingTotal, today),
       insights: generateInsights({ transactions, rows, categories, profile, month, recurring, expectedIncomeCents: expected }),
     };
-  }, [budget, profile, categories, month]);
+  }, [budget, profile, categories, month, imports]);
 }
 
 /** Months of history the Plan tab looks for monthly charges in: enough to tell a steady price, and one that stopped. */

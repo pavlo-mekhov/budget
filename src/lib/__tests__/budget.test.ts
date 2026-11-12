@@ -137,6 +137,46 @@ describe('summarizeMonth', () => {
     expect(averageMonthlyIncome(split, categories, ['2026-10', '2026-09', '2026-08'])).toBe(200000);
   });
 
+  describe('with import records', () => {
+    const months = ['2026-10', '2026-09', '2026-08'];
+    const imported = (from: string, to: string, accountId = 'chq') => ({ accountId, from, to });
+    const pay = ['2026-08-25', '2026-09-25'].map((d) => tx(d, 300000, 'PAYROLL', 'salary'));
+
+    it('leaves out a month the pay account’s imports skip part of, not counting it as no pay', () => {
+      // Imported Aug 1–Oct 20, then a month-to-date download Nov 1–11: October 25's pay was never imported.
+      const rows = [tx('2026-08-01', -1500, 'FEE', 'fees'), ...pay, tx('2026-10-20', -2000, 'LOBLAWS', 'groceries'), tx('2026-11-11', -800, 'COFFEE', 'coffee')];
+      const imports = [imported('2026-08-01', '2026-10-20'), imported('2026-11-01', '2026-11-11')];
+      expect(averageMonthlyIncome(rows, categories, months, imports)).toBe(300000);
+      // The rows alone span August to November, so without the records October would be $0.
+      expect(averageMonthlyIncome(rows, categories, months)).toBe(200000);
+    });
+
+    it('doesn’t take a row added by hand or an added transfer side after the last statement for imported days', () => {
+      const rows = [
+        tx('2026-08-01', -1500, 'FEE', 'fees'),
+        ...pay,
+        tx('2026-10-20', -2000, 'LOBLAWS', 'groceries'),
+        { ...tx('2026-11-03', -4000, 'CASH', 'dining'), source: 'manual' as const },
+        { ...tx('2026-11-04', 50000, 'Transfer from Visa', 'transfer'), source: 'transfer' as const },
+      ];
+      expect(averageMonthlyIncome(rows, categories, months, [imported('2026-08-01', '2026-10-20')])).toBe(300000);
+    });
+
+    it('counts a month the imports cover with no income in it as zero, across a few quiet days between files', () => {
+      const rows = [tx('2026-08-03', -1500, 'FEE', 'fees'), tx('2026-08-12', 600000, 'CLIENT PAYMENT', 'salary'), tx('2026-10-28', -3000, 'RESTAURANT', 'dining')];
+      // August's statement's last row is on the 29th and September's first on the 2nd: no gap worth the name.
+      const imports = [imported('2026-08-03', '2026-08-29'), imported('2026-09-02', '2026-10-28')];
+      expect(averageMonthlyIncome(rows, categories, months, imports)).toBe(200000);
+    });
+
+    it('goes by the rows when the pay account has no import records (imported before they existed)', () => {
+      const rows = [tx('2026-08-01', -1500, 'FEE', 'fees'), ...pay, tx('2026-10-28', -2000, 'LOBLAWS', 'groceries')];
+      // Only the Visa has records: chequing's rows, Aug 1 to Oct 28, cover October, which had no pay.
+      expect(averageMonthlyIncome(rows, categories, months, [imported('2026-08-01', '2026-08-20', 'visa')])).toBe(200000);
+      expect(averageMonthlyIncome(rows, categories, months, [])).toBe(200000);
+    });
+  });
+
   it('computes safe-to-spend with upcoming bills and days left', () => {
     const s = summarizeMonth(txs, categories, profile, '2026-10');
     const safe = computeSafeToSpend(s, 10000, '2026-10-12');
