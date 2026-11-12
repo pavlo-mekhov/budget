@@ -345,6 +345,28 @@ it('rolls back only once no one else is in the owner’s businesses or invited t
   expect(await status()).toEqual(['rolledBack', 1]);
 });
 
+it('doesn’t roll back someone still in another person’s business', async () => {
+  const una = await person('una', 'una@example.com');
+  await setDoc(doc(una.db, `users/${una.uid}`), { displayName: 'Una', layout: 2 });
+  const { id } = await una.call<{ id: string }>('createBusiness', { name: 'Cafe' });
+  const vic = await person('vic', 'vic@example.com');
+  await setDoc(doc(vic.db, `users/${vic.uid}`), { displayName: 'Vic', layout: 2 });
+  const own = await vic.call<{ id: string }>('createBusiness', { name: 'Studio' });
+  const layout = async () => (await getDoc(doc(vic.db, `users/${vic.uid}`))).get('layout');
+
+  // No one else is in Vic's own business, but rolled back, Cafe would vanish from his app: refused, nothing changed.
+  const { inviteId } = await una.call<{ inviteId: string }>('inviteMember', { businessId: id, email: 'vic@example.com', role: 'editor' });
+  await verify(vic);
+  await vic.call('acceptInvite', { businessId: id, inviteId });
+  expect(await outcome(vic.call('rollbackSharedBusinesses', {}))).toBe('functions/failed-precondition');
+  expect([(await business(own.id)).status, await layout()]).toEqual(['active', 2]);
+
+  // Once he's left it, it rolls back.
+  await vic.call('leaveBusiness', { businessId: id });
+  expect(await outcome(vic.call('rollbackSharedBusinesses', {}))).toBe('ok');
+  expect([(await business(own.id)).status, await layout()]).toEqual(['rolledBack', 1]);
+});
+
 it('takes someone who deletes their account out of the businesses shared with them, which stay their owners’', async () => {
   const ann = await person('ann', 'ann@example.com');
   await setDoc(doc(ann.db, `users/${ann.uid}`), { displayName: 'Ann', layout: 2 });

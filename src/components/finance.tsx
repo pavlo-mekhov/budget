@@ -274,7 +274,7 @@ function TransactionDetails({ transaction: t, visible, onClose }: { transaction:
 }
 
 function TransactionForm({ visible, transaction, onClose, defaultAccountId, siblings = [] }: TransactionEditorProps) {
-  const { store, accounts: allAccounts, accountsById, categories, categoriesById, businesses, roleOf } = useFinance();
+  const { store, accounts: allAccounts, accountsById, categories, categoriesById, categoriesOf, businesses, roleOf } = useFinance();
   // The accounts the user may add a row to (not a business's shared with them as its accountant), or move this one
   // to: within the business, for a bookkeeper; among the user's own, for their own money (moveTargets).
   const from = transaction ? accountsById.get(transaction.accountId) : undefined;
@@ -329,24 +329,27 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   const accountBusiness = businesses.find((b) => b.id === (accountId ? accountsById.get(accountId)?.businessId : undefined));
   const choices = ownerChoices(accountBusiness, businesses, owner);
   // Whose categories and rules file money of this owner on this account: never another person's (filingBusiness).
-  const filingFor = (o: string) => filingBusiness(o, accountId ? accountsById.get(accountId) : undefined, roleOf);
+  const filingFor = (o: string, account = accountId) => filingBusiness(o, account ? accountsById.get(account) : undefined, roleOf);
   const filing = filingFor(owner);
   // Remember is offered only where a rule may be learned (learnsRules): not from a business owner's own money on its
   // account, where the user keeps the books.
   const learning = categoryChanged && learnsRules(owner, accountId ? accountsById.get(accountId) : undefined, roleOf);
-  // A category the new owner can't use goes (a business's meals on personal money would count nowhere).
-  const keepCategoryFor = (next: string) => {
-    if (!categoryFitsOwner(categoryId, next || null, categoriesById)) setCategoryId(null);
-    // Parts that follow the row's owner too.
-    setParts((ps) => ps && ps.map((p) => (p.owner === null && !categoryFitsOwner(p.categoryId, next || null, categoriesById) ? { ...p, categoryId: null } : p)));
+  // A category the new owner can't use goes (a business's meals on personal money would count nowhere), and so does
+  // one not among those their money is filed with (filingBusiness): another person's, which theirs can't count, and
+  // which the picker wouldn't show.
+  const keepCategoryFor = (next: string, account: string | null) => {
+    const keeps = (id: string | null, o: string) => !id || categoriesOf(filingFor(o, account)).some((c) => c.id === id);
+    if (!categoryFitsOwner(categoryId, next || null, categoriesById) || !keeps(categoryId, next)) setCategoryId(null);
+    // Parts that follow the row's owner too, and any part whose filing moves with the account.
+    setParts((ps) => ps && ps.map((p) => ((p.owner === null && !categoryFitsOwner(p.categoryId, next || null, categoriesById)) || !keeps(p.categoryId, p.owner ?? next) ? { ...p, categoryId: null } : p)));
   };
   const pickOwner = (next: string) => {
     setPickedOwner(next);
-    keepCategoryFor(next);
+    keepCategoryFor(next, accountId);
   };
   const pickAccount = (id: string) => {
     setAccountId(id);
-    keepCategoryFor(pickedOwner ?? shownOwnerIn(id));
+    keepCategoryFor(pickedOwner ?? shownOwnerIn(id), id);
   };
   const matching = useMemo(() => {
     if (!transaction || !learning || !remember || cleanPattern.length < 3) return [];
@@ -659,7 +662,7 @@ function SplitParts({
   totalCents: number;
   onUnsplit: () => void;
 }) {
-  const { categoriesById, businesses } = useFinance();
+  const { categoriesById, categoriesOf, businesses } = useFinance();
   const left = remainder(parts.map((p) => ({ amountCents: parseUserMoney(p.amount) ?? 0 })), totalCents);
   const update = (i: number, patch: Partial<PartDraft>) => onChange(parts.map((p, j) => (j === i ? { ...p, ...patch } : p)));
   return (
@@ -687,8 +690,10 @@ function SplitParts({
                 value={p.owner ?? 'row'}
                 onChange={(v) => {
                   const owner = v === 'row' ? null : v;
-                  // A category the part's new owner can't use goes, as for the whole row.
-                  update(i, { owner, ...(!categoryFitsOwner(p.categoryId, (owner ?? rowOwner) || null, categoriesById) && { categoryId: null }) });
+                  // A category the part's new owner can't use goes, or one not among theirs, as for the whole row.
+                  const next = owner ?? rowOwner;
+                  const keeps = !p.categoryId || (categoryFitsOwner(p.categoryId, next || null, categoriesById) && categoriesOf(filingFor(next)).some((c) => c.id === p.categoryId));
+                  update(i, { owner, ...(!keeps && { categoryId: null }) });
                 }}
               />
             ) : null}

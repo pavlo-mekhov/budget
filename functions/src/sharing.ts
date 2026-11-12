@@ -424,6 +424,14 @@ export const rollbackSharedBusinesses = onCall({ region: REGION, timeoutSeconds:
       throw new HttpsError('failed-precondition', `Remove the people in ${name}, and withdraw its invitations, first (Settings → Businesses → People), then roll back.`);
     }
   }
+  // Nor while they're in someone else's: rolled back, the app no longer shows business spaces (inLegacyMode: why
+  // accepting an invitation or taking over a business is refused), so that one would vanish from theirs while they
+  // stay among its people. They leave it first.
+  const joined = (await db.collection('businesses').where('memberUids', 'array-contains', uid).get()).docs.find((d) => (roleIn(d, uid) ?? 'owner') !== 'owner');
+  if (joined) {
+    const name = String(joined.get('name') ?? '') || 'the business shared with you';
+    throw new HttpsError('failed-precondition', `Leave ${name} first (Settings → Businesses → Who’s in it), then roll back.`);
+  }
   const counts: Record<string, number> = {};
   const count = (kind: string, n = 1) => (counts[kind] = (counts[kind] ?? 0) + n);
   // Deletes are committed before every set (`ops`): an account or row moved since between two of the user's
