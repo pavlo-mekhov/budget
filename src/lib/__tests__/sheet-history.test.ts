@@ -62,6 +62,11 @@ function fakeWindow() {
       index--;
       dispatch();
     },
+    /** The user picks an entry `n` back from Back's long-press list. */
+    goBack(n: number) {
+      index -= n;
+      dispatch();
+    },
     /** Let the queued history.back() calls land. */
     settle() {
       while (queued.length) queued.shift()!();
@@ -120,6 +125,41 @@ describe('sheet history', () => {
     expect(onBack).toHaveBeenCalledTimes(1);
     expect(w.index).toBe(0);
     expect(w.routerPops).toEqual([]);
+  });
+
+  it('lets Back past the sheet’s page reach the router, and closes the sheets without history.back()', () => {
+    const w = fakeWindow();
+    // The router went from one page to another, and two sheets opened on the second.
+    w.win.history.pushState({ id: 'router-2' }, '');
+    const h = createSheetHistory(w.win);
+    const lower = jest.fn();
+    const upper = jest.fn();
+    const lowerKey = h.open(lower);
+    const upperKey = h.open(upper);
+    // Back's long-press list, three entries back: the first page.
+    w.goBack(3);
+    expect(w.routerPops).toEqual([{ id: 'router-1' }]);
+    expect(w.index).toBe(0);
+    expect(upper).toHaveBeenCalledTimes(1);
+    expect(lower).toHaveBeenCalledTimes(1);
+    // The sheets close as asked, and take nothing more off.
+    h.release(upperKey);
+    h.release(lowerKey);
+    w.settle();
+    expect(w.index).toBe(0);
+    expect(w.entries).toHaveLength(4);
+  });
+
+  it('still treats Back to the sheet’s own page, past a lower sheet’s entry, as closing the top sheet', () => {
+    const w = fakeWindow();
+    const h = createSheetHistory(w.win);
+    h.open(() => {});
+    const upper = jest.fn();
+    const key = h.open(upper);
+    w.goBack(2);
+    expect(upper).toHaveBeenCalledTimes(1);
+    expect(w.routerPops).toEqual([]);
+    expect((w.win.history.state as Record<string, unknown>)[SHEET_KEY]).toBe(key);
   });
 
   it('closes only the top one of two sheets', () => {

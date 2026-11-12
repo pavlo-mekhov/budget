@@ -24,6 +24,8 @@ const POP_TIMEOUT_MS = 400;
 
 interface Entry {
   key: number;
+  /** The router's `id` of the page the sheet opened on: a popstate to another id is a different page. */
+  page: unknown;
   onBack: () => void;
 }
 
@@ -73,7 +75,15 @@ export function createSheetHistory(win: HistoryWindow): SheetHistory {
       return;
     }
     const top = stack[stack.length - 1];
-    if (!top || stateOf()[SHEET_KEY] === top.key) return;
+    const state = stateOf();
+    if (!top || state[SHEET_KEY] === top.key) return;
+    if (state.id !== top.page) {
+      // Back went past the sheet's page to another (a long-press on Back picks any entry). That's the router's to
+      // show, so the event goes on to it, and nothing is pushed: our entry would take that page's URL and id. The
+      // sheets come off the stack, so closing them doesn't call history.back(), and each is asked to close.
+      for (const s of stack.splice(0).reverse()) s.onBack();
+      return;
+    }
     // Back left the top sheet's entry. Put it back at once and ask the sheet to close: one that closes takes it
     // off again as any closing sheet does, and one that asks first ("Discard changes?") still has it for the
     // next Back.
@@ -89,7 +99,7 @@ export function createSheetHistory(win: HistoryWindow): SheetHistory {
         listening = true;
       }
       const key = nextKey++;
-      stack.push({ key, onBack });
+      stack.push({ key, page: stateOf().id, onBack });
       push(key);
       return key;
     },
