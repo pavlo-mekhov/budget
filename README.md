@@ -208,7 +208,7 @@ Design rules the code sticks to:
 
 `(expected income × (needs% + wants%)) − needs/wants spent so far − recurring bills still due this month`
 
-Expected income is your planned take-home pay if you set it on the Budget tab. Otherwise it's the higher of income received so far and your average from the last three months, because biweekly pay means mid-month income alone is misleading. A month with no income counts as zero in that average, so irregular income isn't budgeted as if every month were a good one. Only months an account your income lands in has been imported for count: its rows must run from the month's 7th or earlier to its 7th-last day or later. So a download that starts or stops mid-month, maybe before or after payday, doesn't count that month as zero pay, and nor does a month with only a credit card's rows. Savings are never counted as spendable.
+Expected income is your planned take-home pay if you set it on the Budget tab. Otherwise it's the higher of income received so far and your average from the last three months, because biweekly pay means mid-month income alone is misleading. A month with no income counts as zero in that average, so irregular income isn't budgeted as if every month were a good one. Only months an account your income lands in has been imported for count (one with at least a quarter of your income, so a card's cashback or a savings account's interest doesn't make it one): its rows must run from the month's 7th or earlier to its 7th-last day or later. So a download that starts or stops mid-month, maybe before or after payday, doesn't count that month as zero pay, and nor does a month with only a credit card's rows. Savings are never counted as spendable.
 
 ## Known limits
 

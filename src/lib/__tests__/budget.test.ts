@@ -114,6 +114,29 @@ describe('summarizeMonth', () => {
     expect(averageMonthlyIncome([...toOct10, tx('2026-10-25', -900, 'FEE', 'fees')], categories, ['2026-10', '2026-09', '2026-08'])).toBe(250000);
   });
 
+  it('doesn’t take a card with a little cashback for an account income lands in', () => {
+    // Planning November: the Visa is imported from Aug 1 and has one $12 cashback credit; pay lands in
+    // chequing, first imported from Oct 1. August and September aren't months of no pay.
+    const history = [
+      tx('2026-08-01', -4500, 'LOBLAWS', 'groceries', 'visa'),
+      tx('2026-09-12', -3000, 'RESTAURANT', 'dining', 'visa'),
+      tx('2026-10-15', 1200, 'CASHBACK REWARD', 'other-income', 'visa'),
+      tx('2026-11-12', -2500, 'LOBLAWS', 'groceries', 'visa'),
+      tx('2026-10-01', -1500, 'FEE', 'fees'),
+      ...['2026-10-03', '2026-10-17', '2026-10-31'].map((d) => tx(d, 200000, 'PAYROLL', 'salary')),
+    ];
+    expect(averageMonthlyIncome(history, categories, ['2026-10', '2026-09', '2026-08'])).toBe(601200);
+    // Pay split between two accounts: both say whether a month was imported.
+    const split = [
+      tx('2026-08-03', 150000, 'PAYROLL', 'salary', 'neo'),
+      tx('2026-09-30', -900, 'FEE', 'fees', 'neo'),
+      tx('2026-10-01', -1500, 'FEE', 'fees'),
+      tx('2026-10-03', 450000, 'PAYROLL', 'salary'),
+      tx('2026-10-31', -2000, 'LOBLAWS', 'groceries'),
+    ];
+    expect(averageMonthlyIncome(split, categories, ['2026-10', '2026-09', '2026-08'])).toBe(200000);
+  });
+
   it('computes safe-to-spend with upcoming bills and days left', () => {
     const s = summarizeMonth(txs, categories, profile, '2026-10');
     const safe = computeSafeToSpend(s, 10000, '2026-10-12');

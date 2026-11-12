@@ -120,8 +120,12 @@ export function summarizeMonth(
  * Biweekly pay means some months get three cheques, so averaging beats
  * guessing from a single month. A month imported but with no income counts
  * as zero, so irregular income isn't budgeted as if every month were a good
- * one. Only the accounts income lands in (any with income in `transactions`)
- * say whether a month was imported, and only when one's rows in
+ * one. Only the accounts income lands in say whether a month was imported:
+ * those with at least a quarter of the income-group money in `transactions`,
+ * so two accounts that split the pay both count, but a card with a cashback
+ * credit or a savings account earning interest doesn't (its rows would make
+ * months before the pay account's first import count as no pay). And only
+ * when one's rows in
  * `transactions` run from on or before the month's 7th to on or after its
  * 7th-last day: a download usually starts or stops mid-month, before or after
  * that month's payday, and that part-month isn't a month of no pay. Nor is
@@ -131,7 +135,15 @@ export function summarizeMonth(
 export function averageMonthlyIncome(transactions: Transaction[], categories: Category[], months: string[]): number | null {
   const noTargets = { monthlyIncomeCents: null, targets: { needs: 0, wants: 0, savings: 0 } };
   const byId = new Map(categories.map((c) => [c.id, c]));
-  const incomeAccounts = new Set(transactions.filter((t) => groupOf(t.categoryId, byId) === 'income').map((t) => t.accountId));
+  // Income-group money in, by account.
+  const incomeIn = new Map<string, number>();
+  let totalIncomeIn = 0;
+  for (const t of transactions) {
+    if (t.amountCents <= 0 || groupOf(t.categoryId, byId) !== 'income') continue;
+    incomeIn.set(t.accountId, (incomeIn.get(t.accountId) ?? 0) + t.amountCents);
+    totalIncomeIn += t.amountCents;
+  }
+  const incomeAccounts = new Set([...incomeIn].filter(([, cents]) => cents * 4 >= totalIncomeIn).map(([id]) => id));
   // Each such account's first and last day loaded.
   const spans = new Map<string, { first: string; last: string }>();
   for (const t of transactions) {
