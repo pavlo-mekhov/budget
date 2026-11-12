@@ -7,6 +7,7 @@ import { logger } from 'firebase-functions/logger';
 import { defineSecret } from 'firebase-functions/params';
 
 import { invoiceWrite, MAX_BODY_BYTES, parseWebhookEvent, signatureMatches, storedId, timestampFresh } from './invoice-webhook';
+import { syncRow } from './mirror-sync';
 import { mediaTypeOf, RECEIPT_PROMPT, RECEIPT_SCHEMA } from './receipt';
 import { roleIn, webhookTarget } from './spaces';
 
@@ -14,6 +15,8 @@ initializeApp();
 
 // Shared businesses (README, "Shared businesses"): creating and deleting one, moving accounts, the migration.
 export { cleanupLegacyBusinessData, createBusiness, deleteBusiness, migrateToSharedBusinesses, moveAccount, rollbackSharedBusinesses } from './sharing';
+// Mirrors (README, "Mirrors"): a business's read-only copy of a personal-card business expense.
+export { mirrorPersonalTransaction, syncMirrors } from './mirror-sync';
 
 /** Set with `firebase functions:secrets:set ANTHROPIC_API_KEY`. */
 const anthropicKey = defineSecret('ANTHROPIC_API_KEY');
@@ -86,13 +89,22 @@ export const readReceipt = onCall({ region: REGION, secrets: [anthropicKey], mem
     return { path, mediaType, transaction };
   });
 
+  let read: { result: unknown };
   try {
-    return await readClaimed(doc, transaction, path, mediaType);
+    read = await readClaimed(doc, transaction, path, mediaType);
   } catch (e) {
     // The known failures are marked already; anything else is too, so the receipt doesn't stay 'reading'.
     if (!(e instanceof HttpsError)) await doc.update({ status: 'failed', error: 'The receipt couldn’t be read.' }).catch(() => undefined);
     throw e;
   }
+  // A personal row's receipt, read now, goes to the businesses its row is mirrored to (a row's first receipt is
+  // linked at the claim, so the row may not change again for the trigger to see it). The read is saved either way.
+  if (!businessId) {
+    await syncRow(db, getStorage().bucket(), uid, transaction.id).catch((e) =>
+      logger.error('Sharing a read receipt failed', { message: e instanceof Error ? e.message : String(e) })
+    );
+  }
+  return read;
 });
 
 /** Read a claimed receipt's file with Claude, and save the result on its document and link it to its transaction. */

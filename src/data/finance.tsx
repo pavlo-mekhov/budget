@@ -9,6 +9,7 @@ import { everydaySpending, forecast, forecastAccounts, recurringKeysToSkip, star
 import type { ReceiptTaxes } from '@/lib/hst';
 import { generateInsights } from '@/lib/insights';
 import { CHEQUE_DAYS_BEFORE, ETRANSFER_DAYS, reviewInvoices } from '@/lib/invoice-match';
+import { paidByAccounts } from '@/lib/mirrors';
 import { detectRecurring, upcomingCharges } from '@/lib/recurring';
 import { receiptCategoriesOf, type ReceiptLogCategory, type ReceiptLogEntry } from '@/lib/receipt-log';
 import { revenueBasisOf } from '@/lib/revenue-basis';
@@ -47,6 +48,10 @@ interface FinanceContextValue {
   accounts: Account[];
   categories: Category[];
   rules: Rule[];
+  /**
+   * `accounts` by ID, and the made-up accounts other members' mirrors are on ("Paid personally by Sam":
+   * paidByAccounts), which aren't in `accounts`.
+   */
   accountsById: Map<string, Account>;
   categoriesById: Map<string, Category>;
   /** First-time setup failed; until it's retried (or the data shows up anyway) the app can't start. */
@@ -126,7 +131,7 @@ export function FinanceProvider({ children }: PropsWithChildren) {
     if (!root) return null;
     const roles = new Map(spaceKey ? spaceKey.split('|').map((entry) => entry.split('=') as [string, Role]) : []);
     const spaces = new Map([...roles.keys()].map((id) => [id, root.spaceFor(id)]));
-    return createMergedStore(root.personal, spaces, { layout: shared ? 2 : 1, roles, moveAccount: root.sharing.moveAccount });
+    return createMergedStore(root.personal, spaces, { layout: shared ? 2 : 1, roles, moveAccount: root.sharing.moveAccount, viewer: root.uid });
   }, [root, spaceKey, shared]);
 
   useEffect(() => {
@@ -145,6 +150,10 @@ export function FinanceProvider({ children }: PropsWithChildren) {
   const migration = current(migrationOf, root);
   const categories = useMemo(() => (categoriesBySpace ? mergeCategories(categoriesBySpace) : null), [categoriesBySpace]);
   const rules = useMemo(() => (rulesBySpace ? mergeRules(rulesBySpace) : []), [rulesBySpace]);
+  const accountsById = useMemo(
+    () => new Map([...(shared && docs && root ? paidByAccounts(docs, root.uid) : []), ...(accounts ?? [])].map((a) => [a.id, a])),
+    [shared, docs, root, accounts]
+  );
 
   const value = useMemo<FinanceContextValue | null>(() => {
     if (!store || !root) return null;
@@ -162,12 +171,12 @@ export function FinanceProvider({ children }: PropsWithChildren) {
       accounts: accounts ?? [],
       categories: categories ?? [],
       rules,
-      accountsById: new Map((accounts ?? []).map((a) => [a.id, a])),
+      accountsById,
       categoriesById: new Map((categories ?? []).map((c) => [c.id, c])),
       setupError,
       retrySetup,
     };
-  }, [store, root, profile, shared, businesses, docs, migration, accounts, categories, categoriesBySpace, rules, rulesBySpace, setupError, retrySetup]);
+  }, [store, root, profile, shared, businesses, docs, migration, accounts, accountsById, categories, categoriesBySpace, rules, rulesBySpace, setupError, retrySetup]);
 
   if (!value) return null;
   return <FinanceContext.Provider value={value}>{children}</FinanceContext.Provider>;

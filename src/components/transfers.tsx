@@ -7,6 +7,7 @@ import { Spacing } from '@/constants/theme';
 import { useFinance, useTransactions } from '@/data/finance';
 import { addOtherSide, linkPair, markNotPair, markNotTransfer, markOneSided } from '@/data/transfer-actions';
 import { formatDay } from '@/lib/dates';
+import { isMirror } from '@/lib/mirrors';
 import { formatMoney } from '@/lib/money';
 import { findOneSidedTransfers, findTransferPairs, MAX_TRANSFER_DAYS, type TransferPair } from '@/lib/transfers';
 import { ownNamesOf, type DateRange, type Transaction } from '@/lib/types';
@@ -33,7 +34,8 @@ export function TransfersReview({ range }: { range: DateRange }) {
   const [sideFor, setSideFor] = useState<string | null>(null);
 
   const { pairs, oneSided } = useMemo(() => {
-    const all = transactions ?? [];
+    // A mirror is the business's copy of a purchase someone paid personally, not a movement between accounts; and read-only.
+    const all = (transactions ?? []).filter((t) => !isMirror(t));
     const inMonth = (t: Transaction) => t.date >= range.from && t.date <= range.to;
     const found = findTransferPairs(all);
     return {

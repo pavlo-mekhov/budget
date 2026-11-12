@@ -401,6 +401,10 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
       throw new Error('Not available in the demo.');
     },
     watchMigration: (cb) => watch(() => null, cb),
+    // The demo has one person, whose own rows are never mirrored to them: there's nothing to copy.
+    async syncMirrors() {
+      return { rows: 0, written: 0, removed: 0, shared: 0 };
+    },
   };
 
   const spaces = new Map<string, SpaceStore>();

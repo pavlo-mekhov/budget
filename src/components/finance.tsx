@@ -18,6 +18,7 @@ import { MAX_DESCRIPTION_LENGTH, type Account, type Category, type CategoryGroup
 import { useSheetConfirm } from './confirm';
 import { ReceiptSection } from './receipt';
 import { Icon } from './icon';
+import { MirrorSheet } from './mirror';
 import { ThemedText } from './themed-text';
 import { Button, ChipGroup, InlineError, Sheet, TextField } from './ui';
 
@@ -187,6 +188,8 @@ interface TransactionEditorProps {
  */
 export function TransactionEditor(props: TransactionEditorProps) {
   if (!props.visible) return null;
+  // A business's copy of someone's own row: read-only, theirs to change.
+  if (props.transaction?.source === 'mirror') return <MirrorSheet transaction={props.transaction} onClose={props.onClose} />;
   return <TransactionForm key={props.transaction?.id ?? 'new'} {...props} />;
 }
 

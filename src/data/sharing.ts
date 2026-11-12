@@ -6,7 +6,7 @@ import type { BusinessDoc } from '@/lib/types';
 import { rejectedWriteMessage } from '@/lib/write-errors';
 
 import type { WriteNotices } from './firestore-store';
-import type { MigrationStatus, SharingStore } from './store';
+import type { MigrationStatus, MirrorSync, SharingStore } from './store';
 
 /** Where the Cloud Functions run (functions/src/index.ts), next to the database. */
 const FUNCTIONS_REGION = 'northamerica-northeast2';
@@ -81,6 +81,10 @@ export function createFirestoreSharing(db: Firestore, uid: string, notices: Writ
 
     async migrate() {
       return call<MigrationStatus>('migrateToSharedBusinesses', {}, MIGRATION_TIMEOUT_MS, 'The move to shared businesses didn’t finish. Nothing was lost: try again.');
+    },
+
+    async syncMirrors() {
+      return call<MirrorSync>('syncMirrors', {}, MIGRATION_TIMEOUT_MS, 'Couldn’t bring the businesses up to date. Check your connection and try again.');
     },
 
     watchMigration(cb) {

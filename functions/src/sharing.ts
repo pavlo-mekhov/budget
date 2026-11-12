@@ -5,6 +5,7 @@ import { logger } from 'firebase-functions/logger';
 
 import { ID } from './invoice-webhook';
 import { invoiceIsNewer, ownerMember, planMigration, type Doc, type MigrationSnapshot, type ProfileBusiness } from './migration-plan';
+import { syncUserMirrors } from './mirror-sync';
 import { BATCH_SIZE, commitAll, copyFile, deleteFile, moveAccountDocs, roleIn } from './spaces';
 
 /**
@@ -203,6 +204,19 @@ export const moveAccount = onCall(MOVE_OPTIONS, async (request) => {
   }
 });
 
+/**
+ * The user's rows on their own accounts filed to a business (or in part) get their mirrors in its space, now that
+ * it's active: the trigger only sees a row when it changes. Counted as `mirrors`. A failure here doesn't fail the
+ * migration, whose copies are done and checked: syncMirrors puts the mirrors right later.
+ */
+async function mirrorAfterMigration(db: Firestore, uid: string, counts: Record<string, number>) {
+  try {
+    counts.mirrors = (await syncUserMirrors(db, getStorage().bucket(), uid)).written;
+  } catch (e) {
+    logger.error('Mirroring after the migration failed', { uid, message: e instanceof Error ? e.message : String(e) });
+  }
+}
+
 type MigrationState = { state: 'running' | 'done' | 'failed' | 'rolledBack'; step: string; counts: Record<string, number>; skipped?: unknown[]; error?: string; updatedAt: number };
 
 /**
@@ -247,6 +261,7 @@ export const migrateToSharedBusinesses = onCall({ region: REGION, timeoutSeconds
       const migrated = (await ownedBusinesses(db, uid)).filter((d) => d.get('status') === 'active' && d.get('migratedFrom') === uid);
       for (const d of migrated) await copyInvoices(db, `users/${uid}`, `businesses/${d.id}`, d.id);
       await refreshRegistrationCovers(db, uid);
+      await mirrorAfterMigration(db, uid, counts);
       const done: MigrationState = { state: 'done', step: 'Done', counts, updatedAt: Date.now() };
       await metaRef.set(done);
       return done;
@@ -346,6 +361,8 @@ export const migrateToSharedBusinesses = onCall({ region: REGION, timeoutSeconds
     await progress('running', 'Catching up on invoices');
     for (const b of businesses) await copyInvoices(db, base, `businesses/${b.id}`, b.id);
     await refreshRegistrationCovers(db, uid);
+    await progress('running', 'Sharing your personal-card business expenses');
+    await mirrorAfterMigration(db, uid, counts);
     const done: MigrationState = { state: 'done', step: 'Done', counts, skipped: plan.skipped, updatedAt: Date.now() };
     await metaRef.set(done);
     return done;
@@ -415,6 +432,8 @@ export const rollbackSharedBusinesses = onCall({ region: REGION, timeoutSeconds:
     }
     for (const id of gone) deletes.push((batch) => batch.delete(db.doc(`${base}/accounts/${id}`)));
     for (const t of transactions) {
+      // A mirror is a copy of someone's own row (theirs stays where it is): nothing to bring back.
+      if (t.get('source') === 'mirror') continue;
       // Read only from a business's space (in legacy mode the other side is looked up), so it isn't copied back.
       const { transferOwner: _, ...data } = t.data();
       ops.push((batch) => batch.set(db.doc(`${base}/transactions/${t.id}`), data));
@@ -425,6 +444,8 @@ export const rollbackSharedBusinesses = onCall({ region: REGION, timeoutSeconds:
       count('imports');
     }
     for (const r of receipts) {
+      // A receipt shared with the business for a mirror is its payer's, who still has it.
+      if (r.get('sharedFrom') !== undefined) continue;
       const path = `${base}/receipts/${r.id}`;
       ops.push((batch) => batch.set(db.doc(path), { ...r.data(), path }));
       if (typeof r.get('path') === 'string') files.push({ from: r.get('path'), to: path });
