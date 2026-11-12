@@ -735,9 +735,11 @@ function YourDataCard() {
 /** Deleting everything can't be undone, so it's a dialog: the word typed out, and the password (or Google) again. */
 function DeleteMyDataSheet({ onClose }: { onClose: () => void }) {
   const { mode, user, reauthWith, deleteMyData } = useAuth();
-  // The businesses the user owns in spaces of their own go too (deleteMyData): named, so it's not a surprise.
+  // The businesses the user owns in spaces of their own go too (deleteMyData), and they leave those shared with them:
+  // named, so it's not a surprise.
   const { businesses, shared } = useFinance();
   const owned = businesses.filter((b) => b.role === 'owner');
+  const joined = businesses.filter((b) => b.role !== 'owner');
   const [typed, setTyped] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
@@ -772,7 +774,7 @@ function DeleteMyDataSheet({ onClose }: { onClose: () => void }) {
       <ThemedText themeColor="textSecondary">
         {demo
           ? 'This deletes the sample data and your changes to it from this browser, and leaves the demo. It can’t be undone.'
-          : `This deletes your account${user?.email ? ` (${user.email})` : ''} and everything stored for it: settings, accounts, transactions, categories, rules, imports, receipts and their files, the receipt log, and synced invoices and payments.${shared && owned.length ? ` Your ${owned.length === 1 ? 'business' : 'businesses'} (${owned.map((b) => b.name).join(', ')}) ${owned.length === 1 ? 'is' : 'are'} deleted too, with everything in ${owned.length === 1 ? 'it' : 'them'}.` : ''} Your invoicing platform’s sync for it stops working. It can’t be undone, so download your data first if you want a copy.`}
+          : `This deletes your account${user?.email ? ` (${user.email})` : ''} and everything stored for it: settings, accounts, transactions, categories, rules, imports, receipts and their files, the receipt log, and synced invoices and payments.${shared && owned.length ? ` Your ${owned.length === 1 ? 'business' : 'businesses'} (${owned.map((b) => b.name).join(', ')}) ${owned.length === 1 ? 'is' : 'are'} deleted too, with everything in ${owned.length === 1 ? 'it' : 'them'}.` : ''}${joined.length ? ` You leave ${joined.map((b) => b.name).join(', ')}, shared with you: ${joined.length === 1 ? 'it stays its owner’s' : 'they stay their owners’'}.` : ''} Your invoicing platform’s sync for it stops working. It can’t be undone, so download your data first if you want a copy.`}
       </ThemedText>
       <TextField label={`Type ${DELETE_WORD} to confirm`} value={typed} onChangeText={setTyped} autoCapitalize="characters" autoCorrect={false} autoComplete="off" />
       {reauthWith === 'password' ? (

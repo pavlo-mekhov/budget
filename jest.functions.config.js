@@ -1,6 +1,6 @@
 /**
  * The Cloud Functions' end-to-end tests (tests/functions), apart from the default `npx jest` run: they call the
- * functions on the Auth, Firestore and Functions emulators, which `npm run test:functions` builds and starts around
+ * functions on the Auth, Firestore, Functions and Storage emulators (deleteMyData deletes files), which `npm run test:functions` builds and starts around
  * them (a demo-* project: nothing reaches a live one). Plain Node, as for the rules' tests.
  */
 module.exports = {

@@ -408,6 +408,29 @@ describe('createMergedStore: writes across spaces', () => {
     expect(await root.personal.getTransaction('pay')).toEqual(expect.objectContaining({ transferId: added!.id, transferOwner: 'acme' }));
   });
 
+  it('links no transfer between the user’s own money and a business they only keep the books for', async () => {
+    const { root } = await setup({ transactions: [row('mine', 'chq', -50000)] });
+    await root.spaceFor('beta').putTransaction(row('fee', 'beta-chq', 50000));
+    await root.spaceFor('beta').putTransaction(row('refund', 'beta-chq', -800));
+    await root.spaceFor('beta').putTransaction(row('back', 'beta-chq', 800));
+    const store = merged(root, ['acme', 'beta'], { beta: 'editor' });
+    const accountsById = new Map((await latest<Account[]>(store.watchAccounts)).map((a) => [a.id, a]));
+    const categories = mergeCategories(await latest<Map<string, Category[]>>(store.watchCategoriesBySpace));
+    const businesses = [{ id: 'acme' }, { id: 'beta' }];
+    const mine = (await root.personal.getTransaction('mine'))!;
+    const fee = (await root.spaceFor('beta').getTransaction('fee'))!;
+    const refuse = 'Only one person’s money links as a transfer';
+    await expect(linkPair(store, { out: mine, in: fee, days: 0 }, accountsById, categories, businesses, { shared: true })).rejects.toThrow(refuse);
+    await expect(addOtherSide(store, mine, accountsById.get('beta-chq')!, accountsById, categories, businesses, { shared: true })).rejects.toThrow(refuse);
+    expect([(await root.personal.getTransaction('mine'))?.transferId, (await root.spaceFor('beta').getTransaction('fee'))?.transferId]).toEqual([undefined, undefined]);
+    // Inside the business, and between their own spaces, as before.
+    const [refund, back] = await Promise.all([root.spaceFor('beta').getTransaction('refund'), root.spaceFor('beta').getTransaction('back')]);
+    await linkPair(store, { out: refund!, in: back!, days: 0 }, accountsById, categories, businesses, { shared: true });
+    expect((await root.spaceFor('beta').getTransaction('refund'))?.transferId).toBe('back');
+    await linkPair(store, { out: mine, in: (await root.spaceFor('acme').getTransaction('sale'))!, days: 0 }, accountsById, categories, businesses, { shared: true });
+    expect((await root.personal.getTransaction('mine'))?.transferId).toBe('sale');
+  });
+
   it('deletes a side and puts it back with its other side, in another space, relinked as it was', async () => {
     const { root, store } = await setup({ transactions: [row('pay', 'chq', 5000, { transferId: 'sale', transferOwner: 'acme' })] });
     await root.spaceFor('acme').updateTransaction('sale', { transferId: 'pay', transferOwner: null, categoryId: 'transfer' });

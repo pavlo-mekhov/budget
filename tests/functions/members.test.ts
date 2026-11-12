@@ -201,3 +201,24 @@ it('hands a business on to a member: the old owner stays as a bookkeeper, and it
   await kim.call('removeMember', { businessId: id, uid: lee.uid });
   expect((await business(id)).memberUids).toEqual([kim.uid]);
 });
+
+it('takes someone who deletes their account out of the businesses shared with them, which stay their owners’', async () => {
+  const ann = await person('ann', 'ann@example.com');
+  await setDoc(doc(ann.db, `users/${ann.uid}`), { displayName: 'Ann', layout: 2 });
+  const { id } = await ann.call<{ id: string }>('createBusiness', { name: 'Bakery' });
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await updateDoc(doc(ctx.firestore() as unknown as Firestore, `businesses/${id}`), { mirrorsSyncedAt: Date.now() });
+  });
+  const ben = await person('ben', 'ben@example.com');
+  await setDoc(doc(ben.db, `users/${ben.uid}`), { displayName: 'Ben', layout: 2 });
+  const { inviteId } = await ann.call<{ inviteId: string }>('inviteMember', { businessId: id, email: 'ben@example.com', role: 'viewer' });
+  await verify(ben);
+  await ben.call('acceptInvite', { businessId: id, inviteId });
+  expect((await business(id)).memberUids).toEqual([ann.uid, ben.uid]);
+
+  await ben.call('deleteMyData', {});
+  const after = await business(id);
+  expect(after.memberUids).toEqual([ann.uid]);
+  expect(Object.keys(after.members)).toEqual([ann.uid]);
+  expect(after.ownerUid).toBe(ann.uid);
+});

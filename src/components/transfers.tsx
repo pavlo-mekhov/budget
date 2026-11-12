@@ -19,7 +19,7 @@ import {
   undoOneSided,
 } from '@/data/transfer-actions';
 import { formatDay } from '@/lib/dates';
-import { accountEditable } from '@/lib/members';
+import { accountEditable, moneyHolder } from '@/lib/members';
 import { formatMoney } from '@/lib/money';
 import { findOneSidedTransfers, findTransferPairs, MAX_TRANSFER_DAYS, type TransferPair } from '@/lib/transfers';
 import type { DateRange, Transaction } from '@/lib/types';
@@ -55,7 +55,17 @@ export function TransfersReview({ range }: { range: DateRange }) {
     const all = transactions ?? [];
     const inMonth = (t: Transaction) => t.date >= range.from && t.date <= range.to;
     const editable = (t: Transaction) => accountEditable(accountsById.get(t.accountId), roleOf);
-    const found = findTransferPairs(all);
+    // Pairs only within one person's money (moneyHolder): a bookkeeper's own rows sit next to the business's, and
+    // a pair across them would file the owner's income as a transfer from the bookkeeper. Paired holder by holder,
+    // so such a row is still free to pair with one of its own.
+    const byHolder = new Map<string, Transaction[]>();
+    for (const t of all) {
+      const holder = moneyHolder(accountsById.get(t.accountId), roleOf);
+      const rows = byHolder.get(holder);
+      if (rows) rows.push(t);
+      else byHolder.set(holder, [t]);
+    }
+    const found = [...byHolder.values()].flatMap((rows) => findTransferPairs(rows));
     return {
       pairs: found.filter((p) => (inMonth(p.out) || inMonth(p.in)) && editable(p.out) && editable(p.in)),
       oneSided: findOneSidedTransfers(all, found, categories, ownNames).filter((t) => inMonth(t) && editable(t)),
@@ -97,6 +107,12 @@ export function TransfersReview({ range }: { range: DateRange }) {
         undo: () => undoLinkPairs(store, free),
       }
     );
+
+  /** Where a one-sided transfer's other side may go: the same person's other accounts (moneyHolder). */
+  const otherSides = (t: Transaction) => {
+    const holder = moneyHolder(accountsById.get(t.accountId), roleOf);
+    return accounts.filter((a) => a.id !== t.accountId && moneyHolder(a, roleOf) === holder);
+  };
 
   const items: ({ kind: 'pair'; pair: TransferPair } | { kind: 'one'; t: Transaction })[] = [
     ...pairs.map((pair) => ({ kind: 'pair' as const, pair })),
@@ -153,7 +169,7 @@ export function TransfersReview({ range }: { range: DateRange }) {
                 {sideFor === item.t.id ? (
                   <ChipGroup
                     label="Other side in"
-                    options={accounts.filter((a) => a.id !== item.t.accountId).map((a) => ({ value: a.id, label: a.name }))}
+                    options={otherSides(item.t).map((a) => ({ value: a.id, label: a.name }))}
                     value={null}
                     disabled={rowBusy}
                     onChange={(id) => {
@@ -163,7 +179,7 @@ export function TransfersReview({ range }: { range: DateRange }) {
                   />
                 ) : null}
                 <View style={styles.actions}>
-                  {accounts.length > 1 && sideFor !== item.t.id ? (
+                  {otherSides(item.t).length > 0 && sideFor !== item.t.id ? (
                     <Button size="sm" label="Add the other side" disabled={rowBusy} onPress={() => setSideFor(item.t.id)} />
                   ) : null}
                   <Button

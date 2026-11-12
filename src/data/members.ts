@@ -21,7 +21,8 @@ export function useBusinessRole(businessId: string | null | undefined): Role | n
 /**
  * Invitations to a business waiting for the signed-in user: sent to their address, once it's confirmed
  * (firestore.rules shows nothing before), not expired, and to a business they aren't in yet. Empty in the demo and
- * while unconfirmed; null while loading.
+ * while unconfirmed; null while loading. Confirmed as the ID token says (useAuth's emailVerified), which the rules
+ * read: watched before the token caught up, the query would be refused and never asked again.
  */
 export function useMyInvites(): Invite[] | null {
   const { email, emailVerified, mode } = useAuth();

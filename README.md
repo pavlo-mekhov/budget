@@ -186,7 +186,7 @@ A business can be a space of its own, so its owner can let a bookkeeper or an ac
 5. Compare the numbers. If they're off, run `rollbackSharedBusinesses` and report it.
 6. Days later, once they match: run `cleanupLegacyBusinessData`.
 
-Your data: `exportMyData` includes every business the user owns (its document, collections and receipt files' names; not its invoice sync secret), and `deleteMyData` deletes them with the account (the confirmation names them). Receipts in a business's space are cleaned up like the user's own: `cleanUpBusinessReceipts` when a row is deleted, and the daily `sweepReceipts` covers both `users/` and `businesses/`. The shared-business callables follow `ENFORCE_APP_CHECK` like the others.
+Your data: `exportMyData` includes every business the user owns (its document, collections and receipt files' names; not its invoice sync secret), and `deleteMyData` deletes them with the account and takes the user out of every business shared with them, as leaving does (the confirmation names both). Receipts in a business's space are cleaned up like the user's own: `cleanUpBusinessReceipts` when a row is deleted, and the daily `sweepReceipts` covers both `users/` and `businesses/`. The shared-business callables follow `ENFORCE_APP_CHECK` like the others.
 
 #### Members and roles
 
@@ -200,7 +200,7 @@ The owner lets people in from Settings → Businesses → **People**; a member s
 - **Whose money is whose.** A member's household budget, net worth and cash-flow forecast count only their own accounts: personal ones and those of businesses they own (`ownAccounts`). A shared business is on their Business tab, labelled with its owner, with its owner's GST/HST registration; a return covers that owner's businesses the member can open, and says so when the owner's registration covers more ("Covers only the businesses shared with you"). The "Belongs to" pickers offer only businesses the user owns or keeps the books of. Someone with no accounts of their own and a business opens on the Business tab.
 - **Demo.** The sample business has a pretend accountant whose role can be changed or who can be removed; inviting, accepting, leaving and handing on say "Not available in the demo".
 
-The rules and functions are tested on the emulators: `npm run test:rules` (rules, `tests/rules`, including who reads invitations), `npm run test:functions` (builds the functions and runs `tests/functions` on the Auth, Firestore and Functions emulators: invite, confirm, accept, roles, remove, revoke, hand on), and the migration, rollback, cleanup and webhook routing were run end to end against the Functions, Firestore and Storage emulators (`demo-budget`). In demo mode the sample data has one business in a space of its own (stored under `budget-demo-v2` in the browser; the migration isn't available there).
+The rules and functions are tested on the emulators: `npm run test:rules` (rules, `tests/rules`, including who reads invitations), `npm run test:functions` (builds the functions and runs `tests/functions` on the Auth, Firestore, Functions and Storage emulators: invite, confirm, accept, roles, remove, revoke, hand on, delete an account), and the migration, rollback, cleanup and webhook routing were run end to end against the Functions, Firestore and Storage emulators (`demo-budget`). In demo mode the sample data has one business in a space of its own (stored under `budget-demo-v2` in the browser; the migration isn't available there).
 
 ### Deploys
 

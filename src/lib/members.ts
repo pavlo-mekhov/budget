@@ -88,6 +88,18 @@ export function accountEditable(account: Pick<Account, 'businessId'> | undefined
 }
 
 /**
+ * Whose money an account holds, as a key: '' for the user's own (personal, a business they own, or one they can't
+ * open, as ownAccounts treats it), a business's ID for one shared with them, whose money is its owner's. A transfer
+ * is money moving between one person's accounts, so only accounts with the same key are paired or linked: a
+ * bookkeeper's own −$500 and the business's +$500 the next day are two people's money, and linking them would make
+ * the business's income a transfer to someone else's books.
+ */
+export function moneyHolder(account: Pick<Account, 'businessId'> | undefined, roleOf: (businessId: string) => Role | null): string {
+  const businessId = account?.businessId;
+  return businessId && (roleOf(businessId) ?? 'owner') !== 'owner' ? businessId : '';
+}
+
+/**
  * The accounts a row on `from` may be put on (the transaction form's Account picker); every account the user may
  * change rows on (accountEditable) for a new row. Changing a row's account to one in another space moves the row
  * there, out of where it was. Only the owner's to do with a business's money, and only the user's own money is theirs

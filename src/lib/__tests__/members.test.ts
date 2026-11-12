@@ -6,6 +6,7 @@ import {
   joinParams,
   landsOnBusiness,
   membersOf,
+  moneyHolder,
   moveTargets,
   ownAccounts,
   ownerChoices,
@@ -103,6 +104,15 @@ describe('who may change what', () => {
     expect(ids({ businessId: 'books' })).toEqual(['books-chq', 'books-visa']);
     expect(ids({ businessId: null })).toEqual(['chq', 'mine-chq']);
     expect(ids({ businessId: 'mine' })).toEqual(['chq', 'mine-chq']);
+  });
+
+  it('pairs transfers only within one person’s money: the user’s own, or one shared business’s', () => {
+    expect(moneyHolder({ businessId: null }, roleOf)).toBe('');
+    expect(moneyHolder({ businessId: 'mine' }, roleOf)).toBe('');
+    expect(moneyHolder({ businessId: 'gone' }, roleOf)).toBe('');
+    expect(moneyHolder(undefined, roleOf)).toBe('');
+    expect(moneyHolder({ businessId: 'books' }, roleOf)).toBe('books');
+    expect(moneyHolder({ businessId: 'reads' }, roleOf)).toBe('reads');
   });
 
   it('still shows the owner a row has, where it couldn’t be picked now', () => {

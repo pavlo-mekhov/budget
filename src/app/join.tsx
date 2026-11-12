@@ -22,7 +22,7 @@ export default function JoinScreen() {
   const theme = useTheme();
   const params = useLocalSearchParams<{ b?: string; i?: string }>();
   const target = joinParams(params.b, params.i);
-  const { status, mode, firebaseReady, emailVerified, signOut } = useAuth();
+  const { status, mode, firebaseReady, emailVerified, verifying, signOut } = useAuth();
 
   let body: ReactNode;
   if (!target) {
@@ -50,6 +50,14 @@ export default function JoinScreen() {
     );
   } else if (status !== 'signedIn') {
     body = <SignInStep />;
+  } else if (verifying) {
+    // The account says the address is confirmed; the ID token, which the rules and acceptInvite read, is being
+    // brought up to date. Neither step yet: the invitation would read as not theirs, or another link be emailed.
+    body = (
+      <Card>
+        <ThemedText themeColor="textSecondary">Checking your account…</ThemedText>
+      </Card>
+    );
   } else if (!emailVerified) {
     body = <VerifyStep />;
   } else {

@@ -126,6 +126,20 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
   /** The space a business's own things go to: its space, else (legacy, or a business not open to the user) personal. */
   const spaceForBusiness = (businessId: string | null | undefined): SpaceKey => (businessId && spaces.has(businessId) ? businessId : PERSONAL);
   const asOwner = (key: SpaceKey) => (key === PERSONAL ? null : key);
+  /** The user's own money's spaces: personal, and the businesses they own. */
+  const ownSpace = (key: SpaceKey) => key === PERSONAL || roles.get(key) === 'owner';
+  /**
+   * Refuses a transfer link between spaces `a` and `b` unless they're one person's money: the user's own spaces, or
+   * one business. A bookkeeper's own −$500 linked to the business's +$500 would turn the owner's income into a
+   * transfer from the bookkeeper, with its other side in a space the owner can't open; the rules can't tell, as each
+   * side is a write the user may make. TransfersReview offers no such pair (moneyHolder); this keeps any caller from
+   * writing one. Unlinking stays open, so a link made before (the old owner's, after handing a business on) can go.
+   */
+  const refuseLinkAcross = (a: SpaceKey, b: SpaceKey) => {
+    if (a !== b && !(ownSpace(a) && ownSpace(b))) {
+      throw new Error('Only one person’s money links as a transfer: your own accounts with each other, or a business’s accounts with each other.');
+    }
+  };
 
   // Where each thing is, from what the watches and reads have shown, for routing writes to its space.
   const txSpace = new Map<string, SpaceKey>();
@@ -285,8 +299,7 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
    * keeps the form from offering it).
    */
   async function moveRow(id: string, from: SpaceKey, to: SpaceKey, patch: TransactionPatch) {
-    const own = (key: SpaceKey) => key === PERSONAL || roles.get(key) === 'owner';
-    if (!own(from) || !own(to)) throw new Error('Only the business’s owner can move its money in or out: pick one of its own accounts.');
+    if (!ownSpace(from) || !ownSpace(to)) throw new Error('Only the business’s owner can move its money in or out: pick one of its own accounts.');
     const row = await storeOf(from).getTransaction(id);
     if (!row) throw new Error('That transaction isn’t there any more.');
     if (row.transferId) throw new Error('Unlink this transfer first: a linked transfer can’t move between your own and a business’s accounts.');
@@ -496,6 +509,8 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
       if (!spaces.size) return personal.updateTransactions(writes);
       const placed = await Promise.all(writes.map(async (w) => ({ ...w, space: await txSpaceOf(w.id) })));
       const inSpaces = new Set(placed.map((w) => w.space));
+      const placedSpace = new Map(placed.map((w) => [w.id, w.space]));
+      for (const { space, patch } of placed) if (patch.transferId) refuseLinkAcross(space, placedSpace.get(patch.transferId) ?? (await txSpaceOf(patch.transferId)));
       if (inSpaces.size === 1) return storeOf(placed[0].space).updateTransactions(writes);
       // The two sides of a transfer between the user's money and a business's: one batch, as within a space.
       if (across) return across.updateTransactions(placed);
@@ -504,6 +519,7 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
     async addTransferSide(side, original) {
       if (!spaces.size) return personal.addTransferSide(side, original);
       const [sideSpace, originalSpace] = await Promise.all([accountSpaceOf(side.accountId), txSpaceOf(original.id)]);
+      refuseLinkAcross(sideSpace, originalSpace);
       if (sideSpace === originalSpace) await storeOf(sideSpace).addTransferSide(side, original);
       else if (across) await across.addTransferSide(side, sideSpace, original, originalSpace);
       else throw new Error('A transfer between your own and a business’s accounts can’t be added here.');

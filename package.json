@@ -53,7 +53,7 @@
     "test": "jest",
     "test:rules": "npx --yes firebase-tools@15.34.0 emulators:exec --only firestore,storage --project demo-budget \"jest -c jest.rules.config.js\"",
     "typecheck": "tsc --noEmit",
-    "test:functions": "npm --prefix functions run build && npx --yes firebase-tools@15.34.0 emulators:exec --only auth,firestore,functions --project demo-budget \"jest -c jest.functions.config.js\"",
+    "test:functions": "npm --prefix functions run build && npx --yes firebase-tools@15.34.0 emulators:exec --only auth,firestore,functions,storage --project demo-budget \"jest -c jest.functions.config.js\"",
     "deploy:rules": "firebase deploy --only firestore",
     "deploy:web": "expo export --platform web && firebase deploy --only hosting"
   },

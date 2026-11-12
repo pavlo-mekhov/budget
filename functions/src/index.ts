@@ -1,7 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
-import { getFirestore, type DocumentReference } from 'firebase-admin/firestore';
+import { FieldValue, getFirestore, type DocumentReference } from 'firebase-admin/firestore';
 import { getStorage } from 'firebase-admin/storage';
 import { onDocumentDeleted } from 'firebase-functions/firestore';
 import { HttpsError, onCall, onRequest } from 'firebase-functions/https';
@@ -454,11 +454,12 @@ export const exportMyData = onCall({ region: REGION, memory: '512MiB', timeoutSe
 
 /**
  * Delete the signed-in user's account and everything stored for them: every document under users/{uid}, every
- * file under users/{uid}/ in Storage, every business they own (businesses/{b}, its documents and files: until
- * businesses can be shared, there's no one else to hand one to), their receiptReaders entry, and last the sign-in
- * itself, so a failure part way leaves an account that can try again (what's already gone stays gone). Only right
- * after signing in again (signedInRecently), so a session left open somewhere can't do it. It can't be undone: the
- * app has it typed out.
+ * file under users/{uid}/ in Storage, every business they own (businesses/{b}, its documents and files: anyone it's
+ * shared with loses it too, so to keep one going the owner hands it on first), their place in every business shared
+ * with them (members.{uid}, with their name and address, and memberUids, as leaving does: the business is its
+ * owner's, and stays), their receiptReaders entry, and last the sign-in itself, so a failure part way leaves an
+ * account that can try again (what's already gone stays gone). Only right after signing in again (signedInRecently),
+ * so a session left open somewhere can't do it. It can't be undone: the app has it typed out.
  */
 export const deleteMyData = onCall({ region: REGION, memory: '512MiB', timeoutSeconds: 540, maxInstances: 2, enforceAppCheck }, async (request) => {
   const uid = request.auth?.uid;
@@ -469,6 +470,11 @@ export const deleteMyData = onCall({ region: REGION, memory: '512MiB', timeoutSe
     for (const b of (await db.collection('businesses').where('ownerUid', '==', uid).get()).docs) {
       await db.recursiveDelete(b.ref);
       await getStorage().bucket().deleteFiles({ prefix: `businesses/${b.id}/` });
+    }
+    // Those they own are gone by now; one handed to them since is left as it is, as an owner can't leave.
+    for (const b of (await db.collection('businesses').where('memberUids', 'array-contains', uid).get()).docs) {
+      if (roleIn(b, uid) === 'owner') continue;
+      await b.ref.update({ [`members.${uid}`]: FieldValue.delete(), memberUids: FieldValue.arrayRemove(uid) });
     }
     await db.recursiveDelete(db.doc(`users/${uid}`));
     await getStorage().bucket().deleteFiles({ prefix: `users/${uid}/` });
