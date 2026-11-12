@@ -6,6 +6,14 @@
   "storage": {
     "rules": "storage.rules"
   },
+  "emulators": {
+    "firestore": { "port": 8187, "websocketPort": 9157 },
+    "storage": { "port": 9197 },
+    "hub": { "port": 4407 },
+    "logging": { "port": 4507 },
+    "ui": { "enabled": false },
+    "singleProjectMode": true
+  },
   "functions": [
     {
       "source": "functions",

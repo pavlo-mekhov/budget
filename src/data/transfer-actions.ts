@@ -1,6 +1,6 @@
 import { businessOf } from '@/lib/business';
 import { linkCategory, MAX_TRANSFER_DAYS, otherSide, type TransferPair } from '@/lib/transfers';
-import type { Account, Business, Category, Transaction } from '@/lib/types';
+import { MAX_NOT_TRANSFER_WITH, type Account, type Business, type Category, type Transaction } from '@/lib/types';
 
 import type { FinanceStore } from './store';
 
@@ -35,12 +35,20 @@ export async function markNotTransfer(store: FinanceStore, transactions: Transac
   await Promise.all(transactions.map((t) => store.updateTransaction(t.id, { notTransfer: true })));
 }
 
-/** Never suggest these two as a pair again. Each can still pair with another transaction. */
+/**
+ * Never suggest these two as a pair again. Each can still pair with another transaction. Past
+ * MAX_NOT_TRANSFER_WITH (which firestore.rules enforces) the oldest is dropped: it may be suggested again.
+ */
 export async function markNotPair(store: FinanceStore, pair: TransferPair) {
   await Promise.all([
-    store.updateTransaction(pair.out.id, { notTransferWith: [...(pair.out.notTransferWith ?? []), pair.in.id] }),
-    store.updateTransaction(pair.in.id, { notTransferWith: [...(pair.in.notTransferWith ?? []), pair.out.id] }),
+    store.updateTransaction(pair.out.id, { notTransferWith: notPairedWith(pair.out, pair.in.id) }),
+    store.updateTransaction(pair.in.id, { notTransferWith: notPairedWith(pair.in, pair.out.id) }),
   ]);
+}
+
+/** A transaction's notTransferWith with `id` added, at most MAX_NOT_TRANSFER_WITH of them. */
+export function notPairedWith(t: Pick<Transaction, 'notTransferWith'>, id: string): string[] {
+  return [...(t.notTransferWith ?? []).filter((other) => other !== id), id].slice(-MAX_NOT_TRANSFER_WITH);
 }
 
 /**

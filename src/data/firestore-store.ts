@@ -32,7 +32,7 @@ import { webhookUrl } from '@/lib/invoice-sync';
 import { isValidEntry, sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
 import { parseReceiptResult, parseSavedReceipt, receiptErrorMessage } from '@/lib/receipts';
 import { assertRowId } from '@/lib/splits';
-import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
+import { MAX_NAME_LENGTH, type Account, type Category, type DateRange, type ImportBatch, type Invoice, type InvoicePayment, type Profile, type Rule, type Transaction } from '@/lib/types';
 import { rejectedWriteMessage } from '@/lib/write-errors';
 
 import type { FinanceStore } from './store';
@@ -172,6 +172,12 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
   const logOverlay = new Map<string, { entry: ReceiptLogEntry | null; token: object }>();
   let logSnapshot: ReceiptLogEntry[] | null = null;
   const logWatchers = new Set<(entries: ReceiptLogEntry[]) => void>();
+  /**
+   * The last createdAt given to an entry added here. Two adds in the same millisecond would tie, and sortEntries
+   * would then order them by their random IDs, so ↑ could edit the older one. Each add is stamped at least 1 ms
+   * after the one before.
+   */
+  let lastCreatedAt = 0;
 
   function currentLog(): ReceiptLogEntry[] {
     const byId = new Map((logSnapshot ?? []).map((e) => [e.id, e]));
@@ -213,7 +219,8 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       const snap = await getDoc(userRef);
       if (snap.exists()) return;
       const batch = writeBatch(db);
-      const profile: Profile = { displayName, monthlyIncomeCents: null, targets: DEFAULT_TARGETS, createdAt: Date.now() };
+      // Clipped: a provider's name (or an email's) can be longer than firestore.rules takes.
+      const profile: Profile = { displayName: displayName.slice(0, MAX_NAME_LENGTH), monthlyIncomeCents: null, targets: DEFAULT_TARGETS, createdAt: Date.now() };
       batch.set(userRef, profile);
       for (const c of defaultCategories()) {
         const { id, ...data } = c;
@@ -475,7 +482,8 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
     },
     async addReceiptLogEntry(entry) {
       const ref = doc(col('receiptLog'));
-      const data = receiptLogData({ ...entry, createdAt: Date.now() });
+      const data = receiptLogData({ ...entry, createdAt: Math.max(Date.now(), lastCreatedAt + 1) });
+      lastCreatedAt = data.createdAt;
       trackLog(ref.id, { id: ref.id, ...data }, setDoc(ref, data), 'save the receipt');
       return ref.id;
     },

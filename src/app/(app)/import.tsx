@@ -23,7 +23,7 @@ import { buildPdfTransactions, looksLikePdf, NeoStatementError, parseNeoStatemen
 import { accountFor, accountLast4, buildOfxTransactions, decodeBankFile, looksLikeOfx, lossyUtf8Text, parseOfx, type OfxStatement } from '@/lib/ofx';
 import { readPdfText } from '@/lib/pdf-text';
 import { pickSharedFile, receiptTypeOf } from '@/lib/pwa';
-import { ownNamesOf, type BalanceAnchor, type ImportBatch } from '@/lib/types';
+import { importProfileFits, ownNamesOf, type BalanceAnchor, type ImportBatch } from '@/lib/types';
 
 const MAX_BYTES = 5 * 1024 * 1024;
 const HISTORY_SHOWN = 5;
@@ -425,8 +425,8 @@ export default function ImportScreen() {
       );
       if (patch) {
         if (Object.keys(patch).length) await store.updateAccount(accountId, patch);
-      } else if (mapping && signature) {
-        // The next file of this layout starts from these settings.
+      } else if (mapping && signature && importProfileFits({ signature, mapping })) {
+        // The next file of this layout starts from these settings (unless its header is too long to keep).
         await store.updateAccount(accountId, { importProfile: { signature, mapping } });
       }
       setResult({ ...added, remapped: remapped.size, crossFormat: crossFormat.size });

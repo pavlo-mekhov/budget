@@ -2,46 +2,191 @@ rules_version = '2';
 
 // Every user's data lives under users/{uid}. Only that signed-in user can
 // read or write it. Everything else is denied by default.
+//
+// Sign-up is open, so every document a user can write is checked field by field and capped in size: no field
+// outside its list, and no string or list longer than the app itself writes (the MAX_* constants in
+// src/lib/types.ts and src/lib/invoice-match.ts; keep the two in step: tests/rules builds documents from them).
+// An update checks only the fields it sets, changes or removes (changedKeys): a document already stored stays
+// updatable even if a field it holds from before wouldn't pass today, and the request stays within the 1,000
+// expressions a rule may evaluate. Every field the app has ever written is still allowed, older ones included,
+// and a number that was never checked before is a number here rather than an int.
+// Rules can't cap how many documents a user writes, only what each one holds.
 service cloud.firestore {
   match /databases/{database}/documents {
     function isOwner(uid) {
       return request.auth != null && request.auth.uid == uid;
     }
 
-    function isValidTransaction(data) {
+    // An ID the app stores to point at another document (an account, a category, a transaction, a business, an
+    // import, a receipt): at most 128 characters, as the invoice webhook's (functions/src/invoice-webhook.ts).
+    function isId(v) {
+      return v is string && v.size() >= 1 && v.size() <= 128;
+    }
+
+    function isIdOrNull(v) {
+      return v == null || isId(v);
+    }
+
+    function isDate(v) {
+      return v is string && v.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    // A name the user typed: their own, an account's or its institution's, a category's, a business's (MAX_NAME_LENGTH).
+    function isName(v) {
+      return v is string && v.size() <= 100;
+    }
+
+    // A list of at most maxItems strings of at most maxChars each, on average. Rules can't loop over a list, but
+    // join() turns every item into text (a non-string too), so its length caps the whole list, whatever it holds.
+    function isTextList(v, maxItems, maxChars) {
+      return v is list && v.size() <= maxItems && v.join('').size() <= maxItems * maxChars;
+    }
+
+    // One part of a split transaction (Split): its amount, its category and, when not the row's, whose money it is.
+    // Only its shape: checking its IDs' length too would take a split of MAX_SPLITS parts past the 1,000
+    // expressions a rule may evaluate (tests/rules has one).
+    function isValidSplit(s) {
+      return s.keys().hasOnly(['amountCents', 'categoryId', 'businessId'])
+        && s.amountCents is int;
+    }
+
+    function isValidSplitAt(list, i) {
+      return list.size() <= i || isValidSplit(list[i]);
+    }
+
+    // At most 20 parts (MAX_SPLITS). Rules can't loop over a list, so each place is checked by its index; past
+    // the end, there's none.
+    function isValidSplits(v) {
+      return v is list && v.size() <= 20
+        && isValidSplitAt(v, 0) && isValidSplitAt(v, 1) && isValidSplitAt(v, 2) && isValidSplitAt(v, 3)
+        && isValidSplitAt(v, 4) && isValidSplitAt(v, 5) && isValidSplitAt(v, 6) && isValidSplitAt(v, 7)
+        && isValidSplitAt(v, 8) && isValidSplitAt(v, 9) && isValidSplitAt(v, 10) && isValidSplitAt(v, 11)
+        && isValidSplitAt(v, 12) && isValidSplitAt(v, 13) && isValidSplitAt(v, 14) && isValidSplitAt(v, 15)
+        && isValidSplitAt(v, 16) && isValidSplitAt(v, 17) && isValidSplitAt(v, 18) && isValidSplitAt(v, 19);
+    }
+
+    // The fields this write sets, changes or removes: all of them for a new document.
+    function changedKeys() {
+      return resource == null ? request.resource.data.keys().toSet() : request.resource.data.diff(resource.data).affectedKeys();
+    }
+
+    // A transaction (Transaction). Its notes are at most MAX_NOTES_LENGTH; its lists at most the app's caps:
+    // notTransferWith MAX_NOT_TRANSFER_WITH, invoicePaymentIds and invoiceIds MAX_INVOICE_PAYMENT_IDS, and
+    // notInvoiceMatch MAX_NOT_INVOICE_MATCH ("payment:" or "invoice:" and an ID). learnedPayerNameId and
+    // postedDate are no longer written, but a row may still hold one, and an update may clear it.
+    function isValidTransaction(data, changed) {
       return data.keys().hasAll(['accountId', 'date', 'amountCents', 'description'])
-        && data.accountId is string
-        && data.date is string
-        && data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
-        && data.amountCents is int
-        && data.description is string
-        && data.description.size() <= 500
-        && (data.get('categoryId', null) == null || data.categoryId is string)
-        && (data.get('importId', null) == null || data.importId is string)
-        && (data.get('transferId', null) == null || data.transferId is string)
-        && (data.get('businessId', null) == null || data.businessId is string)
-        && (data.get('receiptId', null) == null || data.receiptId is string)
-        && (!('splits' in data) || (data.splits is list && data.splits.size() <= 20))
-        && (data.get('categoryBeforeTransfer', null) == null || data.categoryBeforeTransfer is string)
-        && (data.get('notTransfer', false) is bool)
-        && (data.get('notTransferWith', []) is list && data.get('notTransferWith', []).size() <= 100)
-        && (data.get('noOtherSide', false) is bool)
-        && (data.get('invoicePaymentIds', []) is list && data.get('invoicePaymentIds', []).size() <= 20)
-        && (data.get('invoiceIds', []) is list && data.get('invoiceIds', []).size() <= 20)
-        && (data.get('notInvoicePayment', false) is bool)
-        && (data.get('notInvoiceMatch', []) is list && data.get('notInvoiceMatch', []).size() <= 100);
+        && changed.hasOnly(['accountId', 'date', 'amountCents', 'description', 'categoryId', 'notes', 'source',
+          'notDuplicate', 'importId', 'transferId', 'categoryBeforeTransfer', 'businessId', 'splits', 'receiptId',
+          'notTransfer', 'notTransferWith', 'noOtherSide', 'invoicePaymentIds', 'invoiceIds', 'notInvoicePayment',
+          'notInvoiceMatch', 'createdAt', 'learnedPayerNameId', 'postedDate'])
+        && (!('accountId' in changed) || isId(data.accountId))
+        && (!('date' in changed) || isDate(data.date))
+        && (!('amountCents' in changed) || data.amountCents is int)
+        && (!('description' in changed) || (data.description is string && data.description.size() <= 500))
+        && (!('notes' in changed) || data.get('notes', null) == null || (data.notes is string && data.notes.size() <= 2000))
+        && (!('source' in changed) || data.get('source', null) in [null, 'manual', 'demo', 'transfer', 'csv', 'ofx', 'pdf'])
+        && (!('categoryId' in changed) || isIdOrNull(data.get('categoryId', null)))
+        && (!('importId' in changed) || isIdOrNull(data.get('importId', null)))
+        && (!('transferId' in changed) || isIdOrNull(data.get('transferId', null)))
+        && (!('businessId' in changed) || isIdOrNull(data.get('businessId', null)))
+        && (!('receiptId' in changed) || isIdOrNull(data.get('receiptId', null)))
+        && (!('categoryBeforeTransfer' in changed) || isIdOrNull(data.get('categoryBeforeTransfer', null)))
+        && (!('learnedPayerNameId' in changed) || isIdOrNull(data.get('learnedPayerNameId', null)))
+        && (!('postedDate' in changed) || data.get('postedDate', null) == null || isDate(data.postedDate))
+        && (!('splits' in changed) || !('splits' in data) || isValidSplits(data.splits))
+        && (!('notDuplicate' in changed) || data.get('notDuplicate', false) is bool)
+        && (!('notTransfer' in changed) || data.get('notTransfer', false) is bool)
+        && (!('noOtherSide' in changed) || data.get('noOtherSide', false) is bool)
+        && (!('notInvoicePayment' in changed) || data.get('notInvoicePayment', false) is bool)
+        && (!('notTransferWith' in changed) || isTextList(data.get('notTransferWith', []), 100, 128))
+        && (!('invoicePaymentIds' in changed) || isTextList(data.get('invoicePaymentIds', []), 20, 128))
+        && (!('invoiceIds' in changed) || isTextList(data.get('invoiceIds', []), 20, 128))
+        && (!('notInvoiceMatch' in changed) || isTextList(data.get('notInvoiceMatch', []), 100, 136))
+        && (!('createdAt' in changed) || data.get('createdAt', null) == null || data.createdAt is int);
     }
 
-    // A category's other fields aren't checked (they never were); its GST/HST treatment is one of three.
-    function isValidCategory(data) {
-      return data.get('hst', null) == null || data.hst in ['taxable', 'zero-rated', 'exempt'];
+    // The latest balance a statement stated, kept on an account (BalanceAnchor).
+    function isValidBalanceAnchor(m) {
+      return m is map
+        && m.keys().hasOnly(['cents', 'date', 'source'])
+        && m.cents is number
+        && isDate(m.date)
+        && m.source in ['ofx', 'pdf'];
     }
 
-    // The user's GST/HST registration (the profile's hst): unset fields are null or left out.
+    // An account's CSV column settings (ImportProfile and its CsvMapping): the layout's signature (at most
+    // MAX_IMPORT_SIGNATURE_LENGTH) and which columns hold what (at most MAX_DESCRIPTION_COLUMNS for the description).
+    function isValidImportProfile(m) {
+      return m is map
+        && m.keys().hasOnly(['signature', 'mapping'])
+        && m.signature is string && m.signature.size() <= 2000
+        && m.mapping is map
+        && m.mapping.keys().hasOnly(['hasHeader', 'dateColumn', 'dateFormat', 'descriptionColumns', 'amountMode',
+          'amountColumn', 'debitColumn', 'creditColumn', 'invertAmounts'])
+        && m.mapping.get('hasHeader', false) is bool
+        && m.mapping.get('invertAmounts', false) is bool
+        && m.mapping.get('dateColumn', 0) is number
+        && m.mapping.get('amountColumn', 0) is number
+        && m.mapping.get('debitColumn', 0) is number
+        && m.mapping.get('creditColumn', 0) is number
+        && (m.mapping.get('dateFormat', null) == null || (m.mapping.dateFormat is string && m.mapping.dateFormat.size() <= 10))
+        && (m.mapping.get('amountMode', null) == null || m.mapping.amountMode in ['single', 'split'])
+        && isTextList(m.mapping.get('descriptionColumns', []), 50, 6);
+    }
+
+    // An account (Account).
+    function isValidAccount(data, changed) {
+      return changed.hasOnly(['name', 'institution', 'type', 'currency', 'balanceCents', 'balanceUpdatedAt',
+          'importProfile', 'accountNumberLast4', 'businessId', 'balanceAnchor', 'createdAt'])
+        && (!('name' in changed) || isName(data.name))
+        && (!('institution' in changed) || isName(data.institution))
+        && (!('type' in changed)
+          || data.type in ['chequing', 'savings', 'credit', 'cash', 'tfsa', 'rrsp', 'fhsa', 'investment', 'loan', 'other'])
+        && (!('currency' in changed) || data.currency in ['CAD', 'USD'])
+        && (!('balanceCents' in changed) || data.balanceCents is number)
+        && (!('balanceUpdatedAt' in changed) || data.get('balanceUpdatedAt', null) == null || data.balanceUpdatedAt is number)
+        && (!('importProfile' in changed) || data.get('importProfile', null) == null || isValidImportProfile(data.importProfile))
+        && (!('accountNumberLast4' in changed) || data.get('accountNumberLast4', null) == null
+          || (data.accountNumberLast4 is string && data.accountNumberLast4.size() <= 4))
+        && (!('businessId' in changed) || isIdOrNull(data.get('businessId', null)))
+        && (!('balanceAnchor' in changed) || data.get('balanceAnchor', null) == null || isValidBalanceAnchor(data.balanceAnchor))
+        && (!('createdAt' in changed) || data.createdAt is number);
+    }
+
+    // A category (Category): its name, group, monthly limit and order, a business category's T2125 line (the
+    // form's line number, its kind and the share deductible) and its GST/HST treatment, one of three.
+    function isValidCategory(data, changed) {
+      return changed.hasOnly(['name', 'group', 'monthlyLimitCents', 'order', 't2125', 'hst'])
+        && (!('name' in changed) || isName(data.name))
+        && (!('group' in changed) || data.group in ['income', 'needs', 'wants', 'savings', 'transfer', 'business'])
+        && (!('monthlyLimitCents' in changed) || data.get('monthlyLimitCents', null) == null || data.monthlyLimitCents is number)
+        && (!('order' in changed) || data.order is number)
+        && (!('t2125' in changed) || data.get('t2125', null) == null || (data.t2125 is map
+          && data.t2125.keys().hasOnly(['line', 'kind', 'deductiblePercent'])
+          && data.t2125.get('line', '') is string && data.t2125.get('line', '').size() <= 10
+          && data.t2125.get('kind', null) in [null, 'income', 'expense', 'capital']
+          && (data.t2125.get('deductiblePercent', null) == null || data.t2125.deductiblePercent is number)))
+        && (!('hst' in changed) || data.get('hst', null) in [null, 'taxable', 'zero-rated', 'exempt']);
+    }
+
+    // A learned rule (Rule): the merchant text to look for (from a description, so at most MAX_DESCRIPTION_LENGTH)
+    // and the category it files. Always written whole.
+    function isValidRule(data) {
+      return data.keys().hasAll(['pattern', 'categoryId', 'createdAt'])
+        && data.keys().hasOnly(['pattern', 'categoryId', 'createdAt'])
+        && data.pattern is string && data.pattern.size() <= 500
+        && isId(data.categoryId)
+        && data.createdAt is number;
+    }
+
+    // The user's GST/HST registration (the profile's hst): unset fields are null or left out. itcSource (where
+    // the return's input tax credits come from: 'estimate' or 'receipts') is written by the tax-correctness PR.
     function isValidHst(m) {
       return m is map
-        && m.keys().hasOnly(['registered', 'method', 'quickRate', 'period', 'registeredFrom'])
+        && m.keys().hasOnly(['registered', 'method', 'quickRate', 'period', 'registeredFrom', 'itcSource'])
         && m.registered is bool
+        && m.get('itcSource', null) in [null, 'estimate', 'receipts']
         && (m.get('method', null) == null || m.method in ['regular', 'quick'])
         && (m.get('quickRate', null) == null || m.quickRate in ['services', 'goods'])
         && (m.get('period', null) == null || m.period in ['annual', 'quarterly'])
@@ -57,28 +202,36 @@ service cloud.firestore {
           || (data.taxSavingsAccountId is string && data.taxSavingsAccountId.size() <= 100));
     }
 
-    // The merchants the user said aren't recurring (the Plan tab), by merchant key: a list of at most 200
-    // (MAX_DISMISSED_RECURRING). Rules can't look inside a list, so its items aren't checked to be strings.
+    // The merchants the user said aren't recurring (the Plan tab), by merchant key (the first words of a
+    // description, so at most MAX_DESCRIPTION_LENGTH): a list of at most 200 (MAX_DISMISSED_RECURRING).
     function isValidDismissedRecurring(data) {
-      return data.get('dismissedRecurring', null) == null
-        || (data.dismissedRecurring is list && data.dismissedRecurring.size() <= 200);
+      return data.get('dismissedRecurring', null) == null || isTextList(data.dismissedRecurring, 200, 500);
     }
 
     // Invoice payments the user said need no deposit found (the Invoices screen), as `<businessId>:<id>`: at
-    // most 500 (MAX_DISMISSED_PAYMENT_CHECKS). As above, the items aren't checked to be strings.
+    // most 500 (MAX_DISMISSED_PAYMENT_CHECKS), each two IDs and a colon.
     function isValidDismissedPaymentChecks(data) {
-      return data.get('dismissedPaymentChecks', null) == null
-        || (data.dismissedPaymentChecks is list && data.dismissedPaymentChecks.size() <= 500);
+      return data.get('dismissedPaymentChecks', null) == null || isTextList(data.dismissedPaymentChecks, 500, 257);
     }
 
-    // The user's businesses (the profile's businesses): a list of at most 20 (MAX_BUSINESSES), each a map
-    // whose revenue basis, when set, is 'cash' or 'invoices', and the first year on it, when set, a fiscal
-    // year's first day ("YYYY-01-01"). Its other fields aren't checked (they never were). Rules can't loop
-    // over a list, so each place is checked by its index; past the end, there's none.
+    // Business expenses the user said are expenses, not capital (the Business tab's "Capital or expense?"), by
+    // stored transaction ID: at most 500 (MAX_DISMISSED_CAPITAL_CHECKS, from the tax-correctness PR).
+    function isValidDismissedCapitalChecks(data) {
+      return data.get('dismissedCapitalChecks', null) == null || isTextList(data.dismissedCapitalChecks, 500, 128);
+    }
+
+    // The user's businesses (the profile's businesses): a list of at most 10 (MAX_BUSINESSES), each a map with
+    // its ID and name (strings, at most 228 characters together: an ID and MAX_NAME_LENGTH), when invoice sync's
+    // secret was last made, and its revenue basis: 'cash' or 'invoices', and the first year on it, when set, a
+    // fiscal year's first day ("YYYY-01-01"). gstRegistered is no longer written (the registration is the
+    // profile's hst), but an older business may still hold it. Rules can't loop over a list, so each place is
+    // checked by its index; past the end, there's none. Checking more of each, or more of them, would take the
+    // write past the 1,000 expressions a rule may evaluate (tests/rules has one at the cap).
     function isValidBusiness(b) {
-      return b is map && (b.get('revenueBasis', null) == null || b.revenueBasis in ['cash', 'invoices'])
-        && (b.get('revenueBasisFrom', null) == null
-          || (b.revenueBasisFrom is string && b.revenueBasisFrom.matches('^[0-9]{4}-01-01$')));
+      return b.keys().hasOnly(['id', 'name', 'webhookSecretAt', 'revenueBasis', 'revenueBasisFrom', 'gstRegistered'])
+        && (b.id + b.name).size() <= 228
+        && b.get('revenueBasis', null) in [null, 'cash', 'invoices']
+        && (b.get('revenueBasisFrom', null) == null || b.revenueBasisFrom.matches('^[0-9]{4}-01-01$'));
     }
 
     function isValidBusinessAt(list, i) {
@@ -87,17 +240,12 @@ service cloud.firestore {
 
     function isValidBusinesses(data) {
       return data.get('businesses', null) == null
-        || (data.businesses is list && data.businesses.size() <= 20
+        || (data.businesses is list && data.businesses.size() <= 10
           && isValidBusinessAt(data.businesses, 0) && isValidBusinessAt(data.businesses, 1)
           && isValidBusinessAt(data.businesses, 2) && isValidBusinessAt(data.businesses, 3)
           && isValidBusinessAt(data.businesses, 4) && isValidBusinessAt(data.businesses, 5)
           && isValidBusinessAt(data.businesses, 6) && isValidBusinessAt(data.businesses, 7)
-          && isValidBusinessAt(data.businesses, 8) && isValidBusinessAt(data.businesses, 9)
-          && isValidBusinessAt(data.businesses, 10) && isValidBusinessAt(data.businesses, 11)
-          && isValidBusinessAt(data.businesses, 12) && isValidBusinessAt(data.businesses, 13)
-          && isValidBusinessAt(data.businesses, 14) && isValidBusinessAt(data.businesses, 15)
-          && isValidBusinessAt(data.businesses, 16) && isValidBusinessAt(data.businesses, 17)
-          && isValidBusinessAt(data.businesses, 18) && isValidBusinessAt(data.businesses, 19));
+          && isValidBusinessAt(data.businesses, 8) && isValidBusinessAt(data.businesses, 9));
     }
 
     // The receipt log's categories (the profile's receiptCategories, receipt-log.ts): at most 9
@@ -125,6 +273,34 @@ service cloud.firestore {
           && isValidReceiptCategoryAt(data.receiptCategories, 8));
     }
 
+    // The profile (Profile): the user's name, the other names their bank shows for them (at most MAX_OWN_NAMES,
+    // each a name), monthly pay and 50/30/20 targets, when links to deleted transactions were last freed
+    // (transferLinksCheckedAt, from the transaction-integrity PR), and the parts checked above. A merging write
+    // can make it from any of these, so none is required.
+    function isValidProfile(data, changed) {
+      return changed.hasOnly(['displayName', 'monthlyIncomeCents', 'targets', 'ownNames', 'businesses', 'hst',
+          'taxSetAsidePercent', 'taxSavingsAccountId', 'dismissedRecurring', 'dismissedPaymentChecks',
+          'dismissedCapitalChecks', 'receiptCategories', 'transferLinksCheckedAt', 'createdAt'])
+        && (!('displayName' in changed) || isName(data.displayName))
+        && (!('monthlyIncomeCents' in changed) || data.get('monthlyIncomeCents', null) == null || data.monthlyIncomeCents is number)
+        && (!('targets' in changed) || (data.targets is map
+          && data.targets.keys().hasOnly(['needs', 'wants', 'savings'])
+          && data.targets.get('needs', 0) is number
+          && data.targets.get('wants', 0) is number
+          && data.targets.get('savings', 0) is number))
+        && (!('ownNames' in changed) || data.get('ownNames', null) == null || isTextList(data.ownNames, 10, 100))
+        && (!('hst' in changed) || data.get('hst', null) == null || isValidHst(data.hst))
+        && (!('taxSetAsidePercent' in changed || 'taxSavingsAccountId' in changed) || isValidTaxSetAside(data))
+        && (!('dismissedRecurring' in changed) || isValidDismissedRecurring(data))
+        && (!('dismissedPaymentChecks' in changed) || isValidDismissedPaymentChecks(data))
+        && (!('dismissedCapitalChecks' in changed) || isValidDismissedCapitalChecks(data))
+        && (!('transferLinksCheckedAt' in changed) || data.get('transferLinksCheckedAt', null) == null
+          || data.transferLinksCheckedAt is number)
+        && (!('businesses' in changed) || isValidBusinesses(data))
+        && (!('receiptCategories' in changed) || isValidReceiptCategories(data))
+        && (!('createdAt' in changed) || data.createdAt is number);
+    }
+
     // One paper receipt in the log: a year, a category and a positive amount in cents (under $1,000,000).
     function isValidReceiptLogEntry(d) {
       return d.keys().hasAll(['year', 'categoryId', 'cents', 'createdAt'])
@@ -141,19 +317,20 @@ service cloud.firestore {
         && m.keys().hasOnly(['balanceCents', 'balanceUpdatedAt', 'balanceAnchor', 'accountNumberLast4'])
         && (!('balanceCents' in m) || m.balanceCents is int)
         && (m.get('balanceUpdatedAt', null) == null || m.balanceUpdatedAt is int)
-        && (m.get('balanceAnchor', null) == null || m.balanceAnchor is map)
-        && (m.get('accountNumberLast4', null) == null || m.accountNumberLast4 is string);
+        && (m.get('balanceAnchor', null) == null || isValidBalanceAnchor(m.balanceAnchor))
+        && (m.get('accountNumberLast4', null) == null
+          || (m.accountNumberLast4 is string && m.accountNumberLast4.size() <= 4));
     }
 
     function isValidImport(data) {
       return data.keys().hasOnly(['accountId', 'format', 'fileName', 'count', 'from', 'to', 'createdAt', 'accountChange', 'statementBalance'])
-        && data.accountId is string
+        && isId(data.accountId)
         && data.format in ['csv', 'ofx', 'pdf']
         && data.fileName is string
         && data.fileName.size() <= 120
         && data.count is int
-        && data.from is string
-        && data.to is string
+        && isDate(data.from)
+        && isDate(data.to)
         && data.createdAt is int
         && (!('accountChange' in data) || (data.accountChange is map
           && data.accountChange.keys().hasOnly(['before', 'after'])
@@ -163,7 +340,7 @@ service cloud.firestore {
         && (!('statementBalance' in data) || (data.statementBalance is map
           && data.statementBalance.keys().hasOnly(['cents', 'date', 'openingCents'])
           && data.statementBalance.cents is int
-          && data.statementBalance.date is string
+          && isDate(data.statementBalance.date)
           && (!('openingCents' in data.statementBalance) || data.statementBalance.openingCents is int)));
     }
 
@@ -175,33 +352,33 @@ service cloud.firestore {
     }
 
     match /users/{uid} {
-      // The profile's other fields aren't checked (they never were); its GST/HST registration, tax set-aside,
-      // dismissed recurring merchants, dismissed payment checks, businesses' revenue basis and receipt categories are.
       allow read, delete: if isOwner(uid);
-      allow create, update: if isOwner(uid)
-        && (request.resource.data.get('hst', null) == null || isValidHst(request.resource.data.hst))
-        && isValidTaxSetAside(request.resource.data)
-        && isValidDismissedRecurring(request.resource.data)
-        && isValidDismissedPaymentChecks(request.resource.data)
-        && isValidBusinesses(request.resource.data)
-        && isValidReceiptCategories(request.resource.data);
+      allow create, update: if isOwner(uid) && isValidProfile(request.resource.data, changedKeys());
 
       match /transactions/{transactionId} {
         allow read, delete: if isOwner(uid);
-        allow create, update: if isOwner(uid) && isValidTransaction(request.resource.data);
+        allow create, update: if isOwner(uid) && isValidTransaction(request.resource.data, changedKeys());
       }
 
+      // A new account has every field the app has always written.
       match /accounts/{accountId} {
-        allow read, write: if isOwner(uid);
+        allow read, delete: if isOwner(uid);
+        allow create: if isOwner(uid) && isValidAccount(request.resource.data, changedKeys())
+          && request.resource.data.keys().hasAll(['name', 'institution', 'type', 'currency', 'balanceCents', 'createdAt']);
+        allow update: if isOwner(uid) && isValidAccount(request.resource.data, changedKeys());
       }
 
+      // Saved with a merging write, so a new category (one of the defaults, or the user's) has its name and group.
       match /categories/{categoryId} {
         allow read, delete: if isOwner(uid);
-        allow create, update: if isOwner(uid) && isValidCategory(request.resource.data);
+        allow create: if isOwner(uid) && isValidCategory(request.resource.data, changedKeys())
+          && request.resource.data.keys().hasAll(['name', 'group']);
+        allow update: if isOwner(uid) && isValidCategory(request.resource.data, changedKeys());
       }
 
       match /rules/{ruleId} {
-        allow read, write: if isOwner(uid);
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid) && isValidRule(request.resource.data);
       }
 
       // users/{uid}/meta/* (the readReceipt function's daily count) has no rule on purpose: only the
@@ -213,8 +390,12 @@ service cloud.firestore {
         allow read, delete: if isOwner(uid);
         allow create: if isOwner(uid)
           && request.resource.data.keys().hasOnly(['transactionId', 'path', 'contentType', 'status', 'createdAt'])
+          && request.resource.data.keys().hasAll(['transactionId', 'path', 'contentType', 'status', 'createdAt'])
+          && isId(request.resource.data.transactionId)
           && request.resource.data.path == 'users/' + uid + '/receipts/' + receiptId
-          && request.resource.data.status == 'pending';
+          && request.resource.data.contentType in ['image/jpeg', 'image/png', 'image/webp', 'application/pdf']
+          && request.resource.data.status == 'pending'
+          && request.resource.data.createdAt is int;
       }
 
       // Invoice sync (Phase 8a). Invoices and the payments recorded on them come only from the invoiceWebhook
