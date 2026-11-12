@@ -147,6 +147,16 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
     }
   };
 
+  /**
+   * Whether the other side of a transfer linked in space `key` is in a space the user can read. In their own spaces it
+   * is (refuseLinkAcross). In a business shared with them, only when the row says it's in a business open to them
+   * (transferOwner): one in the owner's own money (null) or in a business they aren't in can't be read, so it would
+   * look gone, and freeing it would unlink the owner's draws and contributions, by a bookkeeper (an accountant's write
+   * is refused). Unset there, it's unknown, and left alone too.
+   */
+  const otherSideReadable = (key: SpaceKey, t: Pick<Transaction, 'transferOwner'>) =>
+    ownSpace(key) || (typeof t.transferOwner === 'string' && spaces.has(t.transferOwner));
+
   // Where each thing is, from what the watches and reads have shown, for routing writes to its space.
   const txSpace = new Map<string, SpaceKey>();
   const accountSpace = new Map<string, SpaceKey>();
@@ -370,8 +380,8 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
   }
 
   /** Every space's answer to a one-off read of rows, less the user's old copies, merged by ID (as watchTransactions). */
-  async function readRows(read: (store: SpaceStore) => Promise<Transaction[]>): Promise<Transaction[]> {
-    const found = await Promise.all(keys.map(async (key) => [key, await read(storeOf(key))] as const));
+  async function readRows(read: (store: SpaceStore, key: SpaceKey) => Promise<Transaction[]>): Promise<Transaction[]> {
+    const found = await Promise.all(keys.map(async (key) => [key, await read(storeOf(key), key)] as const));
     const legacy = layout === 2 && spaces.size ? legacyOf((await readEach<Account[]>((s, cb) => s.watchAccounts(cb))).get(PERSONAL) ?? []) : new Set<string>();
     const { rows, spaceOf } = mergeById(withoutOwn(withoutLegacy(new Map(found), legacy)));
     indexTransactions(spaceOf, rows);
@@ -433,7 +443,9 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
     },
     getTransactionsOn: (dates) => readRows((s) => s.getTransactionsOn(dates)),
     getTransactionsById: (ids) => readRows((s) => s.getTransactionsById(ids)),
-    getLinkedTransactions: () => readRows((s) => s.getLinkedTransactions()),
+    // Only the linked rows whose other side the user can read (otherSideReadable): freeDanglingTransferLinks takes a
+    // partner it can't find for one that's gone, and frees the row.
+    getLinkedTransactions: () => readRows(async (s, key) => (await s.getLinkedTransactions()).filter((t) => otherSideReadable(key, t))),
 
     async saveAccount({ id, ...data }) {
       if (!id) {
@@ -484,8 +496,11 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
     async saveRule(pattern, categoryId, side, businessId) {
       await storeOf(layout === 2 ? spaceForBusiness(businessId) : PERSONAL).saveRule(pattern, categoryId, side);
     },
-    async deleteRule(id) {
-      const where = [...(ruleSpaces.get(id) ?? [PERSONAL])].filter((k) => k === PERSONAL || spaces.has(k));
+    async deleteRule(id, businessId) {
+      if (businessId !== undefined) return storeOf(layout === 2 ? spaceForBusiness(businessId) : PERSONAL).deleteRule(id);
+      // Only from the user's own spaces. A business's rule IDs are the same in every business (business--staples), so
+      // the user's own rule would take the one with that ID in a business they keep the books for, which is its owner's.
+      const where = [...(ruleSpaces.get(id) ?? [PERSONAL])].filter((k) => k === PERSONAL || (spaces.has(k) && ownSpace(k)));
       await Promise.all((where.length ? where : [PERSONAL]).map((key) => storeOf(key).deleteRule(id)));
     },
 

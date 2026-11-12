@@ -188,6 +188,29 @@ it('hands a business on to a member: the old owner stays as a bookkeeper, and it
   expect(await outcome(lee.call('transferOwnership', { businessId: id, uid: kim.uid }))).toBe('functions/failed-precondition');
   await env.withSecurityRulesDisabled((ctx) => deleteDoc(oldCopy(ctx)));
 
+  // Not while money on its accounts is filed as Lee's own or another business's, whole or in part: it would become
+  // Kim's. Rows filed to it, or following their account, don't count; each one counts once.
+  const row = (ctx: { firestore(): unknown }, rowId: string) => doc(ctx.firestore() as unknown as Firestore, `businesses/${id}/transactions/${rowId}`);
+  const part = (amountCents: number, businessId?: string | null) => ({ amountCents, categoryId: null, ...(businessId !== undefined && { businessId }) });
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await setDoc(row(ctx, 'paper'), tx);
+    await setDoc(row(ctx, 'ink'), { ...tx, businessId: id, splits: [part(-60), part(-40, id)] });
+    await setDoc(row(ctx, 'rent'), { ...tx, businessId: null, splits: [part(-60), part(-40, null)] });
+    await setDoc(row(ctx, 'gift'), { ...tx, businessId: 'other-business' });
+    await setDoc(row(ctx, 'lunch'), { ...tx, splits: [part(-60), part(-40, null)] });
+  });
+  const refused = await lee.call('transferOwnership', { businessId: id, uid: kim.uid }).then(
+    () => null,
+    (e: { code?: string; message?: string }) => e
+  );
+  expect(refused).toEqual(expect.objectContaining({ code: 'functions/failed-precondition', message: expect.stringMatching(/^3 transactions on Studio’s accounts are filed/) }));
+  expect((await business(id)).ownerUid).toBe(lee.uid);
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await updateDoc(row(ctx, 'rent'), { businessId: id, splits: deleteField() });
+    await updateDoc(row(ctx, 'gift'), { businessId: id });
+    await updateDoc(row(ctx, 'lunch'), { splits: [part(-60), part(-40, id)] });
+  });
+
   await lee.call('transferOwnership', { businessId: id, uid: kim.uid });
   const after = await business(id);
   expect(after).toEqual(expect.objectContaining({ ownerUid: kim.uid, ownerName: 'Kim', ownerNames: ['Kim', 'Kimberly Ho'], hst: null }));

@@ -792,6 +792,33 @@ export const transferOwnership = onCall(MEMBER_OPTIONS, async (request) => {
     if (roleIn(business, uid) !== 'owner') throw new HttpsError('permission-denied', 'Only the business’s owner can hand it on.');
     if (business.get('status') !== 'active') throw new HttpsError('failed-precondition', 'That business isn’t ready yet.');
     if (!roleIn(business, target)) throw new HttpsError('failed-precondition', 'Only a member can become the owner: invite them first.');
+    // Money on the business's accounts filed as the owner's own (businessId null: rent paid from the business's
+    // chequing) or another of their businesses', whole or as split parts, says only "the owner's", not whose: handed
+    // on, it would leave the old owner's budget and forecast and land in the new owner's. So it's refused, before
+    // anything changes, until it's re-filed to the business. A row with no businessId follows its account, and is the
+    // business's; != leaves out null and unset, which the first count and the split check cover.
+    const transactions = db.collection(`businesses/${businessId}/transactions`);
+    const [own, other, split] = await Promise.all([
+      tx.get(transactions.where('businessId', '==', null).count()),
+      tx.get(transactions.where('businessId', '!=', businessId).count()),
+      tx.get(transactions.where('splits', '!=', null).select('businessId', 'splits')),
+    ]);
+    const elsewhere = (tag: unknown) => tag === null || (typeof tag === 'string' && tag !== businessId);
+    const splitElsewhere = split.docs.filter((d) => {
+      const tag: unknown = d.get('businessId');
+      const parts: unknown = d.get('splits');
+      // A row filed elsewhere is counted already; a part with no businessId is filed as its row is.
+      return !elsewhere(tag) && Array.isArray(parts) && parts.some((p) => !!p && typeof p === 'object' && elsewhere((p as { businessId?: unknown }).businessId));
+    }).length;
+    const misfiled = own.data().count + other.data().count + splitElsewhere;
+    if (misfiled) {
+      const name = String(business.get('name') ?? '') || 'this business';
+      const one = misfiled === 1;
+      throw new HttpsError(
+        'failed-precondition',
+        `${misfiled} transaction${one ? '' : 's'} on ${name}’s accounts ${one ? 'is' : 'are'} filed, whole or in part, as your own money or another business’s. Re-file ${one ? 'it' : 'them'} to ${name} first (“Belongs to”), then hand it on.`
+      );
+    }
     const owned = await tx.get(db.collection('businesses').where('ownerUid', '==', target));
     if (owned.docs.filter((d) => d.get('status') === 'active').length >= MAX_BUSINESSES) throw new HttpsError('resource-exhausted', `They already own ${MAX_BUSINESSES} businesses, the most for one person.`);
     const name = String(profile.get('displayName') ?? '') || String(business.get(`members.${target}.name`) ?? '');

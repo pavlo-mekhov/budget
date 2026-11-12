@@ -298,8 +298,9 @@ export function FinanceProvider({ children }: PropsWithChildren) {
 
   // Once per account: free the transfer sides still linked to rows an undone import or a deleted account took
   // with it, before those freed their other side. Through the merged store, so every space the user can open is
-  // checked in one go (the profile's mark is the user's). It reads from the server, so offline it fails, and the
-  // next start tries again.
+  // checked in one go (the profile's mark is the user's); in a business shared with them, only the rows whose other
+  // side they can read (merged-store's getLinkedTransactions), as one they can't would look gone. It reads from the
+  // server, so offline it fails, and the next start tries again.
   const linksCheckedFor = useRef<FinanceStore | null>(null);
   useEffect(() => {
     if (!store || !profile || !categories || profile.transferLinksCheckedAt || linksCheckedFor.current === store) return;

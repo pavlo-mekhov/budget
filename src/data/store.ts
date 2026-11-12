@@ -62,7 +62,12 @@ export interface FinanceStore {
    * `businessId`, learned from that business's money: on layout 2 it's kept in the business's space.
    */
   saveRule(pattern: string, categoryId: string, side: RuleSide, businessId?: string | null): Promise<void>;
-  deleteRule(id: string): Promise<void>;
+  /**
+   * With `businessId` (null: the user's own), from the space saveRule keeps that business's rules in, as taking back
+   * a rule just learned does. Without, from every one of the user's own spaces it's in (Settings), never a business
+   * shared with them: a business's rule IDs are the same in every business.
+   */
+  deleteRule(id: string, businessId?: string | null): Promise<void>;
 
   /**
    * Insert transactions, skipping IDs that already exist. With `batch`, the ones added are recorded

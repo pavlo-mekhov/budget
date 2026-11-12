@@ -254,6 +254,21 @@ describe('createMergedStore: writes go to the thing’s space', () => {
     expect(rules.get('acme')).toHaveLength(1);
   });
 
+  it('deletes a rule from the user’s own spaces only, unless told which business’s it is', async () => {
+    // A business's rule IDs are the same in every business: the user's own Acme and Beta, which they keep the books for.
+    const { root } = await setup();
+    await root.spaceFor('acme').saveRule('STAPLES', 'biz-office', 'business');
+    await root.spaceFor('beta').saveRule('STAPLES', 'biz-office', 'business');
+    const store = merged(root, ['acme', 'beta'], { beta: 'editor' });
+    await latest(store.watchRulesBySpace);
+    await store.deleteRule('business--staples');
+    expect(await latest<Rule[]>(root.spaceFor('acme').watchRules)).toEqual([]);
+    expect((await latest<Rule[]>(root.spaceFor('beta').watchRules)).map((r) => r.id)).toEqual(['business--staples']);
+    // Taking back a rule just learned from Beta's money deletes it there.
+    await store.deleteRule('business--staples', 'beta');
+    expect(await latest<Rule[]>(root.spaceFor('beta').watchRules)).toEqual([]);
+  });
+
   it('moves an account to the space of its new owner, with its rows', async () => {
     const { root, store, rows } = await setup();
     await latest(store.watchAccounts);
@@ -386,6 +401,23 @@ describe('createMergedStore: writes across spaces', () => {
       ['sale', 5000],
     ]);
     expect((await store.getLinkedTransactions()).map((t) => t.id).sort()).toEqual(['pay', 'sale']);
+  });
+
+  it('frees no link in a business shared with the user whose other side they can’t read', async () => {
+    const { root } = await setup({ transactions: [row('pay', 'chq', 300, { transferId: 'gone' })] });
+    // Beta is shared with the user as its bookkeeper. Its draw's other side is in its owner's own money; the move's
+    // in Acme, which the user opens; the old row's, unknown.
+    await root.spaceFor('beta').putTransaction(row('draw', 'beta-chq', -5000, { transferId: 'owners-own', transferOwner: null }));
+    await root.spaceFor('beta').putTransaction(row('move', 'beta-chq', -700, { transferId: 'acme-gone', transferOwner: 'acme' }));
+    await root.spaceFor('beta').putTransaction(row('old', 'beta-chq', -100, { transferId: 'somewhere' }));
+    const store = merged(root, ['acme', 'beta'], { beta: 'editor' });
+    expect((await store.getLinkedTransactions()).map((t) => t.id).sort()).toEqual(['move', 'pay']);
+    const categories = mergeCategories(await latest<Map<string, Category[]>>(store.watchCategoriesBySpace));
+    expect(await freeDanglingTransferLinks(store, categories)).toBe(2);
+    expect((await root.spaceFor('beta').getTransaction('draw'))?.transferId).toBe('owners-own');
+    expect((await root.spaceFor('beta').getTransaction('old'))?.transferId).toBe('somewhere');
+    expect((await root.spaceFor('beta').getTransaction('move'))?.transferId).toBeNull();
+    expect((await root.personal.getTransaction('pay'))?.transferId).toBeNull();
   });
 
   it('updates rows in several spaces in one write', async () => {

@@ -17,7 +17,7 @@ export async function undoRule(
   businessId?: string | null
 ) {
   if (replaced) await store.saveRule(replaced.pattern, replaced.categoryId, side, businessId);
-  else await store.deleteRule(ruleId(pattern, side));
+  else await store.deleteRule(ruleId(pattern, side), businessId);
   const byCategory = new Map<string | null, string[]>();
   for (const t of refiled) byCategory.set(t.categoryId, [...(byCategory.get(t.categoryId) ?? []), t.id]);
   for (const [categoryId, ids] of byCategory) await store.recategorize(ids, categoryId);

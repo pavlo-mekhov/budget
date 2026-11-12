@@ -636,15 +636,19 @@ function CategoryForm({ category, visible, nextOrder, groups, onClose, onDelete 
 }
 
 function RulesCard() {
-  const { categoriesById, store } = useFinance();
+  const { categoriesById, store, roleOf } = useFinance();
   const rules = useRules();
   const copiesOf = useRuleCopies();
   const undo = useUndo();
-  const sorted = [...rules].sort((a, b) => a.pattern.localeCompare(b.pattern));
+  // The user's own rules: their personal ones and those of the businesses they own, the only ones the store deletes.
+  // A business shared with them keeps its rules (its owner's), which an accountant can't delete and a bookkeeper
+  // shouldn't from here, where one row stands for every copy of a rule ID.
+  const ownCopiesOf = (id: string) => copiesOf(id).filter(({ businessId }) => businessId === null || roleOf(businessId) === 'owner');
+  const sorted = rules.filter((r) => ownCopiesOf(r.id).length > 0).sort((a, b) => a.pattern.localeCompare(b.pattern));
   // One tap deletes; Undo saves it again, on the side its category is on (as the editor saved it), in each space
   // it was deleted from.
   const remove = (r: Rule) => {
-    const copies = copiesOf(r.id);
+    const copies = ownCopiesOf(r.id);
     store.deleteRule(r.id).catch(() => undefined);
     undo({
       message: `Deleted the rule for ${r.pattern}`,
