@@ -96,6 +96,16 @@ describe('a mirror', () => {
     await assertSucceeds(updateDoc(space(OWNER, 'transactions/t1'), { categoryId: 'biz-office' }));
   });
 
+  it('can’t be faked by its fields: no client sets mirrorOf, currency or the mirror source on any row', async () => {
+    await assertFails(updateDoc(space(OWNER, 'transactions/t1'), { mirrorOf: { uid: EDITOR, transactionId: 'p1' } }));
+    await assertFails(setDoc(space(EDITOR, 'transactions/t2'), tx({ currency: 'USD' })));
+    const own = doc(db(EDITOR), `users/${EDITOR}/transactions/p1`);
+    await assertFails(updateDoc(own, { mirrorOf: { uid: OWNER, transactionId: 'x' } }));
+    await assertFails(updateDoc(own, { source: 'mirror' }));
+    await assertFails(updateDoc(own, { currency: 'USD' }));
+    await assertSucceeds(updateDoc(own, { notes: 'still theirs to edit' }));
+  });
+
   it('leaves the payer’s own row closed to the business’s other members', async () => {
     await assertSucceeds(getDoc(doc(db(EDITOR), `users/${EDITOR}/transactions/p1`)));
     for (const uid of [OWNER, VIEWER]) await assertFails(getDoc(doc(db(uid), `users/${EDITOR}/transactions/p1`)));

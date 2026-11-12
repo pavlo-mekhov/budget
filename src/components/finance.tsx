@@ -13,6 +13,7 @@ import { editedBalanceCents, editedBalanceToSave, editedBalanceUpdatedAt } from 
 import { normalizePattern, rulePatternFor } from '@/lib/categorize';
 import { addDays, addMonths, formatDay, formatMonth, monthKey, parseDate, todayISO } from '@/lib/dates';
 import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
+import { rowCurrency } from '@/lib/mirrors';
 import { centsToInput, formatMoney, parseUserMoney } from '@/lib/money';
 import { businessOf, categoryFitsOwner, categoryGroupsFor, ownerPatch, ruleId, rowsToRefile, ruleSide } from '@/lib/business';
 import { accountEditable, moveTargets, ownerChoices, READ_ONLY_NOTE } from '@/lib/members';
@@ -147,7 +148,7 @@ export function TransactionRow({ transaction, onPress, showDate }: { transaction
       onHoverIn={() => setHovered(true)}
       onHoverOut={() => setHovered(false)}
       accessibilityRole="button"
-      accessibilityLabel={`${transaction.description}, ${formatMoney(transaction.amountCents, { currency: account?.currency })}, ${formatDay(transaction.date)}. Edit`}
+      accessibilityLabel={`${transaction.description}, ${formatMoney(transaction.amountCents, { currency: rowCurrency(transaction, accountsById) })}, ${formatDay(transaction.date)}. Edit`}
       style={[styles.row, hovered && { backgroundColor: theme.backgroundElement }]}>
       {isWide ? (
         <>
@@ -177,7 +178,7 @@ export function TransactionRow({ transaction, onPress, showDate }: { transaction
         </View>
       )}
       <ThemedText tabular style={[styles.colAmount, isIncome && { color: theme.positive }, { fontWeight: 600 }]}>
-        {formatMoney(transaction.amountCents, { currency: account?.currency, signed: isIncome })}
+        {formatMoney(transaction.amountCents, { currency: rowCurrency(transaction, accountsById), signed: isIncome })}
       </ThemedText>
     </Pressable>
   );

@@ -1,6 +1,7 @@
 import { businessOf } from './business';
 import { matchesPattern } from './categorize';
 import { BUSINESS_CATEGORIES, FOREIGN_SOFTWARE_KEYWORDS } from './defaults';
+import { rowCurrency } from './mirrors';
 import type { ReceiptResult } from './receipts';
 import { invoiceBasis, invoiceBasisIds, invoiceRowId, invoicesIn, isInvoicePayment, isUnconfirmedPayment, withUnconfirmedPayments } from './revenue-basis';
 import { partOf } from './splits';
@@ -214,7 +215,7 @@ export function hstRows(
       result.unconfirmed.push({ id: t.id, date: t.date, businessId, amountCents: t.amountCents });
       continue;
     }
-    const currency = accountsById.get(t.accountId)?.currency ?? 'CAD';
+    const currency = rowCurrency(t, accountsById);
     if (currency !== 'CAD') {
       result.otherCurrencies.push({ id: t.id, date: t.date, businessId, currency, amountCents: t.amountCents });
       continue;
@@ -497,7 +498,7 @@ export function smallSupplier(
 
   for (const t of transactions) {
     const quarter = quarterOf(t.date);
-    if (!totals.has(quarter) || t.transferId || (accountsById.get(t.accountId)?.currency ?? 'CAD') !== 'CAD') continue;
+    if (!totals.has(quarter) || t.transferId || rowCurrency(t, accountsById) !== 'CAD') continue;
     const category = t.categoryId ? categoriesById.get(t.categoryId) : undefined;
     const businessId = businessOf(t, accountsById, businesses);
     if (!businessId || category?.group !== 'business' || category.t2125?.kind !== 'income') continue;

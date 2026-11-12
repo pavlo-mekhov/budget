@@ -74,7 +74,9 @@ service cloud.firestore {
     // A transaction (Transaction). Its notes are at most MAX_NOTES_LENGTH; its lists at most the app's caps:
     // notTransferWith MAX_NOT_TRANSFER_WITH, invoicePaymentIds and invoiceIds MAX_INVOICE_PAYMENT_IDS, and
     // notInvoiceMatch MAX_NOT_INVOICE_MATCH ("payment:" or "invoice:" and an ID). learnedPayerNameId and
-    // postedDate are no longer written, but a row may still hold one, and an update may clear it.
+    // postedDate are no longer written, but a row may still hold one, and an update may clear it. A mirror's own
+    // fields (source 'mirror', mirrorOf, currency: README "Mirrors") are left out on purpose: only the Cloud Functions
+    // write mirrors, with admin rights, so no client may set them, on its own rows or a business's.
     function isValidTransaction(data, changed) {
       return data.keys().hasAll(['accountId', 'date', 'amountCents', 'description'])
         && changed.hasOnly(['accountId', 'date', 'amountCents', 'description', 'categoryId', 'notes', 'source',
