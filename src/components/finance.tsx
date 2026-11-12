@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
 import { Spacing, type Theme } from '@/constants/theme';
@@ -169,6 +169,9 @@ export function TransactionRow({ transaction, onPress, showDate }: { transaction
 
 /* ------------------------------------------------------ TransactionEditor */
 
+/** The ID of a transaction added by hand: random, so adding one needs no server lookup (addTransactions). */
+const manualId = () => `manual-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
 interface TransactionEditorProps {
   visible: boolean;
   /** null = create a new one */
@@ -213,6 +216,11 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   const [pattern, setPattern] = useState(transaction ? rulePatternFor(transaction.description) : '');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  // A new transaction's ID, made once per form: a double tap, or Save again after a failed one, writes the same
+  // document rather than adding a second row. A press while saving, or after, does nothing, as `saving` can't
+  // ensure: state set in a press shows only after the next render. As CategoryForm in Settings.
+  const [newId] = useState(manualId);
+  const savingNow = useRef(false);
 
   // A split row's categories are its parts': no rule is learned from it.
   const categoryChanged = !!transaction && !parts && categoryId !== transaction.categoryId && categoryId !== null;
@@ -241,6 +249,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   }, [categoryChanged, remember, cleanPattern, siblings, transaction, accountsById, profile?.businesses, owner]);
 
   async function save() {
+    if (savingNow.current) return;
     const cents = parseUserMoney(amount);
     const isoDate = parseDate(date, 'YMD');
     if (!description.trim()) return setError('Add a description.');
@@ -258,6 +267,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
     }
     // Parts replace the row's own category; an empty list ends a split (a field can't be removed in a patch).
     const splitPatch = split ? { splits: split, categoryId: null } : transaction?.splits?.length ? { splits: [] } : {};
+    savingNow.current = true;
     setSaving(true);
     setError(null);
     try {
@@ -280,7 +290,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
       } else {
         await store.addTransactions([
           {
-            id: `manual-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+            id: newId,
             accountId,
             date: isoDate,
             amountCents,
@@ -294,6 +304,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
       }
       onClose();
     } catch (e) {
+      savingNow.current = false;
       setError(e instanceof Error ? e.message : 'Could not save.');
     } finally {
       setSaving(false);

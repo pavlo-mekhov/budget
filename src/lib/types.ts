@@ -306,6 +306,11 @@ export interface Profile {
   dismissedPaymentChecks?: string[];
   /** The receipt log's categories (receipt-log.ts), in order. Unset: DEFAULT_RECEIPT_CATEGORIES. */
   receiptCategories?: ReceiptLogCategory[];
+  /**
+   * When links to deleted transactions were last freed (freeDanglingTransferLinks): once per account, as deletes
+   * have freed the other side since. Unset: not yet.
+   */
+  transferLinksCheckedAt?: number;
   createdAt: number;
 }
 

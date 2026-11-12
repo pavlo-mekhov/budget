@@ -32,6 +32,7 @@ import { webhookUrl } from '@/lib/invoice-sync';
 import { isValidEntry, sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
 import { parseReceiptResult, parseSavedReceipt, receiptErrorMessage } from '@/lib/receipts';
 import { assertRowId } from '@/lib/splits';
+import { freePartners, partnerIdsOutside, SIDE_TAKEN } from '@/lib/transfers';
 import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
 import { rejectedWriteMessage } from '@/lib/write-errors';
 
@@ -135,6 +136,47 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
     }
   }
 
+  /** Like commitInChunks, but a group's writes always go in the same batch, so a failure never leaves half of one. */
+  async function commitInGroups(groups: ((batch: ReturnType<typeof writeBatch>) => void)[][]) {
+    const chunks: ((batch: ReturnType<typeof writeBatch>) => void)[][] = [];
+    for (const group of groups) {
+      const last = chunks[chunks.length - 1];
+      if (last && last.length + group.length <= BATCH_LIMIT) last.push(...group);
+      else chunks.push([...group]);
+    }
+    for (const chunk of chunks) {
+      const batch = writeBatch(db);
+      chunk.forEach((op) => op(batch));
+      await batch.commit();
+    }
+  }
+
+  /** Read online: what's read decides what's written. Ones that don't exist are left out. */
+  async function transactionsById(ids: string[]) {
+    const snaps = await Promise.all(chunked(ids, IN_LIMIT).map((chunk) => getDocsOnline(query(col('transactions'), where(documentId(), 'in', chunk)))));
+    return snaps.flatMap((s) => s.docs.map((d) => fromDoc<Transaction>(d)));
+  }
+
+  /**
+   * Delete these rows, and free the other sides linked to them in other accounts or imports as unlinking frees
+   * them (freePartners), each in the same batch as the row it links to: a side left linked to a row that's gone
+   * would never be suggested again, and would count as an internal transfer for good.
+   */
+  async function deleteRowsFreeingPartners(rows: QueryDocumentSnapshot<DocumentData>[]) {
+    const deleted = rows.map((d) => fromDoc<Transaction>(d));
+    const partnerIds = partnerIdsOutside(deleted);
+    const [partners, categories] = partnerIds.length
+      ? await Promise.all([transactionsById(partnerIds), getDocsOnline(col('categories')).then((s) => s.docs.map((d) => fromDoc<Category>(d)))])
+      : [[], []];
+    const freed = freePartners(deleted, partners, categories);
+    await commitInGroups(
+      rows.map((d) => [
+        (b: ReturnType<typeof writeBatch>) => b.delete(d.ref),
+        ...freed.filter((f) => f.of === d.id).map((f) => (b: ReturnType<typeof writeBatch>) => b.update(doc(col('transactions'), f.id), f.patch)),
+      ])
+    );
+  }
+
   /**
    * Watch a collection the app only reads: a failure (the rules not deployed yet, say) shows as none, and onError
    * runs so a screen counting on them can say so. An invoice's or payment's stored `id` (the platform's) replaces
@@ -235,6 +277,12 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       const snaps = await Promise.all(chunked(dates, IN_LIMIT).map((chunk) => getDocsOnline(query(col('transactions'), where('date', 'in', chunk)))));
       return snaps.flatMap((s) => s.docs.map((d) => fromDoc<Transaction>(d)));
     },
+    getTransactionsById: transactionsById,
+    async getLinkedTransactions() {
+      // One field filtered, so the automatic single-field index serves it. A row never linked has no transferId and isn't read.
+      const snap = await getDocsOnline(query(col('transactions'), where('transferId', '!=', null)));
+      return snap.docs.map((d) => fromDoc<Transaction>(d));
+    },
 
     async updateProfile(patch) {
       inBackground(setDoc(userRef, clean(patch), { merge: true }), 'save your settings');
@@ -255,7 +303,8 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
         getDocsOnline(query(col('transactions'), where('accountId', '==', id))),
         getDocsOnline(query(col('imports'), where('accountId', '==', id))),
       ]);
-      await commitInChunks([...txs.docs, ...imports.docs].map((d) => (b) => b.delete(d.ref)));
+      await deleteRowsFreeingPartners(txs.docs);
+      await commitInChunks(imports.docs.map((d) => (b) => b.delete(d.ref)));
       await deleteDoc(doc(col('accounts'), id));
     },
 
@@ -318,7 +367,7 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
         getDocsOnline(query(col('imports'), where(documentId(), '==', id))),
       ]);
       const record = records.docs[0] ? fromDoc<ImportBatch>(records.docs[0]) : null;
-      await commitInChunks(txs.docs.map((d) => (b) => b.delete(d.ref)));
+      await deleteRowsFreeingPartners(txs.docs);
       if (record?.accountChange) {
         // Before the record goes, so a failed write leaves the undo to try again.
         const accounts = await getDocsOnline(query(col('accounts'), where(documentId(), '==', record.accountId)));
@@ -334,6 +383,28 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
     async updateTransaction(id, patch) {
       assertRowId(id);
       inBackground(updateDoc(doc(col('transactions'), id), clean(patch)), 'save the transaction');
+    },
+    async updateTransactions(writes) {
+      writes.forEach((w) => assertRowId(w.id));
+      // Every batch at once, as recategorize does.
+      for (const chunk of chunked(writes, BATCH_LIMIT)) {
+        const batch = writeBatch(db);
+        chunk.forEach(({ id, patch }) => batch.update(doc(col('transactions'), id), clean(patch)));
+        inBackground(batch.commit(), 'save the transactions');
+      }
+    },
+    async addTransferSide(side, original) {
+      assertRowId(original.id);
+      // Read online, as an import does: set() on a side that's there would wipe its category and notes.
+      const [existing] = await transactionsById([side.id]);
+      if (existing?.transferId && existing.transferId !== side.transferId) throw new Error(SIDE_TAKEN);
+      const batch = writeBatch(db);
+      const { id, ...data } = side;
+      if (existing) batch.update(doc(col('transactions'), id), { transferId: side.transferId });
+      else batch.set(doc(col('transactions'), id), clean({ ...data, createdAt: Date.now() }));
+      batch.update(doc(col('transactions'), original.id), clean(original.patch));
+      // Awaited, as an import is: it needed the server already, and a rejected one then shows.
+      await batch.commit();
     },
     async recategorize(ids, categoryId) {
       ids.forEach(assertRowId);

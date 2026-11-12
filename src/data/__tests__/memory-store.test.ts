@@ -114,17 +114,63 @@ describe('memory store imports', () => {
   });
 });
 
+describe('memory store bulk writes', () => {
+  it('updates many rows at once, a later patch to a row winning, and tells the screens once', async () => {
+    const { store, transactions } = await setup();
+    await store.addTransactions([tx('a'), tx('b'), tx('c')]);
+    const seen: Transaction[][] = [];
+    const unsubscribe = store.watchTransactions({ from: '2026-01-01', to: '2026-12-31' }, (rows) => seen.push(rows));
+    await transactions();
+    seen.length = 0;
+    await store.updateTransactions([
+      { id: 'a', patch: { notDuplicate: true, notes: 'first' } },
+      { id: 'b', patch: { notDuplicate: true } },
+      { id: 'a', patch: { notes: 'second' } },
+    ]);
+    const rows = new Map((await transactions()).map((t) => [t.id, t]));
+    unsubscribe();
+    expect([rows.get('a'), rows.get('b'), rows.get('c')].map((t) => [t?.notDuplicate, t?.notes])).toEqual([
+      [true, 'second'],
+      [true, ''],
+      [undefined, ''],
+    ]);
+    expect(seen).toHaveLength(1);
+  });
+
+  it('frees the other side of a transfer when its row goes with an undone import', async () => {
+    const { store, transactions } = await setup();
+    await store.addTransactions([{ ...tx('v', '2026-09-03', 'visa'), amountCents: 100, transferId: 'a', categoryId: 'cc-payment', categoryBeforeTransfer: 'dining' }]);
+    const first = await store.addTransactions([{ ...tx('a'), transferId: 'v' }], batch('sep.csv'));
+    await store.undoImport(first.importId!);
+    expect(await transactions()).toEqual([expect.objectContaining({ id: 'v', transferId: null, categoryId: 'dining' })]);
+  });
+
+  it('frees the other side of a transfer when its row goes with a deleted account', async () => {
+    const { store, transactions } = await setup();
+    await store.addTransactions([{ ...tx('v', '2026-09-03', 'visa'), amountCents: 100, transferId: 'a', categoryId: 'gifts', categoryBeforeTransfer: 'dining' }, { ...tx('a'), transferId: 'v' }]);
+    await store.deleteAccount('chq');
+    // A category chosen since linking stays.
+    expect(await transactions()).toEqual([expect.objectContaining({ id: 'v', transferId: null, categoryId: 'gifts' })]);
+  });
+});
+
 describe('memory store writes to split parts', () => {
   it('refuses a part’s ID (from expandSplits): it names no stored row', async () => {
     const { store } = await setup();
     await expect(store.updateTransaction('costco#0', { notDuplicate: true })).rejects.toThrow(/part of a split/);
+    await expect(store.updateTransactions([{ id: 'a', patch: {} }, { id: 'costco#0', patch: { notDuplicate: true } }])).rejects.toThrow(/part of a split/);
     await expect(store.recategorize(['a', 'costco#1'], 'groceries')).rejects.toThrow(/part of a split/);
     await expect(store.deleteTransaction('costco#0')).rejects.toThrow(/part of a split/);
   });
 });
 
 describe('receipt log', () => {
+  afterEach(() => jest.restoreAllMocks());
+
   it('adds, edits and deletes entries, oldest first, and puts back a deleted one by its ID', async () => {
+    // A millisecond apart: two added in the same one would tie on createdAt, and sort by their random IDs.
+    let now = 1_000;
+    jest.spyOn(Date, 'now').mockImplementation(() => ++now);
     const { store } = await setup();
     const a = await store.addReceiptLogEntry({ year: 2026, categoryId: 'gas', cents: 4000 });
     await store.addReceiptLogEntry({ year: 2026, categoryId: 'food', cents: 1250 });

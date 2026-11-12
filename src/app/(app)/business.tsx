@@ -151,7 +151,7 @@ export default function BusinessScreen() {
     try {
       // A split row's parts are re-filed inside its splits.
       const mapped = toBusinessCategories(summary.onPersonalCategories, categories);
-      await Promise.all(categoryWrites(mapped, transactions).map((w) => store.updateTransaction(w.id, w.patch)));
+      await store.updateTransactions(categoryWrites(mapped, transactions));
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Couldn’t re-file them.');
     } finally {
