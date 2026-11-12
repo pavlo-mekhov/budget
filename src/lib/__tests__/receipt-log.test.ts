@@ -12,6 +12,7 @@ import {
   suggestKey,
   summarize,
   validateReceiptCategories,
+  withoutLogged,
   type ReceiptLogEntry,
 } from '../receipt-log';
 
@@ -120,6 +121,33 @@ describe('Tracktable import', () => {
     const c = parseTracktableCsv(file + '2025,Gas,40.00\r\n', cats).entries.map((e) => e.id);
     expect(c.slice(0, 4)).toEqual(a);
     expect(c).toHaveLength(5);
+  });
+
+  it('leaves receipts already logged as they are, and adds only the new ones', () => {
+    const first = parseTracktableCsv(file, cats, 1000).entries;
+    // One edited here since, one deleted.
+    const log = [{ ...first[0], cents: 4500 }, ...first.slice(2)];
+    const r = withoutLogged(parseTracktableCsv(file + '2025,Gas,40.00\r\n', cats, 5000), log);
+    expect(r.alreadyLogged).toBe(3);
+    // The deleted one (the second 40.00) and the new one; the edit isn't written over.
+    expect(r.entries.map((e) => e.id)).toEqual([first[1].id, expect.any(String)]);
+    expect(r.entries[1].id).not.toBe(first[1].id);
+    expect(r.entries.some((e) => e.id === first[0].id)).toBe(false);
+  });
+
+  it('only adds a new category that a new receipt is in', () => {
+    const r = parseTracktableCsv(file, cats);
+    expect(withoutLogged(r, r.entries).newCategories).toEqual([]);
+    expect(withoutLogged(r, []).newCategories).toHaveLength(1);
+  });
+
+  it('finds a category renamed here by its ID, so its receipts aren’t added again', () => {
+    const before = parseTracktableCsv(file, cats).entries;
+    const renamed = cats.map((c) => (c.id === 'gas' ? { ...c, label: 'Fuel' } : c));
+    const r = parseTracktableCsv(file, renamed);
+    expect(r.newCategories.map((c) => c.label)).toEqual(['Tools']);
+    expect(r.entries.map((e) => e.id)).toEqual(before.map((e) => e.id));
+    expect(withoutLogged(r, before).entries).toEqual([]);
   });
 
   it('reads back this app’s own CSV, summary and all', () => {

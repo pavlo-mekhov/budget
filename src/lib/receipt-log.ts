@@ -228,7 +228,7 @@ export function categoryColumns(entries: ReceiptLogEntry[], categories: ReceiptL
 }
 
 export interface TracktableImport {
-  /** With deterministic IDs: importing the same file again overwrites them instead of adding copies. */
+  /** With deterministic IDs, so a receipt already imported is known again (withoutLogged). */
   entries: ReceiptLogEntry[];
   /** Labels in the file with no category of that name: added to the list, if there's room. */
   newCategories: ReceiptLogCategory[];
@@ -241,9 +241,10 @@ export const MAX_IMPORT_ROWS = 50_000;
 
 /**
  * Reads a Tracktable CSV export (Year,Category,Amount; or this app's own export, whose entries follow a summary).
- * The n-th identical row (same year, category and amount) gets the same ID each time, so re-importing an unchanged
- * file changes nothing, and a file with one more receipt adds just that one. Category labels match the list's by
- * name, ignoring case; others become new categories while there's room, else their rows are skipped.
+ * The n-th identical row (same year, category and amount) gets the same ID each time, so the receipts of an unchanged
+ * file are known again, and a file with one more receipt has just that one new. Category labels match the list's by
+ * name, ignoring case, else a category's ID made from the label (it was renamed here since the last import); others
+ * become new categories while there's room, else their rows are skipped.
  * Entries keep the file's order (createdAt counts up from `now`), so the log reads as it did.
  */
 export function parseTracktableCsv(text: string, categories: ReceiptLogCategory[], now: number = Date.now()): TracktableImport {
@@ -274,7 +275,7 @@ export function parseTracktableCsv(text: string, categories: ReceiptLogCategory[
     if (cents == null || cents <= 0 || cents > MAX_RECEIPT_CENTS) return void skipped.push(`Line ${line}: “${amountText}” isn’t an amount.`);
     if (!label) return void skipped.push(`Line ${line}: no category.`);
 
-    let category = byLabel.get(label.toLowerCase());
+    let category = byLabel.get(label.toLowerCase()) ?? categories.find((c) => c.id === newCategoryId(label, []));
     if (!category) {
       if (list.length >= MAX_RECEIPT_CATEGORIES || label.length > MAX_RECEIPT_LABEL) {
         return void skipped.push(`Line ${line}: no room for a new category “${label}”.`);
@@ -293,4 +294,20 @@ export function parseTracktableCsv(text: string, categories: ReceiptLogCategory[
   });
 
   return { entries, newCategories, skipped };
+}
+
+/**
+ * The import less the receipts already in the log, by ID. Those are left as they are: written again, an edit made
+ * here would be undone and the import's createdAt would move them after everything logged since.
+ */
+export function withoutLogged(imported: TracktableImport, logged: ReceiptLogEntry[]): TracktableImport & { alreadyLogged: number } {
+  const ids = new Set(logged.map((e) => e.id));
+  const entries = imported.entries.filter((e) => !ids.has(e.id));
+  const used = new Set(entries.map((e) => e.categoryId));
+  return {
+    ...imported,
+    entries,
+    newCategories: imported.newCategories.filter((c) => used.has(c.id)),
+    alreadyLogged: imported.entries.length - entries.length,
+  };
 }

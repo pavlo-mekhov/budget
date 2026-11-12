@@ -126,8 +126,11 @@ describe('memory store writes to split parts', () => {
 describe('receipt log', () => {
   it('adds, edits and deletes entries, oldest first, and puts back a deleted one by its ID', async () => {
     const { store } = await setup();
+    // Apart in time: added in the same millisecond, the two would sort by their random IDs.
+    const now = jest.spyOn(Date, 'now').mockReturnValueOnce(1000).mockReturnValueOnce(2000);
     const a = await store.addReceiptLogEntry({ year: 2026, categoryId: 'gas', cents: 4000 });
     await store.addReceiptLogEntry({ year: 2026, categoryId: 'food', cents: 1250 });
+    now.mockRestore();
     await store.updateReceiptLogEntry(a, { cents: 4100 });
     let log = await latest(store.watchReceiptLog);
     expect(log.map((e) => [e.categoryId, e.cents])).toEqual([
