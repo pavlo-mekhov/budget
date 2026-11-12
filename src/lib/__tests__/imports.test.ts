@@ -1,5 +1,5 @@
 import { anchorPatch } from '../balances';
-import { accountChange, accountRestore, importRecord } from '../imports';
+import { accountChange, accountRestore, importRecord, statementRowsToClear } from '../imports';
 
 describe('importRecord', () => {
   const batch = { accountId: 'chq', format: 'csv' as const, fileName: 'september.csv' };
@@ -31,6 +31,27 @@ describe('importRecord', () => {
     const accountChange = { before: { accountNumberLast4: null }, after: { accountNumberLast4: '9876' } };
     expect(importRecord({ ...batch, accountChange }, [{ date: '2026-09-02' }], 'imp1', 5)?.accountChange).toEqual(accountChange);
     expect(importRecord(batch, [{ date: '2026-09-02' }], 'imp1', 5)).not.toHaveProperty('accountChange');
+  });
+
+  it('keeps the transfer sides it marked as its rows, when there are any', () => {
+    const statementRows = { 'xfer-1': 'pdf-a' };
+    expect(importRecord({ ...batch, statementRows }, [{ date: '2026-09-02' }], 'imp1', 5)?.statementRows).toEqual(statementRows);
+    expect(importRecord({ ...batch, statementRows: {} }, [{ date: '2026-09-02' }], 'imp1', 5)).not.toHaveProperty('statementRows');
+  });
+});
+
+describe('statementRowsToClear', () => {
+  it('is the sides still holding the mark the import saved, not those marked since or never', () => {
+    const record = { statementRows: { 'xfer-1': 'pdf-a', 'xfer-2': 'pdf-b', 'xfer-3': 'pdf-c' } };
+    const sides = [
+      { id: 'xfer-1', statementRowId: 'pdf-a' },
+      // Marked by a later import, once this mark had gone.
+      { id: 'xfer-2', statementRowId: 'pdf-other' },
+      { id: 'xfer-3' },
+      { id: 'xfer-4', statementRowId: 'pdf-d' },
+    ];
+    expect(statementRowsToClear(record, sides)).toEqual(['xfer-1']);
+    expect(statementRowsToClear({}, sides)).toEqual([]);
   });
 });
 

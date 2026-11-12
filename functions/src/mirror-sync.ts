@@ -7,6 +7,7 @@ import { logger } from 'firebase-functions/logger';
 
 import { ID } from './invoice-webhook';
 import { mirrorId, mirrorWrites, sameData, taggedBusinesses, type MirrorTarget } from './mirror';
+import { enforceAppCheck } from './params';
 import { commitAll, copyFile, deleteFile, roleIn } from './spaces';
 
 /**
@@ -225,7 +226,7 @@ export const mirrorPersonalTransaction = onDocumentWritten({ document: 'users/{u
  * trigger was deployed, or before the business was in a space of its own. Writes only to businesses where the
  * caller may change the money (owner or bookkeeper), so anyone signed in may run it for themselves.
  */
-export const syncMirrors = onCall({ region: REGION, timeoutSeconds: 540, memory: '512MiB', maxInstances: 3 }, async (request) => {
+export const syncMirrors = onCall({ region: REGION, timeoutSeconds: 540, memory: '512MiB', maxInstances: 3, enforceAppCheck }, async (request) => {
   const uid = request.auth?.uid;
   if (!uid) throw new HttpsError('unauthenticated', 'Sign in first.');
   try {

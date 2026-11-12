@@ -127,6 +127,19 @@ export const PERSONAL_TO_BUSINESS: Record<string, string> = {
 };
 
 /**
+ * Software and online services billed, as far as we know, from outside Canada. A purchase from one on the
+ * licences and subscriptions line (8760) with no receipt read gets no estimated ITC (hst.ts): a vendor
+ * outside Canada often charges no GST/HST, and as we understand it the HST one registered under the CRA's
+ * simplified regime charges can't be claimed as an ITC at all. Matched as whole words, as the keywords
+ * below are. Check with an accountant; a receipt that shows HST is used whatever this says.
+ */
+export const FOREIGN_SOFTWARE_KEYWORDS: string[] = [
+  'ADOBE', 'MICROSOFT', 'MSFT', 'OPENAI', 'CHATGPT', 'ANTHROPIC', 'CLAUDE AI', 'GOOGLE WORKSPACE', 'GSUITE', 'GOOGLE CLOUD',
+  'GOOGLE STORAGE', 'GOOGLE ONE', 'ICLOUD', 'APPLE COM BILL', 'DROPBOX', 'ZOOM', 'SLACK', 'NOTION', 'CANVA', 'FIGMA',
+  'GITHUB', 'ATLASSIAN', 'AWS', 'AMAZON WEB SERVICES', 'MAILCHIMP', 'SQUARESPACE', 'CALENDLY', 'DOCUSIGN',
+];
+
+/**
  * Built-in merchant keywords (Canadian-focused). Matched as whole words against
  * the normalized description. The longest matching keyword wins, so
  * "PETRO CANADA GAS BAR" lands in gas (not "BAR" → dining) and "UBER EATS"

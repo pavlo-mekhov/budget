@@ -1,6 +1,6 @@
 import { needsCategory } from './business';
-import { daysInMonth, monthKey } from './dates';
-import type { Category, CategoryGroup, Profile, SpendingGroup, Transaction } from './types';
+import { daysBetween, daysInMonth, monthKey } from './dates';
+import type { Category, CategoryGroup, ImportBatch, Profile, SpendingGroup, Transaction } from './types';
 
 export interface GroupSummary {
   group: SpendingGroup;
@@ -115,14 +115,79 @@ export function summarizeMonth(
   };
 }
 
+/** Days at either end of a month, or between two imports, that can go without rows and still count as imported. */
+const COVERAGE_SLACK_DAYS = 6;
+
+/** Stretches of days joined where they overlap or are no more than COVERAGE_SLACK_DAYS apart. */
+function joined(stretches: { from: string; to: string }[]): { from: string; to: string }[] {
+  const out: { from: string; to: string }[] = [];
+  for (const s of [...stretches].sort((a, b) => a.from.localeCompare(b.from))) {
+    const last = out[out.length - 1];
+    if (last && daysBetween(last.to, s.from) <= COVERAGE_SLACK_DAYS + 1) {
+      if (s.to > last.to) last.to = s.to;
+    } else out.push({ ...s });
+  }
+  return out;
+}
+
 /**
- * Average income over previous months that had any income, or null if none.
+ * Average income over previous months, or null if none of them has been imported.
  * Biweekly pay means some months get three cheques, so averaging beats
- * guessing from a single month.
+ * guessing from a single month. A month imported but with no income counts
+ * as zero, so irregular income isn't budgeted as if every month were a good
+ * one. Only the accounts income lands in say whether a month was imported:
+ * those with at least a quarter of the income-group money in `transactions`,
+ * so two accounts that split the pay both count, but a card with a cashback
+ * credit or a savings account earning interest doesn't (its rows would make
+ * months before the pay account's first import count as no pay). Nor is a
+ * month with only a card's rows, before the chequing account's first import.
+ *
+ * A month counts when one such account's imports (`imports`, its records'
+ * from/to) cover it from on or before its 7th to on or after its 7th-last
+ * day, with no more than COVERAGE_SLACK_DAYS between one file's last row and
+ * the next one's first. A download usually starts or stops mid-month, maybe
+ * before or after payday, and imports can leave a gap: those part-months
+ * aren't months of no pay. Rows added by hand or as the other side of a
+ * transfer aren't imports, so they don't stretch the coverage. An account
+ * with no import records (imported before they existed) goes by its rows
+ * instead: from its first to its last, the same days either end.
+ * With no income anywhere, null.
  */
-export function averageMonthlyIncome(transactions: Transaction[], categories: Category[], months: string[]): number | null {
+export function averageMonthlyIncome(
+  transactions: Transaction[],
+  categories: Category[],
+  months: string[],
+  imports: Pick<ImportBatch, 'accountId' | 'from' | 'to'>[] = []
+): number | null {
   const noTargets = { monthlyIncomeCents: null, targets: { needs: 0, wants: 0, savings: 0 } };
-  const incomes = months.map((m) => summarizeMonth(transactions, categories, noTargets, m).incomeCents).filter((c) => c > 0);
+  const byId = new Map(categories.map((c) => [c.id, c]));
+  // Income-group money in, by account.
+  const incomeIn = new Map<string, number>();
+  let totalIncomeIn = 0;
+  for (const t of transactions) {
+    if (t.amountCents <= 0 || groupOf(t.categoryId, byId) !== 'income') continue;
+    incomeIn.set(t.accountId, (incomeIn.get(t.accountId) ?? 0) + t.amountCents);
+    totalIncomeIn += t.amountCents;
+  }
+  const incomeAccounts = new Set([...incomeIn].filter(([, cents]) => cents * 4 >= totalIncomeIn).map(([id]) => id));
+  // Each such account's imported stretches: its import records', else its first to its last row loaded.
+  const ranges = new Map<string, { from: string; to: string }[]>();
+  const recorded = new Set(imports.map((b) => b.accountId));
+  for (const b of imports) if (incomeAccounts.has(b.accountId)) ranges.set(b.accountId, [...(ranges.get(b.accountId) ?? []), { from: b.from, to: b.to }]);
+  for (const t of transactions) {
+    if (!incomeAccounts.has(t.accountId) || recorded.has(t.accountId)) continue;
+    const [span] = ranges.get(t.accountId) ?? [];
+    if (!span) ranges.set(t.accountId, [{ from: t.date, to: t.date }]);
+    else if (t.date < span.from) span.from = t.date;
+    else if (t.date > span.to) span.to = t.date;
+  }
+  const covered = [...ranges.values()].map(joined);
+  const imported = (m: string) => {
+    const from = `${m}-${String(1 + COVERAGE_SLACK_DAYS).padStart(2, '0')}`;
+    const to = `${m}-${daysInMonth(m) - COVERAGE_SLACK_DAYS}`;
+    return covered.some((stretches) => stretches.some((s) => s.from <= from && s.to >= to));
+  };
+  const incomes = months.filter(imported).map((m) => summarizeMonth(transactions, categories, noTargets, m).incomeCents);
   if (!incomes.length) return null;
   return Math.round(incomes.reduce((a, b) => a + b, 0) / incomes.length);
 }

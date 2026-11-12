@@ -201,6 +201,9 @@ export function LogPanel({
   const focused = useIsFocused();
   function handleKey(e: KeyboardEvent) {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
+    // Handled already, or a sheet is open over the screen that `active` doesn't know of (the command palette's,
+    // over the whole app): react-native-web marks a Modal's content aria-modal, as useShortcuts checks.
+    if (e.defaultPrevented || document.querySelector('[aria-modal="true"]')) return;
     // On the web the ref is the <input> itself. Not isFocused(): React Native Web only knows of focus it gave, and
     // autoFocus isn't, so the first keys after a load would look as if they were typed into another field.
     const input = inputRef.current as unknown as Element | null;
@@ -663,6 +666,7 @@ export function CategoriesSheet({
     <Sheet
       visible={visible}
       onClose={onClose}
+      dirty={JSON.stringify(draft) !== JSON.stringify(categories)}
       title="Receipt categories"
       footer={
         <View style={styles.sheetFooter}>
@@ -752,7 +756,8 @@ export function ImportSheet({
     if (asset.size && asset.size > MAX_IMPORT_BYTES) return setError('That file is over 5 MB. Is it the right one?');
     try {
       const bytes = await (asset.file ? asset.file.arrayBuffer() : fetch(asset.uri).then((r) => r.arrayBuffer()));
-      const result = parseTracktableCsv(decodeBankFile(bytes), categories);
+      const { parseCsvText } = await import('@/lib/csv-text');
+      const result = parseTracktableCsv(parseCsvText(decodeBankFile(bytes)).rows, categories);
       if (result.entries.length === 0) return setError(result.skipped[0] ?? 'There are no receipts in that file.');
       setFile({ ...result, fileName: asset.name });
     } catch (e) {
@@ -791,6 +796,8 @@ export function ImportSheet({
     <Sheet
       visible={visible}
       onClose={close}
+      // A file read but not imported yet.
+      dirty={!!parsed}
       title="Import from Tracktable"
       footer={
         <View style={styles.sheetFooter}>

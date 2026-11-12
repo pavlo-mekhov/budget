@@ -51,14 +51,17 @@
     "web": "expo start --web",
     "lint": "expo lint",
     "test": "jest",
+    "test:rules": "npx --yes firebase-tools@15.34.0 emulators:exec --only firestore,storage --project demo-budget \"jest -c jest.rules.config.js\"",
     "typecheck": "tsc --noEmit",
-    "test:rules": "npx firebase-tools@15.34.0 emulators:exec --only firestore,storage --project demo-budget \"npx jest -c jest.rules.config.js\"",
     "deploy:rules": "firebase deploy --only firestore",
     "deploy:web": "expo export --platform web && firebase deploy --only hosting"
   },
   "private": true,
   "jest": {
     "preset": "jest-expo",
+    "setupFiles": [
+      "<rootDir>/jest.setup.js"
+    ],
     "testMatch": [
       "**/__tests__/**/*.test.ts?(x)"
     ]

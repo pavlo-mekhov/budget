@@ -78,7 +78,32 @@ export const OPEN_QUESTIONS: OpenQuestion[] = [
     group: 'accountant',
     title: 'GST/HST on expenses without a receipt',
     detail:
-      'Without a receipt, an expense’s GST/HST is estimated at 13/113 of it. That’s wrong for a vendor outside Ontario (5% GST) or abroad (none), and a receipt’s tax may include PST, which isn’t claimable.',
+      'Without a receipt, an expense’s GST/HST is estimated at 13/113 of it and claimed, unless you choose to claim only from receipts read (Settings → GST/HST). The estimate is wrong for a vendor outside Ontario (5% GST) or abroad (none), and a receipt’s tax may include PST, which isn’t claimable. The return shows how much of line 106 is from receipts and how much estimated.',
+    link: { path: '/settings', label: 'GST/HST settings' },
+  },
+  {
+    id: 'foreign-software-itc',
+    group: 'accountant',
+    title: 'No ITC on software billed from abroad',
+    detail:
+      'Adobe, Microsoft, OpenAI, Google and similar subscriptions on Licences & subscriptions get no estimated ITC: we believe such vendors often charge no GST/HST, or charge it under the simplified regime, which can’t be claimed. A receipt read that shows HST is used instead. Check the list, and whether giving them your GST/HST number changes it.',
+    link: { path: '/business', label: 'Business' },
+  },
+  {
+    id: 'capital-or-expense',
+    group: 'accountant',
+    title: 'Capital or expense: the $500 line',
+    detail:
+      'Office, supplies and other business expenses of $500 or more are asked about as “Capital or expense?”. The $500 is the app’s own line, not the CRA’s: what makes something capital is that it lasts, and small tools may still be capital. Ask which class each capital purchase goes in for CCA.',
+    link: { path: '/business', label: 'Business' },
+  },
+  {
+    id: 'unconfirmed-deposits',
+    group: 'check',
+    title: 'Deposits held out as maybe paying an invoice',
+    detail:
+      'On the invoices basis, a sales deposit that fits an open invoice or a recorded payment isn’t counted as revenue or GST/HST collected until you confirm it on the Invoices screen. One that fits nothing counts as a sale, so a part payment that isn’t recorded yet is counted twice until it is. Check the held ones against real deposits.',
+    link: { path: '/invoices', label: 'Invoices' },
   },
   {
     id: 'flat-income-tax',

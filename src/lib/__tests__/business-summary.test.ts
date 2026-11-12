@@ -1,6 +1,7 @@
 import { missingBusinessCategories } from '../business';
 import { summarizeBusiness } from '../business-summary';
 import { defaultCategories } from '../defaults';
+import { expandSplits } from '../splits';
 import type { Transaction } from '../types';
 
 const personal = defaultCategories();
@@ -183,5 +184,35 @@ describe('summarizeBusiness', () => {
       tx('personal', 'chq', '2026-05-01', -50000, 'transfer', { transferId: 'deposit', businessId: 'acme' }),
     ]);
     expect([s.contributionsCents, s.drawsCents]).toEqual([0, 0]);
+  });
+});
+
+describe('summarizeBusiness: capital or expense?', () => {
+  const rows = [
+    tx('laptop', 'biz-visa', '2026-03-01', -200000, 'biz-office', { description: 'BEST BUY' }),
+    tx('desk', 'chq', '2026-03-02', -50000, 'biz-supplies', { businessId: 'acme' }),
+    tx('misc', 'biz-chq', '2026-03-03', -80000, 'biz-other'),
+    tx('pens', 'biz-chq', '2026-03-04', -49999, 'biz-office'),
+    tx('ads', 'biz-chq', '2026-03-05', -90000, 'biz-advertising'),
+    tx('return', 'biz-visa', '2026-03-06', 200000, 'biz-office'),
+    tx('server', 'biz-chq', '2026-03-07', -300000, 'biz-equipment'),
+    tx('costco', 'biz-chq', '2026-03-08', -70000, null, {
+      splits: [
+        { amountCents: -60000, categoryId: 'biz-supplies' },
+        { amountCents: -10000, categoryId: 'biz-office' },
+      ],
+    }),
+  ];
+  const checks = (dismissed?: string[]) =>
+    summarizeBusiness(expandSplits(rows), categories, accountsById, businesses, 'acme', '2026', { dismissedCapitalChecks: dismissed }).capitalChecks.map((t) => t.id);
+
+  it('asks about office, supplies and other expenses from $500, its own or on the personal card', () => {
+    expect(checks()).toEqual(['laptop', 'desk', 'misc', 'costco#0']);
+  });
+
+  it('stops asking about a row the user said is an expense, all its parts too, and still counts it', () => {
+    expect(checks(['laptop', 'costco'])).toEqual(['desk', 'misc']);
+    const s = summarizeBusiness(expandSplits(rows), categories, accountsById, businesses, 'acme', '2026', { dismissedCapitalChecks: ['laptop'] });
+    expect(s.lines.find((l) => l.line === '8810')?.amountCents).toBe(200000 + 49999 - 200000 + 10000);
   });
 });

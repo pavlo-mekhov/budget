@@ -1,26 +1,33 @@
-import { router, useLocalSearchParams, useNavigation } from 'expo-router';
+import { router, useIsFocused, useLocalSearchParams, useNavigation } from 'expo-router';
 import type { NavigationProp } from 'expo-router/react-navigation';
-import { useEffect, useMemo, useState } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { StyleSheet, View, type TextInput } from 'react-native';
 
 import { MonthSwitcher, TransactionEditor, TransactionRow } from '@/components/finance';
+import { QuickCategorizeSheet } from '@/components/quick-categorize';
+import { SharedReceiptBanner } from '@/components/shared-receipt';
 import { ThemedText } from '@/components/themed-text';
 import { TransfersReview } from '@/components/transfers';
-import { Button, Card, ChipGroup, Divider, EmptyState, Screen, TextField } from '@/components/ui';
+import { Button, Card, ChipGroup, Divider, EmptyState, Loading, Screen, SkeletonRows, TextField } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
 import { useFinance, useTransactions } from '@/data/finance';
+import { afterSheetsClose } from '@/hooks/use-back-to-close';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
+import { useShortcuts } from '@/hooks/use-shortcuts';
 import { useTheme } from '@/hooks/use-theme';
-import { rowNeedsCategory } from '@/lib/splits';
+import { isSplit, rowNeedsCategory } from '@/lib/splits';
 import { formatDay, formatMonth, monthKey, monthRange, todayISO } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
 import type { Transaction } from '@/lib/types';
 
 type Filter = 'all' | 'uncategorized' | 'in' | 'out';
 
+/** The links into this screen: a filter or month (the Overview), and from the command palette a search or a new row. */
+type Params = { filter?: string; month?: string; q?: string; new?: string };
+
 export default function TransactionsScreen() {
-  const params = useLocalSearchParams<{ filter?: string; month?: string }>();
-  const navigation = useNavigation<NavigationProp<{ transactions: { filter?: string; month?: string } }>>();
+  const params = useLocalSearchParams<Params>();
+  const navigation = useNavigation<NavigationProp<{ transactions: Params }>>();
   const theme = useTheme();
   const { isWide, isCompact } = useBreakpoint();
   const { accounts, accountsById, categoriesById, businesses } = useFinance();
@@ -29,16 +36,29 @@ export default function TransactionsScreen() {
   const [selectedAccountFilter, setAccountFilter] = useState<string>('all');
   // Tabs stay mounted, so the filter can outlive its account (deleted on the Accounts tab).
   const accountFilter = accountsById.has(selectedAccountFilter) ? selectedAccountFilter : 'all';
-  const [search, setSearch] = useState('');
+  // Tabs mount when first shown, so a link can be what mounts this one: its search counts from the start.
+  const [search, setSearch] = useState(params.q ?? '');
   const [editing, setEditing] = useState<Transaction | null>(null);
   const [creating, setCreating] = useState(false);
+  // A link asked for a new row ("Add a transaction" in the palette): its sheet opens once the link is done.
+  const [newAsked, setNewAsked] = useState(params.new === '1');
+  // The quick categorize sheet, and the row it starts at. The key opens it afresh each time.
+  const [quick, setQuick] = useState<{ startId: string | null; key: number } | null>(null);
+  const searchRef = useRef<TextInput>(null);
 
   // Deep links from the Overview ("Categorize now") can arrive while this tab is
   // already mounted. Adjust state during render when the params change
   // (https://react.dev/learn/you-might-not-need-an-effect#adjusting-some-state-when-a-prop-changes).
-  const [seenParams, setSeenParams] = useState(`${params.filter}|${params.month}`);
-  if (seenParams !== `${params.filter}|${params.month}`) {
-    setSeenParams(`${params.filter}|${params.month}`);
+  const paramsKey = `${params.filter}|${params.month}|${params.q}|${params.new}`;
+  const [seenParams, setSeenParams] = useState(paramsKey);
+  if (seenParams !== paramsKey) {
+    setSeenParams(paramsKey);
+    if (params.q !== undefined) {
+      setSearch(params.q);
+      setFilter('all');
+      setAccountFilter('all');
+    }
+    if (params.new === '1') setNewAsked(true);
     if (params.filter === 'uncategorized') {
       setFilter('uncategorized');
       // The Overview counted these across every account, so an account filter or search left from an
@@ -50,15 +70,49 @@ export default function TransactionsScreen() {
   }
   // Clear them once read, so repeating the same link after changing the filter or month still counts as a change.
   useEffect(() => {
-    if (params.filter || params.month) navigation.setParams({ filter: undefined, month: undefined });
-  }, [params.filter, params.month, navigation]);
+    if (params.filter || params.month || params.q !== undefined || params.new) {
+      navigation.setParams({ filter: undefined, month: undefined, q: undefined, new: undefined });
+      return;
+    }
+    if (!newAsked) return;
+    // The params are cleared now. The sheet's history entry (useBackToClose) has to go on top of the router's
+    // for this page: Expo Router pushes the page's entry, and replaces it for setParams (which would drop ours),
+    // in a microtask after the navigation container's 'state' effect. That effect is a parent's, so it runs
+    // after this one, and a timeout comes after both. Pushed before them, Back would leave the sheet open over
+    // the page before. Not cleared on cleanup: the timeout's own setNewAsked runs this again.
+    setTimeout(() => {
+      setNewAsked(false);
+      if (accounts.length) setCreating(true);
+    }, 0);
+  }, [params.filter, params.month, params.q, params.new, navigation, newAsked, accounts.length]);
 
   const range = useMemo(() => monthRange(month), [month]);
   const transactions = useTransactions(range);
+  // Filtering and drawing a month's rows can take longer than a keystroke: the field updates at once, the list
+  // catches up when React has time.
+  const deferredSearch = useDeferredValue(search);
+  // A row that needs a category opens quick categorize there; any other, or a split one (its parts are filed in
+  // the full editor), the editor. Stable while the categories and accounts are, so the memoized rows stay drawn.
+  const edit = useCallback(
+    (t: Transaction) => {
+      if (!isSplit(t) && rowNeedsCategory(t, categoriesById, accountsById, businesses ?? [])) setQuick((q) => ({ startId: t.id, key: (q?.key ?? 0) + 1 }));
+      else setEditing(t);
+    },
+    [categoriesById, accountsById, businesses]
+  );
+
+  const focused = useIsFocused();
+  useShortcuts(
+    {
+      n: () => (accounts.length ? setCreating(true) : undefined),
+      '/': () => searchRef.current?.focus(),
+    },
+    focused
+  );
 
   const visible = useMemo(() => {
     if (!transactions) return [];
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return transactions.filter((t) => {
       if (accountFilter !== 'all' && t.accountId !== accountFilter) return false;
       if (filter === 'uncategorized' && !rowNeedsCategory(t, categoriesById, accountsById, businesses ?? [])) return false;
@@ -71,7 +125,7 @@ export default function TransactionsScreen() {
       }
       return true;
     });
-  }, [transactions, search, accountFilter, filter, categoriesById, accountsById, businesses]);
+  }, [transactions, deferredSearch, accountFilter, filter, categoriesById, accountsById, businesses]);
 
   const byDate = useMemo(() => {
     const groups: { date: string; items: Transaction[] }[] = [];
@@ -95,7 +149,16 @@ export default function TransactionsScreen() {
     return { inCents, outCents };
   }, [visible, accountsById]);
 
-  const uncategorizedCount = transactions?.filter((t) => rowNeedsCategory(t, categoriesById, accountsById, businesses ?? [])).length ?? 0;
+  const uncategorizedCount = useMemo(
+    () => transactions?.filter((t) => rowNeedsCategory(t, categoriesById, accountsById, businesses ?? [])).length ?? 0,
+    [transactions, categoriesById, accountsById, businesses]
+  );
+  // The rows quick categorize goes through: the ones shown that need a category, in the list's order. A split one
+  // needs its parts filed, in the full editor.
+  const queue = useMemo(
+    () => visible.filter((t) => !isSplit(t) && rowNeedsCategory(t, categoriesById, accountsById, businesses ?? [])),
+    [visible, categoriesById, accountsById, businesses]
+  );
 
   return (
     <Screen
@@ -103,13 +166,14 @@ export default function TransactionsScreen() {
       actions={
         <>
           <Button label="Import" icon="import" onPress={() => router.navigate('/import')} />
-          <Button label="Add" icon="add" variant="primary" onPress={() => setCreating(true)} disabled={accounts.length === 0} />
+          <Button label="Add" icon="add" variant="primary" onPress={() => setCreating(true)} disabled={accounts.length === 0} shortcut="n" />
         </>
       }>
       <View style={styles.toolbar}>
         <MonthSwitcher month={month} onChange={setMonth} />
         <TextField
           label="Search"
+          inputRef={searchRef}
           value={search}
           onChangeText={setSearch}
           placeholder="Merchant, category, amount…"
@@ -127,6 +191,16 @@ export default function TransactionsScreen() {
         onChange={setFilter}
         scroll={isCompact}
       />
+      {queue.length ? (
+        <Button
+          size="sm"
+          variant="primary"
+          icon="category"
+          label={`Categorize ${queue.length} row${queue.length === 1 ? '' : 's'}`}
+          onPress={() => setQuick((q) => ({ startId: null, key: (q?.key ?? 0) + 1 }))}
+          style={{ alignSelf: 'flex-start' }}
+        />
+      ) : null}
       {accounts.length > 1 ? (
         <ChipGroup
           options={[{ value: 'all', label: 'All accounts' }, ...accounts.map((a) => ({ value: a.id, label: a.name }))]}
@@ -136,6 +210,7 @@ export default function TransactionsScreen() {
         />
       ) : null}
 
+      <SharedReceiptBanner onOpenRow={setEditing} />
       <TransfersReview range={range} />
 
       <View style={styles.totals}>
@@ -152,9 +227,9 @@ export default function TransactionsScreen() {
 
       <Card padded={false}>
         {transactions === null ? (
-          <ThemedText themeColor="textSecondary" style={{ padding: Spacing.three }}>
-            Loading…
-          </ThemedText>
+          <Loading label="Loading transactions">
+            <SkeletonRows count={8} />
+          </Loading>
         ) : visible.length === 0 ? (
           <EmptyState
             icon={filter === 'uncategorized' ? 'good' : 'transactions'}
@@ -189,10 +264,7 @@ export default function TransactionsScreen() {
               </ThemedText>
             </View>
             {visible.map((t, i) => (
-              <View key={t.id}>
-                {i > 0 ? <Divider /> : null}
-                <TransactionRow transaction={t} onPress={() => setEditing(t)} showDate />
-              </View>
+              <ListRow key={t.id} transaction={t} onEdit={edit} divider={i > 0} showDate />
             ))}
           </View>
         ) : (
@@ -202,16 +274,28 @@ export default function TransactionsScreen() {
                 <ThemedText type="label">{formatDay(g.date, true)}</ThemedText>
               </View>
               {g.items.map((t, i) => (
-                <View key={t.id}>
-                  {i > 0 ? <Divider inset={Spacing.three} /> : null}
-                  <TransactionRow transaction={t} onPress={() => setEditing(t)} />
-                </View>
+                <ListRow key={t.id} transaction={t} onEdit={edit} divider={i > 0} dividerInset />
               ))}
             </View>
           ))
         )}
       </Card>
 
+      {quick ? (
+        <QuickCategorizeSheet
+          key={quick.key}
+          visible
+          onClose={() => setQuick(null)}
+          queue={queue}
+          startId={quick.startId}
+          month={month}
+          onEditRow={(t) => {
+            setQuick(null);
+            // Once the quick sheet's history entry is off, so the editor's goes where it was.
+            afterSheetsClose(() => setEditing(t));
+          }}
+        />
+      ) : null}
       <TransactionEditor
         visible={creating || editing !== null}
         transaction={editing}
@@ -225,6 +309,31 @@ export default function TransactionsScreen() {
     </Screen>
   );
 }
+
+/**
+ * One row of the list. Memoized, with the editor opened by a callback that never changes, so a search or filter
+ * redraws only the rows that come and go, not every row on screen.
+ */
+const ListRow = memo(function ListRow({
+  transaction,
+  onEdit,
+  divider,
+  dividerInset,
+  showDate,
+}: {
+  transaction: Transaction;
+  onEdit: (t: Transaction) => void;
+  divider: boolean;
+  dividerInset?: boolean;
+  showDate?: boolean;
+}) {
+  return (
+    <View>
+      {divider ? <Divider inset={dividerInset ? Spacing.three : undefined} /> : null}
+      <TransactionRow transaction={transaction} onPress={() => onEdit(transaction)} showDate={showDate} />
+    </View>
+  );
+});
 
 const styles = StyleSheet.create({
   toolbar: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'flex-end', justifyContent: 'space-between', gap: Spacing.three },

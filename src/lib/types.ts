@@ -48,6 +48,18 @@ export interface Account {
   createdAt: number;
 }
 
+/**
+ * firestore.rules rejects a longer CSV layout signature or more description columns in an import profile. A file
+ * whose header runs longer isn't remembered (see importProfileFits).
+ */
+export const MAX_IMPORT_SIGNATURE_LENGTH = 2000;
+export const MAX_DESCRIPTION_COLUMNS = 50;
+
+/** Whether firestore.rules takes this import profile; a longer one is left unsaved, and the next file is guessed again. */
+export function importProfileFits(profile: ImportProfile): boolean {
+  return profile.signature.length <= MAX_IMPORT_SIGNATURE_LENGTH && profile.mapping.descriptionColumns.length <= MAX_DESCRIPTION_COLUMNS;
+}
+
 export interface BalanceAnchor {
   cents: number;
   /** The day the balance is as of, "YYYY-MM-DD". */
@@ -82,6 +94,11 @@ export interface ImportBatch {
    * A PDF's opening balance too, stored the same way, to check it against the statement before.
    */
   statementBalance?: { cents: number; date: string; openingCents?: number };
+  /**
+   * The added transfer sides (source 'transfer') this import skipped a row for, each with the statementRowId
+   * it saved on the side, so undoing it clears those marks again. Absent when it marked none, and on older records.
+   */
+  statementRows?: Record<string, string>;
 }
 
 export type ImportedAccountField = 'balanceCents' | 'balanceUpdatedAt' | 'balanceAnchor' | 'accountNumberLast4';
@@ -92,7 +109,7 @@ export interface AccountChange {
   after: { [K in ImportedAccountField]?: Account[K] | null };
 }
 
-export type NewImportBatch = Pick<ImportBatch, 'accountId' | 'format' | 'fileName' | 'accountChange' | 'statementBalance'>;
+export type NewImportBatch = Pick<ImportBatch, 'accountId' | 'format' | 'fileName' | 'accountChange' | 'statementBalance' | 'statementRows'>;
 
 /** firestore.rules rejects a longer file name. */
 export const MAX_FILE_NAME_LENGTH = 120;
@@ -141,8 +158,11 @@ export interface Business {
   revenueBasisFrom?: string | null;
 }
 
-/** firestore.rules rejects a longer list of businesses: it checks each one by its index, as rules can't loop. */
-export const MAX_BUSINESSES = 20;
+/**
+ * firestore.rules rejects a longer list of businesses: it checks each one by its index, as rules can't loop, and
+ * more would take the check past the 1,000 expressions a rule may evaluate.
+ */
+export const MAX_BUSINESSES = 10;
 
 /** 'cash': revenue is the business's deposits. 'invoices': its synced invoices, by issue date (accrual), with the deposits that pay them left out. */
 export type RevenueBasis = 'cash' | 'invoices';
@@ -207,6 +227,11 @@ export interface HstRegistration {
   period?: 'annual' | 'quarterly';
   /** The day registration took effect, "YYYY-MM-DD": HST is charged on sales from then. Unset or null: all along. */
   registeredFrom?: string | null;
+  /**
+   * Where the ITCs claimed come from: 'estimate', 13/113 of a taxable purchase with no receipt read (unset:
+   * this, as before); 'receipts', only purchases with a receipt read, so every ITC claimed has one behind it.
+   */
+  itcSource?: 'estimate' | 'receipts';
 }
 
 export interface Transaction {
@@ -253,6 +278,12 @@ export interface Transaction {
   notTransferWith?: string[];
   /** User marked this a transfer whose other side isn't tracked here, so it isn't listed for review again. */
   noOtherSide?: boolean;
+  /**
+   * On a 'transfer' row: the ID of the statement row an import found it to be, and so skipped. It then pairs
+   * with no other statement row (findCrossFormatRows). Unset until a statement pairs it, on rows paired
+   * before it existed, and again once that import is undone (ImportBatch.statementRows).
+   */
+  statementRowId?: string;
   /** For a deposit: the invoice payments (InvoicePayment IDs, of the deposit's business) the user confirmed it's the money for. */
   invoicePaymentIds?: string[];
   /** For a deposit: invoices the user said it pays, before the invoicing platform recorded the payment. */
@@ -284,6 +315,15 @@ export type NewTransaction = Omit<Transaction, 'createdAt'>;
 
 /** firestore.rules rejects a longer transaction description. */
 export const MAX_DESCRIPTION_LENGTH = 500;
+
+/** firestore.rules rejects longer notes on a transaction. */
+export const MAX_NOTES_LENGTH = 2000;
+
+/** firestore.rules rejects a longer list of transactions said not to be a transaction's other side; the oldest are dropped first. */
+export const MAX_NOT_TRANSFER_WITH = 100;
+
+/** firestore.rules rejects a longer name: the user's own, an account's or its institution's, a category's or a business's. */
+export const MAX_NAME_LENGTH = 100;
 
 /** A learned "merchant text → category" rule. */
 export interface Rule {
@@ -322,6 +362,8 @@ export interface Profile {
   dismissedRecurring?: string[];
   /** Invoice payments the user said need no deposit found (paid into an account not tracked here), as `<businessId>:<id>` (paymentCheckKey): the Invoices screen stops flagging them. */
   dismissedPaymentChecks?: string[];
+  /** Business expenses the user said are expenses, not capital (the Business tab's "Capital or expense?"), by stored row ID. */
+  dismissedCapitalChecks?: string[];
   /** The receipt log's categories (receipt-log.ts), in order. Unset: DEFAULT_RECEIPT_CATEGORIES. */
   receiptCategories?: ReceiptLogCategory[];
   /**
@@ -330,6 +372,11 @@ export interface Profile {
    * users/{uid}, as before shared businesses (legacy), when `businesses` has any; with none, the same as 2.
    */
   layout?: 1 | 2;
+  /**
+   * When links to deleted transactions were last freed (freeDanglingTransferLinks): once per account, as deletes
+   * have freed the other side since. Unset: not yet.
+   */
+  transferLinksCheckedAt?: number;
   createdAt: number;
 }
 
@@ -338,6 +385,19 @@ export const MAX_DISMISSED_RECURRING = 200;
 
 /** firestore.rules rejects a longer list of dismissed payment checks; the oldest are dropped first. */
 export const MAX_DISMISSED_PAYMENT_CHECKS = 500;
+
+/** firestore.rules rejects a longer list of rows the user said are expenses, not capital; the oldest are dropped first. */
+export const MAX_DISMISSED_CAPITAL_CHECKS = 500;
+
+/** firestore.rules rejects more of the user's other names (Profile.ownNames), each at most MAX_NAME_LENGTH. */
+export const MAX_OWN_NAMES = 10;
+
+/** Why firestore.rules would refuse these as the user's other names (Profile.ownNames), or null when it takes them. */
+export function ownNamesProblem(names: string[]): string | null {
+  if (names.length > MAX_OWN_NAMES) return `Give at most ${MAX_OWN_NAMES} names.`;
+  if (names.some((n) => n.length > MAX_NAME_LENGTH)) return `Keep each name to ${MAX_NAME_LENGTH} characters.`;
+  return null;
+}
 
 /** The names an e-Transfer to or from the user can show: the display name and any others they gave. */
 export function ownNamesOf(profile: Pick<Profile, 'displayName' | 'ownNames'> | null): string[] {

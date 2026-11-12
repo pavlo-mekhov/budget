@@ -186,4 +186,20 @@ describe('public/ files', () => {
     const sizes = manifest.icons.map((i: { sizes: string; purpose: string }) => `${i.sizes} ${i.purpose}`);
     expect(sizes).toEqual(expect.arrayContaining(['192x192 any', '512x512 any', '512x512 maskable']));
   });
+
+  it('has each icon at the size it says, and a maskable one of its own', () => {
+    const icons: { src: string; sizes: string; purpose: string }[] = [
+      ...manifest.icons,
+      { src: '/icons/apple-touch-icon.png', sizes: '180x180', purpose: 'apple-touch-icon' },
+    ];
+    for (const icon of icons) {
+      const png = readFileSync(join(publicDir, icon.src));
+      // A PNG's width and height are big-endian at bytes 16 and 20 of its IHDR chunk.
+      expect(`${png.readUInt32BE(16)}x${png.readUInt32BE(20)}`).toBe(icon.sizes);
+    }
+    // A maskable icon is cropped to a circle or squircle, so it can't be the rounded "any" one.
+    const src = (purpose: string) => manifest.icons.find((i: { sizes: string; purpose: string }) => i.sizes === '512x512' && i.purpose === purpose).src;
+    expect(src('maskable')).not.toBe(src('any'));
+    expect(readFileSync(join(publicDir, 'index.html'), 'utf8')).toContain('/icons/apple-touch-icon.png');
+  });
 });
