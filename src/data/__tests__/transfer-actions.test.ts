@@ -7,7 +7,18 @@ import { findOneSidedTransfers, findTransferPairs } from '@/lib/transfers';
 import type { Account, NewTransaction, Transaction } from '@/lib/types';
 
 import { createMemoryStore } from '../memory-store';
-import { addOtherSide, linkPair, markNotPair, markNotTransfer, markOneSided, unlink } from '../transfer-actions';
+import {
+  addOtherSide,
+  linkPair,
+  markNotPair,
+  markNotTransfer,
+  markOneSided,
+  undoLinkPair,
+  undoNotPair,
+  undoNotTransfer,
+  undoOneSided,
+  unlink,
+} from '../transfer-actions';
 
 const account = (id: string, type: Account['type']): Account => ({ id, name: id, institution: '', type, currency: 'CAD', balanceCents: 0, balanceUpdatedAt: null, createdAt: 0 });
 const accounts = [account('chq', 'chequing'), account('visa', 'credit'), account('sav', 'savings'), account('tfsa', 'tfsa')];
@@ -42,6 +53,35 @@ async function setup(rows: NewTransaction[]) {
 }
 
 describe('transfer actions', () => {
+  it('takes back a link, a "not a pair", a "not a transfer" and a one-sided transfer', async () => {
+    const { store, byId } = await setup([tx('pay', 'chq', -50000, 'VISA PAYMENT'), tx('rcv', 'visa', 50000, 'PAYMENT THANK YOU'), tx('one', 'chq', -2000, 'TRANSFER TO TFSA')]);
+    const before = await byId();
+    const [pair] = findTransferPairs([...before.values()]);
+    await linkPair(store, pair, accountsById, categories, []);
+    await undoLinkPair(store, pair);
+    let rows = await byId();
+    expect([rows.get('pay'), rows.get('rcv')].map((t) => [t?.transferId, t?.categoryId])).toEqual([
+      [null, null],
+      [null, null],
+    ]);
+    expect(findTransferPairs([...rows.values()])).toHaveLength(1);
+
+    await markNotPair(store, pair);
+    expect(findTransferPairs([...(await byId()).values()])).toHaveLength(0);
+    await undoNotPair(store, pair);
+    expect(findTransferPairs([...(await byId()).values()])).toHaveLength(1);
+
+    const one = before.get('one')!;
+    await markNotTransfer(store, [one]);
+    await undoNotTransfer(store, [one]);
+    expect((await byId()).get('one')?.notTransfer).toBe(false);
+
+    await markOneSided(store, one, accountsById, categories);
+    await undoOneSided(store, one);
+    rows = await byId();
+    expect([rows.get('one')?.categoryId, rows.get('one')?.noOtherSide]).toEqual([one.categoryId, false]);
+  });
+
   it('links a card payment, filing both sides as one, and unlinks it putting the categories back', async () => {
     const { store, byId } = await setup([tx('pay', 'chq', -50000, 'VISA PAYMENT'), tx('rcv', 'visa', 50000, 'PAYMENT THANK YOU')]);
     const [pair] = findTransferPairs([...(await byId()).values()]);

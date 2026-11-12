@@ -16,15 +16,16 @@ const modalOpen = () => !!document.querySelector('[aria-modal="true"]');
 
 /**
  * Keyboard shortcuts for the web, while `active` (the screen is in front). A plain key is left alone while
- * typing in a field, and every shortcut while a sheet is open over the screen, unless `overModals`. The window
+ * typing in a field (unless `whileTyping`: a list's arrows from its filter box), and every shortcut while a sheet
+ * is open over the screen, unless `overModals`. The window
  * listens in the capture phase: react-native-web's TextInput stops its keys from bubbling.
  */
-export function useShortcuts(bindings: Record<string, () => void>, active: boolean, options: { overModals?: boolean } = {}) {
+export function useShortcuts(bindings: Record<string, () => void>, active: boolean, options: { overModals?: boolean; whileTyping?: boolean } = {}) {
   const run = useEffectEvent((e: KeyboardEvent) => {
     if (e.defaultPrevented || e.isComposing) return;
     for (const [shortcut, action] of Object.entries(bindings)) {
       if (!matchesShortcut(e, shortcut, isMac)) continue;
-      if (!shortcut.startsWith('Mod+') && isTypingTarget(e.target)) return;
+      if (!shortcut.startsWith('Mod+') && !options.whileTyping && isTypingTarget(e.target)) return;
       if (!options.overModals && modalOpen()) return;
       e.preventDefault();
       action();

@@ -99,3 +99,34 @@ export async function unlink(store: FinanceStore, t: Transaction, categories: Ca
   };
   await Promise.all([free(t.id, t), free(otherId, other)]);
 }
+
+/*
+ * Undo for the review's actions, from the rows as they were before (what the review listed). They write those
+ * values back directly: linkPair's categoryBeforeTransfer stays, as unlink only reads it while linked.
+ */
+
+/** Takes back linkPair: both sides unlinked, with the categories they had. */
+export async function undoLinkPair(store: FinanceStore, pair: TransferPair) {
+  await Promise.all([
+    store.updateTransaction(pair.out.id, { transferId: null, categoryId: pair.out.categoryId }),
+    store.updateTransaction(pair.in.id, { transferId: null, categoryId: pair.in.categoryId }),
+  ]);
+}
+
+/** Takes back markNotPair: each side's list of rows it isn't a transfer with, as it was. */
+export async function undoNotPair(store: FinanceStore, pair: TransferPair) {
+  await Promise.all([
+    store.updateTransaction(pair.out.id, { notTransferWith: pair.out.notTransferWith ?? [] }),
+    store.updateTransaction(pair.in.id, { notTransferWith: pair.in.notTransferWith ?? [] }),
+  ]);
+}
+
+/** Takes back markNotTransfer. */
+export async function undoNotTransfer(store: FinanceStore, transactions: Transaction[]) {
+  await Promise.all(transactions.map((t) => store.updateTransaction(t.id, { notTransfer: false })));
+}
+
+/** Takes back markOneSided: its category as it was, and listed for review again. */
+export async function undoOneSided(store: FinanceStore, t: Transaction) {
+  await store.updateTransaction(t.id, { categoryId: t.categoryId, noOtherSide: false });
+}

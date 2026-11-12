@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type ReactNode } from 'react';
+import { createElement, useEffect, useId, useState, type ReactNode, type Ref } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -13,6 +13,7 @@ import {
   type Insets,
   type StyleProp,
   type TextInputProps,
+  type TextStyle,
   type ViewStyle,
 } from 'react-native';
 import { Gesture, GestureDetector, GestureHandlerRootView } from 'react-native-gesture-handler';
@@ -27,10 +28,11 @@ import Animated, {
 } from 'react-native-reanimated';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { MaxContentWidth, Radius, Spacing } from '@/constants/theme';
+import { Fonts, MaxContentWidth, Radius, Spacing } from '@/constants/theme';
 import { useBackToClose } from '@/hooks/use-back-to-close';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
-import { useShortcuts } from '@/hooks/use-shortcuts';
+import { isMac, keyLabel, useShortcuts } from '@/hooks/use-shortcuts';
+import { useColorScheme } from '@/hooks/use-color-scheme';
 import { useTheme } from '@/hooks/use-theme';
 import { formatMoney } from '@/lib/money';
 import type { Currency } from '@/lib/types';
@@ -208,7 +210,7 @@ export function Button({
   style?: StyleProp<ViewStyle>;
   /** The label's colour, for a button on a dark surface (the undo toast). */
   textColor?: string;
-  /** Its keyboard shortcut ("N", "Ctrl+Enter"), shown beside the label where there's likely a keyboard. */
+  /** Its keyboard shortcut, as useShortcuts takes it ("n", "Mod+Enter"): shown beside the label where there's likely a keyboard. */
   shortcut?: string;
 }) {
   const theme = useTheme();
@@ -236,7 +238,7 @@ export function Button({
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel ?? label}
       accessibilityState={{ disabled: !!inactive, busy: !!loading }}
-      {...(shortcut && Platform.OS === 'web' ? ({ 'aria-keyshortcuts': shortcut.replace(/Ctrl\+/g, 'Control+') } as object) : null)}
+      {...(shortcut && Platform.OS === 'web' ? ({ 'aria-keyshortcuts': ariaShortcut(shortcut) } as object) : null)}
       style={({ pressed }) => [
         styles.button,
         size === 'sm' && styles.buttonSm,
@@ -258,7 +260,7 @@ export function Button({
       ) : null}
       {showShortcut ? (
         <ThemedText type="caption" style={[styles.shortcut, { color: fg, borderColor: fg }]}>
-          {shortcut}
+          {keyLabel(shortcut!)}
         </ThemedText>
       ) : null}
     </Pressable>
@@ -273,8 +275,9 @@ export function TextField({
   hint,
   style,
   prefix,
+  inputRef,
   ...props
-}: TextInputProps & { label: string; error?: string | null; hint?: string; prefix?: string }) {
+}: TextInputProps & { label: string; error?: string | null; hint?: string; prefix?: string; inputRef?: Ref<TextInput> }) {
   const theme = useTheme();
   const [focused, setFocused] = useState(false);
   // The error, or else the hint, is read out with the field: tied to it on the web, its hint elsewhere.
@@ -294,6 +297,7 @@ export function TextField({
         ]}>
         {prefix ? <ThemedText themeColor="textSecondary">{prefix}</ThemedText> : null}
         <TextInput
+          ref={inputRef}
           placeholderTextColor={theme.textMuted}
           {...props}
           onFocus={(e) => {
@@ -321,6 +325,81 @@ export function TextField({
       ) : hint ? (
         <ThemedText type="caption" nativeID={noteId} themeColor="textMuted">
           {hint}
+        </ThemedText>
+      ) : null}
+    </View>
+  );
+}
+
+/* --------------------------------------------------------------- DateField */
+
+/**
+ * A day, as YYYY-MM-DD. On the web it's the browser's own date input, with its calendar; elsewhere a text field
+ * for the same format. `onSubmit`: what Enter in it does.
+ */
+export function DateField({
+  label,
+  value,
+  onChange,
+  onSubmit,
+  error,
+  style,
+}: {
+  label: string;
+  value: string;
+  onChange: (date: string) => void;
+  onSubmit?: () => void;
+  error?: string | null;
+  style?: StyleProp<ViewStyle>;
+}) {
+  const theme = useTheme();
+  const scheme = useColorSchemeName();
+  const [focused, setFocused] = useState(false);
+  if (Platform.OS !== 'web') {
+    return (
+      <TextField label={label} value={value} onChangeText={onChange} onSubmitEditing={onSubmit} placeholder="YYYY-MM-DD" autoCapitalize="none" error={error} style={style as StyleProp<TextStyle>} />
+    );
+  }
+  return (
+    <View style={[{ gap: 6 }, style]}>
+      <ThemedText type="smallBold">{label}</ThemedText>
+      <View
+        style={[
+          styles.inputWrap,
+          { backgroundColor: theme.surfaceRaised, borderColor: error ? theme.critical : focused ? theme.text : theme.borderStrong },
+        ]}>
+        {createElement('input', {
+          type: 'date',
+          value,
+          'aria-label': label,
+          'aria-invalid': error ? true : undefined,
+          onChange: (e: { target: { value: string } }) => onChange(e.target.value),
+          onKeyDown: (e: { key: string; ctrlKey: boolean; metaKey: boolean; preventDefault: () => void }) => {
+            if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey && onSubmit) {
+              e.preventDefault();
+              onSubmit();
+            }
+          },
+          onFocus: () => setFocused(true),
+          onBlur: () => setFocused(false),
+          // The input draws its own calendar icon: in the scheme's colours, so it shows on a dark field.
+          style: {
+            flex: 1,
+            minWidth: 0,
+            fontFamily: Fonts.sans,
+            fontSize: 16,
+            color: theme.text,
+            background: 'transparent',
+            border: 'none',
+            outline: 'none',
+            padding: '10px 0',
+            colorScheme: scheme,
+          },
+        })}
+      </View>
+      {error ? (
+        <ThemedText type="caption" style={{ color: theme.criticalText }}>
+          {error}
         </ThemedText>
       ) : null}
     </View>
@@ -539,6 +618,7 @@ export function Sheet({
   children,
   footer,
   dirty,
+  onSubmit,
 }: {
   visible: boolean;
   onClose: () => void;
@@ -732,6 +812,14 @@ export function InlineError({ message }: { message: string | null }) {
       </ThemedText>
     </View>
   );
+}
+
+/** A shortcut as aria-keyshortcuts writes it ("Control+Enter", "Meta+K", "N"). */
+const ariaShortcut = (shortcut: string) => shortcut.replace(/^Mod\+/, isMac ? 'Meta+' : 'Control+').replace(/\+(\w)$/, (_m, k: string) => `+${k.toUpperCase()}`);
+
+/** 'light' or 'dark', as the theme picks them. */
+function useColorSchemeName(): 'light' | 'dark' {
+  return useColorScheme() === 'dark' ? 'dark' : 'light';
 }
 
 const SM_BUTTON_HEIGHT = 34;
