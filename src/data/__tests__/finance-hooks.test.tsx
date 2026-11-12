@@ -5,9 +5,9 @@ import { MATCH_MARGIN_DAYS } from '@/lib/invoice-match';
 import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
 import type { Account, DateRange, Transaction } from '@/lib/types';
 
-import { businessYearRange, FinanceProvider, planRange, useAccountBalances, useBalancesNow, useMonthOverview, useTransactions } from '../finance';
+import { businessYearRange, FinanceProvider, planRange, useAccountBalances, useBalancesNow, useFinance, useMonthOverview, useTransactions } from '../finance';
 import { createMemoryRoot } from '../memory-store';
-import type { FinanceRoot } from '../store';
+import type { FinanceRoot, FinanceStore } from '../store';
 
 let mockRoot: FinanceRoot | null = null;
 jest.mock('../auth', () => ({ useAuth: () => ({ root: mockRoot, user: null }) }));
@@ -135,6 +135,38 @@ describe('finance hooks share their data', () => {
     expect(ranges.every((x) => x.from >= recent || x.from === '9999-12-31')).toBe(true);
     expect(balances!.get('chq')!.now!.cents).toBe(10000 - 500);
     expect(savings!.get('chq')!.cents).toBe(10000 - 500);
+    act(() => r.unmount());
+  });
+});
+
+describe('the provider’s store', () => {
+  afterEach(() => {
+    mockRoot = null;
+  });
+
+  it('adds the other side of a transfer in a business’s space, with its original in the user’s, in one write', async () => {
+    const root = createMemoryRoot(
+      () => ({
+        accounts: [account('chq', null)],
+        categories: [],
+        rules: [],
+        transactions: [row('pay', 'chq', today, 3000)],
+        businesses: [{ id: 'acme', name: 'Acme', accounts: [account('acme-chq', null)], categories: [], transactions: [] }],
+      }),
+      'u1'
+    );
+    await root.personal.ensureSetup('Pat');
+    mockRoot = root;
+    let store: FinanceStore | null = null;
+    function Store() {
+      store = useFinance().store;
+      return null;
+    }
+    const r = await render(<Store />);
+    const { createdAt: _, ...side } = row('pay-side', 'acme-chq', today, -3000);
+    await act(() => store!.addTransferSide({ ...side, transferId: 'pay' }, { id: 'pay', patch: { transferId: 'pay-side' } }));
+    expect(await root.spaceFor('acme').getTransaction('pay-side')).toEqual(expect.objectContaining({ transferId: 'pay' }));
+    expect((await root.personal.getTransaction('pay'))?.transferId).toBe('pay-side');
     act(() => r.unmount());
   });
 });

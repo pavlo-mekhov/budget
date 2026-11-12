@@ -213,7 +213,7 @@ export function FinanceProvider({ children }: PropsWithChildren) {
     if (!root || !spaceCache) return null;
     const roles = new Map(spaceKey ? spaceKey.split('|').map((entry) => entry.split('=') as [string, Role]) : []);
     const spaces = new Map([...roles.keys()].map((id) => [id, root.spaceFor(id)]));
-    return createMergedStore(root.personal, spaces, { layout: shared ? 2 : 1, roles, moveAccount: root.sharing.moveAccount, watchTransactions: watchThrough(spaceCache) });
+    return createMergedStore(root.personal, spaces, { layout: shared ? 2 : 1, roles, moveAccount: root.sharing.moveAccount, across: root.across, watchTransactions: watchThrough(spaceCache) });
   }, [root, spaceCache, spaceKey, shared]);
 
   useEffect(() => {

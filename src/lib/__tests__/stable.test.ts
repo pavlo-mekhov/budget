@@ -42,6 +42,26 @@ describe('reuse', () => {
     expect(out[2]).not.toBe(prev[0]);
   });
 
+  it('matches a Map’s values by key, and keeps the Map when none changed', () => {
+    const prev = new Map([
+      ['personal', [{ id: 'a', name: 'A' }]],
+      ['acme', [{ id: 'b', name: 'B' }]],
+    ]);
+    const copy = () => new Map(JSON.parse(JSON.stringify([...prev])) as [string, { id: string; name: string }[]][]);
+    expect(reuse(prev, copy())).toBe(prev);
+    const next = copy();
+    next.set('acme', [{ id: 'b', name: 'B2' }]);
+    const out = reuse(prev, next);
+    expect(out).not.toBe(prev);
+    expect(out.get('personal')).toBe(prev.get('personal'));
+    expect(out.get('acme')).toEqual([{ id: 'b', name: 'B2' }]);
+    // One space more, or one fewer: a new Map, the others' values kept.
+    const added = reuse(prev, new Map([...copy(), ['beta', []]]));
+    expect(added).not.toBe(prev);
+    expect(added.get('acme')).toBe(prev.get('acme'));
+    expect(reuse(prev, new Map([...copy()].slice(0, 1)))).not.toBe(prev);
+  });
+
   it('takes the new value when there was none, or the kinds differ', () => {
     expect(reuse(null, profile)).toBe(profile);
     expect(reuse<unknown>([1], { 0: 1 })).toEqual({ 0: 1 });
