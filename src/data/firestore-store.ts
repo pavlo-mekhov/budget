@@ -277,6 +277,10 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       const snap = await getDoc(doc(col('transactions'), id));
       return snap.exists() ? ({ id: snap.id, ...snap.data() } as Transaction) : null;
     },
+    async putTransaction({ id, ...data }) {
+      assertRowId(id);
+      inBackground(setDoc(doc(col('transactions'), id), clean(data)), 'move the transaction');
+    },
     async getTransactionsOn(dates) {
       // Only one field filtered, so the automatic single-field index serves it (no composite index).
       const snaps = await Promise.all(chunked(dates, IN_LIMIT).map((chunk) => getDocsOnline(query(col('transactions'), where('date', 'in', chunk)))));

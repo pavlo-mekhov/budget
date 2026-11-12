@@ -49,6 +49,23 @@ export function mergeById<T extends { id: string }>(bySpace: Map<SpaceKey, T[]>)
   return { rows: [...byId.values()], spaceOf };
 }
 
+/**
+ * On layout 2, until cleanupLegacyBusinessData, the user's own space still holds the migration's sources under the
+ * same IDs: each moved account (its stored businessId names one of the business spaces), with its rows and imports.
+ * mergeById hides one only while the business's copy is there, so one deleted or moved since would show through, as
+ * it was before the migration: these are left out instead. A row on a personal account filed to a business stays, and
+ * so does an account moved back to the user (moveAccountDocs stores it with no business).
+ */
+export function legacyAccountIds(personalAccounts: Account[], businesses: { has(id: string): boolean }): Set<string> {
+  return new Set(personalAccounts.filter((a) => typeof a.businessId === 'string' && businesses.has(a.businessId)).map((a) => a.id));
+}
+
+/** The spaces' rows or imports, less the user's own space's on the accounts in `legacy` (legacyAccountIds). */
+export function withoutLegacy<T extends { accountId: string }>(bySpace: Map<SpaceKey, T[]>, legacy: Set<string>): Map<SpaceKey, T[]> {
+  if (!legacy.size) return bySpace;
+  return new Map([...bySpace].map(([key, rows]) => [key, key === PERSONAL ? rows.filter((r) => !legacy.has(r.accountId)) : rows]));
+}
+
 /** A business space's accounts carry its ID, as a business's accounts in the profile's days did. */
 export function stampAccounts(bySpace: Map<SpaceKey, Account[]>): Map<SpaceKey, Account[]> {
   return new Map([...bySpace].map(([key, accounts]) => [key, key === PERSONAL ? accounts : accounts.map((a) => ({ ...a, businessId: key }))]));
@@ -142,6 +159,40 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
     });
   }
 
+  /** The user's own accounts that are a migration's old copies (legacyAccountIds); none outside layout 2. */
+  const legacyOf = (personalAccounts: Account[]) => (layout === 2 && spaces.size ? legacyAccountIds(personalAccounts, spaces) : new Set<string>());
+  /** Every space's accounts, less the user's own old copies. */
+  function withoutLegacyAccounts(bySpace: Map<SpaceKey, Account[]>): Map<SpaceKey, Account[]> {
+    const legacy = legacyOf(bySpace.get(PERSONAL) ?? []);
+    if (!legacy.size) return bySpace;
+    return new Map([...bySpace].map(([key, accounts]) => [key, key === PERSONAL ? accounts.filter((a) => !legacy.has(a.id)) : accounts]));
+  }
+
+  /**
+   * `watch` (every space's rows or imports, by space) less the user's own old copies on a migration's accounts: the
+   * user's accounts are watched alongside, and `cb` runs once both have answered, and on every change after.
+   */
+  function watchWithoutLegacy<T extends { accountId: string }>(watch: (emit: (bySpace: Map<SpaceKey, T[]>) => void) => Unsubscribe, cb: (bySpace: Map<SpaceKey, T[]>) => void): Unsubscribe {
+    if (layout !== 2 || !spaces.size) return watch(cb);
+    let legacy: Set<string> | null = null;
+    let latest: Map<SpaceKey, T[]> | null = null;
+    const emit = () => {
+      if (legacy && latest) cb(withoutLegacy(latest, legacy));
+    };
+    const stopAccounts = personal.watchAccounts((accounts) => {
+      legacy = legacyOf(accounts);
+      emit();
+    });
+    const stop = watch((bySpace) => {
+      latest = bySpace;
+      emit();
+    });
+    return () => {
+      stopAccounts();
+      stop();
+    };
+  }
+
   const indexAccounts = (bySpace: Map<SpaceKey, Account[]>) => mergeById(bySpace).spaceOf.forEach((key, id) => accountSpace.set(id, key));
   const indexTransactions = (spaceOf: Map<string, SpaceKey>, rows: Transaction[]) => {
     spaceOf.forEach((key, id) => txSpace.set(id, key));
@@ -150,7 +201,7 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
 
   async function accountSpaceOf(accountId: string): Promise<SpaceKey> {
     if (!spaces.size) return PERSONAL;
-    if (!accountSpace.has(accountId)) indexAccounts(await readEach<Account[]>((s, cb) => s.watchAccounts(cb)));
+    if (!accountSpace.has(accountId)) indexAccounts(withoutLegacyAccounts(await readEach<Account[]>((s, cb) => s.watchAccounts(cb))));
     return accountSpace.get(accountId) ?? PERSONAL;
   }
 
@@ -209,8 +260,9 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
     const row = await storeOf(from).getTransaction(id);
     if (!row) throw new Error('That transaction isn’t there any more.');
     if (row.transferId) throw new Error('Unlink this transfer first: a linked transfer can’t move between your own and a business’s accounts.');
-    const { createdAt: _, ...rest } = { ...row, ...patch };
-    await storeOf(to).addTransactions([rest as NewTransaction]);
+    // Whole, by ID: an old copy the migration left in the user's space has the same ID, and an import's dedupe
+    // would skip the row for it.
+    await storeOf(to).putTransaction({ ...row, ...patch });
     await storeOf(from).deleteTransaction(id);
     txSpace.set(id, to);
   }
@@ -261,7 +313,8 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
     watchAccounts(cb) {
       return watchEach<Account[]>(
         (s, _k, next) => s.watchAccounts(next),
-        (bySpace) => {
+        (all) => {
+          const bySpace = withoutLegacyAccounts(all);
           indexAccounts(bySpace);
           cb(mergeById(stampAccounts(bySpace)).rows.sort(byCreatedAt));
         }
@@ -272,8 +325,8 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
     watchRules: (cb) => watchRulesBySpace((bySpace) => cb(mergeRules(bySpace))),
     watchRulesBySpace,
     watchImports(cb) {
-      return watchEach<ImportBatch[]>(
-        (s, _k, next) => s.watchImports(next),
+      return watchWithoutLegacy<ImportBatch>(
+        (emit) => watchEach<ImportBatch[]>((s, _k, next) => s.watchImports(next), emit),
         (bySpace) => {
           const { rows, spaceOf } = mergeById(bySpace);
           spaceOf.forEach((key, id) => importSpace.set(id, key));
@@ -282,8 +335,8 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
       );
     },
     watchTransactions(range, cb) {
-      return watchEach<Transaction[]>(
-        (s, _k, next) => s.watchTransactions(range, next),
+      return watchWithoutLegacy<Transaction>(
+        (emit) => watchEach<Transaction[]>((s, _k, next) => s.watchTransactions(range, next), emit),
         (bySpace) => {
           const { rows, spaceOf } = mergeById(bySpace);
           indexTransactions(spaceOf, rows);
@@ -293,7 +346,8 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
     },
     async getTransactionsOn(dates) {
       const found = await Promise.all(keys.map(async (key) => [key, await storeOf(key).getTransactionsOn(dates)] as const));
-      const { rows, spaceOf } = mergeById(new Map(found));
+      const legacy = layout === 2 && spaces.size ? legacyOf((await readEach<Account[]>((s, cb) => s.watchAccounts(cb))).get(PERSONAL) ?? []) : new Set<string>();
+      const { rows, spaceOf } = mergeById(withoutLegacy(new Map(found), legacy));
       indexTransactions(spaceOf, rows);
       return rows;
     },

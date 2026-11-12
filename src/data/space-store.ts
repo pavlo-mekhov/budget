@@ -36,6 +36,11 @@ export type SpaceStore = Omit<
 > & {
   /** One transaction by ID, or null where there's none: for a write to a row the merged store hasn't seen yet. */
   getTransaction(id: string): Promise<Transaction | null>;
+  /**
+   * Writes a row whole, by its ID, over any stored there: for a row moved here from another space, which keeps its
+   * importId and createdAt (addTransactions would skip it if an old copy has the ID, or stamp it as new).
+   */
+  putTransaction(row: Transaction): Promise<void>;
 };
 
 /** The user's own space, with what's theirs alone. */

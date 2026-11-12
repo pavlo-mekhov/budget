@@ -94,6 +94,10 @@ export interface MoveResult {
  * the business's copy: merged-store.ts) and running it again finishes it. IDs don't change, so the links between rows
  * survive. A moved row linked to a transfer whose other side stays behind, in any of `spaces` (where to look for it),
  * gets transferOwner on both sides: whose the other side is.
+ *
+ * Into the user's own space, its rows and imports there on the account that aren't moving are deleted: they're the
+ * old copies a migration left (until cleanupLegacyBusinessData) of ones deleted from the business since, and would
+ * otherwise come back as the user's own money, where cleanup no longer looks.
  */
 export async function moveAccountDocs(
   db: Firestore,
@@ -108,11 +112,14 @@ export async function moveAccountDocs(
   const toBase = baseOf(uid, to);
   const account = await db.doc(`${fromBase}/accounts/${accountId}`).get();
   if (!account.exists) throw new Error('That account isn’t there any more.');
-  const [txs, imports] = await Promise.all([
+  const [txs, imports, oldTxs, oldImports] = await Promise.all([
     db.collection(`${fromBase}/transactions`).where('accountId', '==', accountId).get(),
     db.collection(`${fromBase}/imports`).where('accountId', '==', accountId).get(),
+    to === null ? db.collection(`${toBase}/transactions`).where('accountId', '==', accountId).get() : null,
+    to === null ? db.collection(`${toBase}/imports`).where('accountId', '==', accountId).get() : null,
   ]);
   const movedIds = new Set(txs.docs.map((d) => d.id));
+  const movedImports = new Set(imports.docs.map((d) => d.id));
   const receipts = (
     await Promise.all(chunked([...movedIds], IN_LIMIT).map((chunk) => db.collection(`${fromBase}/receipts`).where('transactionId', 'in', chunk).get()))
   ).flatMap((s) => s.docs);
@@ -128,6 +135,8 @@ export async function moveAccountDocs(
   }
 
   const ops: ((batch: WriteBatch) => void)[] = [];
+  for (const d of oldTxs?.docs ?? []) if (!movedIds.has(d.id)) ops.push((b) => b.delete(d.ref));
+  for (const d of oldImports?.docs ?? []) if (!movedImports.has(d.id)) ops.push((b) => b.delete(d.ref));
   const { businessId: _, ...accountData } = account.data()!;
   ops.push((b) => b.set(db.doc(`${toBase}/accounts/${accountId}`), to ? accountData : { ...accountData, businessId: null }));
   for (const d of txs.docs) {

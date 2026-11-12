@@ -129,7 +129,8 @@ export const createBusiness = onCall({ region: REGION, maxInstances: 3 }, async 
 
 /**
  * Deletes a business: its accounts go back to the owner's own space with their transactions, imports and receipts
- * (moveAccountDocs), then everything else in it (invoices, categories, the secret) is deleted. Owner only.
+ * (moveAccountDocs), then everything else in it (invoices, categories, the secret) is deleted, with what a migration
+ * left of it under the owner. Owner only.
  */
 export const deleteBusiness = onCall(MOVE_OPTIONS, async (request) => {
   const uid = signedIn(request);
@@ -140,6 +141,17 @@ export const deleteBusiness = onCall(MOVE_OPTIONS, async (request) => {
   const spaces = [null, ...(await ownedBusinesses(db, uid)).map((d) => d.id)];
   const accounts = await db.collection(`businesses/${businessId}/accounts`).get();
   for (const a of accounts.docs) await moveAccountDocs(db, getStorage().bucket(), uid, a.id, businessId, null, spaces);
+  // What the migration left of it under the owner, which cleanupLegacyBusinessData won't find once it's gone. The
+  // accounts moved back above say they're personal now; one still saying it's this business's was deleted from the
+  // space since, and would otherwise come back as the owner's, with its rows.
+  if (business.get('migratedFrom') === uid) {
+    const base = `users/${uid}`;
+    const ops: ((batch: WriteBatch) => void)[] = [];
+    const filePaths: string[] = [];
+    await legacyCopies(db, base, businessId, (_kind, ref) => ops.push((batch) => batch.delete(ref)), filePaths);
+    await commitAll(db, ops);
+    for (const path of filePaths) if (path.startsWith(`${base}/receipts/`)) await deleteFile(getStorage().bucket(), path);
+  }
   await deleteSpace(db, businessId);
   await refreshRegistrationCovers(db, uid);
   return { accounts: accounts.size };
@@ -205,12 +217,14 @@ export const migrateToSharedBusinesses = onCall({ region: REGION, timeoutSeconds
       (b: unknown): b is ProfileBusiness => !!b && typeof (b as ProfileBusiness).id === 'string' && ID.test((b as ProfileBusiness).id)
     );
 
-    // 1. A document per business, 'migrating' (one rolled back before starts again from nothing).
+    // 1. A document per business, 'migrating'. One rolled back before, or left 'migrating' by a run that failed,
+    // starts again from nothing: the copy only sets, so a row, import or account deleted or moved since would
+    // otherwise stay in the space and come back once it's active.
     await progress('running', 'Setting up your businesses');
     for (const b of businesses) {
       const existing = await db.doc(`businesses/${b.id}`).get();
       if (existing.exists && existing.get('ownerUid') !== uid) throw new Error(`Business ${b.id} belongs to someone else.`);
-      if (existing.get('status') === 'rolledBack') await deleteSpace(db, b.id);
+      if (existing.get('status') === 'rolledBack' || existing.get('status') === 'migrating') await deleteSpace(db, b.id);
     }
 
     // 2. Everything the user has.
@@ -315,6 +329,10 @@ export const migrateToSharedBusinesses = onCall({ region: REGION, timeoutSeconds
  * Rollback): every business space they own is copied back to users/{uid}, overwriting the old copies (so changes
  * made since are kept, and rows deleted since stay deleted), `profile.businesses` is rebuilt from the business
  * documents, and the profile goes back to layout 1. The spaces stay, 'rolledBack', until a migration starts again.
+ *
+ * Only on layout 2, and only the 'active' spaces: a 'migrating' one (a migration that failed) holds a partial copy,
+ * and the user's own space is still the only full one. A second call (a retry once the first has finished) finds
+ * layout 1 and answers what the first did, changing nothing.
  */
 export const rollbackSharedBusinesses = onCall({ region: REGION, timeoutSeconds: 540, memory: '1GiB', maxInstances: 3 }, async (request) => {
   const uid = signedIn(request);
@@ -322,9 +340,19 @@ export const rollbackSharedBusinesses = onCall({ region: REGION, timeoutSeconds:
   const bucket = getStorage().bucket();
   const base = `users/${uid}`;
   const profileRef = db.doc(`users/${uid}`);
-  const owned = (await ownedBusinesses(db, uid)).filter((d) => d.get('status') !== 'rolledBack');
+  const metaRef = db.doc(`${base}/meta/migration`);
+  if ((await profileRef.get()).get('layout') !== 2) {
+    const meta = await metaRef.get();
+    if (meta.get('state') === 'rolledBack') return { businesses: Number(meta.get('businesses') ?? 0), counts: meta.get('counts') ?? {} };
+    throw new HttpsError('failed-precondition', 'Your businesses aren’t in shared businesses: there’s nothing to roll back.');
+  }
+  const owned = (await ownedBusinesses(db, uid)).filter((d) => d.get('status') === 'active');
+  if (!owned.length) throw new HttpsError('failed-precondition', 'You own no business in a space of its own: there’s nothing to roll back.');
   const counts: Record<string, number> = {};
   const count = (kind: string, n = 1) => (counts[kind] = (counts[kind] ?? 0) + n);
+  // Deletes are committed before every set (`ops`): an account or row moved since between two of the user's
+  // businesses is the old copy of one ('gone', or not in its space) and a set of the other's, and the set must win.
+  const deletes: ((batch: WriteBatch) => void)[] = [];
   const ops: ((batch: WriteBatch) => void)[] = [];
   const files: { from: string; to: string }[] = [];
 
@@ -352,10 +380,10 @@ export const rollbackSharedBusinesses = onCall({ region: REGION, timeoutSeconds:
         db.collection(`${base}/transactions`).where('accountId', '==', accountId).get(),
         db.collection(`${base}/imports`).where('accountId', '==', accountId).get(),
       ]);
-      for (const d of rows.docs) if (!kept.has(d.id)) ops.push((batch) => batch.delete(d.ref));
-      for (const d of batches.docs) if (!keptImports.has(d.id)) ops.push((batch) => batch.delete(d.ref));
+      for (const d of rows.docs) if (!kept.has(d.id)) deletes.push((batch) => batch.delete(d.ref));
+      for (const d of batches.docs) if (!keptImports.has(d.id)) deletes.push((batch) => batch.delete(d.ref));
     }
-    for (const id of gone) ops.push((batch) => batch.delete(db.doc(`${base}/accounts/${id}`)));
+    for (const id of gone) deletes.push((batch) => batch.delete(db.doc(`${base}/accounts/${id}`)));
     for (const t of transactions) {
       // Read only from a business's space (in legacy mode the other side is looked up), so it isn't copied back.
       const { transferOwner: _, ...data } = t.data();
@@ -383,7 +411,7 @@ export const rollbackSharedBusinesses = onCall({ region: REGION, timeoutSeconds:
 
   // transferOwner is written only on layout 2: legacy mode looks the other side up, and an account's owner changed
   // there in place would leave it stale. So it goes from the user's own rows too.
-  await commitAll(db, ops);
+  await commitAll(db, [...deletes, ...ops]);
   const withOwner = (await readAll(db, `${base}/transactions`)).filter((d) => d.get('transferOwner') !== undefined);
   await commitAll(
     db,
@@ -400,10 +428,43 @@ export const rollbackSharedBusinesses = onCall({ region: REGION, timeoutSeconds:
   await commitAll(db, [
     (batch) => batch.set(profileRef, { businesses: owned.slice(0, MAX_BUSINESSES).map(settings), dismissedPaymentChecks: dismissed, layout: 1 }, { merge: true }),
     ...owned.map((d) => (batch: WriteBatch) => batch.update(d.ref, { status: 'rolledBack' })),
-    (batch) => batch.set(db.doc(`${base}/meta/migration`), { state: 'rolledBack', step: 'Rolled back', counts, updatedAt: Date.now() }),
+    (batch) => batch.set(metaRef, { state: 'rolledBack', step: 'Rolled back', counts, businesses: owned.length, updatedAt: Date.now() }),
   ]);
   return { businesses: owned.length, counts };
 });
+
+/**
+ * What the migration left of business `b` under the user (`base`), each passed to `del` to be deleted: the accounts
+ * there that still say they're its, with their transactions, imports and receipts (their files go in `filePaths`),
+ * and its invoices, payments and secret.
+ */
+async function legacyCopies(db: Firestore, base: string, b: string, del: (kind: string, ref: DocumentReference) => void, filePaths: string[]) {
+  const accounts = await db.collection(`${base}/accounts`).where('businessId', '==', b).get();
+  for (const a of accounts.docs) {
+    const [rows, imports] = await Promise.all([
+      db.collection(`${base}/transactions`).where('accountId', '==', a.id).get(),
+      db.collection(`${base}/imports`).where('accountId', '==', a.id).get(),
+    ]);
+    const ids = rows.docs.map((d) => d.id);
+    for (let i = 0; i < ids.length; i += 30) {
+      const receipts = await db.collection(`${base}/receipts`).where('transactionId', 'in', ids.slice(i, i + 30)).get();
+      for (const r of receipts.docs) {
+        del('receipts', r.ref);
+        if (typeof r.get('path') === 'string') filePaths.push(r.get('path'));
+      }
+    }
+    rows.docs.forEach((d) => del('transactions', d.ref));
+    imports.docs.forEach((d) => del('imports', d.ref));
+    del('accounts', a.ref);
+  }
+  const [invoices, payments] = await Promise.all([
+    db.collection(`${base}/invoices`).where('businessId', '==', b).get(),
+    db.collection(`${base}/invoicePayments`).where('businessId', '==', b).get(),
+  ]);
+  invoices.docs.forEach((d) => del('invoices', d.ref));
+  payments.docs.forEach((d) => del('payments', d.ref));
+  del('secrets', db.doc(`${base}/webhookSecrets/${b}`));
+}
 
 /**
  * After the owner has compared the numbers: deletes the old copies the migration left under users/{uid} (the moved
@@ -426,33 +487,7 @@ export const cleanupLegacyBusinessData = onCall({ region: REGION, timeoutSeconds
     counts[kind] = (counts[kind] ?? 0) + 1;
   };
   const filePaths: string[] = [];
-  for (const b of migrated) {
-    const accounts = await db.collection(`${base}/accounts`).where('businessId', '==', b).get();
-    for (const a of accounts.docs) {
-      const [rows, imports] = await Promise.all([
-        db.collection(`${base}/transactions`).where('accountId', '==', a.id).get(),
-        db.collection(`${base}/imports`).where('accountId', '==', a.id).get(),
-      ]);
-      const ids = rows.docs.map((d) => d.id);
-      for (let i = 0; i < ids.length; i += 30) {
-        const receipts = await db.collection(`${base}/receipts`).where('transactionId', 'in', ids.slice(i, i + 30)).get();
-        for (const r of receipts.docs) {
-          del('receipts', r.ref);
-          if (typeof r.get('path') === 'string') filePaths.push(r.get('path'));
-        }
-      }
-      rows.docs.forEach((d) => del('transactions', d.ref));
-      imports.docs.forEach((d) => del('imports', d.ref));
-      del('accounts', a.ref);
-    }
-    const [invoices, payments] = await Promise.all([
-      db.collection(`${base}/invoices`).where('businessId', '==', b).get(),
-      db.collection(`${base}/invoicePayments`).where('businessId', '==', b).get(),
-    ]);
-    invoices.docs.forEach((d) => del('invoices', d.ref));
-    payments.docs.forEach((d) => del('payments', d.ref));
-    del('secrets', db.doc(`${base}/webhookSecrets/${b}`));
-  }
+  for (const b of migrated) await legacyCopies(db, base, b, del, filePaths);
   if (migrated.length) {
     const businessCategories = await db.collection(`${base}/categories`).where('group', '==', 'business').get();
     const ids = businessCategories.docs.map((d) => d.id);

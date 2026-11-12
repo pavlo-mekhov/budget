@@ -114,12 +114,15 @@ export function moveAccountBetween(spaces: Record<SpaceKey, SpaceState>, account
   }
   const { businessId: _, ...fields } = account;
   const target = next[to] ?? EMPTY_SPACE;
+  // The user's own space may still hold a migration's old copy of the account, its rows and its imports: the
+  // moved ones replace it, and the rest (deleted from the business since) go, as on the server.
+  const withoutOld = <T extends { accountId: string }>(rows: T[]) => (to === PERSONAL ? rows.filter((r) => r.accountId !== accountId) : rows);
   next[from] = { ...next[from], accounts: source.accounts.filter((a) => a.id !== accountId), imports: source.imports.filter((b) => b.accountId !== accountId) };
   next[to] = {
     ...target,
-    accounts: [...target.accounts, to === PERSONAL ? { ...fields, businessId: null } : fields],
-    transactions: [...target.transactions, ...moving.map((t) => (partnerOwner.has(t.id) ? { ...t, transferOwner: partnerOwner.get(t.id)! } : t))],
-    imports: [...target.imports, ...source.imports.filter((b) => b.accountId === accountId)],
+    accounts: [...target.accounts.filter((a) => a.id !== accountId), to === PERSONAL ? { ...fields, businessId: null } : fields],
+    transactions: [...withoutOld(target.transactions), ...moving.map((t) => (partnerOwner.has(t.id) ? { ...t, transferOwner: partnerOwner.get(t.id)! } : t))],
+    imports: [...withoutOld(target.imports), ...source.imports.filter((b) => b.accountId === accountId)],
   };
   return next;
 }
@@ -181,6 +184,10 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
       },
       async getTransaction(id) {
         return s().transactions.find((t) => t.id === id) ?? null;
+      },
+      async putTransaction(row) {
+        assertRowId(row.id);
+        update(key, { transactions: [...s().transactions.filter((t) => t.id !== row.id), row] });
       },
 
       async saveAccount({ id, ...data }) {

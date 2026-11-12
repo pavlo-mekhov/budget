@@ -118,6 +118,23 @@ describe('createMergedStore: reading', () => {
     expect((await store.getTransactionsOn(['2026-10-01'])).map((t) => t.id).sort()).toEqual(['coffee', 'sale']);
   });
 
+  it('leaves out the old copies once the business’s are deleted, but keeps a personal account’s row filed to a business', async () => {
+    // As the migration leaves them: the account, its rows and an import, under the same IDs as the business's.
+    const { root, store, rows } = await setup({
+      accounts: [account('chq'), account('acme-chq', { businessId: 'acme', name: 'old copy' })],
+      transactions: [row('coffee', 'chq'), row('lunch', 'chq', -2000, { businessId: 'acme' }), row('sale', 'acme-chq', 4000), row('dup', 'acme-chq')],
+    });
+    await root.personal.addTransactions([{ ...row('imported', 'acme-chq'), date: '2026-10-05' }], { accountId: 'acme-chq', format: 'csv', fileName: 'sep.csv' });
+    // 'dup' was deleted from the business after the migration.
+    expect([...(await rows()).keys()].sort()).toEqual(['coffee', 'lunch', 'sale']);
+    expect(await latest<ImportBatch[]>(store.watchImports)).toEqual([]);
+    expect((await store.getTransactionsOn(['2026-10-01', '2026-10-05'])).map((t) => t.id).sort()).toEqual(['coffee', 'lunch', 'sale']);
+    await store.deleteTransaction('sale');
+    expect([...(await rows()).keys()].sort()).toEqual(['coffee', 'lunch']);
+    await store.deleteAccount('acme-chq');
+    expect((await latest<Account[]>(store.watchAccounts)).map((a) => a.id)).toEqual(['chq', 'beta-chq']);
+  });
+
   it('merges categories by ID: a business category’s definition is the businesses’, others the user’s', async () => {
     const { store } = await setup({ categories: [...personalCategories, { id: 'biz-sales', name: 'Old sales', group: 'business', monthlyLimitCents: null, order: 99 }] });
     const bySpace = await latest<Map<string, Category[]>>(store.watchCategoriesBySpace);
@@ -240,6 +257,18 @@ describe('createMergedStore: writes go to the thing’s space', () => {
     await expect(store.updateTransaction('linked', { accountId: 'acme-chq' })).rejects.toThrow('Unlink this transfer first');
   });
 
+  it('moves an imported row to the user’s own account whole, over the old copy the migration left', async () => {
+    const { root, store, rows } = await setup({
+      accounts: [account('chq'), account('acme-chq', { businessId: 'acme' })],
+      transactions: [row('coffee', 'chq'), row('sale', 'acme-chq', 4000)],
+    });
+    await root.spaceFor('acme').putTransaction(row('sale', 'acme-chq', 5000, { importId: 'imp1', createdAt: 7 }));
+    await store.updateTransaction('sale', { accountId: 'chq' });
+    expect(await root.spaceFor('acme').getTransaction('sale')).toBeNull();
+    expect(await root.personal.getTransaction('sale')).toEqual(row('sale', 'chq', 5000, { importId: 'imp1', createdAt: 7 }));
+    expect((await rows()).get('sale')?.accountId).toBe('chq');
+  });
+
   it('links a transfer across spaces with whose each other side is, and unlinking clears it', async () => {
     const { store, rows } = await setup({ transactions: [row('pay', 'chq', 300000, { description: 'E-TRANSFER RECEIVED' })] });
     await store.addTransactions([row('draw', 'acme-chq', -300000, { description: 'E-TRANSFER SENT' })]);
@@ -319,5 +348,24 @@ describe('memory store with spaces', () => {
     await root.sharing.moveAccount('sav', null, 'beta');
     expect((await root.spaceFor('beta').getTransaction('out'))?.transferOwner).toBeNull();
     expect((await root.personal.getTransaction('pay'))?.transferOwner).toBe('beta');
+  });
+
+  it('moving an account to the user drops the old copies the migration left there of rows deleted since', async () => {
+    const { root } = await setup({
+      accounts: [account('chq'), account('acme-chq', { businessId: 'acme', name: 'old copy' })],
+      transactions: [row('coffee', 'chq'), row('sale', 'acme-chq', 4000), row('dup', 'acme-chq')],
+    });
+    await root.personal.addTransactions([{ ...row('imported', 'acme-chq'), date: '2026-10-05' }], { accountId: 'acme-chq', format: 'csv', fileName: 'sep.csv' });
+    await root.sharing.moveAccount('acme-chq', 'acme', null);
+    expect((await latest<Account[]>(root.personal.watchAccounts)).map((a) => [a.id, a.name, a.businessId ?? null])).toEqual([
+      ['chq', 'chq', null],
+      ['acme-chq', 'acme-chq', null],
+    ]);
+    const mine = await latest<Transaction[]>((cb) => root.personal.watchTransactions(RANGE, cb));
+    expect(mine.map((t) => [t.id, t.amountCents]).sort()).toEqual([
+      ['coffee', -100],
+      ['sale', 5000],
+    ]);
+    expect(await latest<ImportBatch[]>(root.personal.watchImports)).toEqual([]);
   });
 });
