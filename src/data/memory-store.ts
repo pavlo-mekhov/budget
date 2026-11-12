@@ -3,7 +3,7 @@ import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
 import { sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
-import { accountRestore, importRecord } from '@/lib/imports';
+import { accountRestore, importRecord, statementRowsToClear } from '@/lib/imports';
 import { assertRowId } from '@/lib/splits';
 import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
 
@@ -186,7 +186,17 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
         restore.unset.forEach((k) => delete restored[k]);
         return restored;
       });
-      commit({ ...state, accounts, transactions: state.transactions.filter((t) => t.importId !== id), imports: state.imports.filter((b) => b.id !== id) });
+      // The added transfer sides it found to be its rows aren't those rows any more.
+      const clear = new Set(record ? statementRowsToClear(record, state.transactions) : []);
+      const transactions = state.transactions
+        .filter((t) => t.importId !== id)
+        .map((t) => {
+          if (!clear.has(t.id)) return t;
+          const cleared = { ...t };
+          delete cleared.statementRowId;
+          return cleared;
+        });
+      commit({ ...state, accounts, transactions, imports: state.imports.filter((b) => b.id !== id) });
     },
     async updateTransaction(id, patch) {
       assertRowId(id);

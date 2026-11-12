@@ -34,7 +34,17 @@ export function importRecord(batch: NewImportBatch, added: Pick<NewTransaction, 
     createdAt,
     ...(batch.accountChange && { accountChange: batch.accountChange }),
     ...(batch.statementBalance && { statementBalance: batch.statementBalance }),
+    ...(batch.statementRows && Object.keys(batch.statementRows).length > 0 && { statementRows: batch.statementRows }),
   };
+}
+
+/**
+ * The transfer sides whose statementRowId undoing this import clears: those it marked that still hold its
+ * mark. An import that added no rows has no record, so its marks stay, as nothing of it can be undone.
+ */
+export function statementRowsToClear(record: Pick<ImportBatch, 'statementRows'>, sides: Pick<Transaction, 'id' | 'statementRowId'>[]): string[] {
+  const marks = record.statementRows ?? {};
+  return sides.filter((t) => t.statementRowId != null && marks[t.id] === t.statementRowId).map((t) => t.id);
 }
 
 type AccountFields = Pick<Account, ImportedAccountField>;
@@ -103,7 +113,8 @@ const IMPORTED: ReadonlySet<Transaction['source']> = new Set(['csv', 'ofx', 'pdf
  * `statementRows` maps each added side paired here to the incoming row it was found to be, for the import
  * to save on it as statementRowId. A side with one is that statement row and pairs with no other: the next
  * statement's rows are within reach of it too, and one of them can be a real transfer for the same amount.
- * An incoming row with its ID (the same statement imported again, even after undoing it) is a twin.
+ * An incoming row with its ID (the same statement imported again) is a twin. Undoing the import that saved
+ * the mark clears it (ImportBatch.statementRows), so the side pairs afresh with the next file.
  */
 export function findCrossFormatRows(incoming: NewTransaction[], stored: Transaction[]): { twins: Set<string>; statementRows: Map<string, string> } {
   const key = (t: Pick<NewTransaction, 'accountId' | 'date' | 'amountCents'>) => `${t.accountId}|${t.date}|${t.amountCents}`;

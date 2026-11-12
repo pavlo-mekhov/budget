@@ -71,11 +71,11 @@ describe('summarizeMonth', () => {
     expect(averageMonthlyIncome([], categories, ['2026-08'])).toBeNull();
   });
 
-  it('counts a month with rows but no income as zero, and skips only months not imported yet', () => {
+  it('counts a month imported but with no income as zero, and skips only months not imported yet', () => {
     const irregular = [
-      tx('2026-08-12', 600000, 'CLIENT PAYMENT', 'salary'),
+      tx('2026-08-03', 600000, 'CLIENT PAYMENT', 'salary'),
       tx('2026-09-04', -4500, 'LOBLAWS', 'groceries'),
-      tx('2026-10-15', -3000, 'RESTAURANT', 'dining'),
+      tx('2026-10-28', -3000, 'RESTAURANT', 'dining'),
     ];
     // Planning November: $6,000 in August, nothing in September or October.
     expect(averageMonthlyIncome(irregular, categories, ['2026-10', '2026-09', '2026-08'])).toBe(200000);
@@ -89,15 +89,29 @@ describe('summarizeMonth', () => {
     const history = [
       tx('2026-08-05', -4500, 'LOBLAWS', 'groceries', 'visa'),
       tx('2026-09-05', -3000, 'RESTAURANT', 'dining', 'visa'),
-      tx('2026-09-12', 300000, 'PAYROLL', 'salary'),
+      tx('2026-09-04', 300000, 'PAYROLL', 'salary'),
       tx('2026-10-05', -2500, 'LOBLAWS', 'groceries', 'visa'),
-      tx('2026-10-10', 300000, 'PAYROLL', 'salary'),
+      tx('2026-10-30', 300000, 'PAYROLL', 'salary'),
     ];
     // Planning November: chequing's history starts in September, so August's card rows aren't a month of no pay.
     expect(averageMonthlyIncome(history, categories, ['2026-10', '2026-09', '2026-08'])).toBe(300000);
-    // Once chequing has rows in a month, no pay in it counts as zero.
-    const withChequing = [...history, tx('2026-08-20', -1500, 'FEE', 'fees')];
+    // Once chequing's rows cover a month, no pay in it counts as zero.
+    const withChequing = [...history, tx('2026-08-03', -1500, 'FEE', 'fees')];
     expect(averageMonthlyIncome(withChequing, categories, ['2026-10', '2026-09', '2026-08'])).toBe(200000);
+  });
+
+  it('skips a month an account income lands in covers only part of, at either end of its history', () => {
+    // Planning November: chequing's download starts on Aug 20, after August's payday on the 15th.
+    const pay = ['2026-09-15', '2026-10-15'].map((d) => tx(d, 500000, 'PAYROLL', 'salary'));
+    const fromAug20 = [tx('2026-08-20', -1500, 'FEE', 'fees'), ...pay, tx('2026-10-31', -2000, 'LOBLAWS', 'groceries'), tx('2026-11-02', -800, 'COFFEE', 'coffee')];
+    expect(averageMonthlyIncome(fromAug20, categories, ['2026-10', '2026-09', '2026-08'])).toBe(500000);
+    // From Aug 6 it covers August, near enough, and no pay in it counts as zero.
+    expect(averageMonthlyIncome([tx('2026-08-06', -1500, 'FEE', 'fees'), ...fromAug20], categories, ['2026-10', '2026-09', '2026-08'])).toBe(333333);
+    // The last import stopped on Oct 10, before October's payday: October isn't a month of no pay.
+    const toOct10 = [tx('2026-09-01', -1500, 'FEE', 'fees'), pay[0], tx('2026-10-10', -2000, 'LOBLAWS', 'groceries')];
+    expect(averageMonthlyIncome(toOct10, categories, ['2026-10', '2026-09', '2026-08'])).toBe(500000);
+    // Through Oct 25 it covers October.
+    expect(averageMonthlyIncome([...toOct10, tx('2026-10-25', -900, 'FEE', 'fees')], categories, ['2026-10', '2026-09', '2026-08'])).toBe(250000);
   });
 
   it('computes safe-to-spend with upcoming bills and days left', () => {

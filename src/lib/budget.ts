@@ -118,19 +118,31 @@ export function summarizeMonth(
 /**
  * Average income over previous months, or null if none of them has been imported.
  * Biweekly pay means some months get three cheques, so averaging beats
- * guessing from a single month. A month with rows but no income counts as
- * zero, so irregular income isn't budgeted as if every month were a good
+ * guessing from a single month. A month imported but with no income counts
+ * as zero, so irregular income isn't budgeted as if every month were a good
  * one. Only the accounts income lands in (any with income in `transactions`)
- * say whether a month was imported: one with only a card's rows, before the
- * chequing account's first import, is left out rather than counted as zero.
+ * say whether a month was imported, and only when one's rows in
+ * `transactions` run from on or before the month's 7th to on or after its
+ * 7th-last day: a download usually starts or stops mid-month, before or after
+ * that month's payday, and that part-month isn't a month of no pay. Nor is
+ * one with only a card's rows, before the chequing account's first import.
  * With no income anywhere, null.
  */
 export function averageMonthlyIncome(transactions: Transaction[], categories: Category[], months: string[]): number | null {
   const noTargets = { monthlyIncomeCents: null, targets: { needs: 0, wants: 0, savings: 0 } };
   const byId = new Map(categories.map((c) => [c.id, c]));
   const incomeAccounts = new Set(transactions.filter((t) => groupOf(t.categoryId, byId) === 'income').map((t) => t.accountId));
-  const imported = new Set(transactions.filter((t) => incomeAccounts.has(t.accountId)).map((t) => monthKey(t.date)));
-  const incomes = months.filter((m) => imported.has(m)).map((m) => summarizeMonth(transactions, categories, noTargets, m).incomeCents);
+  // Each such account's first and last day loaded.
+  const spans = new Map<string, { first: string; last: string }>();
+  for (const t of transactions) {
+    if (!incomeAccounts.has(t.accountId)) continue;
+    const span = spans.get(t.accountId);
+    if (!span) spans.set(t.accountId, { first: t.date, last: t.date });
+    else if (t.date < span.first) span.first = t.date;
+    else if (t.date > span.last) span.last = t.date;
+  }
+  const imported = (m: string) => [...spans.values()].some((s) => s.first <= `${m}-07` && s.last >= `${m}-${daysInMonth(m) - 6}`);
+  const incomes = months.filter(imported).map((m) => summarizeMonth(transactions, categories, noTargets, m).incomeCents);
   if (!incomes.length) return null;
   return Math.round(incomes.reduce((a, b) => a + b, 0) / incomes.length);
 }

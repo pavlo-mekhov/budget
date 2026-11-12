@@ -27,7 +27,7 @@ import { ruleId } from '@/lib/business';
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
-import { accountRestore, importRecord } from '@/lib/imports';
+import { accountRestore, importRecord, statementRowsToClear } from '@/lib/imports';
 import { webhookUrl } from '@/lib/invoice-sync';
 import { isValidEntry, sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
 import { parseReceiptResult, parseSavedReceipt, receiptErrorMessage } from '@/lib/receipts';
@@ -333,6 +333,13 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
           // updateDoc, like updateAccount: an account deleted meanwhile stays deleted.
           await updateDoc(doc(col('accounts'), record.accountId), { ...restore.set, ...unset });
         }
+      }
+      if (record?.statementRows) {
+        // The added transfer sides it found to be its rows aren't those rows any more. Also before the record goes.
+        const ids = Object.keys(record.statementRows);
+        const snaps = await Promise.all(chunked(ids, IN_LIMIT).map((chunk) => getDocsOnline(query(col('transactions'), where(documentId(), 'in', chunk)))));
+        const clear = statementRowsToClear(record, snaps.flatMap((s) => s.docs.map((d) => fromDoc<Transaction>(d))));
+        await commitInChunks(clear.map((txId) => (b) => b.update(doc(col('transactions'), txId), { statementRowId: deleteField() })));
       }
       await deleteDoc(doc(col('imports'), id));
     },

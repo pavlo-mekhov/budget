@@ -82,6 +82,11 @@ export interface ImportBatch {
    * A PDF's opening balance too, stored the same way, to check it against the statement before.
    */
   statementBalance?: { cents: number; date: string; openingCents?: number };
+  /**
+   * The added transfer sides (source 'transfer') this import skipped a row for, each with the statementRowId
+   * it saved on the side, so undoing it clears those marks again. Absent when it marked none, and on older records.
+   */
+  statementRows?: Record<string, string>;
 }
 
 export type ImportedAccountField = 'balanceCents' | 'balanceUpdatedAt' | 'balanceAnchor' | 'accountNumberLast4';
@@ -92,7 +97,7 @@ export interface AccountChange {
   after: { [K in ImportedAccountField]?: Account[K] | null };
 }
 
-export type NewImportBatch = Pick<ImportBatch, 'accountId' | 'format' | 'fileName' | 'accountChange' | 'statementBalance'>;
+export type NewImportBatch = Pick<ImportBatch, 'accountId' | 'format' | 'fileName' | 'accountChange' | 'statementBalance' | 'statementRows'>;
 
 /** firestore.rules rejects a longer file name. */
 export const MAX_FILE_NAME_LENGTH = 120;
@@ -246,8 +251,8 @@ export interface Transaction {
   noOtherSide?: boolean;
   /**
    * On a 'transfer' row: the ID of the statement row an import found it to be, and so skipped. It then pairs
-   * with no other statement row (findCrossFormatRows). Unset until a statement pairs it, and on rows paired
-   * before it existed.
+   * with no other statement row (findCrossFormatRows). Unset until a statement pairs it, on rows paired
+   * before it existed, and again once that import is undone (ImportBatch.statementRows).
    */
   statementRowId?: string;
   /** For a deposit: the invoice payments (InvoicePayment IDs, of the deposit's business) the user confirmed it's the money for. */

@@ -147,7 +147,7 @@ service cloud.firestore {
     }
 
     function isValidImport(data) {
-      return data.keys().hasOnly(['accountId', 'format', 'fileName', 'count', 'from', 'to', 'createdAt', 'accountChange', 'statementBalance'])
+      return data.keys().hasOnly(['accountId', 'format', 'fileName', 'count', 'from', 'to', 'createdAt', 'accountChange', 'statementBalance', 'statementRows'])
         && data.accountId is string
         && data.format in ['csv', 'ofx', 'pdf']
         && data.fileName is string
@@ -165,7 +165,11 @@ service cloud.firestore {
           && data.statementBalance.keys().hasOnly(['cents', 'date', 'openingCents'])
           && data.statementBalance.cents is int
           && data.statementBalance.date is string
-          && (!('openingCents' in data.statementBalance) || data.statementBalance.openingCents is int)));
+          && (!('openingCents' in data.statementBalance) || data.statementBalance.openingCents is int)))
+        // The added transfer sides it marked (their ID to the statementRowId saved on them), for undo to clear.
+        // Rules can't loop over a map's values, so only its size is checked: far more than the added sides one
+        // import pairs with, and well under the 1 MiB document limit at about 50 bytes an entry.
+        && (!('statementRows' in data) || (data.statementRows is map && data.statementRows.size() <= 5000));
     }
 
     // Who may read receipts (each read is a paid call on the owner's key): a document per user, added by the

@@ -430,6 +430,8 @@ export default function ImportScreen() {
               ...(anchor.source === 'pdf' && neo && { openingCents: storedBalanceCents(neo.openingCents, account.type, false) }),
             },
           }),
+          // The marks saved below, so undoing this import clears them and the sides can pair with the right file.
+          ...(statementRows.size > 0 && { statementRows: Object.fromEntries(statementRows) }),
         }
       );
       // Each added side a row was skipped for is that row now, so the next statement's rows don't pair with it too.

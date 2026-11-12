@@ -1,3 +1,4 @@
+import { findCrossFormatRows } from '@/lib/imports';
 import type { Account, ImportBatch, NewTransaction, Rule, Transaction } from '@/lib/types';
 
 import { createMemoryStore } from '../memory-store';
@@ -103,6 +104,44 @@ describe('memory store imports', () => {
     expect(Object.keys(chq)).not.toContain('balanceAnchor');
     expect(Object.keys(chq)).not.toContain('accountNumberLast4');
     expect(visa).toEqual({ ...account, id: 'visa', createdAt: 1, balanceCents: 1, balanceUpdatedAt: 8 });
+  });
+
+  it('clears the marks an import saved on added transfer sides when it is undone, so the right file pairs with them', async () => {
+    const { store, transactions } = await setup();
+    // An account with no statement yet: $500 a month arrived from chequing, added from there.
+    const side = (id: string, date: string): NewTransaction => ({ ...tx(id, date, 'visa'), amountCents: 50000, source: 'transfer' });
+    await store.addTransactions([side('xfer-sep', '2026-09-01'), side('xfer-oct', '2026-10-01')]);
+    // As the import screen does: skip the rows the sides already are, then mark the sides as those rows.
+    const importFile = async (rows: NewTransaction[], fileName: string) => {
+      const { twins, statementRows } = findCrossFormatRows(rows, await transactions());
+      const res = await store.addTransactions(
+        rows.filter((t) => !twins.has(t.id)),
+        { ...batch(fileName, 'visa'), format: 'pdf', statementRows: Object.fromEntries(statementRows) }
+      );
+      await Promise.all([...statementRows].map(([id, rowId]) => store.updateTransaction(id, { statementRowId: rowId })));
+      return res;
+    };
+    const row = (id: string, date: string, amountCents = 50000): NewTransaction => ({ ...tx(id, date, 'visa'), amountCents, source: 'pdf' });
+    // The wrong statement, picked by mistake: its $500s pair with the sides, then it's undone.
+    const wrong = await importFile([row('wrong-sep', '2026-09-02'), row('wrong-oct', '2026-10-02'), row('wrong-fee', '2026-10-03', -500)], 'tfsa.pdf');
+    expect((await transactions()).filter((t) => t.statementRowId).map((t) => [t.id, t.statementRowId]).sort()).toEqual([
+      ['xfer-oct', 'wrong-oct'],
+      ['xfer-sep', 'wrong-sep'],
+    ]);
+    // Marked again since by another import: that mark stays.
+    await store.updateTransaction('xfer-oct', { statementRowId: 'other' });
+    await store.undoImport(wrong.importId!);
+    expect((await transactions()).map((t) => [t.id, t.statementRowId]).sort()).toEqual([
+      ['xfer-oct', 'other'],
+      ['xfer-sep', undefined],
+    ]);
+    expect(Object.keys((await transactions()).find((t) => t.id === 'xfer-sep')!)).not.toContain('statementRowId');
+    // The right statement pairs with the side again rather than adding its $500 a second time.
+    await importFile([row('neo-sep', '2026-09-01')], 'neo.pdf');
+    expect((await transactions()).map((t) => [t.id, t.statementRowId]).sort()).toEqual([
+      ['xfer-oct', 'other'],
+      ['xfer-sep', 'neo-sep'],
+    ]);
   });
 
   it('deletes an account’s import history with it', async () => {
