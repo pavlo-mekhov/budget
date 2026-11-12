@@ -35,6 +35,16 @@ export const OTHER_DAYS_BEFORE = 7;
 export const OTHER_DAYS_AFTER = 14;
 /** Cheques deposited together, or payments one e-Transfer made: recorded at most this many days apart. */
 export const GROUP_DAYS = 5;
+/**
+ * How far past each end of a period the rows read by possibleInvoicePayments (through withUnconfirmedPayments)
+ * must reach. A payment in the period counts as matched only if the deposit that confirms it (invoicePaymentIds)
+ * is among the rows; otherwise it's pending, and another deposit of its amount in the period is held out of revenue
+ * as its likely payment. That deposit is within the payment's window, up to CHEQUE_DAYS_AFTER or OTHER_DAYS_AFTER
+ * after it or ETRANSFER_DAYS or OTHER_DAYS_BEFORE before, or later still for a cheque deposited late, which the user
+ * can confirm all the same: so several times the widest window. It's also more than MAX_TRANSFER_DAYS, so the same
+ * margin finds the other side of a transfer.
+ */
+export const MATCH_MARGIN_DAYS = 60;
 /** Payments tried together for one deposit, closest first: every combination of 12 is 4,096 sums. */
 const MAX_GROUP_CANDIDATES = 12;
 /** Deposits offered for a payment with no deposit found. */

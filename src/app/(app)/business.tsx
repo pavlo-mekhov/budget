@@ -9,17 +9,16 @@ import { TaxSetAsideCard, YearEndPackCard } from '@/components/tax';
 import { ThemedText } from '@/components/themed-text';
 import { Button, Card, ChipGroup, Divider, EmptyState, Grid, InlineError, Money, Screen } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
-import { planRange, useBalancesNow, useFinance, useInvoiceData, useReceiptLog, useReceiptTaxes, useTransactions, type InvoiceData } from '@/data/finance';
+import { businessYearRange, planRange, useBalancesNow, useFinance, useInvoiceData, useReceiptLog, useReceiptTaxes, useTransactions, type InvoiceData } from '@/data/finance';
 import { useTheme } from '@/hooks/use-theme';
 import { toBusinessCategories } from '@/lib/business';
 import { summarizeBusiness } from '@/lib/business-summary';
 import { hstRows, smallSupplier } from '@/lib/hst';
 import { categoryWrites, expandSplits, rowIdOf } from '@/lib/splits';
-import { addDays, formatDay, formatMonth, todayISO } from '@/lib/dates';
+import { formatDay, formatMonth, todayISO } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
 import { invoiceBasisFrom, revenueBasisIn, revenueBasisOf } from '@/lib/revenue-basis';
 import { taxReserve, taxReserveYears, taxYears } from '@/lib/tax-reserve';
-import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
 import { MAX_DISMISSED_CAPITAL_CHECKS, type Transaction } from '@/lib/types';
 import { yearEndCsv } from '@/lib/year-end';
 
@@ -45,15 +44,15 @@ export default function BusinessScreen() {
   const [year, setYear] = useState(thisYear);
   // The tax set-aside is as of today, whatever year is shown: these years' tax may still be due.
   const reserveYears = useMemo(() => taxYears(today), [today]);
-  // The year shown: from April 1 of the year before, for the small-supplier test's four quarters ending in Q1
-  // (which also covers MAX_TRANSFER_DAYS before Jan 1), to MAX_TRANSFER_DAYS after the year, so a transfer
-  // linked across Jan 1 finds its other side.
-  const range = useMemo(() => ({ from: `${Number(year) - 1}-04-01`, to: addDays(`${year}-12-31`, MAX_TRANSFER_DAYS) }), [year]);
+  // The year shown, with a margin past Dec 31 (businessYearRange): a payment late in the year is matched only when
+  // the deposit confirming it, which may be in January, is loaded, and a transfer linked across Jan 1 finds its
+  // other side.
+  const range = useMemo(() => businessYearRange(year), [year]);
   const transactions = useTransactions(range);
   const parts = useMemo(() => (transactions ? expandSplits(transactions) : null), [transactions]);
   const receipts = useReceiptTaxes(transactions);
   // The set-aside's years, apart: the same range whatever year is shown, and the Plan tab's, so the two share it.
-  // It starts MAX_TRANSFER_DAYS before the first of them (all of last year until its tax is due April 30).
+  // It reaches a margin past the first of them (all of last year until its tax is due April 30) and this year.
   const reserveRange = useMemo(() => planRange(today, true), [today]);
   const reserveTransactions = useTransactions(reserveRange);
   const reserveParts = useMemo(() => (reserveTransactions ? expandSplits(reserveTransactions) : null), [reserveTransactions]);

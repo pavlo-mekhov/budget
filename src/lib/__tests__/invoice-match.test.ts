@@ -1,7 +1,24 @@
 import { missingBusinessCategories } from '../business';
 import { defaultCategories } from '../defaults';
-import { depositWindow, invoiceBalances, isBusinessDeposit, nameMatchesClient, paymentCheckKey, possibleInvoicePayments, reviewInvoices, type InvoiceReviewInput } from '../invoice-match';
+import { addDays } from '../dates';
+import {
+  CHEQUE_DAYS_AFTER,
+  CHEQUE_DAYS_BEFORE,
+  depositWindow,
+  ETRANSFER_DAYS,
+  invoiceBalances,
+  isBusinessDeposit,
+  MATCH_MARGIN_DAYS,
+  nameMatchesClient,
+  OTHER_DAYS_AFTER,
+  OTHER_DAYS_BEFORE,
+  paymentCheckKey,
+  possibleInvoicePayments,
+  reviewInvoices,
+  type InvoiceReviewInput,
+} from '../invoice-match';
 import { newWebhookSecret, syncStatus, webhookUrl, WEBHOOK_SECRET } from '../invoice-sync';
+import { MAX_TRANSFER_DAYS } from '../transfers';
 import type { AccountType, Invoice, InvoicePayment, Transaction } from '../types';
 
 import { possibleInvoicePayments as referencePossibleInvoicePayments, reviewInvoices as referenceReviewInvoices } from './invoice-match-reference';
@@ -600,6 +617,24 @@ describe('possibleInvoicePayments', () => {
     expect(possible({ invoices, transactions }).size).toBe(0);
     // Tied by the user to the invoice: it's the invoice's already, so a later deposit of its amount isn't held for it.
     expect(possible({ invoices, transactions: [tx('tied', '2026-09-11', 113000, 'DEPOSIT', { invoiceIds: ['inv1'] }), tx('later', '2026-09-20', 113000)] }).size).toBe(0);
+  });
+
+  it('needs rows MATCH_MARGIN_DAYS past a period, so a payment confirmed on a deposit outside it doesn’t hold out another sale', () => {
+    expect(MATCH_MARGIN_DAYS).toBeGreaterThanOrEqual(Math.max(ETRANSFER_DAYS, CHEQUE_DAYS_BEFORE, CHEQUE_DAYS_AFTER, OTHER_DAYS_BEFORE, OTHER_DAYS_AFTER, MAX_TRANSFER_DAYS));
+    const invoices = [inv('inv1', 100000, { issueDate: '2025-12-01', status: 'paid' })];
+    // A cheque recorded Dec 29, confirmed on a deposit Jan 8; another sale of the same amount lands Dec 30.
+    const cheque = [pay('p1', 'inv1', 100000, '2025-12-29', 'cheque')];
+    const afterYear = [tx('sale', '2025-12-30', 100000), tx('late', '2026-01-08', 100000, 'DEPOSIT', { invoicePaymentIds: ['p1'] })];
+    const upTo = (days: number) => afterYear.filter((t) => t.date <= addDays('2025-12-31', days));
+    // Rows only to MAX_TRANSFER_DAYS after the year: the cheque looks unmatched, and the other sale is taken for it.
+    expect([...possible({ invoices, payments: cheque, transactions: upTo(MAX_TRANSFER_DAYS) })]).toEqual([['sale', ['inv1']]]);
+    expect(possible({ invoices, payments: cheque, transactions: upTo(MATCH_MARGIN_DAYS) }).size).toBe(0);
+    // The same at the start of a period: a Jan 2 e-Transfer confirmed on a deposit Dec 27, another one Jan 3.
+    const eTransfer = [pay('p2', 'inv1', 100000, '2026-01-02')];
+    const beforeYear = [tx('confirmed', '2025-12-27', 100000, 'E-TRANSFER RYAN XU', { invoicePaymentIds: ['p2'] }), tx('jan', '2026-01-03', 100000, 'E-TRANSFER RYAN XU')];
+    const from = (days: number) => beforeYear.filter((t) => t.date >= addDays('2026-01-01', -days));
+    expect([...possible({ invoices, payments: eTransfer, transactions: from(MAX_TRANSFER_DAYS) })]).toEqual([['jan', ['inv1']]]);
+    expect(possible({ invoices, payments: eTransfer, transactions: from(MATCH_MARGIN_DAYS) }).size).toBe(0);
   });
 });
 

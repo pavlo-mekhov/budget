@@ -7,7 +7,7 @@ import { addDays, addMonths, monthKey, monthsRange, todayISO } from '@/lib/dates
 import { everydaySpending, forecast, forecastAccounts, recurringKeysToSkip, startingBalance, transferAccountIds } from '@/lib/forecast';
 import type { ReceiptTaxes } from '@/lib/hst';
 import { generateInsights } from '@/lib/insights';
-import { CHEQUE_DAYS_BEFORE, ETRANSFER_DAYS, reviewInvoices } from '@/lib/invoice-match';
+import { CHEQUE_DAYS_BEFORE, ETRANSFER_DAYS, MATCH_MARGIN_DAYS, reviewInvoices } from '@/lib/invoice-match';
 import { detectRecurring, upcomingCharges } from '@/lib/recurring';
 import { receiptCategoriesOf, type ReceiptLogCategory, type ReceiptLogEntry } from '@/lib/receipt-log';
 import { revenueBasisOf } from '@/lib/revenue-basis';
@@ -401,14 +401,30 @@ export function useMonthOverview(month: string) {
 const PLAN_HISTORY_MONTHS = 6;
 
 /**
- * The rows the Plan tab loads: PLAN_HISTORY_MONTHS, and with a business, from MAX_TRANSFER_DAYS before the first of
- * taxYears (for the tax set-aside), to MAX_TRANSFER_DAYS after this year. The Business tab loads the same range for
- * the set-aside, so the two share it.
+ * Days loaded past each end of a period whose business figures are worked out: the deposits confirming its invoice
+ * payments (MATCH_MARGIN_DAYS), and the other side of a transfer linked across one end (MAX_TRANSFER_DAYS).
+ */
+const BUSINESS_MARGIN_DAYS = Math.max(MATCH_MARGIN_DAYS, MAX_TRANSFER_DAYS);
+
+/**
+ * The rows the Business tab loads for the year shown: from April 1 of the year before, for the small-supplier test's
+ * four quarters ending in Q1 (more than BUSINESS_MARGIN_DAYS before Jan 1), to BUSINESS_MARGIN_DAYS after the year.
+ */
+export function businessYearRange(year: string): DateRange {
+  return { from: `${Number(year) - 1}-04-01`, to: addDays(`${year}-12-31`, BUSINESS_MARGIN_DAYS) };
+}
+
+/**
+ * The rows the Plan tab loads: PLAN_HISTORY_MONTHS, and with a business, from BUSINESS_MARGIN_DAYS before the first
+ * of taxYears to BUSINESS_MARGIN_DAYS after this year, for the tax set-aside. Without one, to MAX_TRANSFER_DAYS after
+ * this year, as no invoice payments are matched. The Business tab loads the same range for the set-aside, so the two
+ * share it.
  */
 export function planRange(today: string, withBusiness: boolean): DateRange {
   const history = monthsRange(monthKey(today), PLAN_HISTORY_MONTHS).from;
-  const taxFrom = withBusiness ? addDays(`${taxYears(today)[0]}-01-01`, -MAX_TRANSFER_DAYS) : history;
-  return { from: taxFrom < history ? taxFrom : history, to: addDays(`${today.slice(0, 4)}-12-31`, MAX_TRANSFER_DAYS) };
+  const taxFrom = withBusiness ? addDays(`${taxYears(today)[0]}-01-01`, -BUSINESS_MARGIN_DAYS) : history;
+  const to = addDays(`${today.slice(0, 4)}-12-31`, withBusiness ? BUSINESS_MARGIN_DAYS : MAX_TRANSFER_DAYS);
+  return { from: taxFrom < history ? taxFrom : history, to };
 }
 
 /**

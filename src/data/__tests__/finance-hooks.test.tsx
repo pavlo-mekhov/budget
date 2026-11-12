@@ -1,9 +1,11 @@
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 
-import { addMonths, monthKey, todayISO } from '@/lib/dates';
+import { addDays, addMonths, monthKey, todayISO } from '@/lib/dates';
+import { MATCH_MARGIN_DAYS } from '@/lib/invoice-match';
+import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
 import type { Account, DateRange, Transaction } from '@/lib/types';
 
-import { FinanceProvider, useAccountBalances, useBalancesNow, useMonthOverview, useTransactions } from '../finance';
+import { businessYearRange, FinanceProvider, planRange, useAccountBalances, useBalancesNow, useMonthOverview, useTransactions } from '../finance';
 import { createMemoryStore } from '../memory-store';
 import type { FinanceStore } from '../store';
 
@@ -133,5 +135,16 @@ describe('finance hooks share their data', () => {
     expect(balances!.get('chq')!.now!.cents).toBe(10000 - 500);
     expect(savings!.get('chq')!.cents).toBe(10000 - 500);
     act(() => r.unmount());
+  });
+});
+
+describe('business ranges', () => {
+  it('reach MATCH_MARGIN_DAYS past the year shown and the set-aside’s years, for the deposits confirming their payments', () => {
+    expect(businessYearRange('2025')).toEqual({ from: '2024-04-01', to: addDays('2025-12-31', MATCH_MARGIN_DAYS) });
+    expect(businessYearRange('2025').from <= addDays('2025-01-01', -MATCH_MARGIN_DAYS)).toBe(true);
+    // Before April 30, last year's tax may still be due: the set-aside starts with last year.
+    expect(planRange('2026-02-10', true)).toEqual({ from: addDays('2025-01-01', -MATCH_MARGIN_DAYS), to: addDays('2026-12-31', MATCH_MARGIN_DAYS) });
+    // Without a business, no invoice payments are matched: the history and the transfers' days only.
+    expect(planRange('2026-02-10', false)).toEqual({ from: '2025-09-01', to: addDays('2026-12-31', MAX_TRANSFER_DAYS) });
   });
 });
