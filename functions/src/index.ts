@@ -4,8 +4,9 @@ import { getFirestore, type DocumentReference } from 'firebase-admin/firestore';
 import { getStorage } from 'firebase-admin/storage';
 import { HttpsError, onCall, onRequest } from 'firebase-functions/https';
 import { logger } from 'firebase-functions/logger';
-import { defineSecret } from 'firebase-functions/params';
+import { defineBoolean, defineSecret } from 'firebase-functions/params';
 
+import { isReportContentType, MAX_REPORT_BYTES, parseCspReports } from './csp-report';
 import { ID as PLATFORM_ID, invoiceWrite, MAX_BODY_BYTES, parseWebhookEvent, signatureMatches, storedId, timestampFresh, UID } from './invoice-webhook';
 import { mediaTypeOf, RECEIPT_PROMPT, RECEIPT_SCHEMA } from './receipt';
 
@@ -13,6 +14,13 @@ initializeApp();
 
 /** Set with `firebase functions:secrets:set ANTHROPIC_API_KEY`. */
 const anthropicKey = defineSecret('ANTHROPIC_API_KEY');
+
+/**
+ * Whether readReceipt refuses calls without a valid App Check token (README, "App Check"). Set in functions/.env,
+ * false until the web app sends tokens and the console's metrics show they're all verified: turned on sooner, it
+ * would refuse every read from a browser that has none. The deploy reads it when it builds the function.
+ */
+const enforceAppCheck = defineBoolean('ENFORCE_APP_CHECK', { default: false, description: 'Refuse readReceipt calls without an App Check token' });
 
 /** Next to the Firestore database (Toronto). */
 const REGION = 'northamerica-northeast2';
@@ -41,7 +49,7 @@ type MediaType = NonNullable<ReturnType<typeof mediaTypeOf>>;
  * why it failed); a replacement only once it's read, so a refused or failed one leaves the earlier receipt linked.
  * Of overlapping reads, the receipt claimed last stays linked, whichever finishes last.
  */
-export const readReceipt = onCall({ region: REGION, secrets: [anthropicKey], memory: '512MiB', timeoutSeconds: 300, maxInstances: 3 }, async (request) => {
+export const readReceipt = onCall({ region: REGION, secrets: [anthropicKey], memory: '512MiB', timeoutSeconds: 300, maxInstances: 3, enforceAppCheck }, async (request) => {
   const uid = request.auth?.uid;
   if (!uid) throw new HttpsError('unauthenticated', 'Sign in to read receipts.');
   const receiptId: unknown = request.data?.receiptId;
@@ -243,4 +251,25 @@ export const invoiceWebhook = onRequest({ region: REGION, maxInstances: 2, concu
     logger.error('invoiceWebhook couldn’t store an event', { type: event.type, message: e instanceof Error ? e.message : String(e) });
     refuse(500, 'Try again later.');
   }
+});
+
+/**
+ * Where browsers send Content-Security-Policy violation reports (firebase.json's report-uri and Reporting-Endpoints),
+ * so a week of the policy in report-only mode shows, in the function's logs, what enforcing it would break (README,
+ * "Content-Security-Policy"). Each violation is logged cut down to its directive, the blocked origin and the page's
+ * path (src/csp-report.ts): no query strings, no headers, no IP. Anyone can post here, as with any report endpoint,
+ * so it does nothing but log, answers 204 whatever it gets, and runs on one instance (what a flood can cost).
+ * Reports come from the site's own pages but to this other origin: `cors` answers the Reporting API's preflight.
+ */
+export const cspReport = onRequest({ region: REGION, maxInstances: 1, timeoutSeconds: 10, invoker: 'public', cors: true }, (req, res) => {
+  if (req.method !== 'POST') {
+    res.set('Allow', 'POST');
+    res.status(405).end();
+    return;
+  }
+  const raw = req.rawBody;
+  if (isReportContentType(req.get('Content-Type')) && raw?.length && raw.length <= MAX_REPORT_BYTES) {
+    for (const violation of parseCspReports(raw.toString('utf8'))) logger.warn('CSP violation', violation);
+  }
+  res.status(204).end();
 });

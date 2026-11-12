@@ -1,7 +1,11 @@
 name: Deploy
 
 # PRs: lint, typecheck, test and build.
-# Pushes to main (merged PRs): the same, then deploy hosting and Firestore rules/indexes.
+# Pushes to main (merged PRs): the same, then deploy hosting, Firestore rules/indexes, Storage rules and the
+# Cloud Functions, so a PR that touches several of them is deployed whole.
+# Auth is keyless (Workload Identity Federation) once scripts/setup-github-deploy.sh has been run; until then
+# it falls back to the old JSON key, which can deploy only hosting and Firestore.
+# Third-party actions are pinned to a commit (the version is in the comment): a moved tag can't change what runs.
 on:
   pull_request:
   push:
@@ -18,6 +22,11 @@ concurrency:
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Lets the job ask GitHub for an OIDC token, which Google exchanges for short-lived credentials. Google
+      # trusts only tokens for this repo's main branch (scripts/setup-github-deploy.sh), so a PR's run can't deploy.
+      id-token: write
     env:
       # Public web config (repository variables), inlined into the bundle at build time.
       EXPO_PUBLIC_FIREBASE_API_KEY: ${{ vars.EXPO_PUBLIC_FIREBASE_API_KEY }}
@@ -26,10 +35,12 @@ jobs:
       EXPO_PUBLIC_FIREBASE_STORAGE_BUCKET: ${{ vars.EXPO_PUBLIC_FIREBASE_STORAGE_BUCKET }}
       EXPO_PUBLIC_FIREBASE_MESSAGING_SENDER_ID: ${{ vars.EXPO_PUBLIC_FIREBASE_MESSAGING_SENDER_ID }}
       EXPO_PUBLIC_FIREBASE_APP_ID: ${{ vars.EXPO_PUBLIC_FIREBASE_APP_ID }}
+      # Empty until App Check is set up (README): the app then starts without it.
+      EXPO_PUBLIC_APPCHECK_SITE_KEY: ${{ vars.EXPO_PUBLIC_APPCHECK_SITE_KEY }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
           cache: npm
@@ -41,16 +52,36 @@ jobs:
         run: npx expo customize tsconfig.json
       - run: npm run typecheck
       - run: npm test -- --ci
-      # Cloud Functions (receipts) build on their own; they're deployed by hand for now (see README).
+      # Cloud Functions build on their own, and are deployed below with everything else.
       - run: npm ci --prefix functions
       - run: npm run build --prefix functions
       - run: npx expo export --platform web
 
+      # Keyless: set up by scripts/setup-github-deploy.sh, which sets these two repository variables.
+      - name: Authenticate to Google Cloud
+        if: github.event_name == 'push' && vars.GCP_WORKLOAD_IDENTITY_PROVIDER != ''
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      # Functions and Storage rules only with the keyless account: the old key's account may lack the roles, and a
+      # failed functions deploy would hold back the rest. The Claude API key is in Secret Manager; no secret here.
       - name: Deploy to Firebase
         if: github.event_name == 'push'
         env:
-          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          KEYLESS: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER != '' }}
+          FIREBASE_SERVICE_ACCOUNT: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER == '' && secrets.FIREBASE_SERVICE_ACCOUNT || '' }}
         run: |
-          printf '%s' "$FIREBASE_SERVICE_ACCOUNT" > "$RUNNER_TEMP/service-account.json"
-          export GOOGLE_APPLICATION_CREDENTIALS="$RUNNER_TEMP/service-account.json"
-          npx --yes firebase-tools@15.34.0 deploy --only hosting,firestore --non-interactive
+          if [ "$KEYLESS" = true ]; then
+            ONLY=hosting,firestore,storage,functions
+          elif [ -n "$FIREBASE_SERVICE_ACCOUNT" ]; then
+            echo "::warning::Deploying with the old JSON key: hosting and Firestore only. Run scripts/setup-github-deploy.sh to deploy Storage rules and functions too, without a key."
+            printf '%s' "$FIREBASE_SERVICE_ACCOUNT" > "$RUNNER_TEMP/service-account.json"
+            export GOOGLE_APPLICATION_CREDENTIALS="$RUNNER_TEMP/service-account.json"
+            ONLY=hosting,firestore
+          else
+            echo "::error::No way to deploy: run scripts/setup-github-deploy.sh (or set the FIREBASE_SERVICE_ACCOUNT secret)."
+            exit 1
+          fi
+          npx --yes firebase-tools@15.34.0 deploy --only "$ONLY" --project mekhov-budget --non-interactive
