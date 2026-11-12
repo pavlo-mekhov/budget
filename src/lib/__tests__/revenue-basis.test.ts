@@ -118,7 +118,8 @@ describe('summarizeBusiness, revenue from invoices, not registered', () => {
     tx('pay2', 'acme-chq', '2026-04-05', 50000, null, { invoiceIds: ['A2'] }),
     // The USD invoice's payment, into the USD account.
     tx('pay-usd', 'acme-usd', '2026-02-20', 30000, 'biz-sales', { invoicePaymentIds: ['p-usd'] }),
-    // Not matched: it may be A-old's payment, so it counts and is flagged.
+    // Not matched, of A-old's balance and after its date: likely its payment (A-old counted in 2025, on the
+    // invoices basis too), so it's held out until confirmed, not counted twice.
     tx('pay-old', 'acme-chq', '2026-01-05', 40000, 'biz-sales'),
     // The user said this one isn't an invoice payment: it counts, unflagged.
     tx('cash-sale', 'acme-chq', '2026-03-01', 2000, 'biz-sales', { notInvoicePayment: true }),
@@ -130,26 +131,28 @@ describe('summarizeBusiness, revenue from invoices, not registered', () => {
   it('counts the invoices on their dates, not the deposits that pay them', () => {
     const s = summary();
     expect(s.basis).toBe('invoices');
-    // A1 and A2, the unmatched sale, the one that isn't an invoice payment, and the interest.
-    expect(s.revenueCents).toBe(100000 + 50000 + 40000 + 2000 + 500);
+    // A1 and A2, the one that isn't an invoice payment, and the interest; not A-old's likely payment.
+    expect(s.revenueCents).toBe(100000 + 50000 + 2000 + 500);
     expect(s.invoices).toMatchObject({ revenueCents: 150000, taxCents: 0, totalCents: 150000, voidCount: 1, otherCurrencies: [{ currency: 'USD', count: 1, totalCents: 30000 }] });
     expect(s.invoices?.list.map((i) => i.id)).toEqual(['A1', 'A2']);
     // The USD payment is left out without counting it in CAD; its invoice is the one listed.
     expect(s.invoicePayments).toEqual({ count: 2, cents: 150000 });
     expect(s.otherCurrencies).toEqual([]);
     expect(s.uncategorized.count).toBe(0);
-    expect(s.unmatchedSales).toEqual({ count: 1, cents: 40000 });
+    expect(s.unmatchedSales).toEqual({ count: 0, cents: 0 });
+    expect(s.unconfirmed).toMatchObject({ count: 1, cents: 40000 });
+    expect(s.unconfirmed.list.map((t) => t.id)).toEqual(['pay-old']);
     expect(s.lines.map((l) => [l.line, l.names, l.amountCents, l.count])).toEqual([
-      ['8000', ['Sales, fees & commissions', 'Invoices'], 192000, 4],
+      ['8000', ['Sales, fees & commissions', 'Invoices'], 152000, 3],
       ['8230', ['Other business income'], 500, 1],
       ['8810', ['Office expenses'], 11300, 1],
     ]);
     expect(s.months.map((m) => [m.month, m.revenueCents])).toEqual([
-      ['2026-01', 140000],
+      ['2026-01', 100000],
       ['2026-02', 500],
       ['2026-03', 52000],
     ]);
-    expect(s.netIncomeCents).toBe(192500 - 11300);
+    expect(s.netIncomeCents).toBe(152500 - 11300);
   });
 
   it('counts each invoice in the year of its date', () => {
@@ -418,5 +421,123 @@ describe('switching to invoices from a year on', () => {
       '2026-Q4': 113000,
     });
     expect(test.highest).toEqual({ from: '2026-Q1', to: '2026-Q4', cents: 169500 });
+  });
+});
+
+describe('deposits that may pay an invoice, not confirmed yet', () => {
+  // Counts revenue from invoices from 2026; 2025 was on the cash basis.
+  const switched: Business = { id: 'acme', name: 'Acme', revenueBasis: 'invoices', revenueBasisFrom: '2026-01-01' };
+  const sw = [switched, side];
+  const registration: HstRegistration = { registered: true };
+  const pay = (id: string, invoiceId: string, amountCents: number, date: string, patch: Partial<InvoicePayment> = {}): InvoicePayment => ({
+    id,
+    businessId: 'acme',
+    invoiceId,
+    amountCents,
+    date,
+    method: 'etransfer',
+    reference: null,
+    receivedAt: 0,
+    ...patch,
+  });
+  const etransfer = (id: string, date: string, amountCents: number, patch: Partial<Transaction> = {}) =>
+    tx(id, 'acme-chq', date, amountCents, 'biz-sales', { description: 'INTERAC E-TRANSFER FROM CLIENT', ...patch });
+  const run = (txs: Transaction[], invoices: Invoice[], payments: InvoicePayment[] = [], year = '2026') => {
+    const hst = hstRows(txs, categories, accountsById, sw, registration, year, new Map(), invoices, payments);
+    const s = summarizeBusiness(txs, categories, accountsById, sw, 'acme', year, { hst, invoices, payments });
+    const r = hstReturn(hst, registration, hstPeriods(undefined, year)[0], sw);
+    return { hst, s, r };
+  };
+  const i1 = inv('i1', '2026-10-01', 100000, 13000);
+
+  it('holds out a deposit of an open invoice’s balance: revenue and HST collected once, from the invoice', () => {
+    const { hst, s, r } = run([etransfer('d1', '2026-10-05', 113000)], [i1]);
+    expect(s.revenueCents).toBe(100000);
+    expect(lines(r)).toEqual([100000, 13000, 0, 13000]);
+    expect(s.unconfirmed).toEqual({ count: 1, cents: 113000, list: [expect.objectContaining({ id: 'd1' })] });
+    expect(s.unmatchedSales).toEqual({ count: 0, cents: 0 });
+    expect(hst.byId.has('d1')).toBe(false);
+    expect(hst.unconfirmed).toEqual([{ id: 'd1', date: '2026-10-05', businessId: 'acme', amountCents: 113000 }]);
+    expect(r.unconfirmed).toEqual({ count: 1, cents: 113000 });
+    // Not in the small-supplier test either: the invoice is.
+    const test = smallSupplier([etransfer('d1', '2026-10-05', 113000)], categories, accountsById, sw, undefined, '2026', '2026-12-31', [i1]);
+    expect(test.quarters.find((q) => q.quarter === '2026-Q4')?.cents).toBe(113000);
+  });
+
+  it('counts it once the user decides: a confirmed payment stays out, one turned down is a sale', () => {
+    const confirmed = run([etransfer('d1', '2026-10-05', 113000, { invoiceIds: ['i1'] })], [i1]);
+    expect([confirmed.s.revenueCents, confirmed.s.unconfirmed.count, confirmed.s.invoicePayments.count]).toEqual([100000, 0, 1]);
+    for (const patch of [{ notInvoicePayment: true }, { notInvoiceMatch: ['invoice:i1'] }]) {
+      const { s, r } = run([etransfer('d1', '2026-10-05', 113000, patch)], [i1]);
+      expect([s.revenueCents, s.unconfirmed.count, r.line103Cents]).toEqual([200000, 0, 26000]);
+    }
+  });
+
+  it('holds a deposit suggested for a recorded payment, and for a part payment, but not an unrecorded part payment', () => {
+    const partial = { ...i1, status: 'partial' as const };
+    // $500 recorded and deposited, then the $630 left (the balance) deposited before it's recorded.
+    const { s } = run([etransfer('d1', '2026-10-05', 50000), etransfer('d2', '2026-10-20', 63000)], [partial], [pay('p1', 'i1', 50000, '2026-10-05')]);
+    expect(s.unconfirmed).toMatchObject({ count: 2, cents: 113000 });
+    expect(s.revenueCents).toBe(100000);
+    // Nothing recorded: $500 fits no invoice's balance, so it counts as a sale, flagged as maybe a payment.
+    const unrecorded = run([etransfer('d1', '2026-10-05', 50000)], [i1]).s;
+    expect(unrecorded.unconfirmed.count).toBe(0);
+    expect(unrecorded.unmatchedSales).toEqual({ count: 1, cents: 50000 });
+    expect(unrecorded.revenueCents).toBe(100000 + 50000 - 5752);
+  });
+
+  it('holds one deposit per open invoice of the same amount, the earliest first', () => {
+    const i2 = inv('i2', '2026-10-02', 100000, 13000);
+    const deposits = [etransfer('d1', '2026-10-05', 113000), etransfer('d2', '2026-10-06', 113000), etransfer('d3', '2026-10-07', 113000)];
+    const { s, r } = run(deposits, [i1, i2]);
+    expect(s.unconfirmed.list.map((t) => t.id)).toEqual(['d1', 'd2']);
+    // The third is a sale of its own.
+    expect(s.unmatchedSales).toEqual({ count: 1, cents: 113000 });
+    expect(s.revenueCents).toBe(200000 + 100000);
+    expect(r.line103Cents).toBe(26000 + 13000);
+  });
+
+  it('doesn’t hold a deposit dated before its invoice, unless a payment recorded on it matches', () => {
+    const early = run([etransfer('d1', '2026-09-25', 113000)], [i1]).s;
+    expect([early.unconfirmed.count, early.unmatchedSales.count, early.revenueCents]).toEqual([0, 1, 200000]);
+    const recorded = run([etransfer('d1', '2026-09-25', 113000)], [i1], [pay('p1', 'i1', 113000, '2026-10-01')]).s;
+    expect([recorded.unconfirmed.count, recorded.revenueCents]).toEqual([1, 100000]);
+  });
+
+  it('keeps the cash-basis years, and payments on invoices from them, as they were', () => {
+    const old = inv('old', '2025-12-01', 100000, 13000);
+    const txs = [etransfer('d-2025', '2025-12-20', 113000), etransfer('d-2026', '2026-01-10', 113000)];
+    // 2025 is on the cash basis: its deposit is revenue, whatever invoice it fits.
+    const y2025 = run(txs, [old], [], '2025');
+    expect([y2025.s.basis, y2025.s.revenueCents, y2025.s.unconfirmed.count, y2025.r.line103Cents]).toEqual(['cash', 100000, 0, 13000]);
+    // In 2026, a deposit fitting only last year's invoice (never counted itself) is revenue when it lands.
+    const y2026 = run([txs[1]], [old]);
+    expect([y2026.s.revenueCents, y2026.s.unconfirmed.count]).toEqual([100000, 0]);
+  });
+
+  it('is only for sales deposits in CAD of a business counting revenue from invoices', () => {
+    const other = [
+      tx('interest', 'acme-chq', '2026-10-05', 113000, 'biz-other-income'),
+      tx('usd', 'acme-usd', '2026-10-05', 113000, 'biz-sales'),
+      tx('side', 'side-chq', '2026-10-05', 113000, 'biz-sales'),
+    ];
+    const sideInvoice = inv('s1', '2026-10-01', 100000, 13000, { businessId: 'side' });
+    const { s } = run(other, [i1, { ...i1, id: 'i-usd', currency: 'USD' }, sideInvoice]);
+    expect(s.unconfirmed.count).toBe(0);
+    const side = summarizeBusiness(other, categories, accountsById, sw, 'side', '2026', { invoices: [sideInvoice] });
+    expect([side.basis, side.revenueCents, side.unconfirmed.count]).toEqual(['cash', 113000, 0]);
+  });
+
+  it('flows into the tax set-aside, and says how much is held out', () => {
+    const txs = [etransfer('d1', '2026-10-05', 113000)];
+    const years = taxReserveYears({ years: ['2026'], parts: txs, categories, accountsById, businesses: sw, registration, receipts: new Map(), invoices: [i1] });
+    expect(years[0].netIncomeCents).toEqual([100000, 0]);
+    expect(years[0].unconfirmed).toEqual({ count: 1, cents: 113000 });
+    const reserve = taxReserve({ years, registration, businesses: sw, today: '2026-11-11', percent: 25, savingsCents: null });
+    expect(reserve.items.map((i) => [i.kind, i.cents])).toEqual([
+      ['hst', 13000],
+      ['income', 25000],
+    ]);
+    expect(reserve.unconfirmed).toEqual({ count: 1, cents: 113000 });
   });
 });

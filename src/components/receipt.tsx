@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Linking, Platform, View } from 'react-native';
 
 import { Spacing } from '@/constants/theme';
-import { useFinance } from '@/data/finance';
+import { useFinance, useRules } from '@/data/finance';
 import { discardSharedReceipt, useSharedReceipt } from '@/data/pwa';
 import { rulesFor, toBusinessCategories } from '@/lib/business';
 import { categorize } from '@/lib/categorize';
@@ -51,7 +51,8 @@ async function prepare(blob: Blob, type: string): Promise<{ blob: Blob; contentT
  * is whose money the row is ('' personal, or a business), so lines get categories that fit it.
  */
 export function ReceiptSection({ transaction, owner, amountCents, onSplit }: { transaction: Transaction; owner: string; amountCents: number; onSplit: (parts: Split[]) => void }) {
-  const { store, categories, categoriesById, rules, profile } = useFinance();
+  const { store, categories, categoriesById, profile } = useFinance();
+  const rules = useRules();
   const [reading, setReading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ReceiptResult | null>(null);

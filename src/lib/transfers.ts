@@ -36,7 +36,12 @@ const TRANSFER_HINT = /\b(TRANSFER|TFR|XFER|PAYMENT|PAIEMENT|VIREMENT)\b/;
 export function findTransferPairs(transactions: Transaction[]): TransferPair[] {
   const open = transactions.filter((t) => t.amountCents !== 0 && !t.transferId && !t.notTransfer && !isSplit(t));
   const ins = new Map<number, Transaction[]>();
-  for (const t of open) if (t.amountCents > 0) ins.set(t.amountCents, [...(ins.get(t.amountCents) ?? []), t]);
+  for (const t of open) {
+    if (t.amountCents <= 0) continue;
+    const list = ins.get(t.amountCents);
+    if (list) list.push(t);
+    else ins.set(t.amountCents, [t]);
+  }
   const candidates: (TransferPair & { hints: number })[] = [];
   for (const out of open) {
     if (out.amountCents > 0) continue;
@@ -140,4 +145,59 @@ export function otherSide(t: Transaction, account: Pick<Account, 'id'>, fromAcco
     source: 'transfer',
     transferId: t.id,
   };
+}
+
+/** Why adding the other side failed: one with its ID is there, linked to another transaction (FinanceStore.addTransferSide). */
+export const SIDE_TAKEN = 'That account already has this transfer’s other side, linked to another transaction. Unlink that one first.';
+
+/** What unlinking writes on a side: the link gone, and the category it had before if linking filed it. */
+export type FreedSide = { transferId: null; categoryId?: string | null };
+
+/**
+ * Unlinking a side: the link goes, and it gets back the category it had before the link if it's still filed
+ * as a transfer, or as pay from a business, as linking files it (a category the user chose since stays). A
+ * side this app created had none before, so it keeps its transfer category. `row` undefined: the side
+ * wasn't found, and only its link goes.
+ */
+export function freedSide(row: Pick<Transaction, 'categoryId' | 'categoryBeforeTransfer'> | undefined, categories: Pick<Category, 'id' | 'group'>[]): FreedSide {
+  const filedByLink = new Set([...categories.filter((c) => c.group === 'transfer').map((c) => c.id), 'owner-draw']);
+  const before = row?.categoryBeforeTransfer;
+  const restore = before !== undefined && !!row?.categoryId && filedByLink.has(row.categoryId);
+  return restore ? { transferId: null, categoryId: before } : { transferId: null };
+}
+
+/** The other sides of these rows' links that aren't among them: freePartners needs them read. */
+export function partnerIdsOutside(rows: Pick<Transaction, 'id' | 'transferId'>[]): string[] {
+  const ids = new Set(rows.map((t) => t.id));
+  return [...new Set(rows.flatMap((t) => (t.transferId && !ids.has(t.transferId) ? [t.transferId] : [])))];
+}
+
+/**
+ * Before `deleted` rows go (an undone import, a deleted account): the other sides linked to them, freed as
+ * unlinking frees them, so none is left linked to a row that's gone (never suggested again, and counted as
+ * an internal transfer). Only a partner that links back to a deleted row is freed: one linked elsewhere
+ * since keeps its link. `of` is the deleted row each links to, so the two can go in one batch.
+ */
+export function freePartners(
+  deleted: Pick<Transaction, 'id'>[],
+  partners: Pick<Transaction, 'id' | 'transferId' | 'categoryId' | 'categoryBeforeTransfer'>[],
+  categories: Pick<Category, 'id' | 'group'>[]
+): { of: string; id: string; patch: FreedSide }[] {
+  const gone = new Set(deleted.map((t) => t.id));
+  return partners.flatMap((p) => (!gone.has(p.id) && p.transferId && gone.has(p.transferId) ? [{ of: p.transferId, id: p.id, patch: freedSide(p, categories) }] : []));
+}
+
+/**
+ * Linked rows whose other side doesn't exist, freed as unlinking frees them: left by deletes made before
+ * undoing an import or deleting an account freed the other side. `linked` is every row with a link and
+ * `found` the ones read of the rest of their partners (partnerIdsOutside), so a partner that exists but no
+ * longer links back is found, and its row left alone.
+ */
+export function freeDanglingLinks(
+  linked: Pick<Transaction, 'id' | 'transferId' | 'categoryId' | 'categoryBeforeTransfer'>[],
+  found: Pick<Transaction, 'id'>[],
+  categories: Pick<Category, 'id' | 'group'>[]
+): { id: string; patch: FreedSide }[] {
+  const exists = new Set([...linked, ...found].map((t) => t.id));
+  return linked.filter((t) => t.transferId && !exists.has(t.transferId)).map((t) => ({ id: t.id, patch: freedSide(t, categories) }));
 }

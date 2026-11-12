@@ -753,7 +753,8 @@ export function ImportSheet({
     if (asset.size && asset.size > MAX_IMPORT_BYTES) return setError('That file is over 5 MB. Is it the right one?');
     try {
       const bytes = await (asset.file ? asset.file.arrayBuffer() : fetch(asset.uri).then((r) => r.arrayBuffer()));
-      const result = parseTracktableCsv(decodeBankFile(bytes), categories);
+      const { parseCsvText } = await import('@/lib/csv-text');
+      const result = parseTracktableCsv(parseCsvText(decodeBankFile(bytes)).rows, categories);
       if (result.entries.length === 0) return setError(result.skipped[0] ?? 'There are no receipts in that file.');
       setFile({ ...result, fileName: asset.name });
     } catch (e) {

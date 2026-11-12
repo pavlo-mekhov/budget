@@ -11,6 +11,7 @@ import {
 } from 'firebase/firestore';
 import { Platform } from 'react-native';
 
+import { startAppCheck } from './app-check';
 import { createAuth } from './firebase-auth';
 
 // EXPO_PUBLIC_ variables are inlined at build time, so they must be read with
@@ -33,6 +34,8 @@ export function getFirebase() {
   if (!isFirebaseConfigured) throw new Error('Firebase is not configured. Copy .env.example to .env and fill it in.');
   if (!services) {
     const app = initializeApp(config);
+    // Before the other services, so their first requests already carry a token. Off until the key is set.
+    startAppCheck(app, process.env.EXPO_PUBLIC_APPCHECK_SITE_KEY);
     const auth = createAuth(app);
     const db = initializeFirestore(app, {
       localCache:

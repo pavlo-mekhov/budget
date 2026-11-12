@@ -308,7 +308,7 @@ function InsightsCard({ insights, month }: { insights: Insight[]; month: string 
                     <Button
                       size="sm"
                       label="Not a duplicate"
-                      onPress={() => Promise.all(i.transactionIds!.map((id) => store.updateTransaction(id, { notDuplicate: true })))}
+                      onPress={() => store.updateTransactions(i.transactionIds!.map((id) => ({ id, patch: { notDuplicate: true } })))}
                     />
                   </View>
                 ) : i.kind === 'uncategorized' ? (

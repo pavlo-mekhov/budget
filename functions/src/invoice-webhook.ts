@@ -90,6 +90,33 @@ export function signatureMatches(secret: string, timestamp: string, rawBody: Buf
   return timingSafeEqual(Buffer.from(sent[1], 'hex'), expected);
 }
 
+/** Why a request was refused, for the log (never the headers, the body or the secret); every one is the same 401. */
+export type WebhookAuth = { ok: true } | { ok: false; reason: string };
+
+/**
+ * Is a request (its timestamp already checked fresh) the business's own? The secret is read first and the
+ * profile only once the signature matches: the URL is public and each read is billed, so a request not signed
+ * with the secret costs one read, not two. A business deleted in the app keeps nothing coming in, even if its
+ * secret was left behind. A read that fails throws, for the caller to answer 5xx.
+ */
+export async function authenticateWebhook(request: {
+  businessId: string;
+  timestamp: string;
+  rawBody: Buffer;
+  signature: unknown;
+  /** The stored secret's `secret` field (users/{uid}/webhookSecrets/{businessId}), or undefined. */
+  readSecret: () => Promise<unknown>;
+  /** The profile's `businesses` (users/{uid}), or undefined. */
+  readBusinesses: () => Promise<unknown>;
+}): Promise<WebhookAuth> {
+  const secret = await request.readSecret();
+  if (typeof secret !== 'string' || !secret) return { ok: false, reason: 'no secret' };
+  if (!signatureMatches(secret, request.timestamp, request.rawBody, request.signature)) return { ok: false, reason: 'signature' };
+  const businesses = await request.readBusinesses();
+  if (!Array.isArray(businesses) || !businesses.some((b) => b?.id === request.businessId)) return { ok: false, reason: 'no such business' };
+  return { ok: true };
+}
+
 /** A real calendar day as "YYYY-MM-DD". */
 function isISODate(v: unknown): v is string {
   if (typeof v !== 'string' || !ISO_DATE.test(v)) return false;

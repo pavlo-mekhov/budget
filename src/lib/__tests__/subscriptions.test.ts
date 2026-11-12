@@ -124,6 +124,12 @@ describe('findRecurring', () => {
     expect([netflix.monthlyCents, netflix.yearlyCents]).toEqual([1899, 22788]);
   });
 
+  it('finds rent paid either side of the month boundary, once a month', () => {
+    const rent = ['2026-06-30', '2026-07-31', '2026-09-01', '2026-10-01'].map((d) => tx('chq', d, -200000, 'LANDLORD RENT PAP', 'housing'));
+    expect(summary(find(rent))).toEqual([['personal|LANDLORD RENT PAP', 200000, 2400000, '2026-10-01', '2026-11-01']]);
+    expect(find(rent)[0].looksCancelled).toBe(false);
+  });
+
   it('splits a bill shared with the business into each owner’s share', () => {
     const rows = MONTHS.map((m) =>
       tx('chq', `${m}-20`, -10000, 'ROGERS 4421', null, {

@@ -17,7 +17,9 @@ import type { Account, Business, Category, HstRegistration, Invoice, InvoicePaym
  *   income, their brackets and credits, the CPP's floor and ceiling, RRSP deductions and CCA, none of which
  *   is modelled. A loss in one business does offset the other's income, as both are on the one return.
  *
- * A period still under way counts as it accrues, to today.
+ * A period still under way counts as it accrues, to today. A business counting revenue from invoices may
+ * have sales deposits that likely pay its invoices but aren't confirmed yet: they're left out of both
+ * amounts, as their invoices count (withUnconfirmedPayments), and listed to confirm.
  */
 
 /** The share of net business income set aside for income tax and CPP unless the user picked one. */
@@ -89,16 +91,18 @@ export interface TaxReserve {
   totalCents: number;
   /** With a tax savings account: its balance and how far it is over (positive) or short of (negative) the total. */
   savings: { balanceCents: number; differenceCents: number } | null;
+  /** The years' sales deposits that may pay invoices, not confirmed yet: left out above (BusinessSummary.unconfirmed). */
+  unconfirmed: { count: number; cents: number };
 }
 
 /**
  * The set-aside on `today` ("YYYY-MM-DD", the user's local date). `years` is taxYears(today), each with
  * every business's summarizeBusiness net income for that year and the year's hstRows (null when not
- * registered); a year missing from it counts nothing. `savingsCents` is the tax savings account's balance
- * now (null without one).
+ * registered), and the deposits held out as unconfirmed invoice payments; a year missing from it counts
+ * nothing. `savingsCents` is the tax savings account's balance now (null without one).
  */
 export function taxReserve(input: {
-  years: { year: string; netIncomeCents: number[]; hst: HstRows | null }[];
+  years: { year: string; netIncomeCents: number[]; hst: HstRows | null; unconfirmed?: { count: number; cents: number } }[];
   registration: HstRegistration | undefined;
   businesses: Pick<Business, 'id'>[];
   today: string;
@@ -131,10 +135,16 @@ export function taxReserve(input: {
 
   items.sort((a, b) => a.dueDate.localeCompare(b.dueDate) || a.period.from.localeCompare(b.period.from) || (a.kind === b.kind ? 0 : a.kind === 'hst' ? -1 : 1));
   const totalCents = items.reduce((s, i) => s + i.cents, 0);
+  const unconfirmed = { count: 0, cents: 0 };
+  for (const y of input.years) {
+    unconfirmed.count += y.unconfirmed?.count ?? 0;
+    unconfirmed.cents += y.unconfirmed?.cents ?? 0;
+  }
   return {
     items,
     percent,
     totalCents,
+    unconfirmed,
     savings: input.savingsCents == null ? null : { balanceCents: input.savingsCents, differenceCents: input.savingsCents - totalCents },
   };
 }
@@ -144,7 +154,8 @@ export function taxReserve(input: {
  * business and, while registered, the year's hstRows. `known` is one year's hstRows worked out already (the
  * year the Business tab shows), so they aren't worked out twice. `invoices` are the synced ones, for a
  * business on the 'invoices' basis: its revenue and HST collected come from them, and `payments` say which
- * invoice a deposit pays.
+ * invoice a deposit pays. Each year also has the deposits held out as unconfirmed invoice payments, all
+ * businesses together.
  */
 export function taxReserveYears(input: {
   years: string[];
@@ -157,7 +168,7 @@ export function taxReserveYears(input: {
   invoices?: Invoice[];
   payments?: InvoicePayment[];
   known?: { year: string; hst: HstRows } | null;
-}): { year: string; netIncomeCents: number[]; hst: HstRows | null }[] {
+}): { year: string; netIncomeCents: number[]; hst: HstRows | null; unconfirmed: { count: number; cents: number } }[] {
   const { parts, categories, accountsById, businesses, registration, receipts, known } = input;
   const invoices = input.invoices ?? [];
   const payments = input.payments ?? [];
@@ -167,9 +178,8 @@ export function taxReserveYears(input: {
       : known?.year === year
         ? known.hst
         : hstRows(parts, categories, accountsById, businesses, registration, year, receipts, invoices, payments);
-    const netIncomeCents = businesses.map(
-      (b) => summarizeBusiness(parts, categories, accountsById, businesses, b.id, year, { hst: hst ?? undefined, invoices, payments }).netIncomeCents
-    );
-    return { year, netIncomeCents, hst };
+    const summaries = businesses.map((b) => summarizeBusiness(parts, categories, accountsById, businesses, b.id, year, { hst: hst ?? undefined, invoices, payments }));
+    const unconfirmed = summaries.reduce((u, s) => ({ count: u.count + s.unconfirmed.count, cents: u.cents + s.unconfirmed.cents }), { count: 0, cents: 0 });
+    return { year, netIncomeCents: summaries.map((s) => s.netIncomeCents), hst, unconfirmed };
   });
 }
