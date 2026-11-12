@@ -141,7 +141,9 @@ export function ownedRows<T extends Transaction>(
       const category = p.categoryId ? categoriesById.get(p.categoryId) : undefined;
       if (!category || !accept(category)) continue;
       const owner = businessOf(p, accountsById, businesses);
-      byOwner.set(owner, [...(byOwner.get(owner) ?? []), p]);
+      const list = byOwner.get(owner);
+      if (list) list.push(p);
+      else byOwner.set(owner, [p]);
     }
     for (const [owner, parts] of byOwner) {
       const largest = parts.reduce((a, b) => (Math.abs(b.amountCents) > Math.abs(a.amountCents) ? b : a));
@@ -228,7 +230,11 @@ export function findRecurring(input: {
   const through = importedThrough(input.transactions, today);
   const dismissed = new Set(input.dismissed ?? []);
   const byOwner = new Map<string | null, Transaction[]>();
-  for (const t of rows) byOwner.set(t.businessId ?? null, [...(byOwner.get(t.businessId ?? null) ?? []), t]);
+  for (const t of rows) {
+    const list = byOwner.get(t.businessId ?? null);
+    if (list) list.push(t);
+    else byOwner.set(t.businessId ?? null, [t]);
+  }
 
   const items: RecurringItem[] = [];
   for (const [owner, ownerRows] of byOwner) {

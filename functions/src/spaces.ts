@@ -177,3 +177,16 @@ export async function moveAccountDocs(
   return { transactions: txs.size, imports: imports.size, receipts: receipts.length, files };
 }
 
+
+const RECEIPT_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * A receipt file's space and receipt ID, from its path in Storage: users/{uid}/receipts/{id} (base users/{uid}) or a
+ * business's businesses/{b}/receipts/{id} (base businesses/{b}). Null for anything else.
+ */
+export function spaceReceiptFileOf(name: string): { base: string; receiptId: string } | null {
+  const parts = name.split('/');
+  if (parts.length !== 4 || !['users', 'businesses'].includes(parts[0]) || parts[2] !== 'receipts') return null;
+  const [kind, owner, , receiptId] = parts;
+  return (kind === 'users' ? UID : ID).test(owner) && RECEIPT_ID.test(receiptId) ? { base: `${kind}/${owner}`, receiptId } : null;
+}

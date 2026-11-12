@@ -4,12 +4,12 @@ import { StyleSheet, View } from 'react-native';
 import { ThemedText } from '@/components/themed-text';
 import { Button, Card, ChipGroup, Divider, InlineError } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
-import { useFinance, useTransactions } from '@/data/finance';
+import { useFinance, useOwnNames, useTransactions } from '@/data/finance';
 import { addOtherSide, linkPair, markNotPair, markNotTransfer, markOneSided } from '@/data/transfer-actions';
 import { formatDay } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
 import { findOneSidedTransfers, findTransferPairs, MAX_TRANSFER_DAYS, type TransferPair } from '@/lib/transfers';
-import { ownNamesOf, type DateRange, type Transaction } from '@/lib/types';
+import type { DateRange, Transaction } from '@/lib/types';
 
 const shown = 5;
 
@@ -24,7 +24,8 @@ function widen({ from, to }: DateRange): DateRange {
  * leave the budget: a card payment isn't spending, and money from savings isn't income.
  */
 export function TransfersReview({ range }: { range: DateRange }) {
-  const { accounts, accountsById, categories, profile, store, businesses, shared } = useFinance();
+  const { accounts, accountsById, categories, store, businesses, shared } = useFinance();
+  const ownNames = useOwnNames();
   const wide = useMemo(() => widen(range), [range]);
   const transactions = useTransactions(wide);
   const [busy, setBusy] = useState<string | null>(null);
@@ -38,9 +39,9 @@ export function TransfersReview({ range }: { range: DateRange }) {
     const found = findTransferPairs(all);
     return {
       pairs: found.filter((p) => inMonth(p.out) || inMonth(p.in)),
-      oneSided: findOneSidedTransfers(all, found, categories, ownNamesOf(profile)).filter(inMonth),
+      oneSided: findOneSidedTransfers(all, found, categories, ownNames).filter(inMonth),
     };
-  }, [transactions, categories, profile, range]);
+  }, [transactions, categories, ownNames, range]);
 
   const total = pairs.length + oneSided.length;
   if (!total) return null;

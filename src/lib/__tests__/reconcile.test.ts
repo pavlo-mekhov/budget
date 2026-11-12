@@ -50,8 +50,15 @@ describe('reconcileStatements', () => {
     expect(reconcileStatements(neo, imports, rows)).toEqual({
       checked: 2,
       mismatches: [{ from: '2026-10-31', to: '2026-11-30', expectedCents: 112000, statedCents: 110000 }],
+      older: 0,
     });
-    expect(reconcileStatements(neo, [imports[0]], rows)).toEqual({ checked: 0, mismatches: [] });
+    // From Oct 1 on, only Oct 31 → Nov 30 is checked: the rows before Oct 31 aren't loaded.
+    expect(reconcileStatements(neo, imports, rows.slice(2), '2026-10-01')).toEqual({
+      checked: 1,
+      mismatches: [{ from: '2026-10-31', to: '2026-11-30', expectedCents: 112000, statedCents: 110000 }],
+      older: 1,
+    });
+    expect(reconcileStatements(neo, [imports[0]], rows)).toEqual({ checked: 0, mismatches: [], older: 0 });
     expect(reconcileStatements({ id: 'other', type: 'chequing' }, imports, rows).checked).toBe(0);
   });
 
@@ -76,9 +83,9 @@ describe('reconcileStatements', () => {
 
     it('dates a balance by the rows’ transaction dates, so the next statement’s first rows come after it', () => {
       expect(statementBalanceDate(a)).toBe('2027-01-14');
-      expect(reconcileStatements(neo, [imported(a, 1), imported(b, 2)], rows)).toEqual({ checked: 1, mismatches: [] });
+      expect(reconcileStatements(neo, [imported(a, 1), imported(b, 2)], rows)).toEqual({ checked: 1, mismatches: [], older: 0 });
       // Without opening balances, the rows dated between add up too.
-      expect(reconcileStatements(neo, [imported(a, 1, false), imported(b, 2, false)], rows)).toEqual({ checked: 1, mismatches: [] });
+      expect(reconcileStatements(neo, [imported(a, 1, false), imported(b, 2, false)], rows)).toEqual({ checked: 1, mismatches: [], older: 0 });
       // A's balance plus B's rows is B's closing balance.
       const account = { id: 'neo', type: 'chequing' as const, balanceCents: 0, balanceUpdatedAt: null };
       const patch = anchorPatch(account, { cents: a.closingCents, date: statementBalanceDate(a), source: 'pdf' });
@@ -92,6 +99,7 @@ describe('reconcileStatements', () => {
       expect(reconcileStatements(neo, [imported(a, 1), imported(later, 2)], rows)).toEqual({
         checked: 1,
         mismatches: [{ from: '2027-01-14', to: '2027-02-14', expectedCents: 79920, statedCents: 80000 }],
+        older: 0,
       });
     });
   });
@@ -112,19 +120,19 @@ describe('reconcileStatements', () => {
 
     it('counts a row added after the earlier statement was imported, and not one that was in it', () => {
       // Leaving out the e-Transfer would be $250 short; counting the row in the Oct 10 file again, $40.
-      expect(reconcileStatements(chq, [oct10, oct25], [inFirst, postedLater])).toEqual({ checked: 1, mismatches: [] });
+      expect(reconcileStatements(chq, [oct10, oct25], [inFirst, postedLater])).toEqual({ checked: 1, mismatches: [], older: 0 });
     });
 
     it('counts a row on the later statement’s day only if it was there when that statement was imported', () => {
       const inSecond = row('2026-10-25', -2000, oct25.createdAt);
       const afterSecond = row('2026-10-25', -700, at('2026-10-25', 18));
       const later = download('2026-10-25', 123000, oct25.createdAt);
-      expect(reconcileStatements(chq, [oct10, later], [inFirst, postedLater, inSecond, afterSecond])).toEqual({ checked: 1, mismatches: [] });
+      expect(reconcileStatements(chq, [oct10, later], [inFirst, postedLater, inSecond, afterSecond])).toEqual({ checked: 1, mismatches: [], older: 0 });
     });
 
     it('takes a row without createdAt as in its day’s statement', () => {
       const legacy = [row('2026-10-10', 25000), row('2026-10-25', 25000)];
-      expect(reconcileStatements(chq, [oct10, oct25], legacy)).toEqual({ checked: 1, mismatches: [] });
+      expect(reconcileStatements(chq, [oct10, oct25], legacy)).toEqual({ checked: 1, mismatches: [], older: 0 });
     });
 
     it('adds the rows on a statement balance’s day added after it was imported to the balance now', () => {
@@ -144,8 +152,8 @@ describe('reconcileStatements', () => {
     const neo = { id: 'neo', type: 'chequing' as const };
     const rows = [tx('neo', '2026-11-10', -1000)];
     const imports = [statement('2026-10-31', 100000, 3), statement('2026-11-30', 99000), statement('2026-10-31', 90000, 1)];
-    expect(reconcileStatements(neo, imports, rows)).toEqual({ checked: 1, mismatches: [] });
-    expect(reconcileStatements(neo, [...imports].reverse(), rows)).toEqual({ checked: 1, mismatches: [] });
+    expect(reconcileStatements(neo, imports, rows)).toEqual({ checked: 1, mismatches: [], older: 0 });
+    expect(reconcileStatements(neo, [...imports].reverse(), rows)).toEqual({ checked: 1, mismatches: [], older: 0 });
   });
 
   it('keeps the statement balance on the import record', () => {
@@ -158,6 +166,9 @@ describe('balancesFrom and netWorth', () => {
   it('loads from the earliest balance or statement day', () => {
     expect(balancesFrom([{ balanceUpdatedAt: noon('2026-10-03') }, { balanceUpdatedAt: null }], [{ statementBalance: { cents: 1, date: '2026-09-30' } }, {}])).toBe('2026-09-30');
     expect(balancesFrom([{ balanceUpdatedAt: null }], [])).toBeNull();
+    // Statements before `since` aren't checked, so their days don't count; the balances' days always do.
+    expect(balancesFrom([{ balanceUpdatedAt: noon('2026-10-03') }], [{ statementBalance: { cents: 1, date: '2025-01-31' } }], '2026-01-01')).toBe('2026-10-03');
+    expect(balancesFrom([{ balanceUpdatedAt: noon('2026-10-03') }], [{ statementBalance: { cents: 1, date: '2026-02-28' } }], '2026-01-01')).toBe('2026-02-28');
   });
 
   it('sums assets and debts per currency, from balances now where there are some', () => {

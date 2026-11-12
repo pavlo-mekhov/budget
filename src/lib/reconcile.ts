@@ -14,8 +14,8 @@ export function balanceDelta(t: Pick<Transaction, 'amountCents'>, type: Account[
   return (isLiability(type) ? -t.amountCents : t.amountCents) || 0;
 }
 
-/** The day a balance was entered: balanceUpdatedAt in local time. */
-const enteredOn = (account: Pick<Account, 'balanceUpdatedAt'>) => (account.balanceUpdatedAt == null ? null : todayISO(new Date(account.balanceUpdatedAt)));
+/** The day a balance was entered: balanceUpdatedAt in local time. computedBalance needs the rows from it on. */
+export const enteredOn = (account: Pick<Account, 'balanceUpdatedAt'>) => (account.balanceUpdatedAt == null ? null : todayISO(new Date(account.balanceUpdatedAt)));
 
 export interface ComputedBalance {
   cents: number;
@@ -76,9 +76,13 @@ export function computedBalance(
   return { cents, from, since, basis };
 }
 
-/** The earliest day computed balances need transactions from: the earliest balance or statement day. */
-export function balancesFrom(accounts: Pick<Account, 'balanceUpdatedAt'>[], imports: Pick<ImportBatch, 'statementBalance'>[]): string | null {
-  const days = [...accounts.map(enteredOn), ...imports.map((b) => b.statementBalance?.date ?? null)].filter((d): d is string => !!d);
+/**
+ * The earliest day computed balances need transactions from: the earliest of the accounts' balance days, and of
+ * the statement days reconcileStatements checks from (those on or after `since`; all of them without it).
+ */
+export function balancesFrom(accounts: Pick<Account, 'balanceUpdatedAt'>[], imports: Pick<ImportBatch, 'statementBalance'>[], since?: string): string | null {
+  const statements = imports.map((b) => b.statementBalance?.date ?? null).filter((d) => d && (!since || d >= since));
+  const days = [...accounts.map(enteredOn), ...statements].filter((d): d is string => !!d);
   return days.length ? days.sort()[0] : null;
 }
 
@@ -99,12 +103,16 @@ export interface Mismatch {
  * after its day, up to and including the later one's, should be the later one's balance. Rows dated on
  * either statement's own day go by when they were added (see addedAfter): on the earlier one's day, the
  * ones added after it was imported count; on the later one's, the ones added by the time it was.
+ *
+ * With `since`, only the pairs whose earlier statement is on or after it are checked (the transactions loaded
+ * start there); `older` counts the pairs left out.
  */
 export function reconcileStatements(
   account: Pick<Account, 'id' | 'type'>,
   imports: Pick<ImportBatch, 'accountId' | 'statementBalance' | 'createdAt'>[],
-  transactions: BalanceRow[]
-): { checked: number; mismatches: Mismatch[] } {
+  transactions: BalanceRow[],
+  since?: string
+): StatementCheck {
   // One per day, the most recently imported (as the account's balance keeps it): the same statement
   // imported twice (say, once as each format) states the same balance.
   const byDay = new Map<string, NonNullable<ImportBatch['statementBalance']> & { createdAt: number }>();
@@ -116,8 +124,13 @@ export function reconcileStatements(
   const statements = [...byDay.values()].sort((a, b) => a.date.localeCompare(b.date));
   const rows = transactions.filter((t) => t.accountId === account.id);
   const mismatches: Mismatch[] = [];
+  let older = 0;
   for (let i = 1; i < statements.length; i++) {
     const earlier = statements[i - 1];
+    if (since && earlier.date < since) {
+      older++;
+      continue;
+    }
     const later = statements[i];
     const [expected, stated] =
       earlier.openingCents != null && later.openingCents != null
@@ -125,13 +138,20 @@ export function reconcileStatements(
         : [rows.filter((t) => inStatement(t, later) && !inStatement(t, earlier)).reduce((sum, t) => sum + balanceDelta(t, account.type), earlier.cents), later.cents];
     if (expected !== stated) mismatches.push({ from: earlier.date, to: later.date, expectedCents: expected, statedCents: stated });
   }
-  return { checked: Math.max(statements.length - 1, 0), mismatches };
+  return { checked: Math.max(statements.length - 1, 0) - older, mismatches, older };
+}
+
+/** How an account's statements reconcile: the pairs checked, those that don't agree, and those left unchecked. */
+export interface StatementCheck {
+  checked: number;
+  mismatches: Mismatch[];
+  older: number;
 }
 
 /** What the Accounts tab shows for an account: its balance now and how its statements reconcile. */
 export interface AccountBalanceInfo {
   now: ComputedBalance | null;
-  statements: { checked: number; mismatches: Mismatch[] };
+  statements: StatementCheck;
 }
 
 /** Net worth per currency: what's in assets less what's owed, from each account's balance now. */

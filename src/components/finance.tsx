@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
 import { Spacing, type Theme } from '@/constants/theme';
@@ -12,8 +12,8 @@ import { addMonths, formatDay, formatMonth, monthKey, parseDate, todayISO } from
 import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { centsToInput, formatMoney, parseUserMoney } from '@/lib/money';
 import { businessOf, categoryFitsOwner, categoryGroupsFor, ownerPatch, rowsToRefile, ruleSide } from '@/lib/business';
-import { isSplit, remainder, rowNeedsCategory, splitProblem } from '@/lib/splits';
-import { MAX_DESCRIPTION_LENGTH, type Account, type Category, type CategoryGroup, type Split, type Transaction } from '@/lib/types';
+import { isSplit, MAX_SPLITS, remainder, rowNeedsCategory, splitProblem } from '@/lib/splits';
+import { MAX_DESCRIPTION_LENGTH, MAX_NAME_LENGTH, MAX_NOTES_LENGTH, type Account, type Category, type CategoryGroup, type Split, type Transaction } from '@/lib/types';
 
 import { useSheetConfirm } from './confirm';
 import { ReceiptSection } from './receipt';
@@ -169,6 +169,9 @@ export function TransactionRow({ transaction, onPress, showDate }: { transaction
 
 /* ------------------------------------------------------ TransactionEditor */
 
+/** The ID of a transaction added by hand: random, so adding one needs no server lookup (addTransactions). */
+const manualId = () => `manual-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
 interface TransactionEditorProps {
   visible: boolean;
   /** null = create a new one */
@@ -212,6 +215,16 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   const [pattern, setPattern] = useState(transaction ? rulePatternFor(transaction.description) : '');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  // What the form opened with, so closing it by accident (the backdrop, Esc, Back) can ask before losing edits.
+  const draft = JSON.stringify([description, amount, direction, date, accountId, categoryId, notes, pickedOwner, parts]);
+  const [opened] = useState(draft);
+  const dirty = draft !== opened;
+
+  // A new transaction's ID, made once per form: a double tap, or Save again after a failed one, writes the same
+  // document rather than adding a second row. A press while saving, or after, does nothing, as `saving` can't
+  // ensure: state set in a press shows only after the next render. As CategoryForm in Settings.
+  const [newId] = useState(manualId);
+  const savingNow = useRef(false);
 
   // A split row's categories are its parts': no rule is learned from it.
   const categoryChanged = !!transaction && !parts && categoryId !== transaction.categoryId && categoryId !== null;
@@ -240,6 +253,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   }, [categoryChanged, remember, cleanPattern, siblings, transaction, accountsById, businesses, owner]);
 
   async function save() {
+    if (savingNow.current) return;
     const cents = parseUserMoney(amount);
     const isoDate = parseDate(date, 'YMD');
     if (!description.trim()) return setError('Add a description.');
@@ -257,6 +271,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
     }
     // Parts replace the row's own category; an empty list ends a split (a field can't be removed in a patch).
     const splitPatch = split ? { splits: split, categoryId: null } : transaction?.splits?.length ? { splits: [] } : {};
+    savingNow.current = true;
     setSaving(true);
     setError(null);
     try {
@@ -280,7 +295,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
       } else {
         await store.addTransactions([
           {
-            id: `manual-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+            id: newId,
             accountId,
             date: isoDate,
             amountCents,
@@ -294,6 +309,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
       }
       onClose();
     } catch (e) {
+      savingNow.current = false;
       setError(e instanceof Error ? e.message : 'Could not save.');
     } finally {
       setSaving(false);
@@ -304,7 +320,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
     if (!transaction) return;
     const ok = await confirm({
       title: 'Delete transaction?',
-      message: `“${transaction.description}” will be removed. If it came from a CSV, re-importing that file will bring it back.`,
+      message: `“${transaction.description}” will be removed${transaction.receiptId ? ', with its receipt' : ''}. If it came from a CSV, re-importing that file will bring it back${transaction.receiptId ? ' (without the receipt)' : ''}.`,
       confirmLabel: 'Delete',
       destructive: true,
     });
@@ -340,6 +356,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
     <Sheet
       visible={visible}
       onClose={onClose}
+      dirty={dirty}
       title={transaction ? 'Edit transaction' : 'Add transaction'}
       footer={
         confirmFooter ?? (
@@ -406,6 +423,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
               value={pattern}
               onChangeText={setPattern}
               autoCapitalize="characters"
+              maxLength={MAX_DESCRIPTION_LENGTH}
               hint={
                 matching.length
                   ? `Also updates ${matching.length} matching transaction${matching.length === 1 ? '' : 's'} on screen.`
@@ -425,7 +443,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
           onSplit={(split) => setParts(split.map((p) => ({ amount: centsToInput(Math.abs(p.amountCents)), categoryId: p.categoryId, owner: null })))}
         />
       ) : null}
-      <TextField label="Notes" value={notes} onChangeText={setNotes} multiline placeholder="Optional" />
+      <TextField label="Notes" value={notes} onChangeText={setNotes} multiline placeholder="Optional" maxLength={MAX_NOTES_LENGTH} />
       {transaction?.transferId ? (
         <View style={styles.rememberBox}>
           <ThemedText type="small" themeColor="textSecondary">
@@ -515,7 +533,7 @@ function SplitParts({ parts, onChange, rowOwner, totalCents, onUnsplit }: { part
           icon="add"
           label="Add a part"
           onPress={() => onChange([...parts, { amount: left > 0 ? centsToInput(left) : '', categoryId: null, owner: null }])}
-          disabled={parts.length >= 20}
+          disabled={parts.length >= MAX_SPLITS}
         />
         <Button size="sm" variant="ghost" label="Don’t split" onPress={onUnsplit} />
       </View>
@@ -557,6 +575,8 @@ function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: Ac
   const [balanceTouched, setBalanceTouched] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const draft = JSON.stringify([name, institution, businessId, type, currency, balance, balanceNegative]);
+  const [opened] = useState(draft);
 
   const liability = isLiability({ type });
 
@@ -601,6 +621,7 @@ function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: Ac
     <Sheet
       visible={visible}
       onClose={onClose}
+      dirty={draft !== opened}
       title={account ? 'Edit account' : 'Add account'}
       footer={
         confirmFooter ?? (
@@ -610,8 +631,8 @@ function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: Ac
           </>
         )
       }>
-      <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Everyday Chequing" />
-      <TextField label="Bank or institution" value={institution} onChangeText={setInstitution} placeholder="e.g. TD, RBC, Wealthsimple" />
+      <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Everyday Chequing" maxLength={MAX_NAME_LENGTH} />
+      <TextField label="Bank or institution" value={institution} onChangeText={setInstitution} placeholder="e.g. TD, RBC, Wealthsimple" maxLength={MAX_NAME_LENGTH} />
       <ChipGroup
         label="Type"
         options={(Object.keys(ACCOUNT_TYPE_LABELS) as Account['type'][]).map((t) => ({ value: t, label: ACCOUNT_TYPE_LABELS[t] }))}
@@ -674,7 +695,12 @@ export function CategorySpendRow({ category, spentCents, onPress }: { category: 
   const over = limit != null && spentCents > limit;
   const ratio = limit ? Math.min(spentCents / limit, 1) : 0;
   return (
-    <Pressable onPress={onPress} disabled={!onPress} accessibilityRole={onPress ? 'button' : undefined} style={({ pressed }) => [styles.spendRow, pressed && { opacity: 0.7 }]}>
+    <Pressable
+      onPress={onPress}
+      disabled={!onPress}
+      accessibilityRole={onPress ? 'button' : undefined}
+      // A row to tap is a full touch target tall; a row only to read stays compact.
+      style={({ pressed }) => [styles.spendRow, onPress && styles.spendRowTappable, pressed && { opacity: 0.7 }]}>
       <View style={styles.spendTop}>
         <View style={[styles.dot, { backgroundColor: groupColor(theme, category.group) }]} />
         <ThemedText style={styles.flex} numberOfLines={1}>
@@ -732,6 +758,7 @@ const styles = StyleSheet.create({
   twoColItem: { flex: 1, minWidth: 140 },
   rememberBox: { gap: Spacing.two },
   spendRow: { gap: 6, paddingVertical: 6 },
+  spendRowTappable: { minHeight: 44, justifyContent: 'center' },
   spendTop: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two },
   spendMeter: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, paddingLeft: 16 },
   spendTrack: { flex: 1, height: 6, borderRadius: 3, overflow: 'hidden' },

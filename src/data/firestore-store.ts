@@ -20,23 +20,23 @@ import {
 } from 'firebase/firestore';
 
 import type { FirebaseApp } from 'firebase/app';
-import { getFunctions, httpsCallable } from 'firebase/functions';
-import { getDownloadURL, getStorage, ref, uploadBytes } from 'firebase/storage';
 
 import { ruleId } from '@/lib/business';
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
-import { accountRestore, importRecord } from '@/lib/imports';
+import { accountRestore, importRecord, statementRowsToClear } from '@/lib/imports';
 import { webhookUrl } from '@/lib/invoice-sync';
 import { isValidEntry, sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
 import { parseReceiptResult, parseSavedReceipt, receiptErrorMessage } from '@/lib/receipts';
 import { assertRowId } from '@/lib/splits';
-import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
+import { freePartners, partnerIdsOutside, SIDE_TAKEN } from '@/lib/transfers';
+import { MAX_NAME_LENGTH, type Account, type Category, type DateRange, type ImportBatch, type Invoice, type InvoicePayment, type Profile, type Rule, type Transaction } from '@/lib/types';
 import { rejectedWriteMessage } from '@/lib/write-errors';
 
+import { loadFunctions, loadStorage } from './firebase-lazy';
 import { createFirestoreSharing } from './sharing';
-import { PERSONAL, spaceBase, type PersonalStore, type SpaceKey, type SpaceStore } from './space-store';
+import { PERSONAL, spaceBase, type CrossSpaceWrites, type PersonalStore, type SpaceKey, type SpaceStore } from './space-store';
 import type { FinanceRoot } from './store';
 
 /** Where the Cloud Functions run (functions/src/index.ts), next to the database. */
@@ -78,6 +78,17 @@ async function getDocsOnline(q: Query) {
   }
 }
 
+/**
+ * A callable function's own message (an HttpsError's, written for the user), or `fallback` where it has none: no
+ * connection, a timeout, or a failure it didn't name, which come with just the code ("internal").
+ */
+function callableErrorMessage(e: unknown, fallback: string): string {
+  const code = (e as { code?: unknown } | null)?.code;
+  const message = e instanceof Error ? e.message.replace(/\s*\[\d+\]$/, '') : '';
+  const own = typeof code === 'string' && code.startsWith('functions/') && message && message.toLowerCase() !== code.slice('functions/'.length);
+  return own && !message.startsWith('Backend error status') ? message : fallback;
+}
+
 /** How long a background write may wait for the server before onUnsynced runs. */
 const UNSYNCED_AFTER_MS = 3000;
 
@@ -106,7 +117,41 @@ export function createFirestoreRoot(db: Firestore, uid: string, notices: WriteNo
       if (!store) spaces.set(businessId, (store = createFirestoreStore(db, uid, notices, app, businessId)));
       return store;
     },
+    across: crossSpaceWrites(db, uid, notices),
     sharing: createFirestoreSharing(db, uid, notices, app),
+  };
+}
+
+/** One batch across spaces (CrossSpaceWrites), as each space's store writes within its own. */
+function crossSpaceWrites(db: Firestore, uid: string, notices: WriteNotices): CrossSpaceWrites {
+  const rowRef = (space: SpaceKey, id: string) => doc(db, spaceBase(uid, space), 'transactions', id);
+  return {
+    async updateTransactions(writes) {
+      writes.forEach((w) => assertRowId(w.id));
+      for (const chunk of chunked(writes, BATCH_LIMIT)) {
+        const batch = writeBatch(db);
+        chunk.forEach(({ space, id, patch }) => batch.update(rowRef(space, id), clean(patch)));
+        // In the background, like a space's own updateTransactions: shown at once, a rejection undone and said.
+        batch.commit().catch((e) => {
+          console.error('Write failed', e);
+          const message = rejectedWriteMessage(e, 'save the transactions');
+          if (message) notices.onRejected?.(message);
+        });
+      }
+    },
+    async addTransferSide(side, sideSpace, original, originalSpace) {
+      assertRowId(original.id);
+      // Read online, as a space's addTransferSide does: set() on a side that's there would wipe its category and notes.
+      const existing = await getDocsOnline(query(collection(db, spaceBase(uid, sideSpace), 'transactions'), where(documentId(), '==', side.id)));
+      const found = existing.docs[0]?.data() as Transaction | undefined;
+      if (found?.transferId && found.transferId !== side.transferId) throw new Error(SIDE_TAKEN);
+      const batch = writeBatch(db);
+      const { id, ...data } = side;
+      if (found) batch.update(rowRef(sideSpace, id), { transferId: side.transferId });
+      else batch.set(rowRef(sideSpace, id), clean({ ...data, createdAt: Date.now() }));
+      batch.update(rowRef(originalSpace, original.id), clean(original.patch));
+      await batch.commit();
+    },
   };
 }
 
@@ -167,6 +212,47 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       ops.slice(i, i + BATCH_LIMIT).forEach((op) => op(batch));
       await batch.commit();
     }
+  }
+
+  /** Like commitInChunks, but a group's writes always go in the same batch, so a failure never leaves half of one. */
+  async function commitInGroups(groups: ((batch: ReturnType<typeof writeBatch>) => void)[][]) {
+    const chunks: ((batch: ReturnType<typeof writeBatch>) => void)[][] = [];
+    for (const group of groups) {
+      const last = chunks[chunks.length - 1];
+      if (last && last.length + group.length <= BATCH_LIMIT) last.push(...group);
+      else chunks.push([...group]);
+    }
+    for (const chunk of chunks) {
+      const batch = writeBatch(db);
+      chunk.forEach((op) => op(batch));
+      await batch.commit();
+    }
+  }
+
+  /** Read online: what's read decides what's written. Ones that don't exist are left out. */
+  async function transactionsById(ids: string[]) {
+    const snaps = await Promise.all(chunked(ids, IN_LIMIT).map((chunk) => getDocsOnline(query(col('transactions'), where(documentId(), 'in', chunk)))));
+    return snaps.flatMap((s) => s.docs.map((d) => fromDoc<Transaction>(d)));
+  }
+
+  /**
+   * Delete these rows, and free the other sides linked to them in other accounts or imports as unlinking frees
+   * them (freePartners), each in the same batch as the row it links to: a side left linked to a row that's gone
+   * would never be suggested again, and would count as an internal transfer for good.
+   */
+  async function deleteRowsFreeingPartners(rows: QueryDocumentSnapshot<DocumentData>[]) {
+    const deleted = rows.map((d) => fromDoc<Transaction>(d));
+    const partnerIds = partnerIdsOutside(deleted);
+    const [partners, categories] = partnerIds.length
+      ? await Promise.all([transactionsById(partnerIds), getDocsOnline(col('categories')).then((s) => s.docs.map((d) => fromDoc<Category>(d)))])
+      : [[], []];
+    const freed = freePartners(deleted, partners, categories);
+    await commitInGroups(
+      rows.map((d) => [
+        (b: ReturnType<typeof writeBatch>) => b.delete(d.ref),
+        ...freed.filter((f) => f.of === d.id).map((f) => (b: ReturnType<typeof writeBatch>) => b.update(doc(col('transactions'), f.id), f.patch)),
+      ])
+    );
   }
 
   /**
@@ -245,8 +331,9 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       const snap = await getDoc(userRef);
       if (snap.exists()) return;
       const batch = writeBatch(db);
-      // A new user's businesses start in spaces of their own (shared businesses): there's nothing to migrate.
-      const profile: Profile = { displayName, monthlyIncomeCents: null, targets: DEFAULT_TARGETS, layout: 2, createdAt: Date.now() };
+      // Clipped: a provider's name (or an email's) can be longer than firestore.rules takes. A new user's businesses
+      // start in spaces of their own (shared businesses): there's nothing to migrate.
+      const profile: Profile = { displayName: displayName.slice(0, MAX_NAME_LENGTH), monthlyIncomeCents: null, targets: DEFAULT_TARGETS, layout: 2, createdAt: Date.now() };
       batch.set(userRef, profile);
       for (const c of defaultCategories()) {
         const { id, ...data } = c;
@@ -272,7 +359,20 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
     },
     watchTransactions(range: DateRange, cb) {
       const q = query(col('transactions'), where('date', '>=', range.from), where('date', '<=', range.to), orderBy('date', 'desc'));
-      return onSnapshot(q, (s) => cb(s.docs.map((d) => fromDoc<Transaction>(d))), spaceFailed('transactions', cb));
+      // Only the rows that changed are read again: the others keep their objects, so screens' memos built on
+      // them hold, and one categorized row doesn't mean decoding a year of them.
+      const rows = new Map<string, Transaction>();
+      return onSnapshot(
+        q,
+        (s) => {
+          for (const change of s.docChanges()) {
+            if (change.type === 'removed') rows.delete(change.doc.id);
+            else rows.set(change.doc.id, fromDoc<Transaction>(change.doc));
+          }
+          cb(s.docs.map((d) => rows.get(d.id) ?? fromDoc<Transaction>(d)));
+        },
+        spaceFailed('transactions', cb)
+      );
     },
     async getTransaction(id) {
       assertRowId(id);
@@ -299,6 +399,12 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       const snaps = await Promise.all(chunked(dates, IN_LIMIT).map((chunk) => getDocsOnline(query(col('transactions'), where('date', 'in', chunk)))));
       return snaps.flatMap((s) => s.docs.map((d) => fromDoc<Transaction>(d)));
     },
+    getTransactionsById: transactionsById,
+    async getLinkedTransactions() {
+      // One field filtered, so the automatic single-field index serves it. A row never linked has no transferId and isn't read.
+      const snap = await getDocsOnline(query(col('transactions'), where('transferId', '!=', null)));
+      return snap.docs.map((d) => fromDoc<Transaction>(d));
+    },
 
     async updateProfile(patch) {
       inBackground(setDoc(userRef, clean(patch), { merge: true }), 'save your settings');
@@ -319,7 +425,8 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
         getDocsOnline(query(col('transactions'), where('accountId', '==', id))),
         getDocsOnline(query(col('imports'), where('accountId', '==', id))),
       ]);
-      await commitInChunks([...txs.docs, ...imports.docs].map((d) => (b) => b.delete(d.ref)));
+      await deleteRowsFreeingPartners(txs.docs);
+      await commitInChunks(imports.docs.map((d) => (b) => b.delete(d.ref)));
       await deleteDoc(doc(col('accounts'), id));
     },
 
@@ -382,7 +489,7 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
         getDocsOnline(query(col('imports'), where(documentId(), '==', id))),
       ]);
       const record = records.docs[0] ? fromDoc<ImportBatch>(records.docs[0]) : null;
-      await commitInChunks(txs.docs.map((d) => (b) => b.delete(d.ref)));
+      await deleteRowsFreeingPartners(txs.docs);
       if (record?.accountChange) {
         // Before the record goes, so a failed write leaves the undo to try again.
         const accounts = await getDocsOnline(query(col('accounts'), where(documentId(), '==', record.accountId)));
@@ -393,11 +500,40 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
           await updateDoc(doc(col('accounts'), record.accountId), { ...restore.set, ...unset });
         }
       }
+      if (record?.statementRows) {
+        // The added transfer sides it found to be its rows aren't those rows any more. Also before the record goes.
+        const ids = Object.keys(record.statementRows);
+        const snaps = await Promise.all(chunked(ids, IN_LIMIT).map((chunk) => getDocsOnline(query(col('transactions'), where(documentId(), 'in', chunk)))));
+        const clear = statementRowsToClear(record, snaps.flatMap((s) => s.docs.map((d) => fromDoc<Transaction>(d))));
+        await commitInChunks(clear.map((txId) => (b) => b.update(doc(col('transactions'), txId), { statementRowId: deleteField() })));
+      }
       await deleteDoc(doc(col('imports'), id));
     },
     async updateTransaction(id, patch) {
       assertRowId(id);
       inBackground(updateDoc(doc(col('transactions'), id), clean(patch)), 'save the transaction');
+    },
+    async updateTransactions(writes) {
+      writes.forEach((w) => assertRowId(w.id));
+      // Every batch at once, as recategorize does.
+      for (const chunk of chunked(writes, BATCH_LIMIT)) {
+        const batch = writeBatch(db);
+        chunk.forEach(({ id, patch }) => batch.update(doc(col('transactions'), id), clean(patch)));
+        inBackground(batch.commit(), 'save the transactions');
+      }
+    },
+    async addTransferSide(side, original) {
+      assertRowId(original.id);
+      // Read online, as an import does: set() on a side that's there would wipe its category and notes.
+      const [existing] = await transactionsById([side.id]);
+      if (existing?.transferId && existing.transferId !== side.transferId) throw new Error(SIDE_TAKEN);
+      const batch = writeBatch(db);
+      const { id, ...data } = side;
+      if (existing) batch.update(doc(col('transactions'), id), { transferId: side.transferId });
+      else batch.set(doc(col('transactions'), id), clean({ ...data, createdAt: Date.now() }));
+      batch.update(doc(col('transactions'), original.id), clean(original.patch));
+      // Awaited, as an import is: it needed the server already, and a rejected one then shows.
+      await batch.commit();
     },
     async recategorize(ids, categoryId) {
       ids.forEach(assertRowId);
@@ -422,11 +558,18 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       const receiptId = randomId();
       const path = `${base}/receipts/${receiptId}`;
       try {
-        await uploadBytes(ref(getStorage(app), path), file.blob, { contentType: file.contentType });
+        const [{ deleteObject, getStorage, ref, uploadBytes }, { getFunctions, httpsCallable }] = await Promise.all([loadStorage(), loadFunctions()]);
+        const fileRef = ref(getStorage(app), path);
+        await uploadBytes(fileRef, file.blob, { contentType: file.contentType });
         // Awaited: the function reads it from the server. The function, not the app, links the transaction to
         // it (a first receipt once claimed, a replacement once read), so a refused or failed read leaves any
-        // earlier receipt linked.
-        await setDoc(doc(col('receipts'), receiptId), { transactionId, path, contentType: file.contentType, status: 'pending', createdAt: Date.now() });
+        // earlier receipt linked. A file no document names is deleted here if it can be (the daily sweep otherwise).
+        await setDoc(doc(col('receipts'), receiptId), { transactionId, path, contentType: file.contentType, status: 'pending', createdAt: Date.now() }).catch(
+          async (e: unknown) => {
+            await deleteObject(fileRef).catch(() => undefined);
+            throw e;
+          }
+        );
         // Longer than the function's own 300 s limit, so the app doesn't give up on a read that's still going.
         const { data } = await httpsCallable(getFunctions(app, FUNCTIONS_REGION), 'readReceipt', { timeout: 310_000 })(businessSpace ? { receiptId, businessId: space } : { receiptId });
         const result = parseReceiptResult((data as { result?: unknown } | null)?.result);
@@ -464,6 +607,7 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
     async receiptUrl(receiptId) {
       if (!app) return null;
       try {
+        const { getDownloadURL, getStorage, ref } = await loadStorage();
         return await getDownloadURL(ref(getStorage(app), `${base}/receipts/${receiptId}`));
       } catch {
         return null;
@@ -558,6 +702,28 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
         void write.catch(() => undefined).finally(publishLog);
       }
       publishLog();
+    },
+
+    async exportMyData() {
+      if (!app) throw new Error('Downloading your data needs a signed-in account.');
+      try {
+        const { getFunctions, httpsCallable } = await loadFunctions();
+        // Longer than the function's own 120 s limit.
+        const { data } = await httpsCallable(getFunctions(app, FUNCTIONS_REGION), 'exportMyData', { timeout: 130_000 })();
+        return JSON.stringify(data, null, 2);
+      } catch (e) {
+        throw new Error(callableErrorMessage(e, 'Couldn’t get your data. Check your connection and try again.'));
+      }
+    },
+    async deleteMyData() {
+      if (!app) throw new Error('Deleting your account needs a signed-in account.');
+      try {
+        const { getFunctions, httpsCallable } = await loadFunctions();
+        // Longer than the function's own 540 s limit: deleting years of rows takes a while.
+        await httpsCallable(getFunctions(app, FUNCTIONS_REGION), 'deleteMyData', { timeout: 550_000 })();
+      } catch (e) {
+        throw new Error(callableErrorMessage(e, 'Couldn’t delete everything. Check your connection and try again: what’s already gone stays gone.'));
+      }
     },
   };
 }

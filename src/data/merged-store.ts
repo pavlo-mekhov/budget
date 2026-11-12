@@ -1,9 +1,10 @@
 import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
-import type { Account, Category, ImportBatch, Invoice, InvoicePayment, NewTransaction, Role, Rule, Transaction } from '@/lib/types';
+import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, NewTransaction, Role, Rule, Transaction } from '@/lib/types';
 
-import { PERSONAL, type PersonalStore, type SpaceKey, type SpaceStore } from './space-store';
+import { PERSONAL, type CrossSpaceWrites, type PersonalStore, type SpaceKey, type SpaceStore } from './space-store';
 import type { FinanceStore, TransactionPatch, Unsubscribe } from './store';
+import { freeDanglingTransferLinks } from './transfer-actions';
 
 /**
  * The user's spaces (space-store.ts) as one FinanceStore: everything above it sees the data as it always has, with
@@ -23,6 +24,13 @@ export interface MergedOptions {
   roles: Map<string, Role>;
   /** Moves an account and everything on it to another space (SharingStore.moveAccount; null: personal). */
   moveAccount?: (accountId: string, from: string | null, to: string | null) => Promise<void>;
+  /** Writes across spaces in one batch (FinanceRoot.across): the two sides of a transfer between them. */
+  across?: CrossSpaceWrites;
+  /**
+   * Watches one space's transactions in a range. The provider passes its per-space TransactionCache, so every merged
+   * store of a session shares one listener per space and range. Unset: the space store's own watch.
+   */
+  watchTransactions?: (space: SpaceKey, range: DateRange, cb: (rows: Transaction[]) => void) => Unsubscribe;
 }
 
 export interface MergedStore extends FinanceStore {
@@ -109,7 +117,8 @@ const byCreatedAt = (a: { createdAt: number }, b: { createdAt: number }) => a.cr
 const byDateDesc = (a: { date: string }, b: { date: string }) => b.date.localeCompare(a.date);
 
 export function createMergedStore(personal: PersonalStore, spaces: Map<string, SpaceStore>, options: MergedOptions): MergedStore {
-  const { layout, roles, moveAccount } = options;
+  const { layout, roles, moveAccount, across } = options;
+  const watchSpaceRows = options.watchTransactions ?? ((space: SpaceKey, range: DateRange, cb: (rows: Transaction[]) => void) => storeOf(space).watchTransactions(range, cb));
   const keys: SpaceKey[] = [PERSONAL, ...spaces.keys()];
   const storeOf = (key: SpaceKey): SpaceStore => (key === PERSONAL ? personal : (spaces.get(key) ?? personal));
   /** The business spaces the user owns: where a business category's definition is written. */
@@ -324,10 +333,30 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
     );
   }
 
+  /** Every space's answer to a one-off read of rows, less the user's old copies, merged by ID (as watchTransactions). */
+  async function readRows(read: (store: SpaceStore) => Promise<Transaction[]>): Promise<Transaction[]> {
+    const found = await Promise.all(keys.map(async (key) => [key, await read(storeOf(key))] as const));
+    const legacy = layout === 2 && spaces.size ? legacyOf((await readEach<Account[]>((s, cb) => s.watchAccounts(cb))).get(PERSONAL) ?? []) : new Set<string>();
+    const { rows, spaceOf } = mergeById(withoutLegacy(new Map(found), legacy));
+    indexTransactions(spaceOf, rows);
+    return rows;
+  }
+
+  /**
+   * After rows go (a deleted account, an undone import): each space frees the other sides linked to them within it,
+   * and this frees those in the user's other spaces (freeDanglingTransferLinks over every space), so no row is left
+   * linked to one that's gone. Only with business spaces: alone, the space has done it already.
+   */
+  async function freeAcrossSpaces() {
+    if (!spaces.size) return;
+    const categories = mergeCategories(await readEach<Category[]>((s, cb) => s.watchCategories(cb)));
+    await freeDanglingTransferLinks(merged, categories);
+  }
+
   /** Invoices live with their business: in its space on layout 2, else (legacy) under the user. */
   const invoiceSpaces = layout === 2 ? [...spaces.keys()] : [PERSONAL];
 
-  return {
+  const merged: MergedStore = {
     ensureSetup: (displayName) => personal.ensureSetup(displayName),
     watchProfile: (cb) => personal.watchProfile(cb),
     updateProfile: (patch) => personal.updateProfile(patch),
@@ -358,7 +387,7 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
     },
     watchTransactions(range, cb) {
       return watchWithoutLegacy<Transaction>(
-        (emit) => watchEach<Transaction[]>((s, _k, next) => s.watchTransactions(range, next), emit),
+        (emit) => watchEach<Transaction[]>((_s, key, next) => watchSpaceRows(key, range, next), emit),
         (bySpace) => {
           const { rows, spaceOf } = mergeById(bySpace);
           indexTransactions(spaceOf, rows);
@@ -366,13 +395,9 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
         }
       );
     },
-    async getTransactionsOn(dates) {
-      const found = await Promise.all(keys.map(async (key) => [key, await storeOf(key).getTransactionsOn(dates)] as const));
-      const legacy = layout === 2 && spaces.size ? legacyOf((await readEach<Account[]>((s, cb) => s.watchAccounts(cb))).get(PERSONAL) ?? []) : new Set<string>();
-      const { rows, spaceOf } = mergeById(withoutLegacy(new Map(found), legacy));
-      indexTransactions(spaceOf, rows);
-      return rows;
-    },
+    getTransactionsOn: (dates) => readRows((s) => s.getTransactionsOn(dates)),
+    getTransactionsById: (ids) => readRows((s) => s.getTransactionsById(ids)),
+    getLinkedTransactions: () => readRows((s) => s.getLinkedTransactions()),
 
     async saveAccount({ id, ...data }) {
       if (!id) {
@@ -395,6 +420,7 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
     },
     async deleteAccount(id) {
       await storeOf(await accountSpaceOf(id)).deleteAccount(id);
+      await freeAcrossSpaces();
     },
 
     async saveCategory(input) {
@@ -450,6 +476,7 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
     },
     async undoImport(id) {
       await storeOf(await importSpaceOf(id)).undoImport(id);
+      await freeAcrossSpaces();
     },
     async updateTransaction(id, patch) {
       const from = await txSpaceOf(id);
@@ -458,6 +485,23 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
         if (to !== from) return moveRow(id, from, to, patch);
       }
       await storeOf(from).updateTransaction(id, patch);
+    },
+    async updateTransactions(writes) {
+      if (!spaces.size) return personal.updateTransactions(writes);
+      const placed = await Promise.all(writes.map(async (w) => ({ ...w, space: await txSpaceOf(w.id) })));
+      const inSpaces = new Set(placed.map((w) => w.space));
+      if (inSpaces.size === 1) return storeOf(placed[0].space).updateTransactions(writes);
+      // The two sides of a transfer between the user's money and a business's: one batch, as within a space.
+      if (across) return across.updateTransactions(placed);
+      for (const key of inSpaces) await storeOf(key).updateTransactions(placed.filter((w) => w.space === key));
+    },
+    async addTransferSide(side, original) {
+      if (!spaces.size) return personal.addTransferSide(side, original);
+      const [sideSpace, originalSpace] = await Promise.all([accountSpaceOf(side.accountId), txSpaceOf(original.id)]);
+      if (sideSpace === originalSpace) await storeOf(sideSpace).addTransferSide(side, original);
+      else if (across) await across.addTransferSide(side, sideSpace, original, originalSpace);
+      else throw new Error('A transfer between your own and a business’s accounts can’t be added here.');
+      txSpace.set(side.id, sideSpace);
     },
     async recategorize(ids, categoryId) {
       await bySpace(ids, (store, group) => store.recategorize(group, categoryId));
@@ -499,7 +543,11 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
     updateReceiptLogEntry: (id, patch) => personal.updateReceiptLogEntry(id, patch),
     deleteReceiptLogEntry: (id) => personal.deleteReceiptLogEntry(id),
     putReceiptLogEntries: (entries) => personal.putReceiptLogEntries(entries),
+
+    exportMyData: () => personal.exportMyData(),
+    deleteMyData: () => personal.deleteMyData(),
   };
+  return merged;
 }
 
 /** A watch with nothing to watch: answers empty, on a microtask like the stores' own first answer. */

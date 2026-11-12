@@ -3,7 +3,7 @@ import type { NewReceiptLogEntry, ReceiptLogEntry } from '@/lib/receipt-log';
 import type { ReceiptResult, SavedReceipt } from '@/lib/receipts';
 import type { Account, BusinessDoc, Category, DateRange, ImportBatch, Invoice, InvoicePayment, NewImportBatch, NewTransaction, Profile, Rule, RuleSide, Transaction } from '@/lib/types';
 
-import type { PersonalStore, SpaceStore } from './space-store';
+import type { CrossSpaceWrites, PersonalStore, SpaceStore } from './space-store';
 
 export type Unsubscribe = () => void;
 
@@ -21,7 +21,7 @@ export type TransactionPatch = Partial<Omit<Transaction, 'id' | 'createdAt' | 'i
  * Writes resolve once applied locally, without waiting for the server (which offline may be never),
  * so editors close at once. One the server later turns down is undone, and said so by the Firestore
  * store's onRejected (WriteNotices), not by its promise. Those that read the server first (deleteAccount, deleteCategory,
- * addTransactions of imported rows, undoImport) resolve once the server has the writes, and fail offline.
+ * addTransactions of imported rows, addTransferSide, undoImport) resolve once the server has the writes, and fail offline.
  */
 export interface FinanceStore {
   /** Create the profile and starter categories on first sign-in. */
@@ -36,13 +36,20 @@ export interface FinanceStore {
   watchTransactions(range: DateRange, cb: (transactions: Transaction[]) => void): Unsubscribe;
   /** One-off read of the transactions dated on any of these days, in every account. */
   getTransactionsOn(dates: string[]): Promise<Transaction[]>;
+  /** One-off read of these transactions, from the server (it fails offline); ones that don't exist are left out. */
+  getTransactionsById(ids: string[]): Promise<Transaction[]>;
+  /** One-off read of every transaction linked as a side of a transfer, from the server (it fails offline). */
+  getLinkedTransactions(): Promise<Transaction[]>;
 
   updateProfile(patch: Partial<Profile>): Promise<void>;
 
   saveAccount(input: AccountInput): Promise<string>;
   /** Changes only the fields given, and never recreates a deleted account. */
   updateAccount(id: string, patch: AccountPatch): Promise<void>;
-  /** Deletes the account, all of its transactions and its import history. */
+  /**
+   * Deletes the account, all of its transactions and its import history. The other sides of transfers linked
+   * to them, in other accounts, are freed in the same writes, as unlinking frees them (freePartners).
+   */
   deleteAccount(id: string): Promise<void>;
 
   saveCategory(input: CategoryInput): Promise<string>;
@@ -62,9 +69,25 @@ export interface FinanceStore {
    * as one import (importId is its ID); none is recorded when every row was already there.
    */
   addTransactions(transactions: NewTransaction[], batch?: NewImportBatch): Promise<{ added: number; skipped: number; importId: string | null }>;
-  /** Deletes the transactions the import added, edited or not, then the import itself. */
+  /**
+   * Deletes the transactions the import added, edited or not, then the import itself. The other sides of
+   * transfers linked to them are freed in the same writes, as unlinking frees them (freePartners).
+   */
   undoImport(id: string): Promise<void>;
   updateTransaction(id: string, patch: TransactionPatch): Promise<void>;
+  /**
+   * Many updates as one write each up to Firestore's batch limit, so a bulk action recomputes the screens once,
+   * not once per row, and two sides of a transfer change together or not at all: a rejected batch undoes all
+   * of its writes. Like updateTransaction, it never recreates a deleted row: one missing fails its batch.
+   */
+  updateTransactions(writes: { id: string; patch: TransactionPatch }[]): Promise<void>;
+  /**
+   * Add `side`, the other side of a one-sided transfer (otherSide, linked to the original by its transferId),
+   * and update the original with `original.patch` (its link) in one write, so neither is linked without the
+   * other. A side added before (its ID comes from the original's) and since unlinked is linked back instead,
+   * keeping its category; one linked to another transaction since is left, and this fails. Needs the server.
+   */
+  addTransferSide(side: NewTransaction, original: { id: string; patch: TransactionPatch }): Promise<void>;
   /** Set a category on many transactions at once (used when a new rule is learned). */
   recategorize(ids: string[], categoryId: string | null): Promise<void>;
   deleteTransaction(id: string): Promise<void>;
@@ -116,6 +139,19 @@ export interface FinanceStore {
    * Like the other writes, resolves once applied locally and syncs in the background.
    */
   putReceiptLogEntries(entries: ReceiptLogEntry[]): Promise<void>;
+
+  /**
+   * Everything stored for this user, as JSON text to save as a file: the profile, every collection under it and
+   * the receipt files' names (the exportMyData function; an invoice sync secret is left out). In the demo, the
+   * demo's data. Needs a connection.
+   */
+  exportMyData(): Promise<string>;
+  /**
+   * Deletes every document and file stored for this user, and the account itself (the deleteMyData function, which
+   * needs the user to have signed in again in the last few minutes: useAuth's deleteMyData does that first). In the
+   * demo, clears the demo's data. Can't be undone.
+   */
+  deleteMyData(): Promise<void>;
 }
 
 /** A business's settings its owner can change from the app (firestore.rules lists the same keys). */
@@ -165,5 +201,7 @@ export interface FinanceRoot {
   uid: string;
   personal: PersonalStore;
   spaceFor(businessId: string): SpaceStore;
+  /** Transaction writes across spaces in one batch: the two sides of a transfer between them. */
+  across: CrossSpaceWrites;
   sharing: SharingStore;
 }
