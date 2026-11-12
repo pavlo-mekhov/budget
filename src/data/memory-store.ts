@@ -5,7 +5,7 @@ import type { ReceiptTaxes } from '@/lib/hst';
 import { sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
 import { accountRestore, importRecord } from '@/lib/imports';
 import { assertRowId } from '@/lib/splits';
-import type { Account, BusinessDoc, Category, DateRange, ImportBatch, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
+import type { Account, BusinessDoc, Category, DateRange, ImportBatch, Invite, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
 
 import { createMergedStore } from './merged-store';
 import { PERSONAL, type PersonalStore, type SpaceKey, type SpaceStore } from './space-store';
@@ -52,6 +52,9 @@ const STORAGE_KEY = 'budget-demo-v2';
 
 /** The demo's pretend accountant, a member of its business: there's no one to sign in as them. */
 const DEMO_ACCOUNTANT = 'demo-accountant';
+
+/** What the sharing calls that need other people's accounts say in the demo. */
+const NOT_IN_DEMO = 'Not available in the demo: inviting people needs real accounts.';
 
 const NO_RECEIPT_TAXES: ReceiptTaxes = new Map();
 const EMPTY_SPACE: SpaceState = { accounts: [], categories: [], rules: [], transactions: [], imports: [] };
@@ -401,6 +404,44 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
       throw new Error('Not available in the demo.');
     },
     watchMigration: (cb) => watch(() => null, cb),
+
+    // There's no one else to sign in as in the demo: inviting, accepting and handing a business on need real
+    // accounts. Its pretend accountant can still be given another role or removed.
+    watchInvites: (_b, cb) => watch((): Invite[] => [], cb),
+    watchMyInvites: (_email, cb) => watch((): Invite[] => [], cb),
+    async getInvite() {
+      return null;
+    },
+    async inviteMember() {
+      throw new Error(NOT_IN_DEMO);
+    },
+    async revokeInvite() {},
+    async acceptInvite() {
+      throw new Error(NOT_IN_DEMO);
+    },
+    async removeMember(businessId, memberUid) {
+      const doc = state.businesses[businessId];
+      const member = doc?.members[memberUid];
+      if (!doc || !member) return;
+      if (doc.ownerUid !== uid) throw new Error('Only the business’s owner can remove people.');
+      if (member.role === 'owner') throw new Error('The owner can’t be removed.');
+      const { [memberUid]: _, ...members } = doc.members;
+      commit({ ...state, businesses: { ...state.businesses, [businessId]: { ...doc, members, memberUids: doc.memberUids.filter((m) => m !== memberUid) } } });
+    },
+    async setMemberRole(businessId, memberUid, role) {
+      const doc = state.businesses[businessId];
+      const member = doc?.members[memberUid];
+      if (!doc || !member) throw new Error('That person isn’t a member any more.');
+      if (doc.ownerUid !== uid) throw new Error('Only the business’s owner can change roles.');
+      if (member.role === 'owner') throw new Error('To hand the business on, make someone else its owner.');
+      commit({ ...state, businesses: { ...state.businesses, [businessId]: { ...doc, members: { ...doc.members, [memberUid]: { ...member, role } } } } });
+    },
+    async leaveBusiness() {
+      throw new Error(NOT_IN_DEMO);
+    },
+    async transferOwnership() {
+      throw new Error(NOT_IN_DEMO);
+    },
   };
 
   const spaces = new Map<string, SpaceStore>();

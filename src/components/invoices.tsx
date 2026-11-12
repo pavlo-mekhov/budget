@@ -15,7 +15,7 @@ import { invoiceBalances } from '@/lib/invoice-match';
 import { newWebhookSecret, syncStatus } from '@/lib/invoice-sync';
 import { formatMoney, formatTotals, totalsByCurrency } from '@/lib/money';
 import { invoiceBasisFrom, revenueBasisIn, revenueBasisOf } from '@/lib/revenue-basis';
-import type { Business, InvoiceStatus, RevenueBasis } from '@/lib/types';
+import type { Business, InvoiceStatus, RevenueBasis, Role } from '@/lib/types';
 
 /** A day and year from a time in ms: "Oct 24, 2026". */
 export const formatTime = (ms: number) => {
@@ -228,7 +228,16 @@ function SecretShown({ secret, url, onDone }: { secret: string; url: string; onD
  * way to the Invoices screen. `invoicePayments`: the year's deposits paying them (summarizeBusiness), left
  * out of revenue on the 'invoices' basis.
  */
-export function InvoicesSummaryCard({ business, year, invoicePayments }: { business: Business; year: string; invoicePayments: { count: number; cents: number } }) {
+export function InvoicesSummaryCard({
+  business,
+  year,
+  invoicePayments,
+}: {
+  /** With the user's role in it, where known (shared businesses): only its owner is sent to Settings. */
+  business: Business & { role?: Role };
+  year: string;
+  invoicePayments: { count: number; cents: number };
+}) {
   const { mode } = useAuth();
   const data = useInvoiceData();
   const balances = data ? invoiceBalances(data.invoices.filter((i) => i.businessId === business.id), data.payments) : null;
@@ -262,7 +271,10 @@ export function InvoicesSummaryCard({ business, year, invoicePayments }: { busin
       </ThemedText>
       <View style={styles.actions}>
         <Button size="sm" variant={balances?.length ? 'primary' : 'secondary'} label="Open invoices" onPress={() => router.navigate({ pathname: '/invoices', params: { b: business.id } })} />
-        {!balances?.length && mode !== 'demo' ? <Button size="sm" variant="ghost" label="Open Settings" onPress={() => router.navigate('/settings')} /> : null}
+        {/* Invoice sync is the owner's to set up. */}
+        {!balances?.length && mode !== 'demo' && business.role !== 'viewer' && business.role !== 'editor' ? (
+          <Button size="sm" variant="ghost" label="Open Settings" onPress={() => router.navigate('/settings')} />
+        ) : null}
       </View>
     </Card>
   );

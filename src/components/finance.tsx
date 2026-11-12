@@ -12,6 +12,7 @@ import { addMonths, formatDay, formatMonth, monthKey, parseDate, todayISO } from
 import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { centsToInput, formatMoney, parseUserMoney } from '@/lib/money';
 import { businessOf, categoryFitsOwner, categoryGroupsFor, ownerPatch, rowsToRefile, ruleSide } from '@/lib/business';
+import { accountEditable, ownerChoices, READ_ONLY_NOTE } from '@/lib/members';
 import { isSplit, remainder, rowNeedsCategory, splitProblem } from '@/lib/splits';
 import { MAX_DESCRIPTION_LENGTH, type Account, type Category, type CategoryGroup, type Split, type Transaction } from '@/lib/types';
 
@@ -186,12 +187,51 @@ interface TransactionEditorProps {
  * transaction's current values.
  */
 export function TransactionEditor(props: TransactionEditorProps) {
+  const { accountsById, roleOf } = useFinance();
   if (!props.visible) return null;
+  // An accountant reads a business's money; only its owner or a bookkeeper changes it (firestore.rules).
+  if (props.transaction && !accountEditable(accountsById.get(props.transaction.accountId), roleOf)) {
+    return <TransactionDetails transaction={props.transaction} visible={props.visible} onClose={props.onClose} />;
+  }
   return <TransactionForm key={props.transaction?.id ?? 'new'} {...props} />;
 }
 
+/** A transaction shown, not edited: on a business's account shared with the user as its accountant. */
+function TransactionDetails({ transaction: t, visible, onClose }: { transaction: Transaction; visible: boolean; onClose: () => void }) {
+  const { accountsById, categoriesById, businesses } = useFinance();
+  const account = accountsById.get(t.accountId);
+  const owner = businessOf(t, accountsById, businesses);
+  const money = (cents: number) => formatMoney(cents, { currency: account?.currency });
+  const category = (id: string | null) => (id ? (categoriesById.get(id)?.name ?? 'Deleted category') : 'Uncategorized');
+  const lines: [string, string][] = [
+    ['Date', formatDay(t.date)],
+    ['Amount', money(t.amountCents)],
+    ['Account', account?.name ?? 'Unknown account'],
+    ['Belongs to', owner ? (businesses.find((b) => b.id === owner)?.name ?? 'A business') : 'Personal'],
+    ...(isSplit(t) ? t.splits!.map((p, i): [string, string] => ['Part ' + (i + 1), money(p.amountCents) + ' · ' + category(p.categoryId)]) : [['Category', category(t.categoryId)] as [string, string]]),
+    ...(t.notes ? [['Notes', t.notes] as [string, string]] : []),
+  ];
+  return (
+    <Sheet visible={visible} onClose={onClose} title={t.description} footer={<Button label="Close" onPress={onClose} />}>
+      {lines.map(([label, value]) => (
+        <View key={label} style={styles.detailRow}>
+          <ThemedText type="small" themeColor="textSecondary" style={{ width: 96 }}>
+            {label}
+          </ThemedText>
+          <ThemedText type="small" tabular style={{ flex: 1 }}>
+            {value}
+          </ThemedText>
+        </View>
+      ))}
+      <ThemedText type="caption">{READ_ONLY_NOTE}</ThemedText>
+    </Sheet>
+  );
+}
+
 function TransactionForm({ visible, transaction, onClose, defaultAccountId, siblings = [] }: TransactionEditorProps) {
-  const { store, accounts, accountsById, categories, categoriesById, businesses } = useFinance();
+  const { store, accounts: allAccounts, accountsById, categories, categoriesById, businesses, roleOf } = useFinance();
+  // The accounts the user may add to or move rows into: not a business's shared with them as its accountant.
+  const accounts = useMemo(() => allAccounts.filter((a) => accountEditable(a, roleOf)), [allAccounts, roleOf]);
   const [confirmFooter, confirm] = useSheetConfirm();
   const [description, setDescription] = useState(transaction?.description ?? '');
   const [amount, setAmount] = useState(transaction ? centsToInput(transaction.amountCents) : '');
@@ -220,6 +260,9 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   const ownerOf = (t: Pick<Transaction, 'accountId' | 'businessId'>) => businessOf(t, accountsById, businesses) ?? '';
   const shownOwnerIn = (id: string) => ownerOf({ accountId: id, businessId: transaction?.accountId === id ? transaction?.businessId : undefined });
   const owner = pickedOwner ?? (accountId ? shownOwnerIn(accountId) : '');
+  // Whose the money can be, given the account's business and the user's role in it (ownerChoices).
+  const accountBusiness = businesses.find((b) => b.id === (accountId ? accountsById.get(accountId)?.businessId : undefined));
+  const choices = ownerChoices(accountBusiness, businesses, owner);
   // A category the new owner can't use goes (a business's meals on personal money would count nowhere).
   const keepCategoryFor = (next: string) => {
     if (!categoryFitsOwner(categoryId, next || null, categoriesById)) setCategoryId(null);
@@ -366,16 +409,9 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
       {accounts.length > 1 || !transaction ? (
         <ChipGroup label="Account" options={accounts.map((a) => ({ value: a.id, label: a.name }))} value={accountId} onChange={pickAccount} />
       ) : null}
-      {businesses.length ? (
-        <ChipGroup
-          label="Belongs to"
-          options={[{ value: '', label: 'Personal' }, ...businesses.map((b) => ({ value: b.id, label: b.name }))]}
-          value={owner}
-          onChange={pickOwner}
-        />
-      ) : null}
+      {businesses.length ? <ChipGroup label="Belongs to" options={choices} value={owner} onChange={pickOwner} /> : null}
       {parts ? (
-        <SplitParts parts={parts} onChange={setParts} rowOwner={owner} totalCents={parseUserMoney(amount) ?? 0} onUnsplit={() => setParts(null)} />
+        <SplitParts parts={parts} onChange={setParts} rowOwner={owner} choices={choices} totalCents={parseUserMoney(amount) ?? 0} onUnsplit={() => setParts(null)} />
       ) : (
       <View style={{ gap: 6 }}>
         <ThemedText type="smallBold">Category</ThemedText>
@@ -473,7 +509,22 @@ function toSplits(parts: PartDraft[], direction: 'out' | 'in'): Split[] {
 }
 
 /** A row's parts, each with an amount, a category and (with a business) whose money it is. */
-function SplitParts({ parts, onChange, rowOwner, totalCents, onUnsplit }: { parts: PartDraft[]; onChange: (parts: PartDraft[]) => void; rowOwner: string; totalCents: number; onUnsplit: () => void }) {
+function SplitParts({
+  parts,
+  onChange,
+  rowOwner,
+  choices,
+  totalCents,
+  onUnsplit,
+}: {
+  parts: PartDraft[];
+  onChange: (parts: PartDraft[]) => void;
+  rowOwner: string;
+  /** Whose a part can be, as for the row (ownerChoices). */
+  choices: { value: string; label: string }[];
+  totalCents: number;
+  onUnsplit: () => void;
+}) {
   const { categoriesById, businesses } = useFinance();
   const left = remainder(parts.map((p) => ({ amountCents: parseUserMoney(p.amount) ?? 0 })), totalCents);
   const update = (i: number, patch: Partial<PartDraft>) => onChange(parts.map((p, j) => (j === i ? { ...p, ...patch } : p)));
@@ -493,7 +544,12 @@ function SplitParts({ parts, onChange, rowOwner, totalCents, onUnsplit }: { part
             {businesses.length ? (
               <ChipGroup
                 label="Belongs to"
-                options={[{ value: 'row', label: 'Same as the row' }, { value: '', label: 'Personal' }, ...businesses.map((b) => ({ value: b.id, label: b.name }))]}
+                options={[
+                  { value: 'row', label: 'Same as the row' },
+                  ...choices,
+                  // A part's own owner stays shown, even where it couldn't be picked now.
+                  ...(p.owner && !choices.some((c) => c.value === p.owner) ? businesses.filter((b) => b.id === p.owner).map((b) => ({ value: b.id, label: b.name })) : []),
+                ]}
                 value={p.owner ?? 'row'}
                 onChange={(v) => {
                   const owner = v === 'row' ? null : v;
@@ -541,7 +597,11 @@ export function AccountEditor(props: AccountEditorProps) {
 }
 
 function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: AccountEditorProps) {
-  const { store, businesses, shared } = useFinance();
+  const { store, businesses, shared, roleOf } = useFinance();
+  // Moving an account into a business needs its owner or a bookkeeper; out of one, its owner (the moveAccount function).
+  const inBusiness = account?.businessId && businesses.some((b) => b.id === account.businessId) ? account.businessId : null;
+  const canMove = !inBusiness || roleOf(inBusiness) === 'owner';
+  const movable = businesses.filter((b) => b.role === 'owner' || b.role === 'editor');
   const [confirmFooter, confirm] = useSheetConfirm();
   const [name, setName] = useState(account?.name ?? '');
   const [institution, setInstitution] = useState(account?.institution ?? '');
@@ -627,13 +687,17 @@ function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: Ac
         value={currency}
         onChange={setCurrency}
       />
-      {businesses.length ? (
+      {businesses.length && canMove ? (
         <ChipGroup
           label="Belongs to"
-          options={[{ value: '', label: 'Personal' }, ...businesses.map((b) => ({ value: b.id, label: b.name }))]}
+          options={[{ value: '', label: 'Personal' }, ...movable.map((b) => ({ value: b.id, label: b.name }))]}
           value={businessId}
           onChange={setBusinessId}
         />
+      ) : inBusiness ? (
+        <ThemedText type="small" themeColor="textSecondary">
+          Belongs to {businesses.find((b) => b.id === inBusiness)?.name}. Only its owner can move it out.
+        </ThemedText>
       ) : null}
       <TextField
         label={liability ? (balanceNegative ? 'Amount in credit' : 'Amount owed') : 'Current balance'}
@@ -708,6 +772,7 @@ export function CategorySpendRow({ category, spentCents, onPress }: { category: 
 }
 
 const styles = StyleSheet.create({
+  detailRow: { flexDirection: 'row', gap: Spacing.two, alignItems: 'flex-start' },
   flex: { flex: 1 },
   monthSwitcher: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, flexWrap: 'wrap' },
   monthLabel: { minWidth: 130, textAlign: 'center' },

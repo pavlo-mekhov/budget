@@ -389,6 +389,11 @@ export interface BusinessDoc extends Business {
   createdAt: number;
   /** The uid whose profile it was copied from, when the migration made it. */
   migratedFrom?: string;
+  /**
+   * When the owner's business expenses paid from personal cards were last copied in (mirrors, the syncMirrors
+   * function). Unset: never, and invitations wait for it (a member would see the business without them).
+   */
+  mirrorsSyncedAt?: number;
   schema: 1;
 }
 
@@ -406,6 +411,12 @@ export type BusinessAccess = Business & {
   shared: boolean;
   /** Payment checks dismissed on the Invoices screen: the business's own on layout 2, the profile's in legacy mode. */
   dismissedPaymentChecks?: string[];
+  /** Who can open it, by uid (layout 2; none in legacy mode, where it's the user's alone). */
+  members?: Record<string, Member>;
+  /** How many businesses the owner's GST/HST registration covers (layout 2): a member who sees fewer sees part of the return. */
+  registrationCovers?: number;
+  /** As BusinessDoc.mirrorsSyncedAt: unset, invitations wait. */
+  mirrorsSyncedAt?: number;
 };
 
 export interface DateRange {

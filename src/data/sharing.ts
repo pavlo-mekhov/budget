@@ -1,8 +1,8 @@
 import type { FirebaseApp } from 'firebase/app';
-import { collection, doc, onSnapshot, query, updateDoc, where, writeBatch, type Firestore } from 'firebase/firestore';
+import { collection, collectionGroup, doc, getDoc, onSnapshot, query, updateDoc, where, writeBatch, type DocumentSnapshot, type Firestore } from 'firebase/firestore';
 import { getFunctions, httpsCallable } from 'firebase/functions';
 
-import type { BusinessDoc } from '@/lib/types';
+import type { BusinessDoc, Invite } from '@/lib/types';
 import { rejectedWriteMessage } from '@/lib/write-errors';
 
 import type { WriteNotices } from './firestore-store';
@@ -15,6 +15,14 @@ const FUNCTIONS_REGION = 'northamerica-northeast2';
 const MIGRATION_TIMEOUT_MS = 545_000;
 /** Moving an account copies its rows and receipts; deleting a business moves all of its accounts. */
 const MOVE_TIMEOUT_MS = 545_000;
+/** The member calls read and write a document or two. */
+const MEMBER_TIMEOUT_MS = 60_000;
+const MEMBER_FALLBACK = 'Couldn’t reach the server. Check your connection and try again.';
+
+/** An invitation as stored, with its ID and its business's (the document's parent's parent). */
+function inviteOf(d: DocumentSnapshot): Invite {
+  return { ...(d.data() as Omit<Invite, 'id' | 'businessId'>), id: d.id, businessId: d.ref.parent.parent?.id ?? '' };
+}
 
 /** A callable's error as a sentence: the functions word theirs for the user (HttpsError's message). */
 function callableMessage(e: unknown, fallback: string): string {
@@ -81,6 +89,58 @@ export function createFirestoreSharing(db: Firestore, uid: string, notices: Writ
 
     async migrate() {
       return call<MigrationStatus>('migrateToSharedBusinesses', {}, MIGRATION_TIMEOUT_MS, 'The move to shared businesses didn’t finish. Nothing was lost: try again.');
+    },
+
+    watchInvites(businessId, cb) {
+      return onSnapshot(
+        collection(db, 'businesses', businessId, 'invites'),
+        (s) => cb(s.docs.map(inviteOf)),
+        (e) => {
+          console.error('Watching invitations failed', e);
+          cb([]);
+        }
+      );
+    },
+
+    watchMyInvites(email, cb) {
+      // The rules show an invitation only to its own address, so the query must ask for exactly that.
+      return onSnapshot(
+        query(collectionGroup(db, 'invites'), where('email', '==', email.trim().toLowerCase())),
+        (s) => cb(s.docs.map(inviteOf)),
+        (e) => {
+          console.error('Watching your invitations failed', e);
+          cb([]);
+        }
+      );
+    },
+
+    async getInvite(businessId, inviteId) {
+      try {
+        const d = await getDoc(doc(db, 'businesses', businessId, 'invites', inviteId));
+        return d.exists() ? inviteOf(d) : null;
+      } catch (e) {
+        // Not the user's to see (another address, or not confirmed yet): as if there were none.
+        console.error('Reading the invitation failed', e);
+        return null;
+      }
+    },
+
+    inviteMember: (businessId, email, role) => call('inviteMember', { businessId, email, role }, MEMBER_TIMEOUT_MS, MEMBER_FALLBACK),
+    async revokeInvite(businessId, inviteId) {
+      await call('revokeInvite', { businessId, inviteId }, MEMBER_TIMEOUT_MS, MEMBER_FALLBACK);
+    },
+    acceptInvite: (businessId, inviteId) => call('acceptInvite', { businessId, inviteId }, MEMBER_TIMEOUT_MS, MEMBER_FALLBACK),
+    async removeMember(businessId, memberUid) {
+      await call('removeMember', { businessId, uid: memberUid }, MEMBER_TIMEOUT_MS, MEMBER_FALLBACK);
+    },
+    async setMemberRole(businessId, memberUid, role) {
+      await call('setMemberRole', { businessId, uid: memberUid, role }, MEMBER_TIMEOUT_MS, MEMBER_FALLBACK);
+    },
+    async leaveBusiness(businessId) {
+      await call('leaveBusiness', { businessId }, MEMBER_TIMEOUT_MS, MEMBER_FALLBACK);
+    },
+    async transferOwnership(businessId, memberUid) {
+      await call('transferOwnership', { businessId, uid: memberUid }, MEMBER_TIMEOUT_MS, MEMBER_FALLBACK);
     },
 
     watchMigration(cb) {

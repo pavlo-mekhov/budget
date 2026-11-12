@@ -10,6 +10,7 @@ import type { ReceiptTaxes } from '@/lib/hst';
 import { generateInsights } from '@/lib/insights';
 import { CHEQUE_DAYS_BEFORE, ETRANSFER_DAYS, reviewInvoices } from '@/lib/invoice-match';
 import { detectRecurring, upcomingCharges } from '@/lib/recurring';
+import { ownAccounts as ownAccountsOf, ownRows } from '@/lib/members';
 import { receiptCategoriesOf, type ReceiptLogCategory, type ReceiptLogEntry } from '@/lib/receipt-log';
 import { revenueBasisOf } from '@/lib/revenue-basis';
 import { findRecurring, recurringTotals, unlinkedTransfers } from '@/lib/subscriptions';
@@ -45,6 +46,11 @@ interface FinanceContextValue {
   /** The shared-business migration's progress; null before it's run, and in the demo. */
   migration: MigrationStatus | null;
   accounts: Account[];
+  /**
+   * The user's own accounts: personal ones and those of the businesses they own (ownAccounts in lib/members.ts). The
+   * household budget, net worth and forecast count only these: a business shared with the user is its owner's money.
+   */
+  ownAccounts: Account[];
   categories: Category[];
   rules: Rule[];
   accountsById: Map<string, Account>;
@@ -160,6 +166,7 @@ export function FinanceProvider({ children }: PropsWithChildren) {
       rulesOf: (id) => (shared && rulesBySpace ? (rulesBySpace.get(id && rulesBySpace.has(id) ? id : PERSONAL) ?? []) : rules),
       migration,
       accounts: accounts ?? [],
+      ownAccounts: ownAccountsOf(accounts ?? [], businesses),
       categories: categories ?? [],
       rules,
       accountsById: new Map((accounts ?? []).map((a) => [a.id, a])),
@@ -262,10 +269,16 @@ export function useReceiptTaxes(transactions: Transaction[] | null): ReceiptTaxe
  * The household budget's transactions: personal ones only (a business's money is on the Business tab),
  * and only in CAD accounts, as there's no FX conversion yet. `parts` has split rows as their parts, for
  * category totals; `rows` has them whole, for double charges and monthly bills (householdTransactions).
+ * Only rows on the user's own accounts (ownAccounts): a shared business's account can hold its owner's own
+ * money (businessId null), which is theirs, not the member's.
  */
 export function useBudgetTransactions(transactions: Transaction[] | null) {
-  const { accountsById, businesses } = useFinance();
-  return useMemo(() => (transactions ? householdTransactions(transactions, accountsById, businesses) : null), [transactions, accountsById, businesses]);
+  const { accountsById, businesses, ownAccounts } = useFinance();
+  const ownIds = useMemo(() => new Set(ownAccounts.map((a) => a.id)), [ownAccounts]);
+  return useMemo(
+    () => (transactions ? householdTransactions(ownRows(transactions, ownIds), accountsById, businesses) : null),
+    [transactions, ownIds, accountsById, businesses]
+  );
 }
 
 /**
@@ -315,21 +328,26 @@ const PLAN_HISTORY_MONTHS = 6;
  * for having no other side (unlinkedTransfers), so the tab can say so. Null while loading.
  */
 export function usePlan(horizonDays: number, withEveryday: boolean) {
-  const { accounts, accountsById, categories, profile, businesses } = useFinance();
+  const { ownAccounts: accounts, accountsById, categories, profile, businesses } = useFinance();
+  // The user's own money only (ownAccounts): a business shared with them is its owner's to plan for, and its tax
+  // set-aside too (the set-aside is the person's: the businesses they own).
+  const owned = useMemo(() => businesses.filter((b) => b.role === 'owner'), [businesses]);
+  const ownIds = useMemo(() => new Set(accounts.map((a) => a.id)), [accounts]);
   const registration = profile?.hst;
   const today = todayISO();
   const range = useMemo(() => {
     const history = monthsRange(monthKey(today), PLAN_HISTORY_MONTHS).from;
-    const taxFrom = businesses.length ? addDays(`${taxYears(today)[0]}-01-01`, -MAX_TRANSFER_DAYS) : history;
+    const taxFrom = owned.length ? addDays(`${taxYears(today)[0]}-01-01`, -MAX_TRANSFER_DAYS) : history;
     return { from: taxFrom < history ? taxFrom : history, to: addDays(`${today.slice(0, 4)}-12-31`, MAX_TRANSFER_DAYS) };
-  }, [today, businesses.length]);
-  const transactions = useTransactions(range);
+  }, [today, owned.length]);
+  const loaded = useTransactions(range);
+  const transactions = useMemo(() => (loaded ? ownRows(loaded, ownIds) : null), [loaded, ownIds]);
   const household = useBudgetTransactions(transactions);
   const receipts = useReceiptTaxes(transactions);
   const balances = useAccountBalances();
   // A business counting revenue from invoices needs them for the tax set-aside; the rest don't wait for them.
   const invoiceData = useInvoiceData();
-  const invoices = businesses.some((b) => revenueBasisOf(b) === 'invoices') ? invoiceData : NO_INVOICES;
+  const invoices = owned.some((b) => revenueBasisOf(b) === 'invoices') ? invoiceData : NO_INVOICES;
 
   // The tax savings account counts while it's an asset in CAD, as on the Business tab; its money is kept
   // for tax, so it's out of the forecast's total and pays the tax first.
@@ -338,28 +356,28 @@ export function usePlan(horizonDays: number, withEveryday: boolean) {
   const dismissed = profile?.dismissedRecurring;
 
   const found = useMemo(() => {
-    if (!transactions || !household || !balances || !invoices || (businesses.length && registration?.registered && !receipts)) return null;
+    if (!transactions || !household || !balances || !invoices || (owned.length && registration?.registered && !receipts)) return null;
     const cashAccountIds = transferAccountIds(accounts, savings?.id);
     const common = { transactions, categories, accountsById, businesses, cashAccountIds, dismissed, today };
     const charges = findRecurring({ ...common, direction: 'out' });
     const income = findRecurring({ ...common, direction: 'in' });
     const now = new Map([...balances].flatMap(([id, b]) => (b.now ? [[id, b.now.cents] as const] : [])));
     const savingsCents = savings ? (now.get(savings.id) ?? savings.balanceCents) : null;
-    const reserve = businesses.length
+    const reserve = owned.length
       ? taxReserve({
           years: taxReserveYears({
             years: taxYears(today),
             parts: expandSplits(transactions),
             categories,
             accountsById,
-            businesses,
+            businesses: owned,
             registration,
             receipts: receipts ?? new Map(),
             invoices: invoices.invoices,
             payments: invoices.payments,
           }),
           registration,
-          businesses,
+          businesses: owned,
           today,
           percent: profile?.taxSetAsidePercent,
           savingsCents,
@@ -379,7 +397,7 @@ export function usePlan(horizonDays: number, withEveryday: boolean) {
       everyday,
       unlinked: unlinkedTransfers(transactions, categories, accountIds, today),
     };
-  }, [transactions, household, balances, receipts, invoices, accounts, accountsById, categories, businesses, registration, dismissed, savings, profile?.taxSetAsidePercent, today]);
+  }, [transactions, household, balances, receipts, invoices, accounts, accountsById, categories, businesses, owned, registration, dismissed, savings, profile?.taxSetAsidePercent, today]);
 
   return useMemo(() => {
     if (!found) return null;

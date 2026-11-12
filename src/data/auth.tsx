@@ -2,6 +2,7 @@ import {
   createUserWithEmailAndPassword,
   GoogleAuthProvider,
   onAuthStateChanged,
+  sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
@@ -25,6 +26,8 @@ import type { FinanceRoot } from './store';
 export interface AppUser {
   uid: string;
   email: string | null;
+  /** The email address is confirmed (always, for Google; after the emailed link, for a password account). */
+  emailVerified: boolean;
   displayName: string;
   /** Right after sign-up, in that tab: the name typed there, which first-time setup must keep. */
   typedName?: string;
@@ -39,6 +42,16 @@ interface AuthContextValue {
   /** The signed-in user's spaces and the shared-business calls; FinanceProvider merges them into one store. */
   root: FinanceRoot | null;
   firebaseReady: boolean;
+  /** The signed-in user's email, and whether it's confirmed: an invitation to a business is only for a confirmed address. */
+  email: string | null;
+  emailVerified: boolean;
+  /** Emails the link that confirms the address (a password account's: Google's is confirmed already). */
+  sendVerification(): Promise<void>;
+  /**
+   * After the link was opened (in another tab, or on another device): reloads the user and gets a new ID token, so
+   * the server sees the address as confirmed. Resolves with whether it now is.
+   */
+  refreshToken(): Promise<boolean>;
   signInWithEmail(email: string, password: string): Promise<void>;
   signUpWithEmail(name: string, email: string, password: string): Promise<void>;
   signInWithGoogle(): Promise<void>;
@@ -50,10 +63,10 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 const DEMO_FLAG = 'budget-demo-mode';
-const DEMO_USER: AppUser = { uid: 'demo', email: null, displayName: 'Demo' };
+const DEMO_USER: AppUser = { uid: 'demo', email: null, emailVerified: false, displayName: 'Demo' };
 
 function toAppUser(u: User): AppUser {
-  return { uid: u.uid, email: u.email, displayName: u.displayName ?? u.email?.split('@')[0] ?? '' };
+  return { uid: u.uid, email: u.email, emailVerified: u.emailVerified, displayName: u.displayName ?? u.email?.split('@')[0] ?? '' };
 }
 
 function readDemoFlag() {
@@ -184,6 +197,23 @@ export function AuthProvider({ children }: PropsWithChildren) {
     await sendPasswordResetEmail(getFirebase().auth, email.trim());
   }, []);
 
+  const sendVerification = useCallback(async () => {
+    const current = getFirebase().auth.currentUser;
+    if (!current) throw new Error('Sign in first.');
+    await sendEmailVerification(current);
+  }, []);
+
+  const refreshToken = useCallback(async () => {
+    const current = getFirebase().auth.currentUser;
+    if (!current) return false;
+    await current.reload();
+    // A new token carries email_verified, which the rules and acceptInvite read; Firestore picks it up too.
+    await current.getIdToken(true);
+    // Kept: the name typed at sign-up, which first-time setup may not have stored yet.
+    setFirebaseUser((u) => (u && u.uid === current.uid ? { ...u, emailVerified: current.emailVerified } : u));
+    return current.emailVerified;
+  }, []);
+
   const enterDemo = useCallback(() => {
     writeDemoFlag(true);
     setDemo(true);
@@ -225,6 +255,10 @@ export function AuthProvider({ children }: PropsWithChildren) {
       mode,
       root,
       firebaseReady: isFirebaseConfigured,
+      email: user?.email ?? null,
+      emailVerified: !!user?.emailVerified,
+      sendVerification,
+      refreshToken,
       signInWithEmail,
       signUpWithEmail,
       signInWithGoogle,
@@ -232,7 +266,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
       enterDemo,
       signOut,
     }),
-    [status, user, mode, root, signInWithEmail, signUpWithEmail, signInWithGoogle, resetPassword, enterDemo, signOut]
+    [status, user, mode, root, sendVerification, refreshToken, signInWithEmail, signUpWithEmail, signInWithGoogle, resetPassword, enterDemo, signOut]
   );
 
   return (

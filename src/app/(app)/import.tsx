@@ -18,6 +18,7 @@ import { anchorPatch, storedBalanceCents } from '@/lib/balances';
 import { businessOf, rulesFor, toBusinessCategories, toPersonalCategories } from '@/lib/business';
 import { detectDateFormat, formatDay, type DateFormat } from '@/lib/dates';
 import { accountChange, findCrossFormatRows } from '@/lib/imports';
+import { accountEditable } from '@/lib/members';
 import { formatMoney } from '@/lib/money';
 import { buildPdfTransactions, looksLikePdf, NeoStatementError, parseNeoStatement, statementBalanceDate, type NeoStatement } from '@/lib/neo-pdf';
 import { accountFor, accountLast4, buildOfxTransactions, decodeBankFile, looksLikeOfx, lossyUtf8Text, parseOfx, type OfxStatement } from '@/lib/ofx';
@@ -35,7 +36,9 @@ export default function ImportScreen() {
   const navigation = useNavigation<NavigationProp<{ import: { account?: string; shared?: string } }>>();
   const theme = useTheme();
   const { isCompact } = useBreakpoint();
-  const { accounts, accountsById, categories, categoriesById, profile, rules, store, businesses } = useFinance();
+  const { accounts: allAccounts, accountsById, categories, categoriesById, profile, rules, store, businesses, roleOf } = useFinance();
+  // Not a business's shared with the user as its accountant: they read its money, and import none (firestore.rules).
+  const accounts = useMemo(() => allAccounts.filter((a) => accountEditable(a, roleOf)), [allAccounts, roleOf]);
   const ownNames = useMemo(() => ownNamesOf(profile), [profile]);
   const imports = useImports();
   const [confirmDialog, confirm] = useConfirm();
@@ -65,7 +68,7 @@ export default function ImportScreen() {
   const [showAllHistory, setShowAllHistory] = useState(false);
 
   // Tabs stay mounted, so the selection can outlive its account (deleted on the Accounts tab) or predate the accounts loading.
-  const accountId = selectedAccountId && accountsById.has(selectedAccountId) ? selectedAccountId : (accounts[0]?.id ?? null);
+  const accountId = selectedAccountId && accounts.some((a) => a.id === selectedAccountId) ? selectedAccountId : (accounts[0]?.id ?? null);
   const account = accountId ? accountsById.get(accountId) : undefined;
   // When the account shown is deleted, its file and result mustn't carry over to the account shown instead.
   // Track the one shown, not the selection, which can be unset or stale while the first account shows.
@@ -835,16 +838,18 @@ export default function ImportScreen() {
                       Imported {new Date(b.createdAt).toLocaleDateString('en-CA', { month: 'short', day: 'numeric', year: 'numeric' })}
                     </ThemedText>
                   </View>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    icon="undo"
-                    label="Undo"
-                    accessibilityLabel={`Undo the import of ${b.fileName}`}
-                    onPress={() => undoImport(b)}
-                    loading={undoing === b.id}
-                    disabled={importing || (undoing !== null && undoing !== b.id)}
-                  />
+                  {accountEditable(accountsById.get(b.accountId), roleOf) ? (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      icon="undo"
+                      label="Undo"
+                      accessibilityLabel={`Undo the import of ${b.fileName}`}
+                      onPress={() => undoImport(b)}
+                      loading={undoing === b.id}
+                      disabled={importing || (undoing !== null && undoing !== b.id)}
+                    />
+                  ) : null}
                 </View>
               </View>
             ))}

@@ -1,0 +1,149 @@
+import {
+  accessLabel,
+  accountEditable,
+  editableBusinesses,
+  inviteEmail,
+  joinParams,
+  landsOnBusiness,
+  membersOf,
+  ownAccounts,
+  ownerChoices,
+  ownRows,
+  partialRegistration,
+  pendingInvites,
+  registrantBusinesses,
+} from '../members';
+import type { BusinessAccess, Role } from '../types';
+
+const biz = (id: string, role: Role, patch: Partial<BusinessAccess> = {}): BusinessAccess => ({
+  id,
+  name: id.toUpperCase(),
+  role,
+  ownerUid: role === 'owner' ? 'me' : 'pat',
+  ownerName: role === 'owner' ? 'Me' : 'Pat',
+  hst: null,
+  shared: role !== 'owner',
+  ...patch,
+});
+
+const mine = biz('mine', 'owner');
+const books = biz('books', 'editor');
+const reads = biz('reads', 'viewer');
+const businesses = [mine, books, reads];
+
+describe('ownAccounts and ownRows', () => {
+  const accounts = [
+    { id: 'chq', businessId: null },
+    { id: 'mine-chq', businessId: 'mine' },
+    { id: 'books-chq', businessId: 'books' },
+    { id: 'reads-chq', businessId: 'reads' },
+    // A business deleted (legacy mode): the account counts as the user's, as businessOf treats it.
+    { id: 'old', businessId: 'gone' },
+  ];
+
+  it('keeps personal accounts and those of businesses the user owns, not those shared with them', () => {
+    expect(ownAccounts(accounts, businesses).map((a) => a.id)).toEqual(['chq', 'mine-chq', 'old']);
+  });
+
+  it('keeps only the rows on those accounts, so a member’s budget never counts a shared business’s money', () => {
+    const ids = new Set(ownAccounts(accounts, businesses).map((a) => a.id));
+    const rows = [
+      { id: 'a', accountId: 'chq' },
+      // The owner's own money paid from the shared business's account (businessId null) is still theirs.
+      { id: 'b', accountId: 'books-chq', businessId: null },
+      { id: 'c', accountId: 'mine-chq' },
+    ];
+    expect(ownRows(rows, ids).map((t) => t.id)).toEqual(['a', 'c']);
+  });
+});
+
+describe('who may change what', () => {
+  const roleOf = (id: string) => businesses.find((b) => b.id === id)?.role ?? null;
+
+  it('lets the owner and a bookkeeper change a business’s rows, and not an accountant', () => {
+    expect(accountEditable({ businessId: null }, roleOf)).toBe(true);
+    expect(accountEditable({ businessId: 'mine' }, roleOf)).toBe(true);
+    expect(accountEditable({ businessId: 'books' }, roleOf)).toBe(true);
+    expect(accountEditable({ businessId: 'reads' }, roleOf)).toBe(false);
+    expect(accountEditable(undefined, roleOf)).toBe(true);
+  });
+
+  it('offers to file money only to businesses the user owns or keeps the books of', () => {
+    expect(editableBusinesses(businesses).map((b) => b.id)).toEqual(['mine', 'books']);
+    // On the user's own account: personal, or any business they may file to.
+    expect(ownerChoices(undefined, businesses, '').map((c) => c.value)).toEqual(['', 'mine', 'books']);
+    expect(ownerChoices(mine, businesses, 'mine').map((c) => c.value)).toEqual(['', 'mine', 'books']);
+  });
+
+  it('on a business’s account a bookkeeper keeps: only that business, or its owner’s own', () => {
+    expect(ownerChoices(books, businesses, 'books')).toEqual([
+      { value: '', label: 'Pat’s own' },
+      { value: 'books', label: 'BOOKS' },
+    ]);
+  });
+
+  it('still shows the owner a row has, where it couldn’t be picked now', () => {
+    expect(ownerChoices(undefined, businesses, 'reads').map((c) => c.value)).toEqual(['', 'mine', 'books', 'reads']);
+  });
+});
+
+describe('GST/HST across owners', () => {
+  it('covers one registrant’s businesses on a return', () => {
+    const other = biz('other', 'editor');
+    expect(registrantBusinesses([...businesses, other], books).map((b) => b.id)).toEqual(['books', 'reads', 'other']);
+    expect(registrantBusinesses(businesses, mine).map((b) => b.id)).toEqual(['mine']);
+  });
+
+  it('says a member sees part of the owner’s return when the registration covers more', () => {
+    expect(partialRegistration({ ...books, registrationCovers: 3 }, 2)).toBe('Pat');
+    expect(partialRegistration({ ...books, registrationCovers: 2 }, 2)).toBeNull();
+    expect(partialRegistration({ ...mine, registrationCovers: 3 }, 1)).toBeNull();
+    expect(partialRegistration(books, 1)).toBeNull();
+  });
+});
+
+describe('invitations', () => {
+  it('lists the ones still open, soonest to expire first', () => {
+    const invites = [
+      { id: 'late', status: 'pending' as const, expiresAt: 300 },
+      { id: 'soon', status: 'pending' as const, expiresAt: 200 },
+      { id: 'expired', status: 'pending' as const, expiresAt: 100 },
+      { id: 'used', status: 'accepted' as const, expiresAt: 400 },
+      { id: 'withdrawn', status: 'revoked' as const, expiresAt: 400 },
+    ];
+    expect(pendingInvites(invites, 150).map((i) => i.id)).toEqual(['soon', 'late']);
+  });
+
+  it('stores an address trimmed and lowercased, and refuses what isn’t one', () => {
+    expect(inviteEmail(' Sam@Example.com ')).toBe('sam@example.com');
+    expect(inviteEmail('sam@')).toBeNull();
+  });
+
+  it('reads the join link’s business and invitation, and refuses a broken one', () => {
+    expect(joinParams('b1', 'i_2')).toEqual({ businessId: 'b1', inviteId: 'i_2' });
+    expect(joinParams(['b1'], ['i2'])).toEqual({ businessId: 'b1', inviteId: 'i2' });
+    expect(joinParams('b1', undefined)).toBeNull();
+    expect(joinParams('../x', 'i2')).toBeNull();
+  });
+});
+
+describe('labels and landing', () => {
+  it('says whose a business is', () => {
+    expect(accessLabel(mine)).toBe('Owner');
+    expect(accessLabel(books)).toBe('Shared by Pat · Bookkeeper');
+    expect(accessLabel(reads)).toBe('Shared by Pat · Accountant');
+  });
+
+  it('lists the owner first, then the others by name', () => {
+    const m = (role: Role, name: string) => ({ role, name, email: null, since: 1, addedBy: 'me' });
+    expect(membersOf({ z: m('viewer', 'Zoe'), a: m('editor', 'Sam'), o: m('owner', 'Pat'), b: m('editor', 'Ann') }).map((x) => x.uid)).toEqual(['o', 'b', 'a', 'z']);
+    expect(membersOf(undefined)).toEqual([]);
+  });
+
+  it('opens on the Business tab for someone with no accounts of their own and a business', () => {
+    expect(landsOnBusiness([{ businessId: 'books' }], [books])).toBe(true);
+    expect(landsOnBusiness([], [books])).toBe(true);
+    expect(landsOnBusiness([{ businessId: null }, { businessId: 'books' }], [books])).toBe(false);
+    expect(landsOnBusiness([], [])).toBe(false);
+  });
+});

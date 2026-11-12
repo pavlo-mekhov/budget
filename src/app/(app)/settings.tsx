@@ -6,6 +6,7 @@ import { useConfirm, useSheetConfirm } from '@/components/confirm';
 import { groupColor, isLiability } from '@/components/finance';
 import { Icon } from '@/components/icon';
 import { InvoiceSyncCard } from '@/components/invoices';
+import { InvitationsCard, MembersSheet } from '@/components/members';
 import { InstallCard } from '@/components/pwa';
 import { ThemedText } from '@/components/themed-text';
 import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen, Sheet, TextField } from '@/components/ui';
@@ -19,21 +20,26 @@ import { BUSINESS_CATEGORIES, GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import { defaultHstFor, QUICK_RATE_PERMILLE } from '@/lib/hst';
 import { OPEN_QUESTIONS } from '@/lib/open-questions';
+import { accessLabel } from '@/lib/members';
 import { DEFAULT_TAX_SET_ASIDE_PERCENT, setAsidePercent } from '@/lib/tax-reserve';
-import { MAX_BUSINESSES, type Business, type Category, type CategoryGroup, type HstRegistration, type HstTreatment, type Role } from '@/lib/types';
+import { MAX_BUSINESSES, type Business, type BusinessAccess, type Category, type CategoryGroup, type HstRegistration, type HstTreatment } from '@/lib/types';
 
 export default function SettingsScreen() {
   const { mode, signOut } = useAuth();
   const { profile, businesses } = useFinance();
+  // GST/HST registration, the tax set-aside and invoice sync are an owner's: a business shared with the user is
+  // someone else's to set up.
+  const owns = businesses.some((b) => b.role === 'owner');
 
   return (
     <Screen title="Settings">
       <ProfileCard key={`${profile?.displayName ?? ''}|${(profile?.ownNames ?? []).join('|')}`} />
 
+      <InvitationsCard />
       <BusinessesCard />
-      {businesses.length ? <HstCard key={JSON.stringify(profile?.hst ?? null)} /> : null}
-      {businesses.length ? <TaxSetAsideCard key={`${profile?.taxSetAsidePercent ?? ''}|${profile?.taxSavingsAccountId ?? ''}`} /> : null}
-      {businesses.length ? <InvoiceSyncCard /> : null}
+      {owns ? <HstCard key={JSON.stringify(profile?.hst ?? null)} /> : null}
+      {owns ? <TaxSetAsideCard key={`${profile?.taxSetAsidePercent ?? ''}|${profile?.taxSavingsAccountId ?? ''}`} /> : null}
+      {owns ? <InvoiceSyncCard /> : null}
       <CategoriesCard />
       <RulesCard />
       <OpenQuestionsCard />
@@ -87,8 +93,6 @@ function ProfileCard() {
 
 const splitNames = (s: string) => s.split(',').map((n) => n.trim()).filter(Boolean);
 
-const ROLE_LABELS: Record<Role, string> = { owner: 'Owner', editor: 'Bookkeeper', viewer: 'Accountant' };
-
 /**
  * A sole proprietor's businesses: their accounts and money stay out of the household budget. On layout 2 each is a
  * space of its own (shared businesses); in legacy mode they're in the profile, with the offer to move them.
@@ -97,6 +101,9 @@ function BusinessesCard() {
   const finance = useFinance();
   const { accounts, categories, businesses, shared } = finance;
   const [editing, setEditing] = useState<Business | 'new' | null>(null);
+  // The business whose people are shown (MembersSheet): its ID, so the sheet follows the business as it changes.
+  const [people, setPeople] = useState<string | null>(null);
+  const peopleOf: BusinessAccess | undefined = businesses.find((b) => b.id === people);
   const owned = businesses.filter((b) => b.role === 'owner');
 
   return (
@@ -111,21 +118,25 @@ function BusinessesCard() {
       {businesses.map((b, i) => (
         <View key={b.id}>
           {i > 0 ? <Divider /> : null}
-          <Pressable
-            onPress={() => b.role === 'owner' && setEditing(b)}
-            disabled={b.role !== 'owner'}
-            accessibilityRole="button"
-            accessibilityLabel={`Edit ${b.name}`}
-            style={styles.businessRow}>
-            <View style={{ flex: 1, minWidth: 0 }}>
+          <View style={styles.businessRow}>
+            <Pressable
+              onPress={() => b.role === 'owner' && setEditing(b)}
+              disabled={b.role !== 'owner'}
+              accessibilityRole="button"
+              accessibilityLabel={`Edit ${b.name}`}
+              style={styles.businessName}>
               <ThemedText numberOfLines={1}>{b.name}</ThemedText>
               <ThemedText type="small" themeColor="textSecondary">
-                {shared ? `${b.shared ? `Shared by ${b.ownerName} · ${ROLE_LABELS[b.role]}` : ROLE_LABELS.owner} · ` : ''}
+                {shared ? `${accessLabel(b)} · ` : ''}
                 {accounts.filter((a) => a.businessId === b.id).length} account
                 {accounts.filter((a) => a.businessId === b.id).length === 1 ? '' : 's'}
+                {shared && b.members && Object.keys(b.members).length > 1 ? ` · ${Object.keys(b.members).length} people` : ''}
               </ThemedText>
-            </View>
-          </Pressable>
+            </Pressable>
+            {shared ? (
+              <Button size="sm" icon="person" label={b.role === 'owner' ? 'People' : 'Who’s in it'} onPress={() => setPeople(b.id)} accessibilityLabel={`People in ${b.name}`} />
+            ) : null}
+          </View>
         </View>
       ))}
       <BusinessEditor
@@ -140,6 +151,7 @@ function BusinessesCard() {
         }}
         onDelete={(b) => deleteBusiness(finance, b.id, accounts)}
       />
+      {peopleOf ? <MembersSheet business={peopleOf} visible onClose={() => setPeople(null)} /> : null}
     </Card>
   );
 }
@@ -419,8 +431,11 @@ function BusinessForm({ business, visible, shared, onClose, onSave, onDelete }: 
 
 function CategoriesCard() {
   const theme = useTheme();
-  const { categories, store } = useFinance();
+  const { categories, store, shared, businesses } = useFinance();
   const [editing, setEditing] = useState<Category | 'new' | null>(null);
+  // A business category's definition (its T2125 line) is its owner's: someone who owns no business sees those of the
+  // businesses shared with them, and can't change them (firestore.rules).
+  const lockBusiness = shared && businesses.length > 0 && !businesses.some((b) => b.role === 'owner');
 
   return (
     <Card title="Categories" action={<Button size="sm" icon="add" label="Add" onPress={() => setEditing('new')} />}>
@@ -433,17 +448,21 @@ function CategoriesCard() {
         return (
           <View key={g} style={{ gap: 4 }}>
             <ThemedText type="label">{GROUP_LABELS[g]}</ThemedText>
+            {lockBusiness && g === 'business' && list.length ? (
+              <ThemedText type="caption">Each business’s owner defines its categories.</ThemedText>
+            ) : null}
             <View style={styles.categoryWrap}>
               {list.map((c) => (
                 <Pressable
                   key={c.id}
                   onPress={() => setEditing(c)}
+                  disabled={lockBusiness && g === 'business'}
                   accessibilityRole="button"
                   accessibilityLabel={`Edit ${c.name}`}
                   style={({ pressed }) => [styles.categoryChip, { borderColor: theme.borderStrong, backgroundColor: theme.surfaceRaised }, pressed && { opacity: 0.8 }]}>
                   <View style={[styles.dot, { backgroundColor: groupColor(theme, g) }]} />
                   <ThemedText type="small">{c.name}</ThemedText>
-                  <Icon name="edit" size={12} color={theme.textMuted} />
+                  {lockBusiness && g === 'business' ? null : <Icon name="edit" size={12} color={theme.textMuted} />}
                 </Pressable>
               ))}
             </View>
@@ -454,6 +473,7 @@ function CategoriesCard() {
         category={editing === 'new' ? null : editing}
         visible={editing !== null}
         nextOrder={categories.length}
+        groups={lockBusiness ? GROUP_ORDER.filter((g) => g !== 'business') : GROUP_ORDER}
         onClose={() => setEditing(null)}
         onDelete={(c) => store.deleteCategory(c.id)}
       />
@@ -465,6 +485,8 @@ interface CategoryEditorProps {
   category: Category | null;
   visible: boolean;
   nextOrder: number;
+  /** The groups a category can be put in. */
+  groups: CategoryGroup[];
   onClose: () => void;
   onDelete: (c: Category) => Promise<void>;
 }
@@ -487,7 +509,7 @@ const HST_TREATMENTS: { value: HstTreatment; label: string; hint: string }[] = [
   { value: 'exempt', label: 'Exempt or no HST', hint: 'No HST and no ITC: interest and bank charges, insurance, wages, property taxes.' },
 ];
 
-function CategoryForm({ category, visible, nextOrder, onClose, onDelete }: CategoryEditorProps) {
+function CategoryForm({ category, visible, nextOrder, groups, onClose, onDelete }: CategoryEditorProps) {
   const { store } = useFinance();
   const [confirmFooter, confirm] = useSheetConfirm();
   const [name, setName] = useState(category?.name ?? '');
@@ -555,7 +577,7 @@ function CategoryForm({ category, visible, nextOrder, onClose, onDelete }: Categ
         )
       }>
       <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Pet care" autoFocus />
-      <ChipGroup label="Group" options={GROUP_ORDER.map((g) => ({ value: g, label: GROUP_LABELS[g] }))} value={group} onChange={setGroup} />
+      <ChipGroup label="Group" options={groups.map((g) => ({ value: g, label: GROUP_LABELS[g] }))} value={group} onChange={setGroup} />
       {group === 'business' ? (
         <>
           <ChipGroup
@@ -631,5 +653,6 @@ const styles = StyleSheet.create({
   categoryChip: { flexDirection: 'row', alignItems: 'center', gap: 6, minHeight: 34, paddingHorizontal: 10, borderRadius: 999, borderWidth: 1 },
   dot: { width: 8, height: 8, borderRadius: 4 },
   ruleRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, paddingVertical: 4 },
-  businessRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, paddingVertical: Spacing.two },
+  businessRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two },
+  businessName: { flex: 1, minWidth: 0, paddingVertical: Spacing.two },
 });

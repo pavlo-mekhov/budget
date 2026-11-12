@@ -204,5 +204,8 @@ export function accessibleBusinesses(docs: BusinessDoc[], uid: string): Business
       hst: d.hst ?? null,
       shared: d.ownerUid !== uid,
       dismissedPaymentChecks: d.dismissedPaymentChecks,
+      members: d.members,
+      ...(d.registrationCovers !== undefined && { registrationCovers: d.registrationCovers }),
+      ...(d.mirrorsSyncedAt !== undefined && { mirrorsSyncedAt: d.mirrorsSyncedAt }),
     }));
 }

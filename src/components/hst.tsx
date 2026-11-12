@@ -35,6 +35,7 @@ export function HstReturnCard({
   year,
   hst,
   today,
+  partialOwner = null,
 }: {
   registration: HstRegistration;
   businesses: Business[];
@@ -42,6 +43,11 @@ export function HstReturnCard({
   year: string;
   hst: HstRows;
   today: string;
+  /**
+   * The owner's name when the user sees only some of the businesses the owner's registration covers (a member of
+   * one of several, partialRegistration): the return then covers only these, and says so.
+   */
+  partialOwner?: string | null;
 }) {
   const theme = useTheme();
   const periods = hstPeriods(registration, year);
@@ -96,6 +102,12 @@ export function HstReturnCard({
         </ThemedText>
       </View>
 
+      {partialOwner ? (
+        <ThemedText type="small">
+          Covers only the businesses shared with you; {partialOwner}’s return also includes others. The Quick Method’s 1% credit and the
+          $30,000 small-supplier test are approximate here.
+        </ThemedText>
+      ) : null}
       <View>
         {lines.map((l, i) => (
           <View key={l.line}>

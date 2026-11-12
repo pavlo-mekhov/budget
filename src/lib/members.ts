@@ -1,0 +1,133 @@
+import type { Account, BusinessAccess, Invite, Member, Role, Transaction } from './types';
+
+/**
+ * Shared businesses' members as the app shows them: role names, who may change what, and which money is the user's
+ * own (a member's household budget, net worth and forecast never count a business they only help with).
+ */
+
+/** The roles as the app names them: an editor is a bookkeeper, a viewer an accountant. */
+export const ROLE_LABELS: Record<Role, string> = { owner: 'Owner', editor: 'Bookkeeper', viewer: 'Accountant' };
+
+/** What each role a member can be given may do, for the Members sheet's picker. */
+export const ROLE_HINTS: Record<Exclude<Role, 'owner'>, string> = {
+  editor: 'Imports, files and splits the business’s money, links transfers, adds accounts.',
+  viewer: 'Reads everything in the business and downloads the year-end pack; changes nothing.',
+};
+
+/** Said where a viewer would otherwise find a button that changes something. */
+export const READ_ONLY_NOTE = 'Only the owner or a bookkeeper can change this.';
+
+/** Can someone with this role change a business's money (owner or bookkeeper)? */
+export const canEditAs = (role: Role | null | undefined): boolean => role === 'owner' || role === 'editor';
+
+/** How a business's row in Settings says whose it is: "Owner", or "Shared by Pavlo · Bookkeeper". */
+export function accessLabel(b: Pick<BusinessAccess, 'role' | 'shared' | 'ownerName'>): string {
+  return b.shared ? `Shared by ${b.ownerName || 'someone'} · ${ROLE_LABELS[b.role]}` : ROLE_LABELS.owner;
+}
+
+/**
+ * The businesses whose money the user may file: where they're the owner or a bookkeeper. What the "Belongs to"
+ * pickers offer: an accountant can't move money into a business, and a bookkeeper can't say a row is another
+ * business's they can't open (firestore.rules refuses both).
+ */
+export function editableBusinesses<T extends Pick<BusinessAccess, 'role'>>(businesses: T[]): T[] {
+  return businesses.filter((b) => canEditAs(b.role));
+}
+
+/**
+ * The user's own accounts: personal ones and those of the businesses they own. Not those of a business shared with
+ * them, whose money is its owner's: it stays out of the member's household budget, net worth and cash-flow forecast.
+ * An account naming a business the user can't open (one deleted, in legacy mode) is theirs, as businessOf treats it.
+ */
+export function ownAccounts<T extends Pick<Account, 'businessId'>>(accounts: T[], businesses: Pick<BusinessAccess, 'id' | 'role'>[]): T[] {
+  const roles = new Map(businesses.map((b) => [b.id, b.role]));
+  return accounts.filter((a) => {
+    const role = a.businessId ? roles.get(a.businessId) : undefined;
+    return role === undefined || role === 'owner';
+  });
+}
+
+/** The rows on these accounts (ownAccounts): the money that's the user's to budget and forecast. */
+export function ownRows<T extends Pick<Transaction, 'accountId'>>(rows: T[], accountIds: Set<string>): T[] {
+  return rows.filter((t) => accountIds.has(t.accountId));
+}
+
+/**
+ * What a "Belongs to" picker offers for money on an account of `accountBusiness` (undefined: a personal account):
+ * '' for personal, then the businesses the user may file money to. On a business's account where they're a
+ * bookkeeper, only that business or its owner's own ('' stores no business, as firestore.rules allows them); on the
+ * user's own accounts, and a business's they own, every business they own or keep the books for. `current`, the owner
+ * shown now, stays offered so the picker shows it, even where it couldn't be picked.
+ */
+export function ownerChoices(
+  accountBusiness: Pick<BusinessAccess, 'id' | 'name' | 'role' | 'shared' | 'ownerName'> | undefined,
+  businesses: Pick<BusinessAccess, 'id' | 'name' | 'role'>[],
+  current: string
+): { value: string; label: string }[] {
+  const keptBooks = accountBusiness && accountBusiness.role !== 'owner';
+  const offered = keptBooks ? businesses.filter((b) => b.id === accountBusiness.id) : editableBusinesses(businesses);
+  const shown = current && !offered.some((b) => b.id === current) ? businesses.filter((b) => b.id === current) : [];
+  return [
+    { value: '', label: keptBooks && accountBusiness.shared ? `${accountBusiness.ownerName || 'The owner'}’s own` : 'Personal' },
+    ...[...offered, ...shown].map((b) => ({ value: b.id, label: b.name })),
+  ];
+}
+
+/** May the user change rows on this account? Their own, or a business's where they're owner or bookkeeper. */
+export function accountEditable(account: Pick<Account, 'businessId'> | undefined, roleOf: (businessId: string) => Role | null): boolean {
+  if (!account?.businessId) return true;
+  const role = roleOf(account.businessId);
+  return role === null || canEditAs(role);
+}
+
+/**
+ * The businesses one GST/HST return covers: the registration is a person's, so it's the businesses with the same
+ * owner as `business`, of those the user can open.
+ */
+export function registrantBusinesses<T extends Pick<BusinessAccess, 'ownerUid'>>(businesses: T[], business: Pick<BusinessAccess, 'ownerUid'>): T[] {
+  return businesses.filter((b) => b.ownerUid === business.ownerUid);
+}
+
+/**
+ * When the user sees only some of the businesses the owner's registration covers (a member of one of several), the
+ * owner's name, for the return's note that it covers only these; null when they see them all.
+ */
+export function partialRegistration(business: Pick<BusinessAccess, 'shared' | 'ownerName' | 'registrationCovers'>, seen: number): string | null {
+  return business.shared && (business.registrationCovers ?? 0) > seen ? business.ownerName || 'the owner' : null;
+}
+
+/** Invitations still open: waiting, and not expired. Soonest to expire first. */
+export function pendingInvites<T extends Pick<Invite, 'status' | 'expiresAt'>>(invites: T[], now: number): T[] {
+  return invites.filter((i) => i.status === 'pending' && i.expiresAt > now).sort((a, b) => a.expiresAt - b.expiresAt);
+}
+
+/** A business's members, the owner first, then by name. */
+export function membersOf(members: Record<string, Member> | undefined): (Member & { uid: string })[] {
+  const order: Record<Role, number> = { owner: 0, editor: 1, viewer: 2 };
+  return Object.entries(members ?? {})
+    .map(([uid, m]) => ({ ...m, uid }))
+    .sort((a, b) => order[a.role] - order[b.role] || a.name.localeCompare(b.name));
+}
+
+/** The address an invitation goes to, as stored (functions/src/members.ts): trimmed, lowercased. Null where it isn't one. */
+export function inviteEmail(value: string): string | null {
+  const email = value.trim().toLowerCase();
+  return email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : null;
+}
+
+/** The join link's business and invitation (/join?b=…&i=…), checked; null where either is missing or malformed. */
+export function joinParams(b: unknown, i: unknown): { businessId: string; inviteId: string } | null {
+  const id = /^[A-Za-z0-9_-]{1,128}$/;
+  const one = (v: unknown) => (Array.isArray(v) ? v[0] : v);
+  const businessId = one(b);
+  const inviteId = one(i);
+  return typeof businessId === 'string' && typeof inviteId === 'string' && id.test(businessId) && id.test(inviteId) ? { businessId, inviteId } : null;
+}
+
+/**
+ * Where the app opens: the Business tab for someone with no money of their own here yet and a business to open (a
+ * bookkeeper or accountant who signed up to keep someone's books), the Overview otherwise.
+ */
+export function landsOnBusiness(accounts: Pick<Account, 'businessId'>[], businesses: unknown[]): boolean {
+  return businesses.length > 0 && !accounts.some((a) => !a.businessId);
+}

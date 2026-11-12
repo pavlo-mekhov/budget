@@ -23,6 +23,7 @@ import {
 import { eTransferName } from '@/lib/categorize';
 import { formatDay } from '@/lib/dates';
 import { CHEQUE_DAYS_AFTER, ETRANSFER_DAYS, OTHER_DAYS_AFTER, OTHER_DAYS_BEFORE, type InvoiceBalance, type MatchSuggestion } from '@/lib/invoice-match';
+import { canEditAs, READ_ONLY_NOTE } from '@/lib/members';
 import { formatMoney, formatTotals } from '@/lib/money';
 import type { Invoice, InvoicePayment, PaymentMethod, Transaction } from '@/lib/types';
 
@@ -54,6 +55,8 @@ export default function InvoicesScreen() {
     if (params.b) navigation.setParams({ b: undefined });
   }, [params.b, navigation]);
   const business = businesses.find((b) => b.id === selected) ?? businesses[0];
+  // An accountant reads the matches; confirming or dismissing them changes the business's money.
+  const readOnly = !!business && !canEditAs(business.role);
   const result = useInvoiceReview(business?.id);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -92,11 +95,14 @@ export default function InvoicesScreen() {
 
   return (
     <Screen title="Invoices" subtitle={business.name} actions={back}>
-      {businesses.length > 1 ? <ChipGroup options={businesses.map((b) => ({ value: b.id, label: b.name }))} value={business.id} onChange={setSelected} /> : null}
+      {businesses.length > 1 ? (
+        <ChipGroup options={businesses.map((b) => ({ value: b.id, label: b.shared ? `${b.name} · ${b.ownerName}` : b.name }))} value={business.id} onChange={setSelected} />
+      ) : null}
       <ThemedText type="small" themeColor="textSecondary">
         Revenue on the Business tab is still counted from deposits, on the day they land. Here, the payments you record in your invoicing
         platform are matched to those deposits, so you can check both sides.
       </ThemedText>
+      {readOnly ? <ThemedText type="caption">{READ_ONLY_NOTE}</ThemedText> : null}
       <InlineError message={error} />
 
       {!review ? (
@@ -111,7 +117,7 @@ export default function InvoicesScreen() {
                 ? 'Invoice sync needs a signed-in account, so the demo has no invoices.'
                 : 'Set up invoice sync for this business in Settings. Once your invoicing platform sends its invoices and payments, they’re checked here.'
             }
-            action={mode === 'demo' ? undefined : <Button label="Open Settings" onPress={() => router.navigate('/settings')} />}
+            action={mode === 'demo' || business.role !== 'owner' ? undefined : <Button label="Open Settings" onPress={() => router.navigate('/settings')} />}
           />
         </Card>
       ) : (
@@ -136,10 +142,10 @@ export default function InvoicesScreen() {
                         icon="check"
                         label="Confirm match"
                         loading={busy === `s|${s.deposit.id}`}
-                        disabled={!!busy}
+                        disabled={!!busy || readOnly}
                         onPress={() => run(`s|${s.deposit.id}`, () => confirmMatch(store, s.deposit, s.payments))}
                       />
-                      <Button size="sm" variant="ghost" label="Not this one" disabled={!!busy} onPress={() => run(`s|${s.deposit.id}`, () => notThesePayments(store, s.deposit, s.payments))} />
+                      <Button size="sm" variant="ghost" label="Not this one" disabled={!!busy || readOnly} onPress={() => run(`s|${s.deposit.id}`, () => notThesePayments(store, s.deposit, s.payments))} />
                     </View>
                   </>
                 )}
@@ -172,13 +178,13 @@ export default function InvoicesScreen() {
                           icon="check"
                           label="This is it"
                           loading={busy === `c|${x.payment.id}|${t.id}`}
-                          disabled={!!busy}
+                          disabled={!!busy || readOnly}
                           onPress={() => run(`c|${x.payment.id}|${t.id}`, () => confirmMatch(store, t, [x.payment]))}
                         />
                       </View>
                     ))}
                     <View style={styles.actions}>
-                      <Button size="sm" variant="ghost" label="Dismiss: no deposit here" disabled={!!busy} onPress={() => run(`p|${x.payment.id}`, () => (shared ? dismissBusinessPaymentCheck(sharing, business, x.payment) : dismissPaymentCheck(store, profile, x.payment)))} />
+                      <Button size="sm" variant="ghost" label="Dismiss: no deposit here" disabled={!!busy || readOnly} onPress={() => run(`p|${x.payment.id}`, () => (shared ? dismissBusinessPaymentCheck(sharing, business, x.payment) : dismissPaymentCheck(store, profile, x.payment)))} />
                     </View>
                   </>
                 )}
@@ -218,7 +224,7 @@ export default function InvoicesScreen() {
                           icon="check"
                           label={`It’s for #${b.invoice.number}`}
                           loading={busy === `u|${x.deposit.id}|${b.invoice.id}`}
-                          disabled={!!busy}
+                          disabled={!!busy || readOnly}
                           onPress={() => run(`u|${x.deposit.id}|${b.invoice.id}`, () => paysInvoice(store, x.deposit, b.invoice.id))}
                         />
                       </View>
@@ -228,10 +234,10 @@ export default function InvoicesScreen() {
                         size="sm"
                         variant="ghost"
                         label={x.invoices.length === 1 ? 'Not this invoice' : 'None of these'}
-                        disabled={!!busy}
+                        disabled={!!busy || readOnly}
                         onPress={() => run(`u|${x.deposit.id}`, () => notTheseInvoices(store, x.deposit, x.invoices.map((b) => b.invoice.id)))}
                       />
-                      <Button size="sm" variant="ghost" label="Not an invoice payment" disabled={!!busy} onPress={() => run(`u|${x.deposit.id}`, () => notAnInvoicePayment(store, x.deposit))} />
+                      <Button size="sm" variant="ghost" label="Not an invoice payment" disabled={!!busy || readOnly} onPress={() => run(`u|${x.deposit.id}`, () => notAnInvoicePayment(store, x.deposit))} />
                     </View>
                   </>
                 )}
@@ -246,7 +252,7 @@ export default function InvoicesScreen() {
                         <DepositRow t={x.deposit} />
                         <ThemedText type="caption">For {x.invoices.map((i) => `#${i.number} (${i.client.name})`).join(', ') || 'an invoice no longer synced'}</ThemedText>
                       </View>
-                      <Button size="sm" variant="ghost" icon="undo" label="Undo" disabled={!!busy} onPress={() => run(`a|${x.deposit.id}`, () => forgetInvoices(store, x.deposit))} />
+                      <Button size="sm" variant="ghost" icon="undo" label="Undo" disabled={!!busy || readOnly} onPress={() => run(`a|${x.deposit.id}`, () => forgetInvoices(store, x.deposit))} />
                     </View>
                   ))}
                 </>
@@ -266,7 +272,7 @@ export default function InvoicesScreen() {
                     <View style={{ flex: 1, minWidth: 200 }}>
                       <DepositRow t={t} />
                     </View>
-                    <Button size="sm" variant="ghost" label="Not an invoice payment" disabled={!!busy} onPress={() => run(`o|${t.id}`, () => notAnInvoicePayment(store, t))} />
+                    <Button size="sm" variant="ghost" label="Not an invoice payment" disabled={!!busy || readOnly} onPress={() => run(`o|${t.id}`, () => notAnInvoicePayment(store, t))} />
                   </View>
                 )}
               </ShowMore>
@@ -295,7 +301,7 @@ export default function InvoicesScreen() {
                         variant="ghost"
                         icon="undo"
                         label="Unmatch"
-                        disabled={!!busy}
+                        disabled={!!busy || readOnly}
                         onPress={() => run(`m|${m.deposit.id}`, () => unmatch(store, m.deposit))}
                       />
                     </View>
