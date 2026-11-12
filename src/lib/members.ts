@@ -55,9 +55,12 @@ export function ownRows<T extends Pick<Transaction, 'accountId'>>(rows: T[], acc
 /**
  * What a "Belongs to" picker offers for money on an account of `accountBusiness` (undefined: a personal account):
  * '' for personal, then the businesses the user may file money to. On a business's account where they're a
- * bookkeeper, only that business or its owner's own ('' stores no business, as firestore.rules allows them); on the
- * user's own accounts, and a business's they own, every business they own or keep the books for. `current`, the owner
- * shown now, stays offered so the picker shows it, even where it couldn't be picked.
+ * bookkeeper, only that business or its owner's own ('' stores no business, as firestore.rules allows them); on a
+ * business's they own, only the businesses they own: a row stays in its account's space, and only a personal row is
+ * copied into another business (a mirror), so one filed to a business they keep the books for would leave this
+ * business's numbers and never reach that one's owner. On the user's personal accounts, every business they own or
+ * keep the books for. `current`, the owner shown now, stays offered so the picker shows it, even where it couldn't be
+ * picked.
  */
 export function ownerChoices(
   accountBusiness: Pick<BusinessAccess, 'id' | 'name' | 'role' | 'shared' | 'ownerName'> | undefined,
@@ -65,7 +68,11 @@ export function ownerChoices(
   current: string
 ): { value: string; label: string }[] {
   const keptBooks = accountBusiness && accountBusiness.role !== 'owner';
-  const offered = keptBooks ? businesses.filter((b) => b.id === accountBusiness.id) : editableBusinesses(businesses);
+  const offered = keptBooks
+    ? businesses.filter((b) => b.id === accountBusiness.id)
+    : accountBusiness
+      ? businesses.filter((b) => b.role === 'owner')
+      : editableBusinesses(businesses);
   const shown = current && !offered.some((b) => b.id === current) ? businesses.filter((b) => b.id === current) : [];
   return [
     { value: '', label: keptBooks && accountBusiness.shared ? `${accountBusiness.ownerName || 'The owner'}’s own` : 'Personal' },
@@ -78,6 +85,20 @@ export function accountEditable(account: Pick<Account, 'businessId'> | undefined
   if (!account?.businessId) return true;
   const role = roleOf(account.businessId);
   return role === null || canEditAs(role);
+}
+
+/**
+ * The accounts a row on `from` may be put on (the transaction form's Account picker); every account the user may
+ * change rows on (accountEditable) for a new row. Changing a row's account to one in another space moves the row
+ * there, out of where it was. Only the owner's to do with a business's money, and only the user's own money is theirs
+ * to put in a business: a row on a business's account where the user keeps the books stays in that business, and a
+ * row on the user's own (personal, or a business's they own) goes only to their own accounts.
+ */
+export function moveTargets<T extends Pick<Account, 'businessId'>>(accounts: T[], from: Pick<Account, 'businessId'> | undefined, roleOf: (businessId: string) => Role | null): T[] {
+  const editable = accounts.filter((a) => accountEditable(a, roleOf));
+  if (!from) return editable;
+  const own = (a: Pick<Account, 'businessId'>) => !a.businessId || (roleOf(a.businessId) ?? 'owner') === 'owner';
+  return own(from) ? editable.filter(own) : editable.filter((a) => a.businessId === from.businessId);
 }
 
 /**

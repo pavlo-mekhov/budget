@@ -296,6 +296,20 @@ describe('createMergedStore: writes go to the thing’s space', () => {
     await expect(store.updateTransaction('linked', { accountId: 'acme-chq' })).rejects.toThrow('Unlink this transfer first');
   });
 
+  it('moves no row into or out of a business the user only keeps the books for', async () => {
+    const { root } = await setup();
+    await root.spaceFor('beta').putTransaction(row('fee', 'beta-chq', -2400));
+    const store = merged(root, ['acme', 'beta'], { beta: 'editor' });
+    await expect(store.updateTransaction('fee', { accountId: 'chq' })).rejects.toThrow('Only the business’s owner');
+    await expect(store.updateTransaction('coffee', { accountId: 'beta-chq' })).rejects.toThrow('Only the business’s owner');
+    expect(await root.spaceFor('beta').getTransaction('fee')).not.toBeNull();
+    expect(await root.personal.getTransaction('coffee')).not.toBeNull();
+    expect(await root.personal.getTransaction('fee')).toBeNull();
+    // Between their own spaces, as before.
+    await store.updateTransaction('coffee', { accountId: 'acme-chq' });
+    expect(await root.spaceFor('acme').getTransaction('coffee')).not.toBeNull();
+  });
+
   it('keeps a row with a receipt in its space, with the receipt', async () => {
     const { root, store } = await setup({ transactions: [row('lunch', 'chq', -2000, { receiptId: 'r1' })] });
     await expect(store.updateTransaction('lunch', { accountId: 'acme-chq' })).rejects.toThrow('has a receipt attached');

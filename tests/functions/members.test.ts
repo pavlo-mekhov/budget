@@ -6,7 +6,7 @@
 import { initializeTestEnvironment, type RulesTestEnvironment } from '@firebase/rules-unit-testing';
 import { deleteApp, initializeApp, type FirebaseApp } from 'firebase/app';
 import { applyActionCode, connectAuthEmulator, createUserWithEmailAndPassword, getAuth, sendEmailVerification, type Auth } from 'firebase/auth';
-import { collectionGroup, connectFirestoreEmulator, doc, getDoc, getDocs, getFirestore, query, setDoc, updateDoc, where, type Firestore } from 'firebase/firestore';
+import { collectionGroup, connectFirestoreEmulator, deleteDoc, doc, getDoc, getDocs, getFirestore, query, setDoc, updateDoc, where, type Firestore } from 'firebase/firestore';
 import { connectFunctionsEmulator, getFunctions, httpsCallable } from 'firebase/functions';
 
 const PROJECT = 'demo-budget';
@@ -180,6 +180,13 @@ it('hands a business on to a member: the old owner stays as a bookkeeper, and it
   // Kim left, so the invitation (used) doesn't let them back in: invited again.
   const second = await lee.call<{ inviteId: string }>('inviteMember', { businessId: id, email: 'kim@example.com', role: 'viewer' });
   await kim.call('acceptInvite', { businessId: id, inviteId: second.inviteId });
+
+  // Not while a migration's old copy of it is still under Lee: once it's Kim's, nothing would delete it, and it
+  // would come back as Lee's own money when Lee leaves.
+  const oldCopy = (ctx: { firestore(): unknown }) => doc(ctx.firestore() as unknown as Firestore, `users/${lee.uid}/accounts/old-studio`);
+  await env.withSecurityRulesDisabled((ctx) => setDoc(oldCopy(ctx), { name: 'Studio Visa', businessId: id }));
+  expect(await outcome(lee.call('transferOwnership', { businessId: id, uid: kim.uid }))).toBe('functions/failed-precondition');
+  await env.withSecurityRulesDisabled((ctx) => deleteDoc(oldCopy(ctx)));
 
   await lee.call('transferOwnership', { businessId: id, uid: kim.uid });
   const after = await business(id);

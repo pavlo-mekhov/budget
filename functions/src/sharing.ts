@@ -731,6 +731,12 @@ export const transferOwnership = onCall(MEMBER_OPTIONS, async (request) => {
   if (target === uid) throw new HttpsError('invalid-argument', 'You already own it.');
   const db = getFirestore();
   if (await inLegacyMode(db, target)) throw new HttpsError('failed-precondition', 'They need to move their own businesses to shared businesses first.');
+  // The copies a migration left of the business under the caller (legacyCopies) are deleted only while the caller
+  // owns it (cleanupLegacyBusinessData, deleteBusiness), and the app hides them only while it's one of the caller's
+  // spaces: handed on, then left or removed from, they'd come back as the caller's own money, for good. So they go
+  // first. Refused rather than deleted here: they're kept until the owner has compared the numbers.
+  const copies = await db.collection(`users/${uid}/accounts`).where('businessId', '==', businessId).limit(1).get();
+  if (!copies.empty) throw new HttpsError('failed-precondition', 'Your account still has the old copies of this business from the move to shared businesses. Clear them first (cleanupLegacyBusinessData), then hand it on.');
   const ref = db.doc(`businesses/${businessId}`);
   const targetProfile = db.doc(`users/${target}`);
   await db.runTransaction(async (tx) => {

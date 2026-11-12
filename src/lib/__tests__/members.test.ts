@@ -6,6 +6,7 @@ import {
   joinParams,
   landsOnBusiness,
   membersOf,
+  moveTargets,
   ownAccounts,
   ownerChoices,
   ownRows,
@@ -70,9 +71,15 @@ describe('who may change what', () => {
 
   it('offers to file money only to businesses the user owns or keeps the books of', () => {
     expect(editableBusinesses(businesses).map((b) => b.id)).toEqual(['mine', 'books']);
-    // On the user's own account: personal, or any business they may file to.
+    // On the user's personal account: personal, or any business they may file to (a mirror copies it there).
     expect(ownerChoices(undefined, businesses, '').map((c) => c.value)).toEqual(['', 'mine', 'books']);
-    expect(ownerChoices(mine, businesses, 'mine').map((c) => c.value)).toEqual(['', 'mine', 'books']);
+  });
+
+  it('on a business’s account the user owns: only their own businesses, as the row stays in that business', () => {
+    const also = biz('also', 'owner');
+    expect(ownerChoices(mine, [...businesses, also], 'mine').map((c) => c.value)).toEqual(['', 'mine', 'also']);
+    // One filed to a business they keep the books for before stays shown.
+    expect(ownerChoices(mine, businesses, 'books').map((c) => c.value)).toEqual(['', 'mine', 'books']);
   });
 
   it('on a business’s account a bookkeeper keeps: only that business, or its owner’s own', () => {
@@ -80,6 +87,22 @@ describe('who may change what', () => {
       { value: '', label: 'Pat’s own' },
       { value: 'books', label: 'BOOKS' },
     ]);
+  });
+
+  it('moves a row only within a business the user keeps the books for, and the user’s own only among their own', () => {
+    const accounts = [
+      { id: 'chq', businessId: null },
+      { id: 'mine-chq', businessId: 'mine' },
+      { id: 'books-chq', businessId: 'books' },
+      { id: 'books-visa', businessId: 'books' },
+      { id: 'reads-chq', businessId: 'reads' },
+    ];
+    const ids = (from: { businessId: string | null } | undefined) => moveTargets(accounts, from, roleOf).map((a) => a.id);
+    // A new row goes on any account the user may change.
+    expect(ids(undefined)).toEqual(['chq', 'mine-chq', 'books-chq', 'books-visa']);
+    expect(ids({ businessId: 'books' })).toEqual(['books-chq', 'books-visa']);
+    expect(ids({ businessId: null })).toEqual(['chq', 'mine-chq']);
+    expect(ids({ businessId: 'mine' })).toEqual(['chq', 'mine-chq']);
   });
 
   it('still shows the owner a row has, where it couldn’t be picked now', () => {

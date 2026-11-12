@@ -325,7 +325,8 @@ export default function BusinessScreen() {
                           {formatDay(t.date)} · {money(-t.amountCents)} · {categories.find((c) => c.id === t.categoryId)?.name ?? ''}
                         </ThemedText>
                       </View>
-                      {capitalCategory ? (
+                      {/* Moving it is the owner's or a bookkeeper's; "It's an expense" is the user's own note, in their profile. */}
+                      {capitalCategory && canEdit ? (
                         <Button size="sm" label="It’s capital" accessibilityLabel={`${t.description}: it’s capital`} onPress={() => answerCapital(t, 'capital')} />
                       ) : null}
                       <Button size="sm" variant="ghost" label="It’s an expense" accessibilityLabel={`${t.description}: it’s an expense`} onPress={() => answerCapital(t, 'expense')} />

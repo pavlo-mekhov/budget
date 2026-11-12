@@ -279,8 +279,14 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
    * linked transfer stays put, as its other side's owner would change under it; so does a row with a receipt, whose
    * document and file are in the row's space and would stay behind (moveAccount and deleteBusiness, which move a
    * space's receipts with their rows, look for them only there). A split's space stays with the row's old one.
+   * Only between the user's own spaces (personal, and the businesses they own): a bookkeeper taking a row out of a
+   * business would take it from the owner's books, and putting the user's own money into someone else's business
+   * isn't theirs to do; the rules allow both, as a bookkeeper may add and delete the business's rows (moveTargets
+   * keeps the form from offering it).
    */
   async function moveRow(id: string, from: SpaceKey, to: SpaceKey, patch: TransactionPatch) {
+    const own = (key: SpaceKey) => key === PERSONAL || roles.get(key) === 'owner';
+    if (!own(from) || !own(to)) throw new Error('Only the business’s owner can move its money in or out: pick one of its own accounts.');
     const row = await storeOf(from).getTransaction(id);
     if (!row) throw new Error('That transaction isn’t there any more.');
     if (row.transferId) throw new Error('Unlink this transfer first: a linked transfer can’t move between your own and a business’s accounts.');

@@ -15,7 +15,7 @@ import { addDays, addMonths, formatDay, formatMonth, monthKey, parseDate, todayI
 import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { centsToInput, formatMoney, parseUserMoney } from '@/lib/money';
 import { businessOf, categoryFitsOwner, categoryGroupsFor, ownerPatch, ruleId, rowsToRefile, ruleSide } from '@/lib/business';
-import { accountEditable, ownerChoices, READ_ONLY_NOTE } from '@/lib/members';
+import { accountEditable, moveTargets, ownerChoices, READ_ONLY_NOTE } from '@/lib/members';
 import { isSplit, MAX_SPLITS, remainder, rowNeedsCategory, splitProblem } from '@/lib/splits';
 import { MAX_DESCRIPTION_LENGTH, MAX_NAME_LENGTH, MAX_NOTES_LENGTH, type Account, type Category, type CategoryGroup, type Split, type Transaction } from '@/lib/types';
 
@@ -247,8 +247,10 @@ function TransactionDetails({ transaction: t, visible, onClose }: { transaction:
 
 function TransactionForm({ visible, transaction, onClose, defaultAccountId, siblings = [] }: TransactionEditorProps) {
   const { store, accounts: allAccounts, accountsById, categories, categoriesById, businesses, roleOf } = useFinance();
-  // The accounts the user may add to or move rows into: not a business's shared with them as its accountant.
-  const accounts = useMemo(() => allAccounts.filter((a) => accountEditable(a, roleOf)), [allAccounts, roleOf]);
+  // The accounts the user may add a row to (not a business's shared with them as its accountant), or move this one
+  // to: within the business, for a bookkeeper; among the user's own, for their own money (moveTargets).
+  const from = transaction ? accountsById.get(transaction.accountId) : undefined;
+  const accounts = useMemo(() => moveTargets(allAccounts, from, roleOf), [allAccounts, from, roleOf]);
   const rules = useRules();
   const undo = useUndo();
   const [confirmFooter, confirm] = useSheetConfirm();
@@ -256,7 +258,10 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   const [amount, setAmount] = useState(transaction ? centsToInput(transaction.amountCents) : '');
   const [direction, setDirection] = useState<'out' | 'in'>(transaction && transaction.amountCents > 0 ? 'in' : 'out');
   const [date, setDate] = useState(transaction?.date ?? todayISO());
-  const [accountId, setAccountId] = useState<string | null>(transaction?.accountId ?? defaultAccountId ?? accounts[0]?.id ?? null);
+  // The screen's account for a new row, unless it's one the user can't add to (an accountant's).
+  const [accountId, setAccountId] = useState<string | null>(
+    transaction?.accountId ?? (accounts.some((a) => a.id === defaultAccountId) ? defaultAccountId : undefined) ?? accounts[0]?.id ?? null
+  );
   const [categoryId, setCategoryId] = useState<string | null>(transaction?.categoryId ?? null);
   const [notes, setNotes] = useState(transaction?.notes ?? '');
   // Who the money belongs to, when the user picks it: '' personal, or a business. Null follows the account.

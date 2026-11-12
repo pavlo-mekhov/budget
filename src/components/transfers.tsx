@@ -19,6 +19,7 @@ import {
   undoOneSided,
 } from '@/data/transfer-actions';
 import { formatDay } from '@/lib/dates';
+import { accountEditable } from '@/lib/members';
 import { formatMoney } from '@/lib/money';
 import { findOneSidedTransfers, findTransferPairs, MAX_TRANSFER_DAYS, type TransferPair } from '@/lib/transfers';
 import type { DateRange, Transaction } from '@/lib/types';
@@ -36,7 +37,10 @@ function widen({ from, to }: DateRange): DateRange {
  * leave the budget: a card payment isn't spending, and money from savings isn't income.
  */
 export function TransfersReview({ range }: { range: DateRange }) {
-  const { accounts, accountsById, categories, store, businesses, shared } = useFinance();
+  const { accounts: allAccounts, accountsById, categories, store, businesses, shared, roleOf } = useFinance();
+  // Only what the user may change is offered: not a business's rows shared with them as its accountant, nor its
+  // accounts for an other side (firestore.rules refuses both).
+  const accounts = useMemo(() => allAccounts.filter((a) => accountEditable(a, roleOf)), [allAccounts, roleOf]);
   const ownNames = useOwnNames();
   const wide = useMemo(() => widen(range), [range]);
   const transactions = useTransactions(wide);
@@ -50,12 +54,13 @@ export function TransfersReview({ range }: { range: DateRange }) {
   const { pairs, oneSided } = useMemo(() => {
     const all = transactions ?? [];
     const inMonth = (t: Transaction) => t.date >= range.from && t.date <= range.to;
+    const editable = (t: Transaction) => accountEditable(accountsById.get(t.accountId), roleOf);
     const found = findTransferPairs(all);
     return {
-      pairs: found.filter((p) => inMonth(p.out) || inMonth(p.in)),
-      oneSided: findOneSidedTransfers(all, found, categories, ownNames).filter(inMonth),
+      pairs: found.filter((p) => (inMonth(p.out) || inMonth(p.in)) && editable(p.out) && editable(p.in)),
+      oneSided: findOneSidedTransfers(all, found, categories, ownNames).filter((t) => inMonth(t) && editable(t)),
     };
-  }, [transactions, categories, ownNames, range]);
+  }, [transactions, categories, ownNames, range, accountsById, roleOf]);
 
   const total = pairs.length + oneSided.length;
   if (!total) return null;
