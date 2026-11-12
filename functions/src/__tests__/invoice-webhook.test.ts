@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 
-import { invoiceWrite, MAX_BODY_BYTES, parseWebhookEvent, signatureFor, signatureMatches, storedId, timestampFresh } from '../invoice-webhook';
+import { authenticateWebhook, invoiceWrite, MAX_BODY_BYTES, parseWebhookEvent, signatureFor, signatureMatches, storedId, timestampFresh } from '../invoice-webhook';
 
 const secret = 'a'.repeat(64);
 const now = Date.UTC(2026, 9, 24, 15, 0, 0);
@@ -198,5 +198,67 @@ describe('storedId', () => {
     expect(() => storedId('a', 'b:c')).toThrow();
     expect(() => storedId('a', 'b/c')).toThrow();
     expect(() => storedId('', 'c')).toThrow();
+  });
+});
+
+describe('authenticateWebhook', () => {
+  const body = Buffer.from(JSON.stringify({ type: 'payment.recorded', payment }));
+  const check = (overrides: { secret?: unknown; businesses?: unknown; signature?: unknown } = {}) => {
+    const reads: string[] = [];
+    const result = authenticateWebhook({
+      businessId: 'biz',
+      timestamp: ts,
+      rawBody: body,
+      signature: 'signature' in overrides ? overrides.signature : signatureFor(secret, ts, body),
+      readSecret: async () => {
+        reads.push('secret');
+        return 'secret' in overrides ? overrides.secret : secret;
+      },
+      readBusinesses: async () => {
+        reads.push('profile');
+        return 'businesses' in overrides ? overrides.businesses : [{ id: 'other' }, { id: 'biz' }];
+      },
+    });
+    return { result, reads };
+  };
+
+  it('takes a request signed with the business’s secret, for a business still in the profile', async () => {
+    const { result, reads } = check();
+    await expect(result).resolves.toEqual({ ok: true });
+    expect(reads).toEqual(['secret', 'profile']);
+  });
+
+  it('reads only the secret for a request that isn’t signed with it, so an unsigned one costs one read', async () => {
+    for (const signature of [undefined, 'sha256=' + '0'.repeat(64), signatureFor('b'.repeat(64), ts, body)]) {
+      const { result, reads } = check({ signature });
+      await expect(result).resolves.toEqual({ ok: false, reason: 'signature' });
+      expect(reads).toEqual(['secret']);
+    }
+  });
+
+  it('refuses a business with no secret, reading nothing more', async () => {
+    for (const stored of [undefined, '', 5]) {
+      const { result, reads } = check({ secret: stored });
+      await expect(result).resolves.toEqual({ ok: false, reason: 'no secret' });
+      expect(reads).toEqual(['secret']);
+    }
+  });
+
+  it('refuses a business deleted in the app, even with its secret left behind', async () => {
+    for (const businesses of [undefined, [], [{ id: 'other' }], 'biz']) {
+      await expect(check({ businesses }).result).resolves.toEqual({ ok: false, reason: 'no such business' });
+    }
+  });
+
+  it('passes a failed read on, for the function to answer 5xx', async () => {
+    const failing = authenticateWebhook({
+      businessId: 'biz',
+      timestamp: ts,
+      rawBody: body,
+      signature: signatureFor(secret, ts, body),
+      readSecret: async () => secret,
+      readBusinesses: () => Promise.reject(new Error('unavailable')),
+    });
+    await expect(failing).rejects.toThrow('unavailable');
   });
 });

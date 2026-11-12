@@ -3,7 +3,7 @@ import { missingBusinessCategories } from '../business';
 import { categorize, eTransferName, isOwnName } from '../categorize';
 import { DEFAULT_TARGETS, defaultCategories } from '../defaults';
 import { findCrossFormatRows } from '../imports';
-import { findOneSidedTransfers, findTransferPairs, linkCategory, looksLikeOwnTransfer, otherSide } from '../transfers';
+import { findOneSidedTransfers, findTransferPairs, freeDanglingLinks, freedSide, freePartners, linkCategory, looksLikeOwnTransfer, otherSide, partnerIdsOutside } from '../transfers';
 import type { Transaction } from '../types';
 
 const categories = defaultCategories();
@@ -215,5 +215,44 @@ describe('otherSide', () => {
     const side = { ...otherSide(tx('neo-1', 'neo', '2026-10-20', -25000), { id: 'sav' }, 'Neo Everyday', 'transfer'), createdAt: 0 };
     const fromStatement = tx('pdf-1', 'sav', '2026-10-20', 25000, 'Transfer from Everyday', { source: 'pdf' });
     expect(findCrossFormatRows([fromStatement], [side]).twins).toEqual(new Set(['pdf-1']));
+  });
+});
+
+describe('freeing the other side of a link', () => {
+  const withBusiness = [...categories, ...missingBusinessCategories(categories)];
+
+  it('puts back the category a side had before linking, if linking’s is still on it', () => {
+    expect(freedSide({ categoryId: 'cc-payment', categoryBeforeTransfer: 'groceries' }, categories)).toEqual({ transferId: null, categoryId: 'groceries' });
+    expect(freedSide({ categoryId: 'transfer', categoryBeforeTransfer: null }, categories)).toEqual({ transferId: null, categoryId: null });
+    expect(freedSide({ categoryId: 'owner-draw', categoryBeforeTransfer: 'transfer' }, withBusiness)).toEqual({ transferId: null, categoryId: 'transfer' });
+    // A category chosen since stays, and so does one on a link made before categoryBeforeTransfer existed.
+    expect(freedSide({ categoryId: 'gifts', categoryBeforeTransfer: 'groceries' }, categories)).toEqual({ transferId: null });
+    expect(freedSide({ categoryId: 'transfer' }, categories)).toEqual({ transferId: null });
+    expect(freedSide(undefined, categories)).toEqual({ transferId: null });
+  });
+
+  it('frees the sides linked to deleted rows that are left, keyed by the row each links to', () => {
+    const deleted = [tx('chq-1', 'chq', '2026-10-01', -5000, 'VISA PAYMENT', { transferId: 'visa-1' }), tx('chq-2', 'chq', '2026-10-02', -100, 'X', { transferId: 'chq-3' }), tx('chq-3', 'chq', '2026-10-02', 100, 'Y', { transferId: 'chq-2' })];
+    expect(partnerIdsOutside(deleted)).toEqual(['visa-1']);
+    const partners = [
+      tx('visa-1', 'visa', '2026-10-03', 5000, 'PAYMENT', { transferId: 'chq-1', categoryId: 'cc-payment', categoryBeforeTransfer: null }),
+      // Linked to another row since: it keeps that link.
+      tx('visa-2', 'visa', '2026-10-03', 5000, 'PAYMENT', { transferId: 'elsewhere', categoryId: 'cc-payment' }),
+    ];
+    expect(freePartners(deleted, [...deleted, ...partners], categories)).toEqual([{ of: 'chq-1', id: 'visa-1', patch: { transferId: null, categoryId: null } }]);
+    expect(partnerIdsOutside([])).toEqual([]);
+  });
+
+  it('frees linked rows whose other side is gone, and only those', () => {
+    const linked = [
+      tx('a', 'chq', '2026-10-01', -5000, 'A', { transferId: 'b' }),
+      tx('b', 'sav', '2026-10-01', 5000, 'B', { transferId: 'a' }),
+      // Its other side is gone.
+      tx('c', 'visa', '2026-10-01', 7000, 'C', { transferId: 'deleted', categoryId: 'cc-payment', categoryBeforeTransfer: 'dining' }),
+      // Its other side is there but no longer links back (not loaded with the linked rows): left alone.
+      tx('d', 'visa', '2026-10-01', 7000, 'D', { transferId: 'unlinked' }),
+    ];
+    expect(partnerIdsOutside(linked)).toEqual(['deleted', 'unlinked']);
+    expect(freeDanglingLinks(linked, [tx('unlinked', 'chq', '2026-10-01', -7000)], categories)).toEqual([{ id: 'c', patch: { transferId: null, categoryId: 'dining' } }]);
   });
 });

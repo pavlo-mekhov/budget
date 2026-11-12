@@ -9,11 +9,11 @@ import { AccountEditor, groupColor } from '@/components/finance';
 import { ThemedText } from '@/components/themed-text';
 import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
-import { runningAccountJob, startAccountJob, useFinance, useImports } from '@/data/finance';
+import { runningAccountJob, startAccountJob, useFinance, useImports, useOwnNames, useRules } from '@/data/finance';
 import { discardSharedReceipt, keepSharedReceipt, takeSharedFiles, useSharedReceipt, type SharedFile } from '@/data/pwa';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
-import { applyMapping, buildTransactions, chooseMapping, columnLabels, detectInvertAmounts, findRemappedRows, importSignature, parseCsvText, type CsvMapping, type ParsedCsv } from '@/lib/csv';
+import { applyMapping, buildTransactions, chooseMapping, columnLabels, detectInvertAmounts, findRemappedRows, importSignature, type CsvMapping, type ParsedCsv } from '@/lib/csv';
 import { anchorPatch, storedBalanceCents } from '@/lib/balances';
 import { businessOf, rulesFor, toBusinessCategories, toPersonalCategories } from '@/lib/business';
 import { detectDateFormat, formatDay, type DateFormat } from '@/lib/dates';
@@ -24,7 +24,7 @@ import { accountFor, accountLast4, buildOfxTransactions, decodeBankFile, looksLi
 import { readPdfText } from '@/lib/pdf-text';
 import { pickSharedFile, receiptTypeOf } from '@/lib/pwa';
 import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
-import { ownNamesOf, type BalanceAnchor, type ImportBatch } from '@/lib/types';
+import { importProfileFits, type BalanceAnchor, type ImportBatch } from '@/lib/types';
 
 const MAX_BYTES = 5 * 1024 * 1024;
 const HISTORY_SHOWN = 5;
@@ -36,8 +36,9 @@ export default function ImportScreen() {
   const navigation = useNavigation<NavigationProp<{ import: { account?: string; shared?: string } }>>();
   const theme = useTheme();
   const { isCompact } = useBreakpoint();
-  const { accounts, accountsById, categories, categoriesById, profile, rules, store } = useFinance();
-  const ownNames = useMemo(() => ownNamesOf(profile), [profile]);
+  const { accounts, accountsById, categories, categoriesById, profile, store } = useFinance();
+  const rules = useRules();
+  const ownNames = useOwnNames();
   const imports = useImports();
   const [confirmDialog, confirm] = useConfirm();
   const [selectedAccountId, setAccountId] = useState<string | null>(params.account ?? accounts[0]?.id ?? null);
@@ -184,6 +185,7 @@ export default function ImportScreen() {
         setAutoPicked(picked);
         return;
       }
+      const { parseCsvText } = await import('@/lib/csv-text');
       const p = parseCsvText(text);
       if (p.rows.length === 0) return setError('That file is empty.');
       if (p.columnCount < 2) return setError('That doesn’t look like a CSV or OFX file with transactions. Check the export format.');
@@ -438,8 +440,8 @@ export default function ImportScreen() {
       await Promise.all([...statementRows].map(([id, rowId]) => store.updateTransaction(id, { statementRowId: rowId })));
       if (patch) {
         if (Object.keys(patch).length) await store.updateAccount(accountId, patch);
-      } else if (mapping && signature) {
-        // The next file of this layout starts from these settings.
+      } else if (mapping && signature && importProfileFits({ signature, mapping })) {
+        // The next file of this layout starts from these settings (unless its header is too long to keep).
         await store.updateAccount(accountId, { importProfile: { signature, mapping } });
       }
       setResult({ ...added, remapped: remapped.size, crossFormat: crossFormat.size, rekeyed: [...(reused?.rekeyed ?? [])].filter((id) => !crossFormat.has(id)).length });
@@ -464,7 +466,7 @@ export default function ImportScreen() {
       title: 'Undo this import?',
       message:
         `This deletes the ${plural(batch.count, 'transaction')} that ${batch.fileName} added to ${accountName}, including any you’ve ` +
-        'edited since (category, notes, date or amount). Transactions that were already there before this import stay. ' +
+        'edited since (category, notes, date or amount), and any receipts attached to them. Transactions that were already there before this import stay. ' +
         (batch.accountChange ? `It also puts back the balance or account number it changed on ${accountName}, unless they’ve changed since. ` : '') +
         'This can’t be undone.',
       confirmLabel: `Delete ${plural(batch.count, 'transaction')}`,

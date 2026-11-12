@@ -5,9 +5,10 @@ import type { ReceiptTaxes } from '@/lib/hst';
 import { sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
 import { accountRestore, importRecord, statementRowsToClear } from '@/lib/imports';
 import { assertRowId } from '@/lib/splits';
-import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
+import { freePartners, SIDE_TAKEN } from '@/lib/transfers';
+import { MAX_NAME_LENGTH, type Account, type Category, type DateRange, type ImportBatch, type Invoice, type InvoicePayment, type Profile, type Rule, type Transaction } from '@/lib/types';
 
-import type { FinanceStore } from './store';
+import type { FinanceStore, TransactionPatch } from './store';
 
 interface State {
   profile: Profile | null;
@@ -86,12 +87,22 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
     };
   }
 
+  /**
+   * The transactions left once `gone` are deleted, with the other sides linked to them freed as unlinking
+   * frees them (freePartners), as the Firestore store does.
+   */
+  function withoutRows(gone: (t: Transaction) => boolean): Transaction[] {
+    const deleted = state.transactions.filter(gone);
+    const freed = new Map(freePartners(deleted, state.transactions, state.categories).map((f) => [f.id, f.patch]));
+    return state.transactions.flatMap((t) => (gone(t) ? [] : [freed.has(t.id) ? { ...t, ...freed.get(t.id) } : t]));
+  }
+
   return {
     async ensureSetup(displayName) {
       if (state.profile) return;
       const seeded = seed();
       commit({
-        profile: { displayName, monthlyIncomeCents: null, targets: DEFAULT_TARGETS, createdAt: Date.now() },
+        profile: { displayName: displayName.slice(0, MAX_NAME_LENGTH), monthlyIncomeCents: null, targets: DEFAULT_TARGETS, createdAt: Date.now() },
         imports: [],
         ...seeded,
         categories: seeded.categories.length ? seeded.categories : defaultCategories(),
@@ -119,6 +130,9 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
       const wanted = new Set(ids);
       return state.transactions.filter((t) => wanted.has(t.id));
     },
+    async getLinkedTransactions() {
+      return state.transactions.filter((t) => t.transferId);
+    },
 
     async updateProfile(patch) {
       if (state.profile) commit({ ...state, profile: { ...state.profile, ...patch } });
@@ -140,7 +154,7 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
       commit({
         ...state,
         accounts: state.accounts.filter((a) => a.id !== id),
-        transactions: state.transactions.filter((t) => t.accountId !== id),
+        transactions: withoutRows((t) => t.accountId === id),
         imports: state.imports.filter((b) => b.accountId !== id),
       });
     },
@@ -194,19 +208,33 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
       });
       // The added transfer sides it found to be its rows aren't those rows any more.
       const clear = new Set(record ? statementRowsToClear(record, state.transactions) : []);
-      const transactions = state.transactions
-        .filter((t) => t.importId !== id)
-        .map((t) => {
-          if (!clear.has(t.id)) return t;
-          const cleared = { ...t };
-          delete cleared.statementRowId;
-          return cleared;
-        });
+      const transactions = withoutRows((t) => t.importId === id).map((t) => {
+        if (!clear.has(t.id)) return t;
+        const cleared = { ...t };
+        delete cleared.statementRowId;
+        return cleared;
+      });
       commit({ ...state, accounts, transactions, imports: state.imports.filter((b) => b.id !== id) });
     },
     async updateTransaction(id, patch) {
       assertRowId(id);
       commit({ ...state, transactions: state.transactions.map((t) => (t.id === id ? { ...t, ...patch } : t)) });
+    },
+    async updateTransactions(writes) {
+      writes.forEach((w) => assertRowId(w.id));
+      // In order, so a later patch to the same row wins, as with separate writes.
+      const patches = new Map<string, TransactionPatch>();
+      for (const { id, patch } of writes) patches.set(id, { ...patches.get(id), ...patch });
+      commit({ ...state, transactions: state.transactions.map((t) => (patches.has(t.id) ? { ...t, ...patches.get(t.id) } : t)) });
+    },
+    async addTransferSide(side, original) {
+      assertRowId(original.id);
+      const existing = state.transactions.find((t) => t.id === side.id);
+      if (existing?.transferId && existing.transferId !== side.transferId) throw new Error(SIDE_TAKEN);
+      const transactions = existing
+        ? state.transactions.map((t) => (t.id === side.id ? { ...t, transferId: side.transferId } : t))
+        : [...state.transactions, { ...side, createdAt: Date.now() }];
+      commit({ ...state, transactions: transactions.map((t) => (t.id === original.id ? { ...t, ...original.patch } : t)) });
     },
     async recategorize(ids, categoryId) {
       ids.forEach(assertRowId);
@@ -258,6 +286,16 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
       const byId = new Map((state.receiptLog ?? []).map((e) => [e.id, e]));
       for (const e of entries) byId.set(e.id, e);
       commit({ ...state, receiptLog: [...byId.values()] });
+    },
+
+    async exportMyData() {
+      return JSON.stringify({ exportedAt: new Date().toISOString(), demo: true, ...state }, null, 2);
+    },
+    async deleteMyData() {
+      clearDemoData();
+      // Not commit: that would save the emptied state again. The app exits the demo next (useAuth's deleteMyData).
+      state = { profile: null, accounts: [], categories: [], rules: [], transactions: [], imports: [] };
+      queueMicrotask(() => listeners.forEach((l) => l()));
     },
   };
 }

@@ -7,10 +7,10 @@ import {
   detectMapping,
   findRemappedRows,
   importSignature,
-  parseCsvText,
   remapLookupDates,
   type CsvMapping,
 } from '../csv';
+import { parseCsvText } from '../csv-text';
 import { monthRange } from '../dates';
 import { defaultCategories } from '../defaults';
 import { decodeBankFile, lossyUtf8Text } from '../ofx';
