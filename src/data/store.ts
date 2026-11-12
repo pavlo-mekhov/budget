@@ -34,6 +34,8 @@ export interface FinanceStore {
   watchTransactions(range: DateRange, cb: (transactions: Transaction[]) => void): Unsubscribe;
   /** One-off read of the transactions dated on any of these days, in every account. */
   getTransactionsOn(dates: string[]): Promise<Transaction[]>;
+  /** One-off read of the transactions with these IDs, whatever their date (one may have been edited since). */
+  getTransactionsById(ids: string[]): Promise<Transaction[]>;
 
   updateProfile(patch: Partial<Profile>): Promise<void>;
 

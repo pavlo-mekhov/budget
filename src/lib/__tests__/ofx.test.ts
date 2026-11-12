@@ -4,9 +4,10 @@ import { join } from 'path';
 import { anchorPatch, editedBalanceCents, editedBalanceToSave, editedBalanceUpdatedAt, storedBalanceCents } from '../balances';
 import { defaultCategories } from '../defaults';
 import { stableHash } from '../hash';
-import { findCrossFormatRows } from '../imports';
+import { crossFormatLookupDates, findCrossFormatRows } from '../imports';
 import { centsToInput, parseUserMoney } from '../money';
-import { accountFor, accountLast4, buildOfxTransactions, decodeBankFile, looksLikeOfx, parseOfx, parseOfxDate, type OfxStatement } from '../ofx';
+import { accountFor, accountLast4, buildOfxTransactions, decodeBankFile, looksLikeOfx, parseOfx, parseOfxDate, rekeyReusedFitIds, type OfxStatement } from '../ofx';
+import { MAX_TRANSFER_DAYS } from '../transfers';
 import type { NewTransaction, Transaction } from '../types';
 
 const fixture = (name: string) => readFileSync(join(__dirname, 'fixtures', name), 'utf8');
@@ -297,5 +298,85 @@ describe('findCrossFormatRows', () => {
   it('leaves rows whose own ID is stored to the ID check', () => {
     const stored = [row('o1', 'ofx', '2026-09-30', -6000), row('c1', 'csv', '2026-09-30', -6000)];
     expect(findCrossFormatRows(incoming([row('c1', 'csv', '2026-09-30', -6000)]), stored).size).toBe(0);
+  });
+
+  it('pairs the other side of a transfer added here with the statement’s row a few days off, closest first, one for one', () => {
+    // Added on the day the money left chequing; Neo's statement shows it the next day.
+    const added = row('x1', 'transfer', '2026-10-31', 50000, 'neo');
+    expect(findCrossFormatRows(incoming([row('p1', 'pdf', '2026-11-01', 50000, 'neo')]), [added])).toEqual(new Set(['p1']));
+    // Two equal transfers: each statement row pairs with the nearest one left, and a third is new.
+    const stored = [added, row('x2', 'transfer', '2026-11-03', 50000, 'neo')];
+    const file = incoming([row('p1', 'pdf', '2026-11-01', 50000, 'neo'), row('p2', 'pdf', '2026-11-04', 50000, 'neo'), row('p3', 'pdf', '2026-11-05', 50000, 'neo')]);
+    expect(findCrossFormatRows(file, stored)).toEqual(new Set(['p1', 'p2']));
+    // The same day wins.
+    const exact = incoming([row('p1', 'pdf', '2026-11-02', 50000, 'neo'), row('p2', 'pdf', '2026-11-03', 50000, 'neo')]);
+    expect(findCrossFormatRows(exact, [row('x2', 'transfer', '2026-11-03', 50000, 'neo')])).toEqual(new Set(['p2']));
+  });
+
+  it('pairs a transfer side only within MAX_TRANSFER_DAYS, and another format’s row only on the same day', () => {
+    const file = incoming([row('p1', 'pdf', '2026-11-06', 50000, 'neo'), row('p2', 'pdf', '2026-11-01', -2500, 'neo')]);
+    const stored = [row('x1', 'transfer', '2026-11-01', 50000, 'neo'), row('c1', 'csv', '2026-10-31', -2500, 'neo')];
+    expect(findCrossFormatRows(file, stored).size).toBe(0);
+    expect(findCrossFormatRows(incoming([row('p1', 'pdf', '2026-11-05', 50000, 'neo')]), stored)).toEqual(new Set(['p1']));
+    expect(findCrossFormatRows(incoming([row('p1', 'pdf', '2026-11-01', 50000, 'chq')]), stored).size).toBe(0);
+  });
+});
+
+describe('crossFormatLookupDates', () => {
+  it('is every day in the file and MAX_TRANSFER_DAYS either side, once', () => {
+    const days = crossFormatLookupDates([{ date: '2026-11-01' }, { date: '2026-11-02' }, { date: '2026-11-01' }]);
+    expect(days).toHaveLength(2 * MAX_TRANSFER_DAYS + 2);
+    expect(new Set(days).size).toBe(days.length);
+    expect(days).toEqual(expect.arrayContaining(['2026-10-28', '2026-11-01', '2026-11-02', '2026-11-06']));
+    expect(days).not.toContain('2026-10-27');
+    expect(days).not.toContain('2026-11-07');
+  });
+});
+
+describe('rekeyReusedFitIds', () => {
+  const file = (...rows: [string, string, string][]) =>
+    buildOfxTransactions(
+      parseOfx(`<OFX><STMTRS><BANKACCTFROM><ACCTID>1234</BANKACCTFROM>${rows.map(([d, amt, name]) => `<STMTTRN><DTPOSTED>${d}<TRNAMT>${amt}<FITID>1<NAME>${name}</STMTTRN>`).join('')}</STMTRS></OFX>`)[0],
+      'chq',
+      [],
+      validIds,
+      false
+    );
+  const stored = (t: NewTransaction, patch: Partial<Transaction> = {}): Transaction => ({ ...t, createdAt: 0, ...patch });
+
+  it('gives a new row a new ID when the bank reused its FITID from an earlier file', () => {
+    const a = file(['20261001', '-12.34', 'COFFEE']);
+    const b = file(['20261002', '-99.99', 'HARDWARE STORE']);
+    // The bug: both get the plain FITID key, so B's row looked already imported.
+    expect(b.transactions[0].id).toBe(a.transactions[0].id);
+    const { transactions, rekeyed } = rekeyReusedFitIds(b.transactions, b.reuseIds, [stored(a.transactions[0])]);
+    expect(rekeyed).toEqual(new Set([`ofx-${stableHash('chq|1|2026-10-02|-9999')}`]));
+    expect(transactions[0]).toEqual({ ...b.transactions[0], id: `ofx-${stableHash('chq|1|2026-10-02|-9999')}` });
+    // The ID a FITID repeated in one file gets, so the same row in a later file is known.
+    expect(transactions[0].id).toBe(file(['20261002', '-99.99', 'HARDWARE STORE'], ['20261005', '-1.00', 'X']).transactions[0].id);
+    // File B imported again: the same new ID, so the ID check skips it, and it isn't reported again.
+    const again = rekeyReusedFitIds(b.transactions, b.reuseIds, [stored(a.transactions[0]), stored(transactions[0])]);
+    expect(again).toEqual({ transactions, rekeyed: new Set() });
+  });
+
+  it('keeps the ID of the same row downloaded again, signs flipped, or edited by the user since', () => {
+    const a = file(['20261001', '-12.34', 'COFFEE']);
+    const same = (s: Transaction) => rekeyReusedFitIds(a.transactions, a.reuseIds, [s]);
+    expect(same(stored(a.transactions[0]))).toEqual({ transactions: a.transactions, rekeyed: new Set() });
+    expect(same(stored(a.transactions[0], { amountCents: 1234 })).rekeyed.size).toBe(0);
+    // Its date moved a few days, or its amount changed, with the bank's description kept.
+    expect(same(stored(a.transactions[0], { date: '2026-10-04' })).rekeyed.size).toBe(0);
+    expect(same(stored(a.transactions[0], { amountCents: -1500 })).rekeyed.size).toBe(0);
+    // A month apart is another charge, even from the same merchant for the same amount.
+    expect(same(stored(a.transactions[0], { date: '2026-09-01' })).rekeyed.size).toBe(1);
+    // Nothing stored with that ID: nothing to do.
+    expect(rekeyReusedFitIds(a.transactions, a.reuseIds, []).rekeyed.size).toBe(0);
+  });
+
+  it('leaves a FITID repeated in the file alone: its rows carry their date and amount already', () => {
+    const twice = file(['20261001', '-12.34', 'COFFEE'], ['20261002', '-99.99', 'HARDWARE STORE']);
+    expect(twice.reuseIds.size).toBe(0);
+    const other = stored({ ...twice.transactions[0], date: '2026-08-01', description: 'OTHER' });
+    expect(rekeyReusedFitIds(twice.transactions, twice.reuseIds, [other]).rekeyed.size).toBe(0);
   });
 });

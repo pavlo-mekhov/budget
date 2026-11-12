@@ -59,6 +59,16 @@ describe('memory store imports', () => {
     expect(stamps).toEqual([['a', undefined], ['b', res.importId], ['c', res.importId]]);
   });
 
+  it('reads rows by ID whatever their date, as the import does to find a FITID used before', async () => {
+    const { store } = await setup();
+    await store.addTransactions([tx('a'), tx('b', '2026-03-01')]);
+    await store.updateTransaction('a', { date: '2026-11-30' });
+    expect((await store.getTransactionsById(['a', 'b', 'missing'])).map((t) => [t.id, t.date]).sort()).toEqual([
+      ['a', '2026-11-30'],
+      ['b', '2026-03-01'],
+    ]);
+  });
+
   it('records nothing when every row was already there', async () => {
     const { store, imports } = await setup();
     await store.addTransactions([tx('a')], batch('one.csv'));

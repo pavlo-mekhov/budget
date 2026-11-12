@@ -235,6 +235,11 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       const snaps = await Promise.all(chunked(dates, IN_LIMIT).map((chunk) => getDocsOnline(query(col('transactions'), where('date', 'in', chunk)))));
       return snaps.flatMap((s) => s.docs.map((d) => fromDoc<Transaction>(d)));
     },
+    async getTransactionsById(ids) {
+      // The same online lookup addTransactions does to skip the IDs already there.
+      const snaps = await Promise.all(chunked(ids, IN_LIMIT).map((chunk) => getDocsOnline(query(col('transactions'), where(documentId(), 'in', chunk)))));
+      return snaps.flatMap((s) => s.docs.map((d) => fromDoc<Transaction>(d)));
+    },
 
     async updateProfile(patch) {
       inBackground(setDoc(userRef, clean(patch), { merge: true }), 'save your settings');

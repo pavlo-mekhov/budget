@@ -1,3 +1,5 @@
+import { addDays, daysBetween } from './dates';
+import { MAX_TRANSFER_DAYS } from './transfers';
 import {
   MAX_FILE_NAME_LENGTH,
   type Account,
@@ -92,19 +94,56 @@ const IMPORTED: ReadonlySet<Transaction['source']> = new Set(['csv', 'ofx', 'pdf
  * descriptions differ between formats, so they aren't compared. Each stored row pairs once, so two
  * equal coffees in the file skip only as many as were imported before. Rows whose own ID is already
  * stored are left to the ID check.
+ *
+ * The other side of a transfer added here (source 'transfer') has the date of the side it was added
+ * from, and the statement can show the money arriving a day or few later, as findTransferPairs allows.
+ * So once same-day twins are paired, it also pairs with a row up to MAX_TRANSFER_DAYS away, the closest
+ * dates first. `stored` must then hold those days too (crossFormatLookupDates).
  */
 export function findCrossFormatRows(incoming: NewTransaction[], stored: Transaction[]): Set<string> {
   const key = (t: Pick<NewTransaction, 'accountId' | 'date' | 'amountCents'>) => `${t.accountId}|${t.date}|${t.amountCents}`;
   const storedIds = new Set(stored.map((s) => s.id));
-  const pool = new Map<string, number>();
+  const pool = new Map<string, Transaction[]>();
   const format = incoming[0]?.source;
-  for (const s of stored) if (IMPORTED.has(s.source) && s.source !== format) pool.set(key(s), (pool.get(key(s)) ?? 0) + 1);
+  // Added sides last, so a same-day twin uses up a file's row before one that could pair days away.
+  const candidates = stored.filter((s) => IMPORTED.has(s.source) && s.source !== format).sort((a, b) => Number(a.source === 'transfer') - Number(b.source === 'transfer'));
+  for (const s of candidates) pool.set(key(s), [...(pool.get(key(s)) ?? []), s]);
   const twins = new Set<string>();
+  const used = new Set<string>();
   for (const t of incoming) {
-    const left = pool.get(key(t)) ?? 0;
-    if (storedIds.has(t.id) || !left) continue;
-    pool.set(key(t), left - 1);
+    const left = pool.get(key(t));
+    if (storedIds.has(t.id) || !left?.length) continue;
+    used.add(left.shift()!.id);
+    twins.add(t.id);
+  }
+
+  const near: { t: NewTransaction; s: Transaction; days: number }[] = [];
+  for (const s of candidates) {
+    if (s.source !== 'transfer' || used.has(s.id)) continue;
+    for (const t of incoming) {
+      if (twins.has(t.id) || storedIds.has(t.id) || t.accountId !== s.accountId || t.amountCents !== s.amountCents) continue;
+      const days = Math.abs(daysBetween(s.date, t.date));
+      if (days <= MAX_TRANSFER_DAYS) near.push({ t, s, days });
+    }
+  }
+  near.sort((a, b) => a.days - b.days || a.t.date.localeCompare(b.t.date) || a.t.id.localeCompare(b.t.id) || a.s.id.localeCompare(b.s.id));
+  for (const { t, s } of near) {
+    if (twins.has(t.id) || used.has(s.id)) continue;
+    used.add(s.id);
     twins.add(t.id);
   }
   return twins;
+}
+
+/**
+ * The days to load stored transactions for before findCrossFormatRows (and findRemappedRows, whose days
+ * these include): every day in the file and MAX_TRANSFER_DAYS either side, where the other side of a
+ * transfer added here can be.
+ */
+export function crossFormatLookupDates(incoming: Pick<NewTransaction, 'date'>[]): string[] {
+  const days = new Set<string>();
+  for (const date of new Set(incoming.map((t) => t.date))) {
+    for (let d = -MAX_TRANSFER_DAYS; d <= MAX_TRANSFER_DAYS; d++) days.add(addDays(date, d));
+  }
+  return [...days];
 }

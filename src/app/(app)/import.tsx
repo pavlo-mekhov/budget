@@ -13,16 +13,17 @@ import { runningAccountJob, startAccountJob, useFinance, useImports } from '@/da
 import { discardSharedReceipt, keepSharedReceipt, takeSharedFiles, useSharedReceipt, type SharedFile } from '@/data/pwa';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
-import { applyMapping, buildTransactions, chooseMapping, columnLabels, detectInvertAmounts, findRemappedRows, importSignature, parseCsvText, remapLookupDates, type CsvMapping, type ParsedCsv } from '@/lib/csv';
+import { applyMapping, buildTransactions, chooseMapping, columnLabels, detectInvertAmounts, findRemappedRows, importSignature, parseCsvText, type CsvMapping, type ParsedCsv } from '@/lib/csv';
 import { anchorPatch, storedBalanceCents } from '@/lib/balances';
 import { businessOf, rulesFor, toBusinessCategories, toPersonalCategories } from '@/lib/business';
 import { detectDateFormat, formatDay, type DateFormat } from '@/lib/dates';
-import { accountChange, findCrossFormatRows } from '@/lib/imports';
+import { accountChange, crossFormatLookupDates, findCrossFormatRows } from '@/lib/imports';
 import { formatMoney } from '@/lib/money';
 import { buildPdfTransactions, looksLikePdf, NeoStatementError, parseNeoStatement, statementBalanceDate, type NeoStatement } from '@/lib/neo-pdf';
-import { accountFor, accountLast4, buildOfxTransactions, decodeBankFile, looksLikeOfx, lossyUtf8Text, parseOfx, type OfxStatement } from '@/lib/ofx';
+import { accountFor, accountLast4, buildOfxTransactions, decodeBankFile, looksLikeOfx, lossyUtf8Text, parseOfx, rekeyReusedFitIds, type OfxStatement } from '@/lib/ofx';
 import { readPdfText } from '@/lib/pdf-text';
 import { pickSharedFile, receiptTypeOf } from '@/lib/pwa';
+import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
 import { ownNamesOf, type BalanceAnchor, type ImportBatch } from '@/lib/types';
 
 const MAX_BYTES = 5 * 1024 * 1024;
@@ -59,7 +60,7 @@ export default function ImportScreen() {
   const [dragging, setDragging] = useState(false);
   // loadFile reads the file after awaiting the picker, so its `importing` can be stale by then.
   const importingRef = useRef(false);
-  const [result, setResult] = useState<{ added: number; skipped: number; remapped: number; crossFormat: number; importId: string | null } | null>(null);
+  const [result, setResult] = useState<{ added: number; skipped: number; remapped: number; crossFormat: number; rekeyed: number; importId: string | null } | null>(null);
   const [undoing, setUndoing] = useState<string | null>(null);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [showAllHistory, setShowAllHistory] = useState(false);
@@ -393,10 +394,18 @@ export default function ImportScreen() {
     setImporting(true);
     setError(null);
     try {
-      const stored = await store.getTransactionsOn(remapLookupDates(ready));
+      // The neighbouring days too: the other side of a transfer added here can be a few days off its statement row.
+      // And for OFX, the rows already under the file's IDs, whatever their date: a FITID the bank used before
+      // for another transaction gets the row's date and amount in its ID, rather than the row being dropped.
+      const [stored, sameIds] = await Promise.all([
+        store.getTransactionsOn(crossFormatLookupDates(ready)),
+        fromOfx ? store.getTransactionsById([...ready.map((t) => t.id), ...fromOfx.reuseIds.values()]) : [],
+      ]);
+      const reused = fromOfx ? rekeyReusedFitIds(ready, fromOfx.reuseIds, sameIds) : null;
+      const rows = reused?.transactions ?? ready;
       // Only CSV rows move with column settings; OFX IDs come from the bank, PDF ones from the printed rows.
-      const remapped = fromOfx || fromPdf ? new Set<string>() : findRemappedRows(ready, stored);
-      const crossFormat = findCrossFormatRows(ready.filter((t) => !remapped.has(t.id)), stored);
+      const remapped = fromOfx || fromPdf ? new Set<string>() : findRemappedRows(rows, stored);
+      const crossFormat = findCrossFormatRows(rows.filter((t) => !remapped.has(t.id)), stored);
       // The number picks this account for the next file; the balance is the statement's.
       const patch = fromOfx
         ? { ...(last4 && { accountNumberLast4: last4 }), ...(anchor && anchorPatch(account, anchor)) }
@@ -406,7 +415,7 @@ export default function ImportScreen() {
       // Kept on the import's record, so undoing it puts the account back as well.
       const change = patch && accountChange(account, patch);
       const added = await store.addTransactions(
-        ready.filter((t) => !remapped.has(t.id) && !crossFormat.has(t.id)),
+        rows.filter((t) => !remapped.has(t.id) && !crossFormat.has(t.id)),
         {
           accountId,
           format: fromOfx ? 'ofx' : fromPdf ? 'pdf' : 'csv',
@@ -429,7 +438,7 @@ export default function ImportScreen() {
         // The next file of this layout starts from these settings.
         await store.updateAccount(accountId, { importProfile: { signature, mapping } });
       }
-      setResult({ ...added, remapped: remapped.size, crossFormat: crossFormat.size });
+      setResult({ ...added, remapped: remapped.size, crossFormat: crossFormat.size, rekeyed: [...(reused?.rekeyed ?? [])].filter((id) => !crossFormat.has(id)).length });
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Import failed.');
     } finally {
@@ -784,13 +793,21 @@ export default function ImportScreen() {
                 <ThemedText type="small" themeColor="textSecondary">
                   {result.crossFormat === 1 ? '1 row matches a transaction' : `${result.crossFormat} rows match transactions`} already
                   imported into {account?.name ?? 'this account'} from another kind of file (CSV, OFX or PDF) on the same day for the same
-                  amount, so {result.crossFormat === 1 ? 'it was' : 'they were'} skipped, not added twice. If one was a real second
-                  transaction, add it by hand.
+                  amount, or the other side of a transfer added here up to {MAX_TRANSFER_DAYS} days off, so{' '}
+                  {result.crossFormat === 1 ? 'it was' : 'they were'} skipped, not added twice. If one was a real second transaction, add it
+                  by hand.
+                </ThemedText>
+              ) : null}
+              {result.rekeyed ? (
+                <ThemedText type="small" themeColor="textSecondary">
+                  The bank gave {result.rekeyed === 1 ? '1 row the ID of a different transaction' : `${result.rekeyed} rows the IDs of different transactions`} in
+                  a file imported before (another day or amount), so {result.rekeyed === 1 ? 'it was' : 'they were'} imported as new rather
+                  than skipped as already there. If one really is a duplicate, delete it.
                 </ThemedText>
               ) : null}
               <View style={styles.result}>
                 <Badge
-                  status={result.remapped || result.crossFormat ? 'warning' : 'good'}
+                  status={result.remapped || result.crossFormat || result.rekeyed ? 'warning' : 'good'}
                   label={`Imported ${result.added}${result.skipped ? ` · ${result.skipped} already there` : ''}${result.remapped + result.crossFormat ? ` · ${result.remapped + result.crossFormat} skipped` : ''}`}
                 />
                 <Button label="See transactions" variant="primary" onPress={() => router.navigate('/transactions')} />

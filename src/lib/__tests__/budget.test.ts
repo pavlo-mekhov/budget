@@ -59,7 +59,7 @@ describe('summarizeMonth', () => {
     expect(summarizeMonth(txs, categories, profile, '2026-10', 100000).incomeBasis).toBe('actual');
   });
 
-  it('averages income over months that had any', () => {
+  it('averages income over the months imported', () => {
     const history = [
       tx('2026-07-03', 245000, 'PAYROLL', 'salary'),
       tx('2026-07-17', 245000, 'PAYROLL', 'salary'),
@@ -69,6 +69,20 @@ describe('summarizeMonth', () => {
     ];
     expect(averageMonthlyIncome(history, categories, ['2026-08', '2026-07', '2026-06'])).toBe(612500);
     expect(averageMonthlyIncome([], categories, ['2026-08'])).toBeNull();
+  });
+
+  it('counts a month with rows but no income as zero, and skips only months not imported yet', () => {
+    const irregular = [
+      tx('2026-08-12', 600000, 'CLIENT PAYMENT', 'salary'),
+      tx('2026-09-04', -4500, 'LOBLAWS', 'groceries'),
+      tx('2026-10-15', -3000, 'RESTAURANT', 'dining'),
+    ];
+    // Planning November: $6,000 in August, nothing in September or October.
+    expect(averageMonthlyIncome(irregular, categories, ['2026-10', '2026-09', '2026-08'])).toBe(200000);
+    // July has no rows at all (before the first import), so it isn't a month of zero.
+    expect(averageMonthlyIncome(irregular, categories, ['2026-09', '2026-08', '2026-07'])).toBe(300000);
+    // Rows but no income in any of the months: zero expected, not unknown.
+    expect(averageMonthlyIncome(irregular.slice(1), categories, ['2026-10', '2026-09'])).toBe(0);
   });
 
   it('computes safe-to-spend with upcoming bills and days left', () => {
@@ -105,6 +119,26 @@ describe('recurring + upcoming', () => {
     expect(up.map((u) => [u.key, u.expectedDate])).toEqual([['NETFLIX COM', '2026-10-03']]);
     // Netflix was due on the 3rd; by the 10th we stop assuming it's coming.
     expect(upcomingCharges(r, '2026-10', '2026-10-10')).toEqual([]);
+  });
+
+  it('detects a bill paid either side of the month boundary', () => {
+    const rent = ['2026-06-30', '2026-07-31', '2026-09-01', '2026-10-01'].map((d) => tx(d, -200000, 'LANDLORD RENT PAP', 'housing'));
+    const [found] = detectRecurring(rent);
+    expect(found).toMatchObject({ key: 'LANDLORD RENT PAP', amountCents: 200000, dayOfMonth: 1 });
+    // Each payment counts for the month it's due in: June 30 paid July's, July 31 August's.
+    expect(found.months).toEqual(['2026-07', '2026-08', '2026-09', '2026-10']);
+    expect(upcomingCharges([found], '2026-11', '2026-11-01').map((u) => u.expectedDate)).toEqual(['2026-11-01']);
+    // Paid early on October 31: November's is in, so it isn't still to come.
+    const early = ['2026-07-01', '2026-08-01', '2026-09-01', '2026-10-01', '2026-10-31'].map((d) => tx(d, -200000, 'LANDLORD RENT PAP', 'housing'));
+    expect(detectRecurring(early)[0].months).toEqual(['2026-07', '2026-08', '2026-09', '2026-10', '2026-11']);
+    expect(upcomingCharges(detectRecurring(early), '2026-11', '2026-11-01')).toEqual([]);
+  });
+
+  it('detects a bill usually on the last day that sometimes slips into the next month', () => {
+    const phone = ['2026-06-30', '2026-08-01', '2026-08-31', '2026-09-30', '2026-11-01'].map((d) => tx(d, -6500, 'BELL MOBILITY', 'phone-internet'));
+    const [found] = detectRecurring(phone);
+    expect(found.dayOfMonth).toBe(31);
+    expect(found.months).toEqual(['2026-06', '2026-07', '2026-08', '2026-09', '2026-10']);
   });
 });
 

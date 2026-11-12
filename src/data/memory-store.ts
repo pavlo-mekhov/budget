@@ -109,6 +109,10 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
       const days = new Set(dates);
       return state.transactions.filter((t) => days.has(t.date));
     },
+    async getTransactionsById(ids) {
+      const wanted = new Set(ids);
+      return state.transactions.filter((t) => wanted.has(t.id));
+    },
 
     async updateProfile(patch) {
       if (state.profile) commit({ ...state, profile: { ...state.profile, ...patch } });

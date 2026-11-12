@@ -116,13 +116,16 @@ export function summarizeMonth(
 }
 
 /**
- * Average income over previous months that had any income, or null if none.
+ * Average income over previous months, or null if none of them has any rows.
  * Biweekly pay means some months get three cheques, so averaging beats
- * guessing from a single month.
+ * guessing from a single month. A month with rows but no income counts as
+ * zero, so irregular income isn't budgeted as if every month were a good
+ * one; only a month with no rows at all (not imported yet) is left out.
  */
 export function averageMonthlyIncome(transactions: Transaction[], categories: Category[], months: string[]): number | null {
   const noTargets = { monthlyIncomeCents: null, targets: { needs: 0, wants: 0, savings: 0 } };
-  const incomes = months.map((m) => summarizeMonth(transactions, categories, noTargets, m).incomeCents).filter((c) => c > 0);
+  const imported = new Set(transactions.map((t) => monthKey(t.date)));
+  const incomes = months.filter((m) => imported.has(m)).map((m) => summarizeMonth(transactions, categories, noTargets, m).incomeCents);
   if (!incomes.length) return null;
   return Math.round(incomes.reduce((a, b) => a + b, 0) / incomes.length);
 }
