@@ -32,7 +32,7 @@ import { webhookUrl } from '@/lib/invoice-sync';
 import { isValidEntry, sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
 import { parseReceiptResult, parseSavedReceipt, receiptErrorMessage } from '@/lib/receipts';
 import { assertRowId } from '@/lib/splits';
-import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
+import { MAX_NAME_LENGTH, type Account, type Category, type DateRange, type ImportBatch, type Invoice, type InvoicePayment, type Profile, type Rule, type Transaction } from '@/lib/types';
 import { rejectedWriteMessage } from '@/lib/write-errors';
 
 import type { FinanceStore } from './store';
@@ -202,7 +202,8 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       const snap = await getDoc(userRef);
       if (snap.exists()) return;
       const batch = writeBatch(db);
-      const profile: Profile = { displayName, monthlyIncomeCents: null, targets: DEFAULT_TARGETS, createdAt: Date.now() };
+      // Clipped: a provider's name (or an email's) can be longer than firestore.rules takes.
+      const profile: Profile = { displayName: displayName.slice(0, MAX_NAME_LENGTH), monthlyIncomeCents: null, targets: DEFAULT_TARGETS, createdAt: Date.now() };
       batch.set(userRef, profile);
       for (const c of defaultCategories()) {
         const { id, ...data } = c;

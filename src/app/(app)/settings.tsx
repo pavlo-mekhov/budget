@@ -20,7 +20,7 @@ import { randomId } from '@/lib/hash';
 import { defaultHstFor, QUICK_RATE_PERMILLE } from '@/lib/hst';
 import { OPEN_QUESTIONS } from '@/lib/open-questions';
 import { DEFAULT_TAX_SET_ASIDE_PERCENT, setAsidePercent } from '@/lib/tax-reserve';
-import { MAX_BUSINESSES, type Business, type Category, type CategoryGroup, type HstRegistration, type HstTreatment } from '@/lib/types';
+import { MAX_BUSINESSES, MAX_NAME_LENGTH, ownNamesProblem, type Business, type Category, type CategoryGroup, type HstRegistration, type HstTreatment } from '@/lib/types';
 
 export default function SettingsScreen() {
   const { mode, signOut } = useAuth();
@@ -52,11 +52,12 @@ function ProfileCard() {
   const { profile, store } = useFinance();
   const [name, setName] = useState(profile?.displayName ?? '');
   const [otherNames, setOtherNames] = useState((profile?.ownNames ?? []).join(', '));
+  const namesProblem = ownNamesProblem(splitNames(otherNames));
 
   return (
     <Card title="Profile">
       <View style={styles.inline}>
-        <TextField label="Your name" value={name} onChangeText={setName} style={{ flexGrow: 1, flexBasis: 220 }} />
+        <TextField label="Your name" value={name} onChangeText={setName} maxLength={MAX_NAME_LENGTH} style={{ flexGrow: 1, flexBasis: 220 }} />
         <Button
           label="Save"
           disabled={name.trim() === (profile?.displayName ?? '')}
@@ -69,12 +70,13 @@ function ProfileCard() {
           value={otherNames}
           onChangeText={setOtherNames}
           placeholder="e.g. your legal name"
+          error={namesProblem}
           hint="Separate them with commas. An e-Transfer to or from any of your names counts as a transfer, not income or spending. Add a business under Businesses instead, so the pay you take from it counts as income."
           style={{ flexGrow: 1, flexBasis: 220 }}
         />
         <Button
           label="Save"
-          disabled={splitNames(otherNames).join('|') === (profile?.ownNames ?? []).join('|')}
+          disabled={!!namesProblem || splitNames(otherNames).join('|') === (profile?.ownNames ?? []).join('|')}
           onPress={() => store.updateProfile({ ownNames: splitNames(otherNames) })}
         />
       </View>
@@ -345,7 +347,7 @@ function BusinessForm({ business, visible, onClose, onSave, onDelete }: { busine
           </>
         )
       }>
-      <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Mekhov Consulting" />
+      <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Mekhov Consulting" maxLength={MAX_NAME_LENGTH} />
       <InlineError message={error} />
     </Sheet>
   );
@@ -488,7 +490,7 @@ function CategoryForm({ category, visible, nextOrder, onClose, onDelete }: Categ
           </>
         )
       }>
-      <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Pet care" autoFocus />
+      <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Pet care" autoFocus maxLength={MAX_NAME_LENGTH} />
       <ChipGroup label="Group" options={GROUP_ORDER.map((g) => ({ value: g, label: GROUP_LABELS[g] }))} value={group} onChange={setGroup} />
       {group === 'business' ? (
         <>

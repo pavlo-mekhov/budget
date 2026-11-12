@@ -15,6 +15,7 @@ With no Firebase config, the sign-in screen offers **demo mode**: four months of
 
 ```bash
 npm test             # unit tests for money, dates, CSV import, categorizing, budget math
+npm run test:rules   # firestore.rules and storage.rules against the emulators (needs Java 21)
 npm run typecheck
 npm run lint
 ```
@@ -152,7 +153,7 @@ Deploy the function with `firebase deploy --only functions:invoiceWebhook,firest
 
 ### Deploys
 
-Merging a PR into `main` deploys automatically ([.github/workflows/deploy.yml](.github/workflows/deploy.yml)). The workflow builds the web app, publishes it to <https://mekhov-budget.web.app>, and deploys the Firestore rules and indexes. Every PR runs lint, typecheck, tests and a web build first.
+Merging a PR into `main` deploys automatically ([.github/workflows/deploy.yml](.github/workflows/deploy.yml)). The workflow builds the web app, publishes it to <https://mekhov-budget.web.app>, and deploys the Firestore rules and indexes. Every PR runs lint, typecheck, tests and a web build first, and the security rules' tests (tests/rules) against the emulators; the deploy waits for them.
 
 The workflow reads the `EXPO_PUBLIC_FIREBASE_*` values from GitHub repository variables (`gh variable set -f .env`). It deploys with the `github-deploy` service account, whose JSON key is stored in the `FIREBASE_SERVICE_ACCOUNT` secret.
 

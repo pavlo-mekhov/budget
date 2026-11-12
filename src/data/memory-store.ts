@@ -5,7 +5,7 @@ import type { ReceiptTaxes } from '@/lib/hst';
 import { sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
 import { accountRestore, importRecord } from '@/lib/imports';
 import { assertRowId } from '@/lib/splits';
-import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
+import { MAX_NAME_LENGTH, type Account, type Category, type DateRange, type ImportBatch, type Invoice, type InvoicePayment, type Profile, type Rule, type Transaction } from '@/lib/types';
 
 import type { FinanceStore } from './store';
 
@@ -85,7 +85,7 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
       if (state.profile) return;
       const seeded = seed();
       commit({
-        profile: { displayName, monthlyIncomeCents: null, targets: DEFAULT_TARGETS, createdAt: Date.now() },
+        profile: { displayName: displayName.slice(0, MAX_NAME_LENGTH), monthlyIncomeCents: null, targets: DEFAULT_TARGETS, createdAt: Date.now() },
         imports: [],
         ...seeded,
         categories: seeded.categories.length ? seeded.categories : defaultCategories(),

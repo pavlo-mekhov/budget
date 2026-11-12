@@ -1,0 +1,81 @@
+/**
+ * storage.rules against the Storage emulator, with the Firestore one beside it for the receiptReaders check
+ * (`npm run test:rules`).
+ */
+import { readFileSync } from 'fs';
+import { resolve } from 'path';
+
+import { assertFails, assertSucceeds, initializeTestEnvironment, type RulesTestEnvironment } from '@firebase/rules-unit-testing';
+import { doc, setDoc } from 'firebase/firestore';
+import { deleteObject, getBytes, ref, uploadBytes, type FirebaseStorage } from 'firebase/storage';
+
+let env: RulesTestEnvironment;
+
+const UID = 'alice';
+const OTHER = 'mallory';
+const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0]);
+
+const receipt = (storage: FirebaseStorage, uid = UID, id = 'r1') => ref(storage, `users/${uid}/receipts/${id}`);
+
+async function allowReceipts(uid: string) {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await setDoc(doc(ctx.firestore(), `receiptReaders/${uid}`), {});
+  });
+}
+
+beforeAll(async () => {
+  env = await initializeTestEnvironment({
+    projectId: 'demo-budget',
+    firestore: { rules: readFileSync(resolve(__dirname, '../../firestore.rules'), 'utf8') },
+    storage: { rules: readFileSync(resolve(__dirname, '../../storage.rules'), 'utf8') },
+  });
+});
+
+beforeEach(async () => {
+  await env.clearFirestore();
+  await env.clearStorage();
+});
+
+afterAll(async () => {
+  await env.cleanup();
+});
+
+test('a receipt reader uploads a photo or a PDF of a receipt, then reads and deletes it', async () => {
+  await allowReceipts(UID);
+  const storage = env.authenticatedContext(UID).storage();
+  await assertSucceeds(uploadBytes(receipt(storage), JPEG, { contentType: 'image/jpeg' }));
+  await assertSucceeds(uploadBytes(receipt(storage, UID, 'r2'), JPEG, { contentType: 'application/pdf' }));
+  await assertSucceeds(getBytes(receipt(storage)));
+  await assertSucceeds(deleteObject(receipt(storage)));
+});
+
+test('without a receiptReaders document, nobody can upload (sign-up is open)', async () => {
+  const storage = env.authenticatedContext(UID).storage();
+  await assertFails(uploadBytes(receipt(storage), JPEG, { contentType: 'image/jpeg' }));
+});
+
+test('a receipt reader can’t upload another type of file', async () => {
+  await allowReceipts(UID);
+  const storage = env.authenticatedContext(UID).storage();
+  await assertFails(uploadBytes(receipt(storage), JPEG, { contentType: 'text/html' }));
+  await assertFails(uploadBytes(receipt(storage), JPEG, { contentType: 'image/heic' }));
+  await assertSucceeds(uploadBytes(receipt(storage), JPEG, { contentType: 'image/png' }));
+});
+
+test('a file over 10 MB is refused', async () => {
+  await allowReceipts(UID);
+  const storage = env.authenticatedContext(UID).storage();
+  await assertFails(uploadBytes(receipt(storage), new Uint8Array(10 * 1024 * 1024), { contentType: 'image/jpeg' }));
+});
+
+test('nobody else reads, writes or deletes a user’s receipts, nor anything outside them', async () => {
+  await allowReceipts(UID);
+  await allowReceipts(OTHER);
+  await assertSucceeds(uploadBytes(receipt(env.authenticatedContext(UID).storage()), JPEG, { contentType: 'image/jpeg' }));
+  const other = env.authenticatedContext(OTHER).storage();
+  await assertFails(getBytes(receipt(other)));
+  await assertFails(deleteObject(receipt(other)));
+  await assertFails(uploadBytes(receipt(other, UID, 'r2'), JPEG, { contentType: 'image/jpeg' }));
+  await assertFails(getBytes(receipt(env.unauthenticatedContext().storage())));
+  await assertFails(uploadBytes(ref(env.authenticatedContext(UID).storage(), `users/${UID}/other/x`), JPEG, { contentType: 'image/jpeg' }));
+});
