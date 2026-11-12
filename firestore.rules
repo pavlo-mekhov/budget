@@ -1,7 +1,9 @@
 rules_version = '2';
 
 // Every user's data lives under users/{uid}. Only that signed-in user can
-// read or write it. Everything else is denied by default.
+// read or write it. A business can also be a space of its own, businesses/{b}
+// (shared businesses), open to its members as far as their role allows.
+// Everything else is denied by default.
 service cloud.firestore {
   match /databases/{database}/documents {
     function isOwner(uid) {
@@ -19,6 +21,7 @@ service cloud.firestore {
         && (data.get('categoryId', null) == null || data.categoryId is string)
         && (data.get('importId', null) == null || data.importId is string)
         && (data.get('transferId', null) == null || data.transferId is string)
+        && (data.get('transferOwner', null) == null || data.transferOwner is string)
         && (data.get('businessId', null) == null || data.businessId is string)
         && (data.get('receiptId', null) == null || data.receiptId is string)
         && (!('splits' in data) || (data.splits is list && data.splits.size() <= 20))
@@ -206,6 +209,11 @@ service cloud.firestore {
 
       // users/{uid}/meta/* (the readReceipt function's daily count) has no rule on purpose: only the
       // function, with admin access, reads or writes it. The rule above covers the users/{uid} document only.
+      // The one exception: the shared-business migration's progress, which the app shows (and pauses on) while it
+      // runs. The user can read it, never write it.
+      match /meta/{docId} {
+        allow get: if isOwner(uid) && docId == 'migration';
+      }
 
       // A receipt's file and what was read off it. The readReceipt function writes the status and result:
       // the app can't update a receipt, so it can't set one back to 'pending' to have it read again.
@@ -250,6 +258,116 @@ service cloud.firestore {
       match /imports/{importId} {
         allow read, delete: if isOwner(uid);
         allow create: if isOwner(uid) && isValidImport(request.resource.data);
+      }
+    }
+
+    // ---- Shared businesses (README, "Shared businesses") ----
+    // A business's space, businesses/{b}, holds the same collections as a user's. Its document lists its members,
+    // each with a role: 'owner' (everything), 'editor' (the app's "Bookkeeper": its money, accounts and imports, not
+    // its settings, categories or members) or 'viewer' (the "Accountant": reads only). Who's a member, and the
+    // document's owner and status, change only through the Cloud Functions (createBusiness, the migration, …).
+    //
+    // The role is read from the business document with get(): the same document for every write in a request, so
+    // an import of hundreds of rows costs one read, and it depends only on the business and the caller, so a query
+    // over a date range is allowed or refused as a whole.
+    function bizRole(b) {
+      return get(/databases/$(database)/documents/businesses/$(b)).data.members.get(request.auth.uid, {}).get('role', '');
+    }
+    function canView(b) {
+      return request.auth != null && bizRole(b) in ['owner', 'editor', 'viewer'];
+    }
+    function canEdit(b) {
+      return request.auth != null && bizRole(b) in ['owner', 'editor'];
+    }
+    function isBizOwner(b) {
+      return request.auth != null && bizRole(b) == 'owner';
+    }
+
+    match /businesses/{b} {
+      // A member reads it; listing needs the query to ask only for theirs (where memberUids array-contains uid).
+      allow get: if request.auth != null && resource.data.members.get(request.auth.uid, {}).get('role', '') != '';
+      allow list: if request.auth != null && request.auth.uid in resource.data.memberUids;
+      // The owner changes its settings (the same checks as the profile's businesses and registration); a bookkeeper
+      // only the payment checks dismissed on the Invoices screen. Nobody changes the members, owner or status here.
+      allow update: if request.auth != null && (
+        (resource.data.ownerUid == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['name', 'revenueBasis', 'revenueBasisFrom', 'hst', 'webhookSecretAt', 'dismissedPaymentChecks', 'ownerName', 'ownerNames'])
+          && request.resource.data.name is string && request.resource.data.name.size() >= 1 && request.resource.data.name.size() <= 100
+          && isValidBusiness(request.resource.data)
+          && (request.resource.data.get('hst', null) == null || isValidHst(request.resource.data.hst))
+          && isValidDismissedPaymentChecks(request.resource.data))
+        || (resource.data.members.get(request.auth.uid, {}).get('role', '') == 'editor'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['dismissedPaymentChecks'])
+          && isValidDismissedPaymentChecks(request.resource.data)));
+
+      // Its money. A row is the business's, or (businessId null) the owner's own paid from the business's account.
+      // Mirrors (m-… IDs, source 'mirror') are copies of a member's personal rows, written by a function only.
+      match /transactions/{t} {
+        allow read: if canView(b);
+        allow create: if canEdit(b) && !t.matches('m-.*')
+          && isValidTransaction(request.resource.data)
+          && request.resource.data.get('source', '') != 'mirror'
+          && request.resource.data.get('businessId', b) in [null, b];
+        allow update: if canEdit(b) && resource.data.get('source', '') != 'mirror'
+          && isValidTransaction(request.resource.data)
+          && request.resource.data.get('source', '') != 'mirror'
+          && request.resource.data.get('businessId', b) in [null, b];
+        allow delete: if canEdit(b) && resource.data.get('source', '') != 'mirror';
+      }
+
+      match /accounts/{a} {
+        allow read: if canView(b);
+        allow create, update: if canEdit(b);
+        allow delete: if isBizOwner(b);
+      }
+
+      match /imports/{i} {
+        allow read: if canView(b);
+        allow create: if canEdit(b) && isValidImport(request.resource.data);
+        allow delete: if canEdit(b);
+      }
+
+      // The T2125 lines are the owner's to define; the rules learned from filing its money are anyone's who files it.
+      match /categories/{c} {
+        allow read: if canView(b);
+        allow create, update: if isBizOwner(b) && isValidCategory(request.resource.data);
+        allow delete: if isBizOwner(b);
+      }
+
+      match /rules/{r} {
+        allow read: if canView(b);
+        allow write: if canEdit(b);
+      }
+
+      // As the user's own receipts: the readReceipt function writes the status and result.
+      match /receipts/{r} {
+        allow read: if canView(b);
+        allow delete: if canEdit(b);
+        allow create: if canEdit(b)
+          && request.resource.data.keys().hasOnly(['transactionId', 'path', 'contentType', 'status', 'createdAt'])
+          && request.resource.data.path == 'businesses/' + b + '/receipts/' + r
+          && request.resource.data.status == 'pending';
+      }
+
+      // Only the invoiceWebhook function writes these, as under a user.
+      match /invoices/{id} {
+        allow read: if canView(b);
+      }
+
+      match /invoicePayments/{id} {
+        allow read: if canView(b);
+      }
+
+      // Its invoice sync secret, secrets/webhook: write-only, as users/{uid}/webhookSecrets, and the owner's to set.
+      match /secrets/{id} {
+        allow create, update: if isBizOwner(b) && id == 'webhook'
+          && request.resource.data.keys().hasOnly(['secret', 'createdAt'])
+          && request.resource.data.keys().hasAll(['secret', 'createdAt'])
+          && request.resource.data.secret is string
+          && request.resource.data.secret.matches('^[0-9a-f]{64}$')
+          && request.resource.data.createdAt is int;
+        allow delete: if isBizOwner(b);
       }
     }
   }
