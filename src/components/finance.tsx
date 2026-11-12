@@ -348,28 +348,29 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
 
   /**
    * Deleted now, so it's gone everywhere at once and stays gone; Undo adds it back (deleteTransaction). A row with
-   * a receipt asks first instead: its receipt is deleted with it, which Undo couldn't bring back.
+   * a receipt asks first instead: its receipt is deleted with it, which Undo couldn't bring back. deleteTransaction
+   * asks, once it has read the row: `transaction` is the copy the editor opened with, so it lacks a receipt read
+   * here since.
    *
    * One at a time: a second delete would read the other side of a transfer after the first freed it, and its
    * Undo, which replaces the first's, would link that side back with the category it was freed to.
    */
   async function remove() {
     if (!transaction || removing.current) return;
-    if (transaction.receiptId) {
-      const ok = await confirm({
-        title: 'Delete transaction?',
-        message: `“${transaction.description}” will be removed, with its receipt. If it came from a CSV, re-importing that file will bring it back (without the receipt).`,
-        confirmLabel: 'Delete',
-        destructive: true,
-      });
-      if (!ok) return;
-    }
     removing.current = true;
     setDeleting(true);
     try {
-      const putBack = await deleteTransaction(store, transaction, categories);
+      const putBack = await deleteTransaction(store, transaction, categories, () =>
+        confirm({
+          title: 'Delete transaction?',
+          message: `“${transaction.description}” will be removed, with its receipt. If it came from a CSV, re-importing that file will bring it back (without the receipt).`,
+          confirmLabel: 'Delete',
+          destructive: true,
+        })
+      );
+      if (putBack === 'cancelled') return;
       onClose();
-      // A receipt read since the editor opened (putBack null) went with the row: nothing to undo.
+      // A row with a receipt (putBack null) took it with it: nothing to undo.
       undo({ message: `Deleted “${transaction.description}”${putBack ? '' : ' and its receipt'}`, undo: putBack ?? undefined });
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not delete.');

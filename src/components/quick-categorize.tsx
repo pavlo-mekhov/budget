@@ -2,13 +2,13 @@ import { useMemo, useRef, useState } from 'react';
 import { Platform, StyleSheet, View, type TextInput } from 'react-native';
 
 import { Radius, Spacing } from '@/constants/theme';
-import { useFinance, useOwnNames, useRules } from '@/data/finance';
+import { useFinance, useOwnNames, useRules, useTransactions } from '@/data/finance';
 import { undoRule } from '@/data/rule-actions';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 import { businessOf, categoryGroupsFor, ruleId, rowsToRefile, ruleSide } from '@/lib/business';
 import { normalizePattern, rulePatternFor } from '@/lib/categorize';
-import { formatDay } from '@/lib/dates';
+import { formatDay, monthsRange } from '@/lib/dates';
 import { GROUP_LABELS } from '@/lib/defaults';
 import { formatMoney } from '@/lib/money';
 import { filterCategories, nextRow, suggestCategories } from '@/lib/quick-categorize';
@@ -29,21 +29,22 @@ interface Filed {
  * Categorize a backlog one row at a time: the category comes first, the likely ones on top, a filter for the
  * rest. A tap files the row and moves on to the next that needs a category, with Undo for the last one. The rows
  * are `queue`'s, in its order, starting at `startId`; one filed elsewhere meanwhile is passed over.
- * `history`: rows already filed, for suggestions from the same merchant. Keyed by the caller, so it opens afresh.
+ * Keyed by the caller, so it opens afresh.
  */
 export function QuickCategorizeSheet({
   visible,
   onClose,
   queue,
   startId,
-  history,
+  month,
   onEditRow,
 }: {
   visible: boolean;
   onClose: () => void;
   queue: Transaction[];
   startId: string | null;
-  history: Transaction[];
+  /** The month shown (YYYY-MM): the half year up to it is read for how each merchant was filed before. */
+  month: string;
   /** Opens the full editor for this row (amount, date, split…). */
   onEditRow: (row: Transaction) => void;
 }) {
@@ -52,6 +53,9 @@ export function QuickCategorizeSheet({
   const { store, categories, categoriesById, accountsById, profile } = useFinance();
   const rules = useRules();
   const ownNames = useOwnNames();
+  // Read here, not by the screen: the sheet is mounted only while open, so the half-year listener is too.
+  // Until it arrives, suggestions come from the rules alone.
+  const history = useTransactions(useMemo(() => monthsRange(month, 6), [month]));
   const businesses = profile?.businesses ?? [];
   // The order rows were in when the sheet opened, so filing one doesn't reshuffle the rest.
   const [order] = useState(() => queue.map((t) => t.id));
@@ -73,7 +77,7 @@ export function QuickCategorizeSheet({
   const groups = categoryGroupsFor(owner);
   const allowed = useMemo(() => categories.filter((c) => groups.includes(c.group)), [categories, groups]);
   const suggested = useMemo(
-    () => (row ? suggestCategories(row, allowed, rules, history, ownNames) : []),
+    () => (row ? suggestCategories(row, allowed, rules, history ?? [], ownNames) : []),
     [row, allowed, rules, history, ownNames]
   );
   const shown = filterCategories(allowed, query);

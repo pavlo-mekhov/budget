@@ -16,7 +16,7 @@ import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useShortcuts } from '@/hooks/use-shortcuts';
 import { useTheme } from '@/hooks/use-theme';
 import { isSplit, rowNeedsCategory } from '@/lib/splits';
-import { formatDay, formatMonth, monthKey, monthRange, monthsRange, todayISO } from '@/lib/dates';
+import { formatDay, formatMonth, monthKey, monthRange, todayISO } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
 import type { Transaction } from '@/lib/types';
 
@@ -89,8 +89,6 @@ export default function TransactionsScreen() {
 
   const range = useMemo(() => monthRange(month), [month]);
   const transactions = useTransactions(range);
-  // Half a year of rows, for the categories a merchant was filed under before (quick categorize's suggestions).
-  const history = useTransactions(useMemo(() => monthsRange(month, 6), [month]));
   // Filtering and drawing a month's rows can take longer than a keystroke: the field updates at once, the list
   // catches up when React has time.
   const deferredSearch = useDeferredValue(search);
@@ -291,7 +289,7 @@ export default function TransactionsScreen() {
           onClose={() => setQuick(null)}
           queue={queue}
           startId={quick.startId}
-          history={history ?? []}
+          month={month}
           onEditRow={(t) => {
             setQuick(null);
             // Once the quick sheet's history entry is off, so the editor's goes where it was.

@@ -142,10 +142,16 @@ export async function freeDanglingTransferLinks(store: FinanceStore, categories:
  * copy shows unlinked is still deleted, from that copy; a linked one needs the server, as unlink does.
  *
  * No undo (null) for a row with a receipt: the cleanUpReceipts function deletes a deleted row's receipt,
- * document and file, moments later, so the row would come back pointing at a receipt that's gone. The caller
- * asks first instead.
+ * document and file, moments later, so the row would come back pointing at a receipt that's gone. So
+ * `confirmReceipt` is asked first, about the row as read (a receipt read in the open editor is on it, not on
+ * the caller's copy), and 'cancelled' means it said no and nothing was written.
  */
-export async function deleteTransaction(store: FinanceStore, given: Transaction, categories: Category[]): Promise<(() => Promise<void>) | null> {
+export async function deleteTransaction(
+  store: FinanceStore,
+  given: Transaction,
+  categories: Category[],
+  confirmReceipt: () => Promise<boolean>
+): Promise<(() => Promise<void>) | null | 'cancelled'> {
   let live: Transaction | undefined;
   try {
     [live] = await store.getTransactionsById([given.id]);
@@ -153,6 +159,7 @@ export async function deleteTransaction(store: FinanceStore, given: Transaction,
     if (given.transferId) throw e;
   }
   const t = live ?? given;
+  if (t.receiptId && !(await confirmReceipt())) return 'cancelled';
   const otherId = t.transferId;
   // Only a partner still linked to this row is freed, and linked back: one linked elsewhere since keeps that link.
   const [other] = otherId ? await store.getTransactionsById([otherId]) : [];
