@@ -127,6 +127,17 @@ export function moneyHolder(account: Pick<Account, 'businessId'> | undefined, ro
 }
 
 /**
+ * The names an e-Transfer to or from "the user" shows, for rows on this account (categorize, findOneSidedTransfers):
+ * on a business's account shared with the user, its owner's (BusinessAccess.ownerNames), since it's the owner's
+ * money; otherwise the user's own (`ownNames`). A bookkeeper's fee e-Transferred to them from the business is an
+ * expense of the business, not a transfer, and the owner's money moved in or out under their name is one.
+ */
+export function namesFor(account: Pick<Account, 'businessId'> | undefined, businesses: Pick<BusinessAccess, 'id' | 'shared' | 'ownerNames'>[], ownNames: string[]): string[] {
+  const business = account?.businessId ? businesses.find((b) => b.id === account.businessId) : undefined;
+  return business?.shared ? (business.ownerNames ?? []) : ownNames;
+}
+
+/**
  * The accounts a row on `from` may be put on (the transaction form's Account picker); every account the user may
  * change rows on (accountEditable) for a new row. Changing a row's account to one in another space moves the row
  * there, out of where it was. Only the owner's to do with a business's money, and only the user's own money is theirs

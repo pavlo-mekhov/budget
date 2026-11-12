@@ -411,6 +411,19 @@ export const rollbackSharedBusinesses = onCall({ region: REGION, timeoutSeconds:
   }
   const owned = (await ownedBusinesses(db, uid)).filter((d) => d.get('status') === 'active');
   if (!owned.length) throw new HttpsError('failed-precondition', 'You own no business in a space of its own: there’s nothing to roll back.');
+  // Not while anyone else is in one, or invited: rolled back, a business is hidden from its members (and the mirror
+  // trigger deletes their mirrors as their rows change), and migrating again starts its space afresh with the owner
+  // alone, without its invitations or members' mirrors. They'd lose it without being told, so the owner tells them
+  // first, by removing them. Checked before anything changes. An expired invitation can't be accepted, so it doesn't count.
+  const now = Date.now();
+  for (const business of owned) {
+    const others = Object.keys(business.get('members') ?? {}).some((m) => m !== uid);
+    const invited = !others && (await business.ref.collection('invites').where('status', '==', 'pending').get()).docs.some((d) => Number(d.get('expiresAt')) > now);
+    if (others || invited) {
+      const name = String(business.get('name') ?? '') || 'your business';
+      throw new HttpsError('failed-precondition', `Remove the people in ${name}, and withdraw its invitations, first (Settings → Businesses → People), then roll back.`);
+    }
+  }
   const counts: Record<string, number> = {};
   const count = (kind: string, n = 1) => (counts[kind] = (counts[kind] ?? 0) + n);
   // Deletes are committed before every set (`ops`): an account or row moved since between two of the user's

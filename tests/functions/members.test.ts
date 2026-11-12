@@ -78,7 +78,7 @@ const business = async (id: string) => {
   await env.withSecurityRulesDisabled(async (ctx) => {
     data = (await getDoc(doc(ctx.firestore() as unknown as Firestore, `businesses/${id}`))).data() ?? {};
   });
-  return data as { mirrorsSyncedAt?: number; ownerUid: string; ownerName: string; members: Record<string, { role: string; email: string | null }>; memberUids: string[]; hst: unknown };
+  return data as { status?: string; mirrorsSyncedAt?: number; ownerUid: string; ownerName: string; members: Record<string, { role: string; email: string | null }>; memberUids: string[]; hst: unknown };
 };
 
 const tx = { accountId: 'acme-chq', date: '2026-10-01', amountCents: -100, description: 'Paper', categoryId: null, notes: '', source: 'manual', createdAt: 1 };
@@ -200,6 +200,31 @@ it('hands a business on to a member: the old owner stays as a bookkeeper, and it
   expect(await readable(updateDoc(doc(lee.db, `businesses/${id}`), { name: 'Lee’s again' }))).toBe(false);
   await kim.call('removeMember', { businessId: id, uid: lee.uid });
   expect((await business(id)).memberUids).toEqual([kim.uid]);
+});
+
+it('rolls back only once no one else is in the owner’s businesses or invited to them', async () => {
+  const ola = await person('ola', 'ola@example.com');
+  await setDoc(doc(ola.db, `users/${ola.uid}`), { displayName: 'Ola', layout: 2 });
+  const { id } = await ola.call<{ id: string }>('createBusiness', { name: 'Shop' });
+  const max = await person('max', 'max@example.com');
+  await setDoc(doc(max.db, `users/${max.uid}`), { displayName: 'Max', layout: 2 });
+  const status = async () => [(await business(id)).status, (await getDoc(doc(ola.db, `users/${ola.uid}`))).get('layout')];
+
+  // Invited, then a member: refused, and nothing changed (they'd lose the business without being told).
+  const { inviteId } = await ola.call<{ inviteId: string }>('inviteMember', { businessId: id, email: 'max@example.com', role: 'viewer' });
+  expect(await outcome(ola.call('rollbackSharedBusinesses', {}))).toBe('functions/failed-precondition');
+  expect(await status()).toEqual(['active', 2]);
+  await verify(max);
+  await max.call('acceptInvite', { businessId: id, inviteId });
+  expect(await outcome(ola.call('rollbackSharedBusinesses', {}))).toBe('functions/failed-precondition');
+  expect(await status()).toEqual(['active', 2]);
+
+  // Removed, with only an expired invitation left: it rolls back.
+  await ola.call('removeMember', { businessId: id, uid: max.uid });
+  const again = await ola.call<{ inviteId: string }>('inviteMember', { businessId: id, email: 'max@example.com', role: 'viewer' });
+  await env.withSecurityRulesDisabled((ctx) => updateDoc(doc(ctx.firestore() as unknown as Firestore, `businesses/${id}/invites/${again.inviteId}`), { expiresAt: Date.now() - 1 }));
+  expect(await outcome(ola.call('rollbackSharedBusinesses', {}))).toBe('ok');
+  expect(await status()).toEqual(['rolledBack', 1]);
 });
 
 it('takes someone who deletes their account out of the businesses shared with them, which stay their owners’', async () => {

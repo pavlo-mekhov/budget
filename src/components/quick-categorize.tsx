@@ -10,6 +10,7 @@ import { businessOf, categoryGroupsFor, ruleId, rowsToRefile, ruleSide } from '@
 import { normalizePattern, rulePatternFor } from '@/lib/categorize';
 import { formatDay, monthsRange } from '@/lib/dates';
 import { GROUP_LABELS } from '@/lib/defaults';
+import { namesFor } from '@/lib/members';
 import { formatMoney } from '@/lib/money';
 import { filterCategories, nextRow, suggestCategories } from '@/lib/quick-categorize';
 import type { Rule, RuleSide, Transaction } from '@/lib/types';
@@ -75,9 +76,10 @@ export function QuickCategorizeSheet({
   const owner = row ? businessOf(row, accountsById, businesses) : null;
   const groups = categoryGroupsFor(owner);
   const allowed = useMemo(() => categories.filter((c) => groups.includes(c.group)), [categories, groups]);
+  // On a business's account shared with the user, the owner's names are the ones whose e-Transfers are transfers.
   const suggested = useMemo(
-    () => (row ? suggestCategories(row, allowed, rules, history ?? [], ownNames) : []),
-    [row, allowed, rules, history, ownNames]
+    () => (row ? suggestCategories(row, allowed, rules, history ?? [], namesFor(accountsById.get(row.accountId), businesses, ownNames)) : []),
+    [row, allowed, rules, history, ownNames, accountsById, businesses]
   );
   const shown = filterCategories(allowed, query);
   const pattern = row ? normalizePattern(rulePatternFor(row.description)) : '';

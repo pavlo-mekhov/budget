@@ -1,6 +1,6 @@
 import { useIsFocused } from 'expo-router';
 import { useMemo, useRef, useState } from 'react';
-import { Pressable, StyleSheet, View } from 'react-native';
+import { Linking, Pressable, StyleSheet, View } from 'react-native';
 
 import { Spacing, type Theme } from '@/constants/theme';
 import { useFinance, useRules } from '@/data/finance';
@@ -218,7 +218,8 @@ export function TransactionEditor(props: TransactionEditorProps) {
 
 /** A transaction shown, not edited: on a business's account shared with the user as its accountant. */
 function TransactionDetails({ transaction: t, visible, onClose }: { transaction: Transaction; visible: boolean; onClose: () => void }) {
-  const { accountsById, categoriesById, businesses } = useFinance();
+  const { store, accountsById, categoriesById, businesses } = useFinance();
+  const [error, setError] = useState<string | null>(null);
   const account = accountsById.get(t.accountId);
   const owner = businessOf(t, accountsById, businesses);
   const money = (cents: number) => formatMoney(cents, { currency: account?.currency });
@@ -231,6 +232,20 @@ function TransactionDetails({ transaction: t, visible, onClose }: { transaction:
     ...(isSplit(t) ? t.splits!.map((p, i): [string, string] => ['Part ' + (i + 1), money(p.amountCents) + ' · ' + category(p.categoryId)]) : [['Category', category(t.categoryId)] as [string, string]]),
     ...(t.notes ? [['Notes', t.notes] as [string, string]] : []),
   ];
+
+  // The accountant reads the business's receipts too (storage.rules), as MirrorSheet's "View receipt" does.
+  async function viewReceipt() {
+    if (!t.receiptId) return;
+    setError(null);
+    try {
+      const url = await store.receiptUrl(t.receiptId);
+      if (url) await Linking.openURL(url);
+      else setError('The receipt isn’t there any more.');
+    } catch {
+      setError('The receipt couldn’t be opened. Check your connection and try again.');
+    }
+  }
+
   return (
     <Sheet visible={visible} onClose={onClose} title={t.description} footer={<Button label="Close" onPress={onClose} />}>
       {lines.map(([label, value]) => (
@@ -243,6 +258,8 @@ function TransactionDetails({ transaction: t, visible, onClose }: { transaction:
           </ThemedText>
         </View>
       ))}
+      {t.receiptId ? <Button size="sm" variant="ghost" label="View receipt" onPress={viewReceipt} style={{ alignSelf: 'flex-start', paddingHorizontal: 8 }} /> : null}
+      <InlineError message={error} />
       <ThemedText type="caption">{READ_ONLY_NOTE}</ThemedText>
     </Sheet>
   );

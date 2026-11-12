@@ -8,6 +8,7 @@ import { discardSharedReceipt, useSharedReceipt } from '@/data/pwa';
 import { rulesFor, toBusinessCategories } from '@/lib/business';
 import { categorize } from '@/lib/categorize';
 import { formatDay } from '@/lib/dates';
+import { namesFor } from '@/lib/members';
 import { formatMoney } from '@/lib/money';
 import { receiptParts, STILL_READING, STILL_READING_REPLACEMENT, type ReceiptResult } from '@/lib/receipts';
 import { ownNamesOf, type Split, type Transaction } from '@/lib/types';
@@ -51,7 +52,7 @@ async function prepare(blob: Blob, type: string): Promise<{ blob: Blob; contentT
  * is whose money the row is ('' personal, or a business), so lines get categories that fit it.
  */
 export function ReceiptSection({ transaction, owner, amountCents, onSplit }: { transaction: Transaction; owner: string; amountCents: number; onSplit: (parts: Split[]) => void }) {
-  const { store, categories, categoriesById, profile } = useFinance();
+  const { store, categories, categoriesById, profile, accountsById, businesses } = useFinance();
   const rules = useRules();
   const [reading, setReading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -154,7 +155,7 @@ export function ReceiptSection({ transaction, owner, amountCents, onSplit }: { t
   const validIds = new Set(categoriesById.keys());
   const sideRules = rulesFor(owner ? 'business' : 'personal', rules, categoriesById);
   const categoryFor = (line: { description: string; amountCents: number }) => {
-    const id = categorize(line.description, Math.sign(amountCents) * line.amountCents, sideRules, validIds, ownNamesOf(profile)).categoryId;
+    const id = categorize(line.description, Math.sign(amountCents) * line.amountCents, sideRules, validIds, namesFor(accountsById.get(transaction.accountId), businesses, ownNamesOf(profile))).categoryId;
     return owner ? toBusinessCategories([{ categoryId: id }], categories)[0].categoryId : id;
   };
   const parts = result ? receiptParts(result, amountCents, categoryFor) : null;

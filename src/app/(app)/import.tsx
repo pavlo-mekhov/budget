@@ -18,7 +18,7 @@ import { anchorPatch, storedBalanceCents } from '@/lib/balances';
 import { businessOf, rulesFor, toBusinessCategories, toPersonalCategories } from '@/lib/business';
 import { detectDateFormat, formatDay, type DateFormat } from '@/lib/dates';
 import { accountChange, crossFormatLookupDates, findCrossFormatRows } from '@/lib/imports';
-import { accountEditable } from '@/lib/members';
+import { accountEditable, namesFor } from '@/lib/members';
 import { formatMoney } from '@/lib/money';
 import { buildPdfTransactions, looksLikePdf, NeoStatementError, parseNeoStatement, statementBalanceDate, type NeoStatement } from '@/lib/neo-pdf';
 import { accountFor, accountLast4, buildOfxTransactions, decodeBankFile, looksLikeOfx, lossyUtf8Text, parseOfx, rekeyReusedFitIds, type OfxStatement } from '@/lib/ofx';
@@ -41,7 +41,7 @@ export default function ImportScreen() {
   // Not a business's shared with the user as its accountant: they read its money, and import none (firestore.rules).
   const accounts = useMemo(() => allAccounts.filter((a) => accountEditable(a, roleOf)), [allAccounts, roleOf]);
   const rules = useRules();
-  const ownNames = useOwnNames();
+  const profileNames = useOwnNames();
   const imports = useImports();
   const [confirmDialog, confirm] = useConfirm();
   const [selectedAccountId, setAccountId] = useState<string | null>(params.account ?? accounts[0]?.id ?? null);
@@ -72,6 +72,8 @@ export default function ImportScreen() {
   // Tabs stay mounted, so the selection can outlive its account (deleted on the Accounts tab) or predate the accounts loading.
   const accountId = selectedAccountId && accounts.some((a) => a.id === selectedAccountId) ? selectedAccountId : (accounts[0]?.id ?? null);
   const account = accountId ? accountsById.get(accountId) : undefined;
+  // Whose own-name e-Transfers count as transfers: the owner's, on a business's account shared with the user.
+  const ownNames = useMemo(() => namesFor(account, businesses, profileNames), [account, businesses, profileNames]);
   // When the account shown is deleted, its file and result mustn't carry over to the account shown instead.
   // Track the one shown, not the selection, which can be unset or stale while the first account shows.
   // The account shown is always listed (a new account shows only once it is), so one that's no longer listed was deleted.

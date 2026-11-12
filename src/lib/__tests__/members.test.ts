@@ -8,6 +8,7 @@ import {
   membersOf,
   moneyHolder,
   moveTargets,
+  namesFor,
   ownAccounts,
   ownerChoices,
   ownRows,
@@ -114,6 +115,18 @@ describe('who may change what', () => {
     expect(moneyHolder(undefined, roleOf)).toBe('');
     expect(moneyHolder({ businessId: 'books' }, roleOf)).toBe('books');
     expect(moneyHolder({ businessId: 'reads' }, roleOf)).toBe('reads');
+  });
+
+  it('recognises the owner’s e-Transfers on a shared business’s account, the user’s own elsewhere', () => {
+    const list = [mine, biz('books', 'editor', { ownerNames: ['Pat Doe', 'Patricia Doe'] }), reads];
+    const own = ['Jane Smith'];
+    expect(namesFor({ businessId: 'books' }, list, own)).toEqual(['Pat Doe', 'Patricia Doe']);
+    // An accountant imports nothing, but the names are still the owner's, never the user's.
+    expect(namesFor({ businessId: 'reads' }, list, own)).toEqual([]);
+    expect(namesFor({ businessId: 'mine' }, list, own)).toBe(own);
+    expect(namesFor({ businessId: null }, list, own)).toBe(own);
+    expect(namesFor({ businessId: 'gone' }, list, own)).toBe(own);
+    expect(namesFor(undefined, list, own)).toBe(own);
   });
 
   it('still shows the owner a row has, where it couldn’t be picked now', () => {

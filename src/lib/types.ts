@@ -477,6 +477,11 @@ export type BusinessAccess = Business & {
   role: Role;
   ownerUid: string;
   ownerName: string;
+  /**
+   * As BusinessDoc.ownerNames (layout 2): the names an e-Transfer to or from the owner shows, so a member's import of
+   * the business's statement files the owner's own e-Transfers as transfers, not the member's (namesFor).
+   */
+  ownerNames?: string[];
   /** The owner's GST/HST registration. Null: not registered. */
   hst: HstRegistration | null;
   /** Someone else's business, shared with this user. */

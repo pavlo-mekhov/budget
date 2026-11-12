@@ -19,7 +19,7 @@ import {
   undoOneSided,
 } from '@/data/transfer-actions';
 import { formatDay } from '@/lib/dates';
-import { accountEditable, moneyHolder } from '@/lib/members';
+import { accountEditable, moneyHolder, namesFor } from '@/lib/members';
 import { isMirror } from '@/lib/mirrors';
 import { formatMoney } from '@/lib/money';
 import { findOneSidedTransfers, findTransferPairs, MAX_TRANSFER_DAYS, type TransferPair } from '@/lib/transfers';
@@ -68,11 +68,16 @@ export function TransfersReview({ range }: { range: DateRange }) {
       else byHolder.set(holder, [t]);
     }
     const found = [...byHolder.values()].flatMap((rows) => findTransferPairs(rows));
+    // An e-Transfer is to or from "themselves" by that person's names (namesFor): on a business shared with the
+    // user, its owner's, so the bookkeeper's fee isn't taken for a transfer and the owner's own money is.
+    const oneSided = [...byHolder.values()].flatMap((rows) =>
+      findOneSidedTransfers(rows, found, categories, namesFor(accountsById.get(rows[0].accountId), businesses, ownNames))
+    );
     return {
       pairs: found.filter((p) => (inMonth(p.out) || inMonth(p.in)) && editable(p.out) && editable(p.in)),
-      oneSided: findOneSidedTransfers(all, found, categories, ownNames).filter((t) => inMonth(t) && editable(t)),
+      oneSided: oneSided.filter((t) => inMonth(t) && editable(t)),
     };
-  }, [transactions, categories, ownNames, range, accountsById, roleOf]);
+  }, [transactions, categories, ownNames, range, accountsById, roleOf, businesses]);
 
   const total = pairs.length + oneSided.length;
   if (!total) return null;
