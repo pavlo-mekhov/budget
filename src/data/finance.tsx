@@ -121,6 +121,20 @@ function keep<T>(root: FinanceRoot, set: (update: (prev: Of<T> | null) => Of<T>)
 }
 
 /**
+ * `value`, with every part holding the same data as the last one returned kept as that object, and that one itself
+ * when nothing changed (reuse): for a value built from several snapshots, made anew whenever any of them changes.
+ * Held in state, not a ref, as a render mustn't read a ref; a new value is set during render, so React renders again
+ * at once with the kept one, before any child sees it.
+ */
+function useStable<T>(value: T): T {
+  const [held, setHeld] = useState({ value, stable: value });
+  if (held.value === value) return held.stable;
+  const stable = reuse(held.stable, value);
+  setHeld({ value, stable });
+  return stable;
+}
+
+/**
  * A space's rows through the per-space cache (TransactionCache keyed by space), so every merged store of a session
  * shares one listener per space and range: a new merged store, made when a business is added, starts from the rows
  * already loaded. Answers on a microtask with what's loaded, then on every change.
@@ -196,12 +210,14 @@ export function FinanceProvider({ children }: PropsWithChildren) {
   }, [root, shared]);
 
   const docs = current(docsOf, root);
-  // Made again only when the profile or the business documents change: both keep their objects across snapshots
-  // with nothing new in them (keep), and screens and cached results compare this list by identity.
-  const businesses = useMemo<BusinessAccess[]>(() => {
+  // Built again on every change to the profile or the business documents, most of which (a dismissed bill, the
+  // income, another member's invite) leave the list as it was; useStable then keeps the last list, as screens and
+  // cached results compare it by identity.
+  const built = useMemo<BusinessAccess[]>(() => {
     if (!root || !profile) return [];
     return shared ? accessibleBusinesses(docs ?? [], root.uid) : legacyBusinesses(profile, root.uid);
   }, [root, profile, shared, docs]);
+  const businesses = useStable(built);
 
   // Every space's transactions, one listener per space and range, for the whole session (watchThrough).
   const spaceCache = useMemo(() => (root ? new TransactionCache((space, range, cb) => (space === PERSONAL ? root.personal : root.spaceFor(space)).watchTransactions(range, cb)) : null), [root]);
