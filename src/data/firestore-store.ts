@@ -66,7 +66,10 @@ function clean<T extends object>(obj: T): T {
   return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as T;
 }
 
-/** The fields firestore.rules (isValidTransaction) lets a transaction have. Keep the two lists the same. */
+/**
+ * The fields firestore.rules (isValidTransaction) lets a transaction have. Keep the two lists the same. A mirror's
+ * (mirrorOf, currency) aren't among them: only the functions write mirrors, and the app never puts one back.
+ */
 const TRANSACTION_FIELDS = new Set([
   'accountId', 'date', 'amountCents', 'description', 'categoryId', 'notes', 'source', 'notDuplicate', 'importId', 'transferId',
   'categoryBeforeTransfer', 'businessId', 'splits', 'receiptId', 'notTransfer', 'notTransferWith', 'noOtherSide', 'invoicePaymentIds',
