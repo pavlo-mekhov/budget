@@ -9,4 +9,7 @@ module.exports = {
   transform: { '\.ts$': ['babel-jest', { presets: ['babel-preset-expo'] }] },
   moduleNameMapper: { '^@/(.*)$': '<rootDir>/src/$1' },
   testTimeout: 30000,
+  // One suite at a time: storage.rules read receiptReaders in Firestore, which the Firestore suite clears and seeds,
+  // so in parallel a storage test can see another suite's documents now and then.
+  maxWorkers: 1,
 };
