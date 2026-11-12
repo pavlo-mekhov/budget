@@ -1,8 +1,8 @@
 import { businessOf } from '@/lib/business';
-import { linkCategory, MAX_TRANSFER_DAYS, otherSide, type TransferPair } from '@/lib/transfers';
-import type { Account, Business, Category, Transaction } from '@/lib/types';
+import { freeDanglingLinks, freedSide, linkCategory, otherSide, partnerIdsOutside, type TransferPair } from '@/lib/transfers';
+import { MAX_NOT_TRANSFER_WITH, type Account, type Business, type Category, type Transaction } from '@/lib/types';
 
-import type { FinanceStore } from './store';
+import type { FinanceStore, TransactionPatch } from './store';
 
 /** The other sides this app creates (otherSide) have IDs starting with this. */
 export const isCreatedSide = (id: string) => id.startsWith('xfer-');
@@ -10,37 +10,61 @@ export const isCreatedSide = (id: string) => id.startsWith('xfer-');
 /**
  * Link two transactions as the two sides of one transfer, and file each in a transfer category. Between
  * the user and their business, the personal side is pay from the business or money put into it (linkCategory).
+ * One write: a side linked without the other would never be suggested again, nor show as linked.
  */
 export async function linkPair(store: FinanceStore, pair: TransferPair, accountsById: Map<string, Account>, categories: Category[], businesses: Pick<Business, 'id'>[]) {
-  const outAccount = accountsById.get(pair.out.accountId);
-  const inAccount = accountsById.get(pair.in.accountId);
-  const outOwner = businessOf(pair.out, accountsById, businesses);
-  const inOwner = businessOf(pair.in, accountsById, businesses);
-  await Promise.all([
-    store.updateTransaction(pair.out.id, {
-      transferId: pair.in.id,
-      categoryId: linkCategory(pair.out, outAccount, inAccount, categories, { own: outOwner, other: inOwner }),
-      categoryBeforeTransfer: pair.out.categoryId,
-    }),
-    store.updateTransaction(pair.in.id, {
-      transferId: pair.out.id,
-      categoryId: linkCategory(pair.in, inAccount, outAccount, categories, { own: inOwner, other: outOwner }),
-      categoryBeforeTransfer: pair.in.categoryId,
-    }),
-  ]);
+  await linkPairs(store, [pair], accountsById, categories, businesses);
+}
+
+/** linkPair for many pairs in one write ("Link all"): pairs never share a row (findTransferPairs). */
+export async function linkPairs(store: FinanceStore, pairs: TransferPair[], accountsById: Map<string, Account>, categories: Category[], businesses: Pick<Business, 'id'>[]) {
+  await store.updateTransactions(
+    pairs.flatMap((pair) => {
+      const outAccount = accountsById.get(pair.out.accountId);
+      const inAccount = accountsById.get(pair.in.accountId);
+      const outOwner = businessOf(pair.out, accountsById, businesses);
+      const inOwner = businessOf(pair.in, accountsById, businesses);
+      return [
+        {
+          id: pair.out.id,
+          patch: {
+            transferId: pair.in.id,
+            categoryId: linkCategory(pair.out, outAccount, inAccount, categories, { own: outOwner, other: inOwner }),
+            categoryBeforeTransfer: pair.out.categoryId,
+          },
+        },
+        {
+          id: pair.in.id,
+          patch: {
+            transferId: pair.out.id,
+            categoryId: linkCategory(pair.in, inAccount, outAccount, categories, { own: inOwner, other: outOwner }),
+            categoryBeforeTransfer: pair.in.categoryId,
+          },
+        },
+      ];
+    })
+  );
 }
 
 /** Never suggest these as transfers again. */
 export async function markNotTransfer(store: FinanceStore, transactions: Transaction[]) {
-  await Promise.all(transactions.map((t) => store.updateTransaction(t.id, { notTransfer: true })));
+  await store.updateTransactions(transactions.map((t) => ({ id: t.id, patch: { notTransfer: true } })));
 }
 
-/** Never suggest these two as a pair again. Each can still pair with another transaction. */
+/**
+ * Never suggest these two as a pair again. Each can still pair with another transaction. In one write, as linkPair.
+ * Past MAX_NOT_TRANSFER_WITH (which firestore.rules enforces) the oldest is dropped: it may be suggested again.
+ */
 export async function markNotPair(store: FinanceStore, pair: TransferPair) {
-  await Promise.all([
-    store.updateTransaction(pair.out.id, { notTransferWith: [...(pair.out.notTransferWith ?? []), pair.in.id] }),
-    store.updateTransaction(pair.in.id, { notTransferWith: [...(pair.in.notTransferWith ?? []), pair.out.id] }),
+  await store.updateTransactions([
+    { id: pair.out.id, patch: { notTransferWith: notPairedWith(pair.out, pair.in.id) } },
+    { id: pair.in.id, patch: { notTransferWith: notPairedWith(pair.in, pair.out.id) } },
   ]);
+}
+
+/** A transaction's notTransferWith with `id` added, at most MAX_NOT_TRANSFER_WITH of them. */
+export function notPairedWith(t: Pick<Transaction, 'notTransferWith'>, id: string): string[] {
+  return [...(t.notTransferWith ?? []).filter((other) => other !== id), id].slice(-MAX_NOT_TRANSFER_WITH);
 }
 
 /**
@@ -53,7 +77,7 @@ export async function markOneSided(store: FinanceStore, t: Transaction, accounts
 
 /**
  * Add the other side of a one-sided transfer to `target` (an account with no statement of its own, like
- * Neo Savings) and link the two. Adding needs the server, as imports do.
+ * Neo Savings) and link the two, in one write. Adding needs the server, as imports do.
  */
 export async function addOtherSide(
   store: FinanceStore,
@@ -69,105 +93,100 @@ export async function addOtherSide(
   // the one outside the savings account (a TFSA statement's deposit gets a chequing side counted as saved).
   const side = otherSide(t, target, own?.name ?? 'another account', 'transfer');
   side.categoryId = linkCategory({ ...side, categoryId: t.categoryId, createdAt: 0 }, target, own, categories, { own: owners.other, other: owners.own });
-  await store.addTransactions([side]);
-  await store.updateTransaction(t.id, { transferId: side.id, categoryId: linkCategory(t, own, target, categories, owners), categoryBeforeTransfer: t.categoryId });
-}
-
-/** The dates a linked side's other side can be on: linked pairs post at most MAX_TRANSFER_DAYS apart. */
-function datesAround(date: string): string[] {
-  return Array.from({ length: 2 * MAX_TRANSFER_DAYS + 1 }, (_, i) => new Date(Date.parse(`${date}T00:00:00Z`) + (i - MAX_TRANSFER_DAYS) * 86_400_000).toISOString().slice(0, 10));
-}
-
-/** The linked other side of `t`, read from the server. Not found if its date was edited since. */
-async function linkedSide(store: FinanceStore, t: Transaction): Promise<Transaction | undefined> {
-  return (await store.getTransactionsOn(datesAround(t.date))).find((o) => o.id === t.transferId);
+  await store.addTransferSide(side, { id: t.id, patch: { transferId: side.id, categoryId: linkCategory(t, own, target, categories, owners), categoryBeforeTransfer: t.categoryId } });
 }
 
 /**
- * Frees a linked side (`row`, as read; undefined if not found, when it's freed all the same, keeping its
- * category): it gets back the category it had before the link if it's still filed as a transfer, or as pay
- * from a business, as linking files it (a category the user chose since stays).
- */
-function free(store: FinanceStore, id: string, row: Transaction | undefined, categories: Category[]) {
-  const filedByLink = new Set([...categories.filter((c) => c.group === 'transfer').map((c) => c.id), 'owner-draw']);
-  const before = row?.categoryBeforeTransfer;
-  const restore = before !== undefined && !!row?.categoryId && filedByLink.has(row.categoryId);
-  return store.updateTransaction(id, restore ? { transferId: null, categoryId: before } : { transferId: null });
-}
-
-/**
- * Undo a link, when the user unlinks it. Both sides are freed (see free), never deleted: a side this app
- * created may since stand in for a statement's row (that import skipped the row as its twin), so it stays as
- * a row of its own. A created side had no category before, so it keeps its transfer category and stays out
- * of the budget, which counts the money once, through the original's category. Reading the other side needs
- * the server, as imports do.
+ * Undo a link, before deleting a side or when the user unlinks it. Both sides are freed, never deleted: a
+ * side this app created may since stand in for a statement's row (that import skipped the row as its twin),
+ * so it stays as a row of its own. Each side gets back the category it had before the link if it's still
+ * filed as a transfer, or as pay from a business, as linking files it (a category the user chose since stays). A created side had none before, so it keeps
+ * its transfer category and stays out of the budget, which counts the money once, through the original's
+ * category (freedSide). Both in one write, as linkPair. Reading the other side needs the server, as imports do.
  */
 export async function unlink(store: FinanceStore, t: Transaction, categories: Category[]) {
   const otherId = t.transferId;
   if (!otherId) return;
-  const other = await linkedSide(store, t);
-  await Promise.all([free(store, t.id, t, categories), free(store, otherId, other, categories)]);
+  // By ID, wherever its date is now. One that's gone (deleted before deletes freed the other side) has nothing to
+  // free, and writing to it would fail the whole write; one linked to another transaction since keeps that link.
+  const [other] = await store.getTransactionsById([otherId]);
+  const freeOther = other?.transferId === t.id ? [{ id: otherId, patch: freedSide(other, categories) }] : [];
+  await store.updateTransactions([{ id: t.id, patch: freedSide(t, categories) }, ...freeOther]);
 }
 
 /**
- * Delete a transaction now, freeing the other side of a transfer as unlink does (only this side goes: an
- * added other side stays, as it may stand in for a row its account's statement skipped). Returns the undo:
- * the row written back whole as it was, with the same ID and createdAt (restoreTransaction), and linked again
- * to its other side, which gets back the category it had just before. A linked row needs the server to read
- * its other side, as unlink does. Putting the row back doesn't, so an unlinked row deleted offline can be put
- * back offline too: addTransactions would look an imported row's ID up on the server first, and fail.
+ * Free every linked transaction whose other side is gone (freeDanglingLinks), as unlinking would: deleting an
+ * account or undoing an import didn't free them before. Reads every linked row, and the partners not among
+ * them, from the server, so a partner this device hasn't loaded is never taken for gone. Resolves to how many
+ * were freed.
+ */
+export async function freeDanglingTransferLinks(store: FinanceStore, categories: Category[]): Promise<number> {
+  const linked = await store.getLinkedTransactions();
+  const missing = partnerIdsOutside(linked);
+  if (!missing.length) return 0;
+  const writes = freeDanglingLinks(linked, await store.getTransactionsById(missing), categories);
+  if (writes.length) await store.updateTransactions(writes);
+  return writes.length;
+}
+
+/**
+ * Delete a transaction now, freeing the other side of a transfer as unlink does (only this side goes: an added
+ * other side stays, as it may stand in for a row its account's statement skipped). Returns the undo: the row
+ * written back whole as it was, with the same ID and createdAt, and in the same write its other side linked
+ * again with the category it had just before (restoreTransaction). Putting a row back needs no server, so an
+ * unlinked row deleted offline can be put back offline too.
  *
  * `given` is the caller's copy, which may be older than the row: the editor keeps the one it opened with, so
  * a receipt the readReceipt function attached since, or an edit on another device, would be lost on Undo.
- * So the row is read from the server and that copy is what's freed and put back (the caller's if not found,
- * as when its date was moved away). A row the caller's copy shows unlinked is still deleted when the server
- * can't be reached, from that copy, as it was before reading it.
+ * So the row is read from the server, and that copy is what's freed and put back. Offline, a row the caller's
+ * copy shows unlinked is still deleted, from that copy; a linked one needs the server, as unlink does.
+ *
+ * No undo (null) for a row with a receipt: the cleanUpReceipts function deletes a deleted row's receipt,
+ * document and file, moments later, so the row would come back pointing at a receipt that's gone. The caller
+ * asks first instead.
  */
-export async function deleteTransaction(store: FinanceStore, given: Transaction, categories: Category[]): Promise<() => Promise<void>> {
-  let around: Transaction[] | undefined;
+export async function deleteTransaction(store: FinanceStore, given: Transaction, categories: Category[]): Promise<(() => Promise<void>) | null> {
+  let live: Transaction | undefined;
   try {
-    around = await store.getTransactionsOn(datesAround(given.date));
+    [live] = await store.getTransactionsById([given.id]);
   } catch (e) {
     if (given.transferId) throw e;
   }
-  const t = around?.find((o) => o.id === given.id) ?? given;
+  const t = live ?? given;
   const otherId = t.transferId;
-  // The same read finds the other side, unless the row's date was edited since (its other side may be further off).
-  const sides = otherId ? (around && t.date === given.date ? around : await store.getTransactionsOn(datesAround(t.date))) : [];
-  const other = sides.find((o) => o.id === otherId);
-  if (otherId) await free(store, otherId, other, categories);
+  // Only a partner still linked to this row is freed, and linked back: one linked elsewhere since keeps that link.
+  const [other] = otherId ? await store.getTransactionsById([otherId]) : [];
+  const partner = other?.transferId === t.id ? other : undefined;
+  if (partner) await store.updateTransactions([{ id: partner.id, patch: freedSide(partner, categories) }]);
   await store.deleteTransaction(t.id);
-  return async () => {
-    await store.restoreTransaction(t);
-    // Not found: free only took its link, so that's all to put back.
-    if (otherId) await store.updateTransaction(otherId, other ? { transferId: t.id, categoryId: other.categoryId } : { transferId: t.id });
-  };
+  if (t.receiptId) return null;
+  const relink = partner ? { id: partner.id, patch: { transferId: t.id, categoryId: partner.categoryId } } : undefined;
+  return () => store.restoreTransaction(t, relink);
 }
 
 /*
  * Undo for the review's actions, from the rows as they were before (what the review listed). They write those
- * values back directly: linkPair's categoryBeforeTransfer stays, as unlink only reads it while linked.
+ * values back directly, each in one write as the action was: linkPair's categoryBeforeTransfer stays, as unlink
+ * only reads it while linked.
  */
 
-/** Takes back linkPair: both sides unlinked, with the categories they had. */
-export async function undoLinkPair(store: FinanceStore, pair: TransferPair) {
-  await Promise.all([
-    store.updateTransaction(pair.out.id, { transferId: null, categoryId: pair.out.categoryId }),
-    store.updateTransaction(pair.in.id, { transferId: null, categoryId: pair.in.categoryId }),
-  ]);
+/** Takes back linkPairs: every side unlinked, with the category it had. */
+export async function undoLinkPairs(store: FinanceStore, pairs: TransferPair[]) {
+  const unlinked = (t: Transaction): { id: string; patch: TransactionPatch } => ({ id: t.id, patch: { transferId: null, categoryId: t.categoryId } });
+  await store.updateTransactions(pairs.flatMap((pair) => [unlinked(pair.out), unlinked(pair.in)]));
 }
 
 /** Takes back markNotPair: each side's list of rows it isn't a transfer with, as it was. */
 export async function undoNotPair(store: FinanceStore, pair: TransferPair) {
-  await Promise.all([
-    store.updateTransaction(pair.out.id, { notTransferWith: pair.out.notTransferWith ?? [] }),
-    store.updateTransaction(pair.in.id, { notTransferWith: pair.in.notTransferWith ?? [] }),
+  await store.updateTransactions([
+    { id: pair.out.id, patch: { notTransferWith: pair.out.notTransferWith ?? [] } },
+    { id: pair.in.id, patch: { notTransferWith: pair.in.notTransferWith ?? [] } },
   ]);
 }
 
 /** Takes back markNotTransfer. */
 export async function undoNotTransfer(store: FinanceStore, transactions: Transaction[]) {
-  await Promise.all(transactions.map((t) => store.updateTransaction(t.id, { notTransfer: false })));
+  await store.updateTransactions(transactions.map((t) => ({ id: t.id, patch: { notTransfer: false } })));
 }
 
 /** Takes back markOneSided: its category as it was, and listed for review again. */

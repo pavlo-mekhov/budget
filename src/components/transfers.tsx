@@ -5,14 +5,15 @@ import { ThemedText } from '@/components/themed-text';
 import { Button, Card, ChipGroup, Divider, InlineError } from '@/components/ui';
 import { useUndo } from '@/components/undo-toast';
 import { Spacing } from '@/constants/theme';
-import { useFinance, useTransactions } from '@/data/finance';
+import { useFinance, useOwnNames, useTransactions } from '@/data/finance';
 import {
   addOtherSide,
   linkPair,
+  linkPairs,
   markNotPair,
   markNotTransfer,
   markOneSided,
-  undoLinkPair,
+  undoLinkPairs,
   undoNotPair,
   undoNotTransfer,
   undoOneSided,
@@ -20,7 +21,7 @@ import {
 import { formatDay } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
 import { findOneSidedTransfers, findTransferPairs, MAX_TRANSFER_DAYS, type TransferPair } from '@/lib/transfers';
-import { ownNamesOf, type DateRange, type Transaction } from '@/lib/types';
+import type { DateRange, Transaction } from '@/lib/types';
 
 const shown = 5;
 
@@ -36,6 +37,7 @@ function widen({ from, to }: DateRange): DateRange {
  */
 export function TransfersReview({ range }: { range: DateRange }) {
   const { accounts, accountsById, categories, profile, store } = useFinance();
+  const ownNames = useOwnNames();
   const wide = useMemo(() => widen(range), [range]);
   const transactions = useTransactions(wide);
   const undo = useUndo();
@@ -51,9 +53,9 @@ export function TransfersReview({ range }: { range: DateRange }) {
     const found = findTransferPairs(all);
     return {
       pairs: found.filter((p) => inMonth(p.out) || inMonth(p.in)),
-      oneSided: findOneSidedTransfers(all, found, categories, ownNamesOf(profile)).filter(inMonth),
+      oneSided: findOneSidedTransfers(all, found, categories, ownNames).filter(inMonth),
     };
-  }, [transactions, categories, profile, range]);
+  }, [transactions, categories, ownNames, range]);
 
   const total = pairs.length + oneSided.length;
   if (!total) return null;
@@ -77,21 +79,18 @@ export function TransfersReview({ range }: { range: DateRange }) {
   const link = (pair: TransferPair) =>
     run([pairKey(pair)], () => linkPair(store, pair, accountsById, categories, businesses), {
       message: `Linked ${pair.out.description} as a transfer`,
-      undo: () => undoLinkPair(store, pair),
+      undo: () => undoLinkPairs(store, [pair]),
     });
   // Every suggested pair at once, the ones not under way already. Undo unlinks them all.
   const free = pairs.filter((p) => !busy.has(pairKey(p)));
   const linkAll = () =>
     run(
       free.map(pairKey),
-      async () => {
-        for (const pair of free) await linkPair(store, pair, accountsById, categories, businesses);
-      },
+      // One write for them all, as for one pair: each pair links both its sides or neither.
+      () => linkPairs(store, free, accountsById, categories, businesses),
       {
         message: `Linked ${free.length} transfer${free.length === 1 ? '' : 's'}`,
-        undo: async () => {
-          for (const pair of free) await undoLinkPair(store, pair);
-        },
+        undo: () => undoLinkPairs(store, free),
       }
     );
 

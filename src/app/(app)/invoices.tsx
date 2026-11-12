@@ -40,7 +40,8 @@ export default function InvoicesScreen() {
   const { profile, store } = useFinance();
   const params = useLocalSearchParams<{ b?: string }>();
   const navigation = useNavigation<NavigationProp<{ invoices: { b?: string } }>>();
-  const businesses = useMemo(() => profile?.businesses ?? [], [profile]);
+  const savedBusinesses = profile?.businesses;
+  const businesses = useMemo(() => savedBusinesses ?? [], [savedBusinesses]);
   const [selected, setSelected] = useState<string | null>(typeof params.b === 'string' ? params.b : null);
   // The Business tab's link can arrive while this screen is already mounted (as on the Transactions tab): a new
   // ?b= picks that business, during render.

@@ -53,6 +53,7 @@ export function HstReturnCard({
   const quick = r.method === 'quick';
   const rate = QUICK_RATE_PERMILLE[registration.quickRate ?? 'services'] / 10;
   const purchases = r.fromReceipts + r.estimated;
+  const receiptsOnly = registration.itcSource === 'receipts';
   const several = businesses.length > 1;
   // Where each business's HST collected comes from: its invoices' own tax, or estimated from its deposits.
   const fromInvoices = (b: Business) => revenueBasisIn(b, year) === 'invoices';
@@ -78,7 +79,9 @@ export function HstReturnCard({
       line: '106',
       name: 'Input tax credits (ITCs)',
       cents: r.line106Cents,
-      note: quick ? 'On capital purchases only' : 'Meals and entertainment at 50%',
+      note: `${quick ? 'On capital purchases only' : 'Meals and entertainment at 50%'}. ${money(r.itcFromReceiptsCents)} from receipts${
+        receiptsOnly ? ' (you claim only those)' : `, ${money(r.itcEstimatedCents)} estimated`
+      }`,
     },
     { line: '109', name: 'Net tax', cents: r.line109Cents },
   ];
@@ -150,7 +153,24 @@ export function HstReturnCard({
       {purchases ? (
         <ThemedText type="small">
           Tax on {purchases} taxable purchase{purchases === 1 ? '' : 's'}: {r.fromReceipts} from a receipt, {r.estimated} estimated at 13/113 of the amount.
-          {r.estimated ? ' Attach receipts for the rest: a vendor outside Ontario or abroad may have charged less, or none.' : ''}
+          {r.estimated && receiptsOnly
+            ? ` You claim ITCs only from receipts read, so the ${money(r.itcNotClaimedCents)} estimated isn’t claimed: read their receipts to claim it.`
+            : r.estimated
+              ? ' Attach receipts for the rest: a vendor outside Ontario or abroad may have charged less, or none. You can claim only from receipts in Settings.'
+              : ''}
+        </ThemedText>
+      ) : null}
+      {r.foreignSoftware ? (
+        <ThemedText type="small">
+          {r.foreignSoftware} purchase{r.foreignSoftware === 1 ? '' : 's'} of software billed from abroad (Adobe, Microsoft, OpenAI and the like) with no
+          receipt {r.foreignSoftware === 1 ? 'has' : 'have'} no ITC: such vendors often charge no GST/HST, or HST you can’t claim. Check with your accountant.
+        </ThemedText>
+      ) : null}
+      {r.unconfirmed.count ? (
+        <ThemedText type="small" tabular>
+          Deposits not matched to an invoice: {r.unconfirmed.count}, {money(r.unconfirmed.cents)}. {r.unconfirmed.count === 1 ? 'It isn’t' : 'They aren’t'} counted,
+          as the invoice{r.unconfirmed.count === 1 ? ' it likely pays has' : 's they likely pay have'} the tax: confirm {r.unconfirmed.count === 1 ? 'it' : 'them'} on the
+          Invoices screen.
         </ThemedText>
       ) : null}
       {r.registeredFrom ? (

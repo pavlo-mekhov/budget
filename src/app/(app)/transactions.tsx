@@ -1,6 +1,6 @@
 import { router, useIsFocused, useLocalSearchParams, useNavigation } from 'expo-router';
 import type { NavigationProp } from 'expo-router/react-navigation';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { StyleSheet, View, type TextInput } from 'react-native';
 
 import { MonthSwitcher, TransactionEditor, TransactionRow } from '@/components/finance';
@@ -91,6 +91,18 @@ export default function TransactionsScreen() {
   const transactions = useTransactions(range);
   // Half a year of rows, for the categories a merchant was filed under before (quick categorize's suggestions).
   const history = useTransactions(useMemo(() => monthsRange(month, 6), [month]));
+  // Filtering and drawing a month's rows can take longer than a keystroke: the field updates at once, the list
+  // catches up when React has time.
+  const deferredSearch = useDeferredValue(search);
+  // A row that needs a category opens quick categorize there; any other, or a split one (its parts are filed in
+  // the full editor), the editor. Stable while the categories and accounts are, so the memoized rows stay drawn.
+  const edit = useCallback(
+    (t: Transaction) => {
+      if (!isSplit(t) && rowNeedsCategory(t, categoriesById, accountsById, businesses ?? [])) setQuick((q) => ({ startId: t.id, key: (q?.key ?? 0) + 1 }));
+      else setEditing(t);
+    },
+    [categoriesById, accountsById, businesses]
+  );
 
   const focused = useIsFocused();
   useShortcuts(
@@ -103,7 +115,7 @@ export default function TransactionsScreen() {
 
   const visible = useMemo(() => {
     if (!transactions) return [];
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return transactions.filter((t) => {
       if (accountFilter !== 'all' && t.accountId !== accountFilter) return false;
       if (filter === 'uncategorized' && !rowNeedsCategory(t, categoriesById, accountsById, businesses ?? [])) return false;
@@ -116,7 +128,7 @@ export default function TransactionsScreen() {
       }
       return true;
     });
-  }, [transactions, search, accountFilter, filter, categoriesById, accountsById, businesses]);
+  }, [transactions, deferredSearch, accountFilter, filter, categoriesById, accountsById, businesses]);
 
   const byDate = useMemo(() => {
     const groups: { date: string; items: Transaction[] }[] = [];
@@ -140,17 +152,16 @@ export default function TransactionsScreen() {
     return { inCents, outCents };
   }, [visible, accountsById]);
 
-  const uncategorizedCount = transactions?.filter((t) => rowNeedsCategory(t, categoriesById, accountsById, businesses ?? [])).length ?? 0;
+  const uncategorizedCount = useMemo(
+    () => transactions?.filter((t) => rowNeedsCategory(t, categoriesById, accountsById, businesses ?? [])).length ?? 0,
+    [transactions, categoriesById, accountsById, businesses]
+  );
   // The rows quick categorize goes through: the ones shown that need a category, in the list's order. A split one
   // needs its parts filed, in the full editor.
   const queue = useMemo(
     () => visible.filter((t) => !isSplit(t) && rowNeedsCategory(t, categoriesById, accountsById, businesses ?? [])),
     [visible, categoriesById, accountsById, businesses]
   );
-  const openRow = (t: Transaction) => {
-    if (!isSplit(t) && rowNeedsCategory(t, categoriesById, accountsById, businesses ?? [])) setQuick((q) => ({ startId: t.id, key: (q?.key ?? 0) + 1 }));
-    else setEditing(t);
-  };
 
   return (
     <Screen
@@ -256,10 +267,7 @@ export default function TransactionsScreen() {
               </ThemedText>
             </View>
             {visible.map((t, i) => (
-              <View key={t.id}>
-                {i > 0 ? <Divider /> : null}
-                <TransactionRow transaction={t} onPress={() => openRow(t)} showDate />
-              </View>
+              <ListRow key={t.id} transaction={t} onEdit={edit} divider={i > 0} showDate />
             ))}
           </View>
         ) : (
@@ -269,10 +277,7 @@ export default function TransactionsScreen() {
                 <ThemedText type="label">{formatDay(g.date, true)}</ThemedText>
               </View>
               {g.items.map((t, i) => (
-                <View key={t.id}>
-                  {i > 0 ? <Divider inset={Spacing.three} /> : null}
-                  <TransactionRow transaction={t} onPress={() => openRow(t)} />
-                </View>
+                <ListRow key={t.id} transaction={t} onEdit={edit} divider={i > 0} dividerInset />
               ))}
             </View>
           ))
@@ -307,6 +312,31 @@ export default function TransactionsScreen() {
     </Screen>
   );
 }
+
+/**
+ * One row of the list. Memoized, with the editor opened by a callback that never changes, so a search or filter
+ * redraws only the rows that come and go, not every row on screen.
+ */
+const ListRow = memo(function ListRow({
+  transaction,
+  onEdit,
+  divider,
+  dividerInset,
+  showDate,
+}: {
+  transaction: Transaction;
+  onEdit: (t: Transaction) => void;
+  divider: boolean;
+  dividerInset?: boolean;
+  showDate?: boolean;
+}) {
+  return (
+    <View>
+      {divider ? <Divider inset={dividerInset ? Spacing.three : undefined} /> : null}
+      <TransactionRow transaction={transaction} onPress={() => onEdit(transaction)} showDate={showDate} />
+    </View>
+  );
+});
 
 const styles = StyleSheet.create({
   toolbar: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'flex-end', justifyContent: 'space-between', gap: Spacing.three },

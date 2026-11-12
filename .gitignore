@@ -26,6 +26,8 @@ expo-env.d.ts
 
 # debug
 npm-debug.*
+firebase-debug.log
+firestore-debug.log
 yarn-debug.*
 yarn-error.*
 
@@ -47,6 +49,8 @@ example
 
 # Firebase web config for this machine (copy from .env.example)
 .env
+# The functions' deploy settings (params): committed, as they hold no secrets.
+!functions/.env
 
 # Firebase CLI cache and logs
 .firebase/

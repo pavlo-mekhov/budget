@@ -2,7 +2,7 @@ import { useMemo, useRef, useState } from 'react';
 import { Platform, StyleSheet, View, type TextInput } from 'react-native';
 
 import { Radius, Spacing } from '@/constants/theme';
-import { useFinance } from '@/data/finance';
+import { useFinance, useOwnNames, useRules } from '@/data/finance';
 import { undoRule } from '@/data/rule-actions';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
@@ -12,7 +12,7 @@ import { formatDay } from '@/lib/dates';
 import { GROUP_LABELS } from '@/lib/defaults';
 import { formatMoney } from '@/lib/money';
 import { filterCategories, nextRow, suggestCategories } from '@/lib/quick-categorize';
-import { ownNamesOf, type Rule, type RuleSide, type Transaction } from '@/lib/types';
+import type { Rule, RuleSide, Transaction } from '@/lib/types';
 
 import { groupColor } from './finance';
 import { ThemedText } from './themed-text';
@@ -49,7 +49,9 @@ export function QuickCategorizeSheet({
 }) {
   const theme = useTheme();
   const { isCompact } = useBreakpoint();
-  const { store, categories, categoriesById, accountsById, rules, profile } = useFinance();
+  const { store, categories, categoriesById, accountsById, profile } = useFinance();
+  const rules = useRules();
+  const ownNames = useOwnNames();
   const businesses = profile?.businesses ?? [];
   // The order rows were in when the sheet opened, so filing one doesn't reshuffle the rest.
   const [order] = useState(() => queue.map((t) => t.id));
@@ -71,8 +73,8 @@ export function QuickCategorizeSheet({
   const groups = categoryGroupsFor(owner);
   const allowed = useMemo(() => categories.filter((c) => groups.includes(c.group)), [categories, groups]);
   const suggested = useMemo(
-    () => (row ? suggestCategories(row, allowed, rules, history, ownNamesOf(profile)) : []),
-    [row, allowed, rules, history, profile]
+    () => (row ? suggestCategories(row, allowed, rules, history, ownNames) : []),
+    [row, allowed, rules, history, ownNames]
   );
   const shown = filterCategories(allowed, query);
   const pattern = row ? normalizePattern(rulePatternFor(row.description)) : '';

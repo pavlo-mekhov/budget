@@ -15,6 +15,9 @@ import {
   withoutLogged,
   type ReceiptLogEntry,
 } from '../receipt-log';
+import { parseCsvText } from '../csv-text';
+
+const rowsOf = (text: string) => parseCsvText(text).rows;
 
 const cats = [...DEFAULT_RECEIPT_CATEGORIES];
 const entry = (id: string, year: number, categoryId: string, cents: number, createdAt = 0): ReceiptLogEntry => ({ id, year, categoryId, cents, createdAt });
@@ -98,7 +101,7 @@ describe('Tracktable import', () => {
   const file = ['Year,Category,Amount', '2025,Gas,40.00', '2025,Gas,40.00', '2026,Food,12.50', '2026,Tools,99.99', '20x6,Gas,1', '2026,Gas,abc', ''].join('\r\n');
 
   it('reads the rows, adds categories it doesn’t know, and names the rows it skips', () => {
-    const r = parseTracktableCsv(file, cats, 1000);
+    const r = parseTracktableCsv(rowsOf(file), cats, 1000);
     expect(r.entries.map((e) => [e.year, e.categoryId, e.cents])).toEqual([
       [2025, 'gas', 4000],
       [2025, 'gas', 4000],
@@ -113,21 +116,21 @@ describe('Tracktable import', () => {
   });
 
   it('gives identical rows their own IDs, the same ones each time, so a re-import adds nothing', () => {
-    const a = parseTracktableCsv(file, cats).entries.map((e) => e.id);
-    const b = parseTracktableCsv(file, cats).entries.map((e) => e.id);
+    const a = parseTracktableCsv(rowsOf(file), cats).entries.map((e) => e.id);
+    const b = parseTracktableCsv(rowsOf(file), cats).entries.map((e) => e.id);
     expect(new Set(a).size).toBe(4);
     expect(b).toEqual(a);
     // A newer export with one more receipt: the earlier ones keep their IDs.
-    const c = parseTracktableCsv(file + '2025,Gas,40.00\r\n', cats).entries.map((e) => e.id);
+    const c = parseTracktableCsv(rowsOf(file + '2025,Gas,40.00\r\n'), cats).entries.map((e) => e.id);
     expect(c.slice(0, 4)).toEqual(a);
     expect(c).toHaveLength(5);
   });
 
   it('leaves receipts already logged as they are, and adds only the new ones', () => {
-    const first = parseTracktableCsv(file, cats, 1000).entries;
+    const first = parseTracktableCsv(rowsOf(file), cats, 1000).entries;
     // One edited here since, one deleted.
     const log = [{ ...first[0], cents: 4500 }, ...first.slice(2)];
-    const r = withoutLogged(parseTracktableCsv(file + '2025,Gas,40.00\r\n', cats, 5000), log);
+    const r = withoutLogged(parseTracktableCsv(rowsOf(file + '2025,Gas,40.00\r\n'), cats, 5000), log);
     expect(r.alreadyLogged).toBe(3);
     // The deleted one (the second 40.00) and the new one; the edit isn't written over.
     expect(r.entries.map((e) => e.id)).toEqual([first[1].id, expect.any(String)]);
@@ -136,15 +139,15 @@ describe('Tracktable import', () => {
   });
 
   it('only adds a new category that a new receipt is in', () => {
-    const r = parseTracktableCsv(file, cats);
+    const r = parseTracktableCsv(rowsOf(file), cats);
     expect(withoutLogged(r, r.entries).newCategories).toEqual([]);
     expect(withoutLogged(r, []).newCategories).toHaveLength(1);
   });
 
   it('finds a category renamed here by its ID, so its receipts aren’t added again', () => {
-    const before = parseTracktableCsv(file, cats).entries;
+    const before = parseTracktableCsv(rowsOf(file), cats).entries;
     const renamed = cats.map((c) => (c.id === 'gas' ? { ...c, label: 'Fuel' } : c));
-    const r = parseTracktableCsv(file, renamed);
+    const r = parseTracktableCsv(rowsOf(file), renamed);
     expect(r.newCategories.map((c) => c.label)).toEqual(['Tools']);
     expect(r.entries.map((e) => e.id)).toEqual(before.map((e) => e.id));
     expect(withoutLogged(r, before).entries).toEqual([]);
@@ -154,7 +157,7 @@ describe('Tracktable import', () => {
     const entries = [entry('a', 2025, 'gas', 4000, 1), entry('b', 2026, 'materials', 12345, 2)];
     const csv = receiptLogCsv(entries, cats);
     expect(csv).toContain('Year,Gas,Food,Materials,Personal,Total,Count');
-    const r = parseTracktableCsv(csv, cats);
+    const r = parseTracktableCsv(rowsOf(csv), cats);
     expect(r.entries.map((e) => [e.year, e.categoryId, e.cents])).toEqual([
       [2025, 'gas', 4000],
       [2026, 'materials', 12345],
@@ -165,30 +168,30 @@ describe('Tracktable import', () => {
 
   it('knows this app’s own CSV again by its IDs: into the same log it adds nothing, into an empty one all', () => {
     // Typed here (random IDs, twins included) and imported from Tracktable (tt- IDs).
-    const tracktable = parseTracktableCsv(file, cats, 1000).entries;
+    const tracktable = parseTracktableCsv(rowsOf(file), cats, 1000).entries;
     const log = [entry('Xy7kQ2mN9pL4rT6vW8zA', 2025, 'gas', 4000, 1), entry('0a1b2c3d4e5f60718293', 2025, 'gas', 4000, 2), ...tracktable];
     const csv = receiptLogCsv(log, [...cats, { id: 'tools', label: 'Tools', key: 't' }]);
-    expect(withoutLogged(parseTracktableCsv(csv, cats), log)).toMatchObject({ entries: [], alreadyLogged: log.length });
-    const fresh = withoutLogged(parseTracktableCsv(csv, cats), []);
+    expect(withoutLogged(parseTracktableCsv(rowsOf(csv), cats), log)).toMatchObject({ entries: [], alreadyLogged: log.length });
+    const fresh = withoutLogged(parseTracktableCsv(rowsOf(csv), cats), []);
     expect(fresh.entries.map((e) => e.id).sort()).toEqual(log.map((e) => e.id).sort());
     // The Tracktable file itself, into that log, adds nothing either: the receipts typed here don't shift its twins.
-    expect(withoutLogged(parseTracktableCsv(file, cats), fresh.entries).entries).toEqual([]);
+    expect(withoutLogged(parseTracktableCsv(rowsOf(file), cats), fresh.entries).entries).toEqual([]);
   });
 
   it('skips a row whose ID isn’t one this app makes, or repeats, and derives one where it’s blank', () => {
     const csv = ['Year,Category,Amount,ID', '2026,Gas,1,a/b', '2026,Gas,2,__x__', '2026,Gas,3,ok-1', '2026,Gas,4,ok-1', '2026,Gas,5,'].join('\n');
-    const r = parseTracktableCsv(csv, cats);
+    const r = parseTracktableCsv(rowsOf(csv), cats);
     expect(r.entries.map((e) => e.id)).toEqual(['ok-1', expect.stringMatching(/^tt-/)]);
     expect(r.skipped).toHaveLength(3);
   });
 
   it('refuses a file without the columns', () => {
-    expect(() => parseTracktableCsv('Date,Description,Amount\n2026-01-01,x,1', cats)).toThrow(/Tracktable/);
+    expect(() => parseTracktableCsv(rowsOf('Date,Description,Amount\n2026-01-01,x,1'), cats)).toThrow(/Tracktable/);
   });
 
   it('stops adding categories at the limit', () => {
     const many = ['Year,Category,Amount', ...['A1', 'B1', 'C1', 'D1', 'E1', 'F1'].map((l) => `2026,${l},1`)].join('\n');
-    const r = parseTracktableCsv(many, cats);
+    const r = parseTracktableCsv(rowsOf(many), cats);
     expect(r.newCategories).toHaveLength(5);
     expect(r.skipped[0]).toMatch(/no room/);
   });

@@ -1,0 +1,150 @@
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+
+import { addDays, addMonths, monthKey, todayISO } from '@/lib/dates';
+import { MATCH_MARGIN_DAYS } from '@/lib/invoice-match';
+import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
+import type { Account, DateRange, Transaction } from '@/lib/types';
+
+import { businessYearRange, FinanceProvider, planRange, useAccountBalances, useBalancesNow, useMonthOverview, useTransactions } from '../finance';
+import { createMemoryStore } from '../memory-store';
+import type { FinanceStore } from '../store';
+
+let mockStore: FinanceStore | null = null;
+jest.mock('../auth', () => ({ useAuth: () => ({ store: mockStore, user: null }) }));
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const today = todayISO();
+const month = monthKey(today);
+const noon = (date: string) => new Date(`${date}T12:00:00`).getTime();
+const account = (id: string, balanceDay: string | null): Account => ({
+  id,
+  name: id,
+  institution: '',
+  type: 'chequing',
+  currency: 'CAD',
+  balanceCents: 10000,
+  balanceUpdatedAt: balanceDay ? noon(balanceDay) : null,
+  createdAt: 0,
+});
+const row = (id: string, accountId: string, date: string, amountCents: number): Transaction => ({
+  id,
+  accountId,
+  date,
+  amountCents,
+  description: id,
+  categoryId: null,
+  notes: '',
+  source: 'csv',
+  createdAt: 0,
+});
+
+/** A demo store with these accounts and rows, whose watchTransactions calls are recorded. */
+async function storeWith(accounts: Account[], transactions: Transaction[]) {
+  const store = createMemoryStore(() => ({ accounts, categories: [], rules: [], transactions }));
+  await store.ensureSetup('Test');
+  const ranges: DateRange[] = [];
+  const watch = store.watchTransactions;
+  store.watchTransactions = (range, cb) => {
+    ranges.push(range);
+    return watch(range, cb);
+  };
+  return { store, ranges };
+}
+
+async function render(node: React.ReactNode) {
+  let renderer: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(<FinanceProvider>{node}</FinanceProvider>);
+  });
+  // The demo store answers on microtasks, a few rounds deep.
+  for (let i = 0; i < 5; i++) await act(async () => undefined);
+  return renderer!;
+}
+
+describe('finance hooks share their data', () => {
+  afterEach(() => {
+    mockStore = null;
+  });
+
+  it('opens one listener for a range however many screens watch it, and gives them the same rows', async () => {
+    const { store, ranges } = await storeWith([account('chq', null)], [row('a', 'chq', today, -500)]);
+    mockStore = store;
+    const seen: (Transaction[] | null)[] = [];
+    const range = { from: `${month}-01`, to: `${month}-28` };
+    function Rows() {
+      seen.push(useTransactions(range));
+      return null;
+    }
+    const r = await render(
+      <>
+        <Rows />
+        <Rows />
+      </>
+    );
+    expect(ranges).toEqual([range]);
+    const last = seen.slice(-2);
+    expect(last[0]).not.toBeNull();
+    expect(last[0]).toBe(last[1]);
+    act(() => r.unmount());
+  });
+
+  it('works a month’s overview out once for Overview and Budget', async () => {
+    const { store } = await storeWith([account('chq', null)], [row('a', 'chq', today, -500)]);
+    mockStore = store;
+    const seen: unknown[] = [];
+    function Overview() {
+      seen.push(useMonthOverview(month));
+      return null;
+    }
+    const r = await render(
+      <>
+        <Overview />
+        <Overview />
+      </>
+    );
+    const [a, b] = seen.slice(-2);
+    expect(a).not.toBeNull();
+    expect(a).toBe(b);
+    act(() => r.unmount());
+  });
+
+  it('loads balances from each balance day and the last year’s statements, not the first statement ever', async () => {
+    const recent = addMonths(month, -1) + '-15';
+    const { store, ranges } = await storeWith([account('chq', recent), account('sav', null)], [row('a', 'chq', today, -500)]);
+    // A statement imported three years ago.
+    const old = `${Number(today.slice(0, 4)) - 3}-01-31`;
+    const { createdAt: _, ...oldRow } = row('old', 'sav', old, -1);
+    await store.addTransactions([oldRow], {
+      accountId: 'sav',
+      format: 'ofx',
+      fileName: 'old.ofx',
+      statementBalance: { cents: 1, date: old },
+    });
+    mockStore = store;
+    let balances: ReturnType<typeof useAccountBalances> = null;
+    let savings: ReturnType<typeof useBalancesNow> = null;
+    function Accounts() {
+      balances = useAccountBalances();
+      savings = useBalancesNow(['chq']);
+      return null;
+    }
+    const r = await render(<Accounts />);
+    expect(ranges.map((x) => x.from)).not.toContain(old);
+    expect(ranges.every((x) => x.from >= recent || x.from === '9999-12-31')).toBe(true);
+    expect(balances!.get('chq')!.now!.cents).toBe(10000 - 500);
+    expect(savings!.get('chq')!.cents).toBe(10000 - 500);
+    act(() => r.unmount());
+  });
+});
+
+describe('business ranges', () => {
+  it('reach MATCH_MARGIN_DAYS past the year shown and the set-aside’s years, for the deposits confirming their payments', () => {
+    expect(businessYearRange('2025')).toEqual({ from: '2024-04-01', to: addDays('2025-12-31', MATCH_MARGIN_DAYS) });
+    expect(businessYearRange('2025').from <= addDays('2025-01-01', -MATCH_MARGIN_DAYS)).toBe(true);
+    // Before April 30, last year's tax may still be due: the set-aside starts with last year.
+    expect(planRange('2026-02-10', true)).toEqual({ from: addDays('2025-01-01', -MATCH_MARGIN_DAYS), to: addDays('2026-12-31', MATCH_MARGIN_DAYS) });
+    // Without a business, no invoice payments are matched: the history and the transfers' days only.
+    expect(planRange('2026-02-10', false)).toEqual({ from: '2025-09-01', to: addDays('2026-12-31', MAX_TRANSFER_DAYS) });
+  });
+});
