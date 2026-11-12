@@ -306,3 +306,94 @@ describe('yearEndCsv: paper receipts from the receipt log', () => {
     expect(() => section(csv, 'Paper receipts logged')).toThrow(/No section/);
   });
 });
+
+describe('yearEndCsv: a deposit not yet matched to its invoice', () => {
+  // The audit's case: from 2026 on invoices, regular method; invoice i1 for $1,130 ($130 tax) on Oct 1, and an
+  // e-Transfer of $1,130 on Oct 5, on Sales, not confirmed against it.
+  const i1: Invoice = {
+    id: 'i1',
+    businessId: 'acme',
+    number: '1',
+    client: { id: 'c1', name: 'Client' },
+    issueDate: '2026-10-01',
+    dueDate: null,
+    currency: 'CAD',
+    subtotalCents: 100000,
+    taxCents: 13000,
+    totalCents: 113000,
+    status: 'sent',
+    url: null,
+    updatedAt: 0,
+    receivedAt: 0,
+  };
+  const acme: Business[] = [{ id: 'acme', name: 'Acme', revenueBasis: 'invoices', revenueBasisFrom: '2026-01-01' }];
+  const deposit = tx('d1', 'acme-chq', '2026-10-05', 113000, 'biz-sales', { description: 'INTERAC E-TRANSFER FROM CLIENT' });
+  const csv = yearEndCsv(input({ registered: true }, { businesses: acme, parts: [deposit], invoices: [i1] }));
+
+  it('counts the sale once, from the invoice: revenue $1,000 and line 103 $130', () => {
+    const t2125 = section(csv, 'T2125 summary');
+    expect(t2125.find((r) => r.Business === 'Acme' && r.Kind === 'Total' && r.Categories === 'Revenue')?.Amount).toBe('1000.00');
+    expect(t2125.find((r) => r.Line === '8000')?.Amount).toBe('1000.00');
+    const year = section(csv, 'GST/HST return').find((r) => r.Period === '2026');
+    expect([year?.['Line 101'], year?.['Line 103'], year?.['Line 109']]).toEqual(['1000.00', '130.00', '130.00']);
+  });
+
+  it('says so in the header, the T2125, the GST/HST notes, Needs attention and the transaction list', () => {
+    const header = parse(csv).rows.find((r) => r[0] === 'Deposits not matched to an invoice');
+    expect(header?.[1]).toMatch(/^1 deposit, \$1130\.00 in all: it may pay an invoice, so it is not counted as revenue or GST\/HST collected .*Invoices screen/);
+    expect(section(csv, 'T2125 summary').find((r) => r.Kind === 'Not counted' && r.Categories.startsWith('Deposits not matched'))?.Amount).toBe('1130.00');
+    expect(csv).toContain('Deposits not matched to an invoice: 1 deposit, $1130.00 in all');
+    expect(section(csv, 'Needs attention').map((r) => [r.Description, r.Reason])).toEqual([
+      ['INTERAC E-TRANSFER FROM CLIENT', 'Deposit not matched to an invoice: may pay one, so not counted; confirm it on the Invoices screen'],
+    ]);
+    expect(section(csv, 'Transactions')[0]['Invoice payment']).toBe('Maybe: not matched yet, so not counted (see Needs attention)');
+  });
+
+  it('says nothing of it once confirmed', () => {
+    const confirmed = yearEndCsv(input({ registered: true }, { businesses: acme, parts: [{ ...deposit, invoiceIds: ['i1'] }], invoices: [i1] }));
+    expect(confirmed).not.toContain('Deposits not matched');
+    expect(section(confirmed, 'GST/HST return').find((r) => r.Period === '2026')?.['Line 103']).toBe('130.00');
+  });
+});
+
+describe('yearEndCsv: ITCs by where they come from', () => {
+  const purchases = [
+    tx('paper', 'acme-chq', '2026-02-01', -11300, 'biz-office', { receiptId: 'r-read' }),
+    tx('chairs', 'acme-chq', '2026-02-02', -22600, 'biz-office'),
+    tx('adobe', 'acme-chq', '2026-02-03', -5650, 'biz-licences', { description: 'ADOBE *CREATIVE CLOUD' }),
+  ];
+  const year = (registration: HstRegistration) => {
+    const csv = yearEndCsv(input(registration, { parts: purchases }));
+    return { csv, row: section(csv, 'GST/HST return').find((r) => r.Period === '2026' && r.Business === 'All businesses')! };
+  };
+
+  it('splits line 106 into receipts and estimates, and gives software billed from abroad none', () => {
+    const { csv, row } = year({ registered: true });
+    expect([row['Line 106'], row['Line 106: from receipts'], row['Line 106: estimated']]).toEqual(['39.00', '13.00', '26.00']);
+    expect([row['Purchases: tax from receipt'], row['Purchases: tax estimated']]).toEqual(['1', '1']);
+    expect(csv).toContain('1 purchase of software billed from abroad (Adobe, Microsoft, OpenAI and the like) with no receipt read has no ITC');
+    const adobe = section(csv, 'Transactions').find((r) => r.Description === 'ADOBE *CREATIVE CLOUD');
+    expect([adobe?.['HST amount'], adobe?.['ITC claimed'], adobe?.['HST source']]).toEqual(['0.00', '0.00', 'none: software billed from abroad']);
+  });
+
+  it('claims only from receipts read when asked, and says what isn’t claimed', () => {
+    const { csv, row } = year({ registered: true, itcSource: 'receipts' });
+    expect([row['Line 106'], row['Line 106: from receipts'], row['Line 106: estimated']]).toEqual(['13.00', '13.00', '0.00']);
+    expect(csv).toContain('ITCs are claimed only from receipts read: $26.00 estimated on 1 purchase with no receipt is not claimed.');
+    // Not claimed, so the chairs count with their HST, as a cost.
+    expect(section(csv, 'T2125 summary').find((r) => r.Line === '8810')?.Amount).toBe('326.00');
+  });
+});
+
+describe('yearEndCsv: capital or expense?', () => {
+  const laptop = tx('laptop', 'acme-chq', '2026-03-01', -200000, 'biz-office', { description: 'BEST BUY' });
+  const pens = tx('pens', 'acme-chq', '2026-03-02', -49999, 'biz-supplies');
+  const ad = tx('ad', 'acme-chq', '2026-03-03', -90000, 'biz-advertising');
+
+  it('asks about office and supplies purchases from $500, and not once dismissed', () => {
+    const attention = (dismissed?: string[]) =>
+      section(yearEndCsv(input(undefined, { parts: [laptop, pens, ad], dismissedCapitalChecks: dismissed })), 'Needs attention').map((r) => [r.Description, r.Reason]);
+    expect(attention()).toEqual([['BEST BUY', expect.stringMatching(/^Capital or expense\? Counted as an expense on Office expenses/)]]);
+    expect(attention(['laptop'])).toEqual([]);
+  });
+});

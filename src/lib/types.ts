@@ -207,6 +207,11 @@ export interface HstRegistration {
   period?: 'annual' | 'quarterly';
   /** The day registration took effect, "YYYY-MM-DD": HST is charged on sales from then. Unset or null: all along. */
   registeredFrom?: string | null;
+  /**
+   * Where the ITCs claimed come from: 'estimate', 13/113 of a taxable purchase with no receipt read (unset:
+   * this, as before); 'receipts', only purchases with a receipt read, so every ITC claimed has one behind it.
+   */
+  itcSource?: 'estimate' | 'receipts';
 }
 
 export interface Transaction {
@@ -304,6 +309,8 @@ export interface Profile {
   dismissedRecurring?: string[];
   /** Invoice payments the user said need no deposit found (paid into an account not tracked here), as `<businessId>:<id>` (paymentCheckKey): the Invoices screen stops flagging them. */
   dismissedPaymentChecks?: string[];
+  /** Business expenses the user said are expenses, not capital (the Business tab's "Capital or expense?"), by stored row ID. */
+  dismissedCapitalChecks?: string[];
   /** The receipt log's categories (receipt-log.ts), in order. Unset: DEFAULT_RECEIPT_CATEGORIES. */
   receiptCategories?: ReceiptLogCategory[];
   createdAt: number;
@@ -314,6 +321,9 @@ export const MAX_DISMISSED_RECURRING = 200;
 
 /** firestore.rules rejects a longer list of dismissed payment checks; the oldest are dropped first. */
 export const MAX_DISMISSED_PAYMENT_CHECKS = 500;
+
+/** firestore.rules rejects a longer list of rows the user said are expenses, not capital; the oldest are dropped first. */
+export const MAX_DISMISSED_CAPITAL_CHECKS = 500;
 
 /** The names an e-Transfer to or from the user can show: the display name and any others they gave. */
 export function ownNamesOf(profile: Pick<Profile, 'displayName' | 'ownNames'> | null): string[] {

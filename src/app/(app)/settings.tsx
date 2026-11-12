@@ -153,6 +153,7 @@ function HstCard() {
   const [quickRate, setQuickRate] = useState<NonNullable<HstRegistration['quickRate']>>(stored?.quickRate ?? 'services');
   const [period, setPeriod] = useState<NonNullable<HstRegistration['period']>>(stored?.period ?? 'annual');
   const [registeredFrom, setRegisteredFrom] = useState(stored?.registeredFrom ?? '');
+  const [itcSource, setItcSource] = useState<NonNullable<HstRegistration['itcSource']>>(stored?.itcSource ?? 'estimate');
   const [error, setError] = useState<string | null>(null);
   const several = (profile?.businesses?.length ?? 0) > 1;
 
@@ -162,7 +163,7 @@ function HstCard() {
     setError(null);
     // The settings stay while unregistered, so registering again brings them back. Null clears the date:
     // Firestore merges a map field by field, so leaving it out would keep the old one.
-    const hst: HstRegistration = { registered, method, quickRate, period, registeredFrom: from || null };
+    const hst: HstRegistration = { registered, method, quickRate, period, registeredFrom: from || null, itcSource };
     return store.updateProfile({ hst }).catch((e) => setError(e instanceof Error ? e.message : 'Could not save.'));
   }
 
@@ -171,7 +172,8 @@ function HstCard() {
     method === (stored?.method ?? 'regular') &&
     quickRate === (stored?.quickRate ?? 'services') &&
     period === (stored?.period ?? 'annual') &&
-    registeredFrom.trim() === (stored?.registeredFrom ?? '');
+    registeredFrom.trim() === (stored?.registeredFrom ?? '') &&
+    itcSource === (stored?.itcSource ?? 'estimate');
 
   return (
     <Card title="GST/HST">
@@ -225,6 +227,22 @@ function HstCard() {
             autoCapitalize="none"
             hint="The day registration took effect: HST is worked out on money from then. Leave it blank if you’ve been registered all along."
           />
+          <ChipGroup
+            label="Input tax credits (ITCs)"
+            options={[
+              { value: 'estimate', label: 'Estimate where there’s no receipt' },
+              { value: 'receipts', label: 'Claim only from receipts that were read' },
+            ]}
+            value={itcSource}
+            onChange={setItcSource}
+          />
+          <ThemedText type="caption">
+            {itcSource === 'receipts'
+              ? 'Only purchases with a receipt read count toward your ITCs; the rest count with their HST, as a cost. The return shows what’s left unclaimed.'
+              : 'A purchase with no receipt read is taken to include 13% HST, and claimed. The return shows how much is backed by receipts and how much is estimated.'}{' '}
+            Software billed from abroad (Adobe, Microsoft, OpenAI and the like) gets no estimate either way. Ask your accountant which to use: the CRA
+            expects a receipt or invoice behind each ITC.
+          </ThemedText>
         </>
       ) : null}
       <InlineError message={error} />
@@ -418,7 +436,11 @@ const T2125_LINES = BUSINESS_CATEGORIES.flatMap((c) => (c.t2125 ? [{ t2125: { de
 const HST_TREATMENTS: { value: HstTreatment; label: string; hint: string }[] = [
   { value: 'taxable', label: 'Taxable', hint: '13% HST is in its money: collected on sales, claimed back as an ITC on costs.' },
   { value: 'zero-rated', label: 'Zero-rated', hint: 'Taxable at 0%, like most exports: no HST, but its sales count toward the $30,000 small-supplier limit.' },
-  { value: 'exempt', label: 'Exempt or no HST', hint: 'No HST and no ITC: interest and bank charges, insurance, wages, property taxes.' },
+  {
+    value: 'exempt',
+    label: 'Exempt or no HST',
+    hint: 'No HST and no ITC: interest and bank charges, insurance, wages, property taxes, or a vendor that charges none (software billed from abroad).',
+  },
 ];
 
 function CategoryForm({ category, visible, nextOrder, onClose, onDelete }: CategoryEditorProps) {

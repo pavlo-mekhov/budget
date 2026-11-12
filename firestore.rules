@@ -37,14 +37,16 @@ service cloud.firestore {
       return data.get('hst', null) == null || data.hst in ['taxable', 'zero-rated', 'exempt'];
     }
 
-    // The user's GST/HST registration (the profile's hst): unset fields are null or left out.
+    // The user's GST/HST registration (the profile's hst): unset fields are null or left out. itcSource says
+    // whether ITCs are estimated where no receipt was read, or claimed only from receipts read.
     function isValidHst(m) {
       return m is map
-        && m.keys().hasOnly(['registered', 'method', 'quickRate', 'period', 'registeredFrom'])
+        && m.keys().hasOnly(['registered', 'method', 'quickRate', 'period', 'registeredFrom', 'itcSource'])
         && m.registered is bool
         && (m.get('method', null) == null || m.method in ['regular', 'quick'])
         && (m.get('quickRate', null) == null || m.quickRate in ['services', 'goods'])
         && (m.get('period', null) == null || m.period in ['annual', 'quarterly'])
+        && (m.get('itcSource', null) == null || m.itcSource in ['estimate', 'receipts'])
         && (m.get('registeredFrom', null) == null
           || (m.registeredFrom is string && m.registeredFrom.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')));
     }
@@ -69,6 +71,14 @@ service cloud.firestore {
     function isValidDismissedPaymentChecks(data) {
       return data.get('dismissedPaymentChecks', null) == null
         || (data.dismissedPaymentChecks is list && data.dismissedPaymentChecks.size() <= 500);
+    }
+
+    // Business expenses the user said are expenses, not capital (the Business tab's "Capital or expense?"), by
+    // stored transaction ID: at most 500 (MAX_DISMISSED_CAPITAL_CHECKS). As above, the items aren't checked
+    // to be strings.
+    function isValidDismissedCapitalChecks(data) {
+      return data.get('dismissedCapitalChecks', null) == null
+        || (data.dismissedCapitalChecks is list && data.dismissedCapitalChecks.size() <= 500);
     }
 
     // The user's businesses (the profile's businesses): a list of at most 20 (MAX_BUSINESSES), each a map
@@ -176,13 +186,15 @@ service cloud.firestore {
 
     match /users/{uid} {
       // The profile's other fields aren't checked (they never were); its GST/HST registration, tax set-aside,
-      // dismissed recurring merchants, dismissed payment checks, businesses' revenue basis and receipt categories are.
+      // dismissed recurring merchants, dismissed payment and capital checks, businesses' revenue basis and
+      // receipt categories are.
       allow read, delete: if isOwner(uid);
       allow create, update: if isOwner(uid)
         && (request.resource.data.get('hst', null) == null || isValidHst(request.resource.data.hst))
         && isValidTaxSetAside(request.resource.data)
         && isValidDismissedRecurring(request.resource.data)
         && isValidDismissedPaymentChecks(request.resource.data)
+        && isValidDismissedCapitalChecks(request.resource.data)
         && isValidBusinesses(request.resource.data)
         && isValidReceiptCategories(request.resource.data);
 
