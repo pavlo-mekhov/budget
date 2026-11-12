@@ -7,14 +7,15 @@ import { groupColor, isLiability } from '@/components/finance';
 import { Icon } from '@/components/icon';
 import { InvoiceSyncCard } from '@/components/invoices';
 import { InstallCard } from '@/components/pwa';
+import { saveJson } from '@/components/save-csv';
 import { ThemedText } from '@/components/themed-text';
 import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen, Sheet, TextField } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
-import { useAuth } from '@/data/auth';
+import { authErrorMessage, useAuth } from '@/data/auth';
 import { useFinance } from '@/data/finance';
 import { useTheme } from '@/hooks/use-theme';
 import { missingBusinessCategories } from '@/lib/business';
-import { toISODate } from '@/lib/dates';
+import { todayISO, toISODate } from '@/lib/dates';
 import { BUSINESS_CATEGORIES, GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import { defaultHstFor, QUICK_RATE_PERMILLE } from '@/lib/hst';
@@ -38,6 +39,7 @@ export default function SettingsScreen() {
       <RulesCard />
       <OpenQuestionsCard />
       <InstallCard />
+      <YourDataCard />
 
       <Card title="Session">
         {mode === 'demo' ? <Badge status="info" label="Exiting demo deletes the sample data from this browser" /> : null}
@@ -556,6 +558,107 @@ function OpenQuestionsCard() {
       </ThemedText>
       <Button size="sm" icon="info" label="See open questions" onPress={() => router.navigate('/open-questions')} style={{ alignSelf: 'flex-start' }} />
     </Card>
+  );
+}
+
+/** What the user types to delete everything: a slip of the finger can't. */
+const DELETE_WORD = 'DELETE';
+
+/** A copy of everything stored for the user, or all of it deleted with the account (the exportMyData and deleteMyData functions). */
+function YourDataCard() {
+  const { mode } = useAuth();
+  const { store } = useFinance();
+  const [exporting, setExporting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const demo = mode === 'demo';
+
+  async function download() {
+    setExporting(true);
+    setError(null);
+    try {
+      await saveJson(`budget-${demo ? 'demo-' : ''}data-${todayISO()}.json`, await store.exportMyData());
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Couldn’t get your data.');
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  return (
+    <Card title="Your data">
+      <ThemedText type="small" themeColor="textSecondary">
+        {demo
+          ? 'The demo’s sample data is kept in this browser only. Download it as a file, or delete it and leave the demo.'
+          : 'Download everything stored for you as one file: settings, accounts, transactions, categories, rules, imports, receipts and what was read off them, the receipt log, and synced invoices. Or delete your account and all of it.'}
+      </ThemedText>
+      <View style={styles.inline}>
+        <Button icon="download" label="Download all my data (JSON)" loading={exporting} onPress={download} />
+        <Button icon="delete" variant="danger" label={demo ? 'Delete the demo data' : 'Delete my account and data'} onPress={() => setDeleting(true)} />
+      </View>
+      <InlineError message={error} />
+      {deleting ? <DeleteMyDataSheet onClose={() => setDeleting(false)} /> : null}
+    </Card>
+  );
+}
+
+/** Deleting everything can't be undone, so it's a dialog: the word typed out, and the password (or Google) again. */
+function DeleteMyDataSheet({ onClose }: { onClose: () => void }) {
+  const { mode, user, reauthWith, deleteMyData } = useAuth();
+  const [typed, setTyped] = useState('');
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const demo = mode === 'demo';
+  const ready = typed.trim().toUpperCase() === DELETE_WORD && (reauthWith !== 'password' || password.length > 0);
+
+  async function run() {
+    if (!ready) return;
+    setBusy(true);
+    setError(null);
+    try {
+      // On success this signs out (or leaves the demo), and the screen goes with it.
+      await deleteMyData(password);
+    } catch (e) {
+      setError(authErrorMessage(e));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Sheet
+      visible
+      onClose={busy ? () => undefined : onClose}
+      title={demo ? 'Delete the demo data?' : 'Delete your account?'}
+      footer={
+        <>
+          <Button label="Cancel" onPress={onClose} disabled={busy} />
+          <Button label={demo ? 'Delete and exit' : 'Delete everything'} variant="danger" loading={busy} disabled={!ready} onPress={run} />
+        </>
+      }>
+      <ThemedText themeColor="textSecondary">
+        {demo
+          ? 'This deletes the sample data and your changes to it from this browser, and leaves the demo. It can’t be undone.'
+          : `This deletes your account${user?.email ? ` (${user.email})` : ''} and everything stored for it: settings, accounts, transactions, categories, rules, imports, receipts and their files, the receipt log, and synced invoices and payments. Your invoicing platform’s sync for it stops working. It can’t be undone, so download your data first if you want a copy.`}
+      </ThemedText>
+      <TextField label={`Type ${DELETE_WORD} to confirm`} value={typed} onChangeText={setTyped} autoCapitalize="characters" autoCorrect={false} autoComplete="off" />
+      {reauthWith === 'password' ? (
+        <TextField
+          label="Your password"
+          value={password}
+          onChangeText={setPassword}
+          secureTextEntry
+          autoComplete="current-password"
+          hint="To check it’s you, sign in once more."
+          onSubmitEditing={run}
+        />
+      ) : reauthWith === 'google' ? (
+        <ThemedText type="small" themeColor="textSecondary">
+          To check it’s you, Google asks you to sign in once more.
+        </ThemedText>
+      ) : null}
+      <InlineError message={error} />
+    </Sheet>
   );
 }
 

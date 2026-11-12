@@ -154,3 +154,23 @@ describe('receipt log', () => {
     expect(await latest(store.watchReceiptLog)).toHaveLength(2);
   });
 });
+
+describe('memory store: your data', () => {
+  it('exports the demo’s data as JSON', async () => {
+    const { store } = await setup();
+    await store.addTransactions([tx('a')]);
+    const exported = JSON.parse(await store.exportMyData());
+    expect(exported).toMatchObject({ demo: true, profile: { displayName: 'Test' } });
+    expect(exported.transactions.map((t: Transaction) => t.id)).toEqual(['a']);
+    expect(exported.accounts.map((a: Account) => a.id)).toEqual(['chq', 'visa']);
+  });
+
+  it('deletes it all, from this browser too', async () => {
+    const { store, transactions } = await setup();
+    await store.addTransactions([tx('a')]);
+    await store.deleteMyData();
+    expect(await transactions()).toEqual([]);
+    expect(await latest(store.watchProfile)).toBeNull();
+    expect(globalThis.localStorage?.getItem('budget-demo-v1') ?? null).toBeNull();
+  });
+});

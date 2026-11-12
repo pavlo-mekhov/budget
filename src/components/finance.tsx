@@ -304,7 +304,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
     if (!transaction) return;
     const ok = await confirm({
       title: 'Delete transaction?',
-      message: `“${transaction.description}” will be removed. If it came from a CSV, re-importing that file will bring it back.`,
+      message: `“${transaction.description}” will be removed${transaction.receiptId ? ', with its receipt' : ''}. If it came from a CSV, re-importing that file will bring it back${transaction.receiptId ? ' (without the receipt)' : ''}.`,
       confirmLabel: 'Delete',
       destructive: true,
     });

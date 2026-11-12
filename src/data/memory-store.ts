@@ -238,5 +238,15 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
       for (const e of entries) byId.set(e.id, e);
       commit({ ...state, receiptLog: [...byId.values()] });
     },
+
+    async exportMyData() {
+      return JSON.stringify({ exportedAt: new Date().toISOString(), demo: true, ...state }, null, 2);
+    },
+    async deleteMyData() {
+      clearDemoData();
+      // Not commit: that would save the emptied state again. The app exits the demo next (useAuth's deleteMyData).
+      state = { profile: null, accounts: [], categories: [], rules: [], transactions: [], imports: [] };
+      queueMicrotask(() => listeners.forEach((l) => l()));
+    },
   };
 }

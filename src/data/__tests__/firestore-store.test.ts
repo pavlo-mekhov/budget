@@ -1,3 +1,4 @@
+import type { FirebaseApp } from 'firebase/app';
 import type { Firestore } from 'firebase/firestore';
 
 import { createFirestoreStore } from '../firestore-store';
@@ -19,8 +20,26 @@ jest.mock('firebase/firestore', () => ({
     return () => undefined;
   },
 }));
-jest.mock('firebase/functions', () => ({}));
-jest.mock('firebase/storage', () => ({}));
+// What the callable functions answer, and the receipt uploads made and deleted.
+let mockCallable: (data?: unknown) => Promise<{ data: unknown }> = () => Promise.resolve({ data: null });
+const mockCalled: string[] = [];
+const mockDeletedFiles: string[] = [];
+jest.mock('firebase/functions', () => ({
+  getFunctions: () => ({}),
+  httpsCallable: (_f: unknown, name: string) => (data?: unknown) => {
+    mockCalled.push(name);
+    return mockCallable(data);
+  },
+}));
+jest.mock('firebase/storage', () => ({
+  getStorage: () => ({}),
+  ref: (_s: unknown, path: string) => ({ path }),
+  uploadBytes: () => Promise.resolve(),
+  deleteObject: (r: { path: string }) => {
+    mockDeletedFiles.push(r.path);
+    return Promise.resolve();
+  },
+}));
 
 const rejection = (code: string) => () => Promise.reject(Object.assign(new Error(code), { code }));
 
@@ -125,5 +144,50 @@ describe('createFirestoreStore: the receipt log shows its own writes at once', (
   it('refuses an entry the rules would refuse, before writing', async () => {
     const store = createFirestoreStore({} as Firestore, 'u1', {});
     await expect(store.addReceiptLogEntry({ year: 2026, categoryId: 'gas', cents: 0 })).rejects.toThrow(/can’t be saved/);
+  });
+});
+
+describe('createFirestoreStore: your data', () => {
+  const app = {} as FirebaseApp;
+  const functionsError = (code: string, message: string) => () => Promise.reject(Object.assign(new Error(message), { code: `functions/${code}` }));
+  beforeEach(() => {
+    mockCalled.length = 0;
+    mockNextWrite = () => Promise.resolve();
+  });
+
+  it('downloads what exportMyData answers, as JSON text', async () => {
+    mockCallable = () => Promise.resolve({ data: { uid: 'u1', collections: { transactions: [] } } });
+    const store = createFirestoreStore({} as Firestore, 'u1', {}, app);
+    expect(JSON.parse(await store.exportMyData())).toEqual({ uid: 'u1', collections: { transactions: [] } });
+    expect(mockCalled).toEqual(['exportMyData']);
+  });
+
+  it('says what the function said, or what to do when it said nothing', async () => {
+    const store = createFirestoreStore({} as Firestore, 'u1', {}, app);
+    mockCallable = functionsError('failed-precondition', 'Sign in again, then delete your account within 5 minutes.');
+    await expect(store.deleteMyData()).rejects.toThrow('Sign in again, then delete your account within 5 minutes.');
+    mockCallable = functionsError('internal', 'internal');
+    await expect(store.deleteMyData()).rejects.toThrow('Couldn’t delete everything. Check your connection and try again: what’s already gone stays gone.');
+    mockCallable = functionsError('unavailable', 'unavailable');
+    await expect(store.exportMyData()).rejects.toThrow('Couldn’t get your data. Check your connection and try again.');
+    expect(mockCalled).toEqual(['deleteMyData', 'deleteMyData', 'exportMyData']);
+  });
+
+  it('needs a signed-in account', async () => {
+    const store = createFirestoreStore({} as Firestore, 'u1', {});
+    await expect(store.exportMyData()).rejects.toThrow('Downloading your data needs a signed-in account.');
+    await expect(store.deleteMyData()).rejects.toThrow('Deleting your account needs a signed-in account.');
+    expect(mockCalled).toEqual([]);
+  });
+
+  it('deletes an uploaded receipt’s file when its document can’t be written, and doesn’t read it', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    mockDeletedFiles.length = 0;
+    mockNextWrite = () => Promise.reject(Object.assign(new Error('denied'), { code: 'permission-denied' }));
+    const store = createFirestoreStore({} as Firestore, 'u1', {}, app);
+    await expect(store.readReceipt('t1', { blob: {} as Blob, contentType: 'image/jpeg' })).rejects.toThrow();
+    expect(mockDeletedFiles).toEqual([expect.stringMatching(/^users\/u1\/receipts\/[0-9a-f]{20}$/)]);
+    expect(mockCalled).toEqual([]);
+    jest.restoreAllMocks();
   });
 });
