@@ -16,7 +16,7 @@ import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { rowCurrency } from '@/lib/mirrors';
 import { centsToInput, formatMoney, parseUserMoney } from '@/lib/money';
 import { businessOf, categoryFitsOwner, categoryGroupsFor, ownerPatch, ruleId, rowsToRefile, ruleSide } from '@/lib/business';
-import { accountEditable, filingBusiness, moveTargets, ownerChoices, READ_ONLY_NOTE, sameMoneyRows } from '@/lib/members';
+import { accountEditable, filingBusiness, learnsRules, moveTargets, ownerChoices, READ_ONLY_NOTE, sameMoneyRows } from '@/lib/members';
 import { isSplit, MAX_SPLITS, remainder, rowNeedsCategory, splitProblem } from '@/lib/splits';
 import { MAX_DESCRIPTION_LENGTH, MAX_NAME_LENGTH, MAX_NOTES_LENGTH, type Account, type Category, type CategoryGroup, type Split, type Transaction } from '@/lib/types';
 
@@ -331,6 +331,9 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   // Whose categories and rules file money of this owner on this account: never another person's (filingBusiness).
   const filingFor = (o: string) => filingBusiness(o, accountId ? accountsById.get(accountId) : undefined, roleOf);
   const filing = filingFor(owner);
+  // Remember is offered only where a rule may be learned (learnsRules): not from a business owner's own money on its
+  // account, where the user keeps the books.
+  const learning = categoryChanged && learnsRules(owner, accountId ? accountsById.get(accountId) : undefined, roleOf);
   // A category the new owner can't use goes (a business's meals on personal money would count nowhere).
   const keepCategoryFor = (next: string) => {
     if (!categoryFitsOwner(categoryId, next || null, categoriesById)) setCategoryId(null);
@@ -346,11 +349,11 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
     keepCategoryFor(pickedOwner ?? shownOwnerIn(id));
   };
   const matching = useMemo(() => {
-    if (!transaction || !categoryChanged || !remember || cleanPattern.length < 3) return [];
+    if (!transaction || !learning || !remember || cleanPattern.length < 3) return [];
     // Only the same person's money, on rows the user may change (sameMoneyRows).
     const candidates = sameMoneyRows(siblings, accountId ? accountsById.get(accountId) : undefined, accountsById, roleOf);
     return rowsToRefile(candidates, transaction, cleanPattern, owner || null, accountsById, businesses);
-  }, [categoryChanged, remember, cleanPattern, siblings, transaction, accountsById, businesses, owner, accountId, roleOf]);
+  }, [learning, remember, cleanPattern, siblings, transaction, accountsById, businesses, owner, accountId, roleOf]);
 
   async function save() {
     if (savingNow.current) return;
@@ -386,7 +389,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
           ...ownerPatch(transaction, accountId, owner || null, accountsById, businesses),
           ...splitPatch,
         });
-        if (categoryChanged && remember && cleanPattern.length >= 3) {
+        if (learning && remember && cleanPattern.length >= 3) {
           // Saved for the side its category is on, next to the other side's rule for this merchant; with a business's
           // money, in its space (shared businesses), and the rule it replaces is found among the same person's.
           const side = ruleSide(categoryId!, categoriesById);
@@ -554,7 +557,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
         ) : null}
       </View>
       )}
-      {categoryChanged ? (
+      {learning ? (
         <View style={styles.rememberBox}>
           <ChipGroup
             multiple

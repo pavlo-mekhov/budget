@@ -58,8 +58,9 @@ interface FinanceContextValue {
   /** The user's role in a business; null where they have none. */
   roleOf(businessId: string): Role | null;
   /**
-   * The categories money is filed with: a business's (its space's, then the personal ones), or with null the user's
-   * own (their personal space's and their businesses'), never another person's; all of them in legacy mode.
+   * The categories money is filed with: a business's (its space's, then the personal ones; for one shared with the
+   * user only the built-in ones, which its owner has too: categoriesOfSpace), or with null the user's own (their
+   * personal space's and their businesses'), never another person's; all of them in legacy mode.
    * `categories` has every space's, to name any row's.
    */
   categoriesOf(businessId: string | null): Category[];
@@ -639,9 +640,10 @@ export function planRange(today: string, withBusiness: boolean): DateRange {
  * for having no other side (unlinkedTransfers), so the tab can say so. Null while loading.
  */
 export function usePlan(horizonDays: number, withEveryday: boolean) {
-  const { ownAccounts: accounts, accountsById, categories, profile, businesses } = useFinance();
+  const { ownAccounts: accounts, accountsById, categories, categoriesOf, profile, businesses } = useFinance();
   // The user's own money only (ownAccounts): a business shared with them is its owner's to plan for, and its tax
-  // set-aside too (the set-aside is the person's: the businesses they own).
+  // set-aside too (the set-aside is the person's: the businesses they own), on their own category definitions.
+  const ownCategories = useMemo(() => categoriesOf(null), [categoriesOf]);
   const owned = useMemo(() => businesses.filter((b) => b.role === 'owner'), [businesses]);
   const ownIds = useMemo(() => new Set(accounts.map((a) => a.id)), [accounts]);
   const registration = profile?.hst;
@@ -680,7 +682,7 @@ export function usePlan(horizonDays: number, withEveryday: boolean) {
           years: taxReserveYears({
             years: taxYears(today),
             parts: expandSplits(transactions),
-            categories,
+            categories: ownCategories,
             accountsById,
             businesses: owned,
             registration,
@@ -709,7 +711,7 @@ export function usePlan(horizonDays: number, withEveryday: boolean) {
       everyday,
       unlinked: unlinkedTransfers(transactions, categories, accountIds, today),
     };
-  }, [transactions, household, balances, receipts, invoices, accounts, accountsById, categories, businesses, owned, registration, dismissed, savings, profile?.taxSetAsidePercent, today]);
+  }, [transactions, household, balances, receipts, invoices, accounts, accountsById, categories, ownCategories, businesses, owned, registration, dismissed, savings, profile?.taxSetAsidePercent, today]);
 
   return useMemo(() => {
     if (!found) return null;
@@ -769,7 +771,9 @@ const INVOICE_DEFAULT_DAYS = 90;
  * Null while loading.
  */
 export function useInvoiceReview(businessId: string | undefined) {
-  const { accountsById, categories, businesses } = useFinance();
+  const { accountsById, categoriesOf, businesses } = useFinance();
+  // The business's own category definitions (its owner's): which lines are income is theirs to say.
+  const categories = useMemo(() => categoriesOf(businessId ?? null), [categoriesOf, businessId]);
   const data = useInvoiceData();
   const today = todayISO();
   const from = useMemo(() => {

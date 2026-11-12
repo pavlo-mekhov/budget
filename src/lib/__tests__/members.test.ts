@@ -6,6 +6,7 @@ import {
   inviteEmail,
   joinParams,
   landsOnBusiness,
+  learnsRules,
   membersOf,
   moneyHolder,
   moveTargets,
@@ -131,6 +132,17 @@ describe('who may change what', () => {
     expect(filingBusiness(null, { businessId: null }, roleOf)).toBeNull();
     expect(filingBusiness('', { businessId: 'mine' }, roleOf)).toBeNull();
     expect(filingBusiness(null, undefined, roleOf)).toBeNull();
+  });
+
+  it('learns no rule from the owner’s own money on a business the user keeps the books of', () => {
+    // Saved in the business's space, it would replace the owner's personal rule of the same ID.
+    expect(learnsRules('', { businessId: 'books' }, roleOf)).toBe(false);
+    expect(learnsRules(null, { businessId: 'books' }, roleOf)).toBe(false);
+    // The business's money there, and the user's own money anywhere, still do.
+    expect(learnsRules('books', { businessId: 'books' }, roleOf)).toBe(true);
+    expect(learnsRules('', { businessId: 'mine' }, roleOf)).toBe(true);
+    expect(learnsRules(null, { businessId: null }, roleOf)).toBe(true);
+    expect(learnsRules('books', { businessId: null }, roleOf)).toBe(true);
   });
 
   it('re-files with a rule only the same person’s money, on rows the user may change', () => {

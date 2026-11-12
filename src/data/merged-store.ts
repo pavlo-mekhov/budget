@@ -1,3 +1,4 @@
+import { defaultCategories, OWNER_CATEGORIES } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
 import { isMirror, withoutOwnMirrors } from '@/lib/mirrors';
@@ -114,15 +115,19 @@ export function mergeRules(bySpace: Map<SpaceKey, Rule[]>): Rule[] {
   return [...byId.values()];
 }
 
+/** The built-in personal categories' IDs: every user has them from setup (and an owner the owner ones with a business). */
+const BUILT_IN_PERSONAL = new Set([...defaultCategories(), ...OWNER_CATEGORIES].map((c) => c.id));
+
 /**
  * The categories a business's money is filed with: its own space's, then the personal ones it doesn't have. For a
- * business shared with the user (`shared`), not the user's own business categories (copies their own businesses'
- * migration left in their space): its owner's are all in its space, and the user's would file its money on lines
- * its owner doesn't have.
+ * business shared with the user (`shared`), of the user's personal ones only the built-in ones: its owner's own are
+ * in their personal space, which the user can't read, and money on its accounts filed as the owner's own must be on
+ * an ID the owner has too, not on one of the user's own (their business categories, copies their own businesses'
+ * migration left in their space, or one they added), which the owner would see as deleted.
  */
 export function categoriesOfSpace(bySpace: Map<SpaceKey, Category[]>, space: SpaceKey, shared = false): Category[] {
   const personal = bySpace.get(PERSONAL) ?? [];
-  return mergeCategories(new Map([[space, bySpace.get(space) ?? []], [PERSONAL, shared ? personal.filter((c) => c.group !== 'business') : personal]]));
+  return mergeCategories(new Map([[space, bySpace.get(space) ?? []], [PERSONAL, shared ? personal.filter((c) => c.group !== 'business' && BUILT_IN_PERSONAL.has(c.id)) : personal]]));
 }
 
 /**

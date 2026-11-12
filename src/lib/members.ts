@@ -137,6 +137,17 @@ export function filingBusiness(owner: string | null | undefined, account: Pick<A
 }
 
 /**
+ * Whether Remember may learn a rule from money of `owner` on `account`: not from money on a business's account shared
+ * with the user that's filed as its owner's own (moneyHolder, with no owner). The owner's rules for their own money are
+ * in their personal space, which the user can't open; one saved in the business's space (filingBusiness) would be among
+ * the owner's own rules as well (useRulesOf), replace theirs with the same ID there (mergeRules keeps the latest), and
+ * file their own purchases with the bookkeeper's choice.
+ */
+export function learnsRules(owner: string | null | undefined, account: Pick<Account, 'businessId'> | undefined, roleOf: (businessId: string) => Role | null): boolean {
+  return !!owner || !moneyHolder(account, roleOf);
+}
+
+/**
  * The rows a rule just learned from a row on `account` may re-file along with it (rowsToRefile takes these): ones the
  * user may change (accountEditable; not a mirror, which only its payer changes) that hold the same person's money
  * (moneyHolder). businessOf can't tell them apart: on a shared business's account, a row filed as no business's is

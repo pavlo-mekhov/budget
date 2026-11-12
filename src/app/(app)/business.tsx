@@ -43,6 +43,11 @@ export default function BusinessScreen() {
   const registration = (own ? profile?.hst : business.hst) ?? undefined;
   const registered = !!registration?.registered;
   const registrant = useMemo(() => (business ? registrantBusinesses(businesses, business) : businesses), [businesses, business]);
+  // That person's category definitions (their T2125 lines, GST/HST treatments), as the return, the small-supplier test,
+  // the set-aside and the year-end pack are theirs: the user's own (categoriesOf(null)), or the shared business's
+  // owner's, in its space. Never `categories`, which takes one definition of a built-in business category from
+  // whichever business holds it, another person's as likely as the owner's.
+  const registrantCategories = useMemo(() => categoriesOf(business && !own ? business.id : null), [categoriesOf, own, business]);
   // The tax set-aside is the user's, on the businesses they own; an accountant changes nothing.
   const owned = useMemo(() => businesses.filter((b) => b.role === 'owner'), [businesses]);
   const canEdit = !business || canEditAs(business.role);
@@ -81,8 +86,8 @@ export default function BusinessScreen() {
   // While registered, every business's GST/HST from the day registration took effect: one return, and
   // taken out of each business's T2125 amounts.
   const hst = useMemo(
-    () => (registered && parts && receipts && invoices ? hstRows(parts, categories, accountsById, registrant, registration, year, receipts, invoices, payments) : null),
-    [registered, registration, parts, receipts, invoices, payments, categories, accountsById, registrant, year]
+    () => (registered && parts && receipts && invoices ? hstRows(parts, registrantCategories, accountsById, registrant, registration, year, receipts, invoices, payments) : null),
+    [registered, registration, parts, receipts, invoices, payments, registrantCategories, accountsById, registrant, year]
   );
   // Its own space's category definitions (shared businesses), then the personal ones.
   const businessCategories = useMemo(() => (business ? categoriesOf(business.id) : categories), [business, categoriesOf, categories]);
@@ -94,8 +99,8 @@ export default function BusinessScreen() {
     [business, registered, parts, hst, invoices, payments, businessCategories, accountsById, businesses, year, dismissedCapital]
   );
   const supplier = useMemo(
-    () => (!registered && parts && invoices ? smallSupplier(parts, categories, accountsById, registrant, registration, year, todayISO(), invoices, payments) : null),
-    [registered, registration, parts, invoices, payments, categories, accountsById, registrant, year]
+    () => (!registered && parts && invoices ? smallSupplier(parts, registrantCategories, accountsById, registrant, registration, year, todayISO(), invoices, payments) : null),
+    [registered, registration, parts, invoices, payments, registrantCategories, accountsById, registrant, year]
   );
 
   // The set-aside is the person's, across every business. The tax savings account picked in Settings
@@ -117,7 +122,7 @@ export default function BusinessScreen() {
     const years = taxReserveYears({
       years: reserveYears,
       parts: reserveParts,
-      categories,
+      categories: registrantCategories,
       accountsById,
       businesses: owned,
       registration: ownRegistration,
@@ -127,7 +132,7 @@ export default function BusinessScreen() {
       known: hst ? { year, hst } : null,
     });
     return taxReserve({ years, registration: ownRegistration, businesses: owned, today, percent, savingsCents });
-  }, [own, owned, reserveParts, invoices, payments, reserveReceipts, hst, ownRegistration, categories, accountsById, year, reserveYears, today, percent, savingsCents]);
+  }, [own, owned, reserveParts, invoices, payments, reserveReceipts, hst, ownRegistration, registrantCategories, accountsById, year, reserveYears, today, percent, savingsCents]);
   const buildPack =
     parts && receipts && invoices
       ? () =>
@@ -139,7 +144,7 @@ export default function BusinessScreen() {
             name: own ? profile?.displayName : business?.ownerName,
             businesses: registrant,
             parts,
-            categories,
+            categories: registrantCategories,
             accountsById,
             registration,
             receipts,

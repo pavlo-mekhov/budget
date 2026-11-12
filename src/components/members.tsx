@@ -85,7 +85,7 @@ function MembersForm({ business, onClose }: { business: BusinessAccess; onClose:
   async function makeOwner(uid: string, name: string) {
     const ok = await confirm({
       title: `Make ${name} the owner?`,
-      message: `${business.name} becomes theirs: its settings, categories, invoice sync and members. You stay on as a bookkeeper, and only they can make you the owner again. Its GST/HST registration is cleared: it’s theirs to set. Anything on its accounts filed as your own money or another business’s has to be re-filed to ${business.name} first, as does anything on your other businesses’ accounts filed to it, and transfers between it and your own accounts or your other businesses unlinked.`,
+      message: `${business.name} becomes theirs: its settings, categories, invoice sync and members. You stay on as a bookkeeper, and only they can make you the owner again. Its GST/HST registration and invoice sync secret are cleared: they’re theirs to set. Anything on its accounts filed as your own money or another business’s has to be re-filed to ${business.name} first, as does anything on your other businesses’ accounts filed to it, and transfers between it and your own accounts or your other businesses unlinked.`,
       confirmLabel: 'Make owner',
       destructive: true,
     });

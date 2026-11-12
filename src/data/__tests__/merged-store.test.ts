@@ -154,18 +154,19 @@ describe('createMergedStore: reading', () => {
     // The user owns 'mine' and keeps the books of 'books', someone else's; their own space still has a copy of a
     // business category from before their business moved to its space.
     const categories = new Map<string, Category[]>([
-      [PERSONAL, [category('groceries', 'needs'), category('biz-software', 'business', 'Software subs')]],
+      [PERSONAL, [category('groceries', 'needs'), category('household', 'needs'), category('biz-software', 'business', 'Software subs')]],
       ['mine', [category('biz-meals', 'business'), category('biz-software', 'business', 'Software subs')]],
       ['books', [category('biz-meals', 'business'), category('biz-studio', 'business')]],
     ]);
     const owned = new Set(['mine']);
     const ids = (list: Category[]) => list.map((c) => c.id).sort();
     // The user's own money: their space's and their businesses', never the shared business's.
-    expect(ids(mergeCategories(personSpaces(categories, null, owned)))).toEqual(['biz-meals', 'biz-software', 'groceries']);
-    expect(ids(mergeCategories(personSpaces(categories, 'mine', owned)))).toEqual(['biz-meals', 'biz-software', 'groceries']);
-    // The shared business's: its owner's, with the user's personal ones as before, but not the user's business ones.
+    expect(ids(mergeCategories(personSpaces(categories, null, owned)))).toEqual(['biz-meals', 'biz-software', 'groceries', 'household']);
+    expect(ids(mergeCategories(personSpaces(categories, 'mine', owned)))).toEqual(['biz-meals', 'biz-software', 'groceries', 'household']);
+    // The shared business's: its owner's, with the built-in personal ones its owner has too (their own money on its
+    // accounts), but not the user's business ones, nor a personal one the user added, which the owner doesn't have.
     expect(ids(categoriesOfSpace(categories, 'books', true))).toEqual(['biz-meals', 'biz-studio', 'groceries']);
-    expect(ids(categoriesOfSpace(categories, 'mine'))).toEqual(['biz-meals', 'biz-software', 'groceries']);
+    expect(ids(categoriesOfSpace(categories, 'mine'))).toEqual(['biz-meals', 'biz-software', 'groceries', 'household']);
 
     const rules = new Map<string, Rule[]>([
       [PERSONAL, [rule('coffee', 'groceries')]],

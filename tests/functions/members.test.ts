@@ -78,7 +78,7 @@ const business = async (id: string) => {
   await env.withSecurityRulesDisabled(async (ctx) => {
     data = (await getDoc(doc(ctx.firestore() as unknown as Firestore, `businesses/${id}`))).data() ?? {};
   });
-  return data as { status?: string; mirrorsSyncedAt?: number; ownerUid: string; ownerName: string; members: Record<string, { role: string; email: string | null }>; memberUids: string[]; hst: unknown };
+  return data as { status?: string; mirrorsSyncedAt?: number; ownerUid: string; ownerName: string; members: Record<string, { role: string; email: string | null }>; memberUids: string[]; hst: unknown; webhookSecretAt?: number };
 };
 
 const tx = { accountId: 'acme-chq', date: '2026-10-01', amountCents: -100, description: 'Paper', categoryId: null, notes: '', source: 'manual', createdAt: 1 };
@@ -251,9 +251,17 @@ it('hands a business on to a member: the old owner stays as a bookkeeper, and it
     for (const r of [row(ctx, 'draw'), row(ctx, 'float')]) await updateDoc(r, { transferId: null, transferOwner: null });
   });
 
+  // Lee's invoicing platform posts into it with Lee's secret.
+  const secret = (ctx: { firestore(): unknown }) => doc(ctx.firestore() as unknown as Firestore, `businesses/${id}/secrets/webhook`);
+  await setDoc(doc(lee.db, `businesses/${id}/secrets/webhook`), { secret: 'a'.repeat(64), createdAt: 1 });
+  await updateDoc(doc(lee.db, `businesses/${id}`), { webhookSecretAt: 1 });
+
   await lee.call('transferOwnership', { businessId: id, uid: kim.uid });
   const after = await business(id);
   expect(after).toEqual(expect.objectContaining({ ownerUid: kim.uid, ownerName: 'Kim', ownerNames: ['Kim', 'Kimberly Ho'], hst: null }));
+  // Lee's secret goes with it: once Lee leaves, Lee's platform mustn't keep posting into Kim's business.
+  expect(after.webhookSecretAt).toBeUndefined();
+  await env.withSecurityRulesDisabled(async (ctx) => expect((await getDoc(secret(ctx))).exists()).toBe(false));
   expect(after.members[kim.uid].role).toBe('owner');
   expect(after.members[lee.uid].role).toBe('editor');
   // The new owner runs it now; the old one can't, and the owner can't leave.

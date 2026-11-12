@@ -791,8 +791,10 @@ export const setMemberRole = onCall(MEMBER_OPTIONS, async (request) => {
 /**
  * The owner hands the business on to a member, who becomes its owner (with their names on it, for imports'
  * e-Transfers); the old owner stays, as a bookkeeper. GST/HST registration is a person's, so the business's copy is
- * cleared: the new owner's comes with their next save of it in Settings. Both owners' businesses are counted again
- * for the partial-return note (registrationCovers).
+ * cleared: the new owner's comes with their next save of it in Settings. So is its invoice sync secret, with
+ * webhookSecretAt: only the old owner has it, in their invoicing platform, which would keep posting invoices into the
+ * business after they leave it; the new owner sets up one of their own (Invoices, "Set up"). Both owners'
+ * businesses are counted again for the partial-return note (registrationCovers).
  */
 export const transferOwnership = onCall(MEMBER_OPTIONS, async (request) => {
   const uid = signedIn(request);
@@ -904,7 +906,9 @@ export const transferOwnership = onCall(MEMBER_OPTIONS, async (request) => {
       [`members.${target}.role`]: 'owner',
       [`members.${uid}.role`]: 'editor',
       hst: null,
+      webhookSecretAt: FieldValue.delete(),
     });
+    tx.delete(db.doc(`businesses/${businessId}/secrets/webhook`));
   });
   await refreshRegistrationCovers(db, uid);
   await refreshRegistrationCovers(db, target);

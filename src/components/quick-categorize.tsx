@@ -10,7 +10,7 @@ import { businessOf, categoryGroupsFor, ruleId, rowsToRefile, ruleSide } from '@
 import { normalizePattern, rulePatternFor } from '@/lib/categorize';
 import { formatDay, monthsRange } from '@/lib/dates';
 import { GROUP_LABELS } from '@/lib/defaults';
-import { filingBusiness, moneyHolder, namesFor, sameMoneyRows } from '@/lib/members';
+import { filingBusiness, learnsRules, moneyHolder, namesFor, sameMoneyRows } from '@/lib/members';
 import { formatMoney } from '@/lib/money';
 import { filterCategories, nextRow, suggestCategories } from '@/lib/quick-categorize';
 import type { Rule, RuleSide, Transaction } from '@/lib/types';
@@ -78,6 +78,8 @@ export function QuickCategorizeSheet({
   // The categories and rules of the person whose money it is (filingBusiness), and how that person's own rows were
   // filed: a bookkeeper's own and the business's they keep the books of never suggest for each other.
   const filing = row ? filingBusiness(owner, accountsById.get(row.accountId), roleOf) : null;
+  // No rule from a business owner's own money on its account, where the user keeps the books (learnsRules).
+  const learns = row ? learnsRules(owner, accountsById.get(row.accountId), roleOf) : false;
   const rules = useMemo(() => rulesOf(filing), [rulesOf, filing]);
   const allowed = useMemo(() => categoriesOf(filing).filter((c) => groups.includes(c.group)), [categoriesOf, filing, groups]);
   const sameMoney = useMemo(() => {
@@ -92,7 +94,7 @@ export function QuickCategorizeSheet({
   );
   const shown = filterCategories(allowed, query);
   const pattern = row ? normalizePattern(rulePatternFor(row.description)) : '';
-  const canRemember = pattern.length >= 3;
+  const canRemember = pattern.length >= 3 && learns;
 
   async function file(categoryId: string) {
     if (!row) return;
