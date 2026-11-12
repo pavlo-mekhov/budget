@@ -27,6 +27,7 @@ import {
   suggestKey,
   summarize,
   validateReceiptCategories,
+  withoutLogged,
   yearsOf,
   type ReceiptLogCategory,
   type ReceiptLogEntry,
@@ -207,7 +208,7 @@ export function LogPanel({
     const target = e.target as HTMLElement | null;
     // Another text field has the keys; a focused button takes Enter and Space itself.
     if (!inAmount && target?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
-    if (!inAmount && (e.key === 'Enter' || e.key === ' ') && target?.closest?.('button, a, [role="button"], [role="tab"], [role="link"]')) return;
+    if (!inAmount && (e.key === 'Enter' || e.key === ' ') && target?.closest?.('button, a, [role="button"], [role="tab"], [role="link"], [role="radio"], [role="checkbox"]')) return;
 
     const category = categoryForKey(categories, e.key);
     if (category) {
@@ -470,7 +471,9 @@ export function SummaryPanel({ entries, categories }: { entries: ReceiptLogEntry
   async function download() {
     setError(null);
     try {
-      await saveCsv(receiptLogFileName(years), receiptLogCsv(filtered, categories));
+      // Only the categories picked, so the summary has no empty columns for the ones filtered out.
+      const shownCategories = categories.filter((c) => !hidden.includes(c.id));
+      await saveCsv(receiptLogFileName(years), receiptLogCsv(filtered, shownCategories));
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Couldn’t make the file.');
     }
@@ -715,12 +718,24 @@ export function CategoriesSheet({
 
 /**
  * Bring the receipts over from Tracktable: its Export → CSV (all years, all categories), or this screen's own
- * CSV. Importing the same file again changes nothing (parseTracktableCsv).
+ * CSV. Only receipts not already in the log are added (withoutLogged), so importing the same file again adds nothing.
  */
-export function ImportSheet({ visible, onClose, categories }: { visible: boolean; onClose: () => void; categories: ReceiptLogCategory[] }) {
+export function ImportSheet({
+  visible,
+  onClose,
+  categories,
+  entries,
+}: {
+  visible: boolean;
+  onClose: () => void;
+  categories: ReceiptLogCategory[];
+  entries: ReceiptLogEntry[];
+}) {
   const { store } = useFinance();
   const labelOf = useMemo(() => categoryLabeler(categories), [categories]);
-  const [parsed, setParsed] = useState<(TracktableImport & { fileName: string }) | null>(null);
+  const [file, setFile] = useState<(TracktableImport & { fileName: string }) | null>(null);
+  // Against the log as it is now, so what's previewed is what's written.
+  const parsed = useMemo(() => (file ? { ...withoutLogged(file, entries), fileName: file.fileName } : null), [file, entries]);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -740,21 +755,21 @@ export function ImportSheet({ visible, onClose, categories }: { visible: boolean
       const bytes = await (asset.file ? asset.file.arrayBuffer() : fetch(asset.uri).then((r) => r.arrayBuffer()));
       const result = parseTracktableCsv(decodeBankFile(bytes), categories);
       if (result.entries.length === 0) return setError(result.skipped[0] ?? 'There are no receipts in that file.');
-      setParsed({ ...result, fileName: asset.name });
+      setFile({ ...result, fileName: asset.name });
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Couldn’t read that file.');
     }
   }
 
   async function confirm() {
-    if (!parsed) return;
+    if (!parsed?.entries.length) return;
     setBusy(true);
     setError(null);
     try {
       if (parsed.newCategories.length) await store.updateProfile({ receiptCategories: [...categories, ...parsed.newCategories] });
       await store.putReceiptLogEntries(parsed.entries);
-      setDone(`Imported ${parsed.entries.length.toLocaleString()} receipts from ${parsed.fileName}.`);
-      setParsed(null);
+      setDone(`Imported ${parsed.entries.length.toLocaleString()} new receipts from ${parsed.fileName}.`);
+      setFile(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'The import didn’t finish.');
     } finally {
@@ -763,7 +778,7 @@ export function ImportSheet({ visible, onClose, categories }: { visible: boolean
   }
 
   function close() {
-    setParsed(null);
+    setFile(null);
     setError(null);
     setDone(null);
     onClose();
@@ -784,7 +799,13 @@ export function ImportSheet({ visible, onClose, categories }: { visible: boolean
         <View style={styles.sheetFooter}>
           <Button label={done ? 'Done' : 'Cancel'} variant="ghost" onPress={close} />
           {parsed ? (
-            <Button label={`Import ${parsed.entries.length.toLocaleString()}`} variant="primary" loading={busy} onPress={confirm} />
+            <Button
+              label={`Import ${parsed.entries.length.toLocaleString()}`}
+              variant="primary"
+              loading={busy}
+              disabled={parsed.entries.length === 0}
+              onPress={confirm}
+            />
           ) : (
             <Button label="Pick a CSV file" icon="import" variant="primary" onPress={pick} />
           )}
@@ -795,21 +816,34 @@ export function ImportSheet({ visible, onClose, categories }: { visible: boolean
         <ThemedText type="smallBold">CSV</ThemedText>. Then pick that file here. Categories are matched by name; new ones are added.
       </ThemedText>
       <ThemedText type="small" themeColor="textSecondary">
-        Importing the same file again changes nothing, and a newer export adds only the receipts that are new. A CSV downloaded from this
-        screen imports too.
+        Receipts already here are left as they are, so a newer export adds only the new ones. One changed or deleted in Tracktable after
+        an import needs changing or deleting here too, and one deleted here comes back if the file still has it. A CSV downloaded from
+        this screen imports too.
       </ThemedText>
       {parsed ? (
         <Card>
           <ThemedText type="heading">{parsed.fileName}</ThemedText>
-          <ThemedText type="small" tabular>
-            {parsed.entries.length.toLocaleString()} receipts · {formatMoney(totalCents)} · {years.length > 1 ? `${years[years.length - 1]}–${years[0]}` : years[0]}
-          </ThemedText>
+          {parsed.entries.length ? (
+            <ThemedText type="small" tabular>
+              {parsed.entries.length.toLocaleString()} new receipts · {formatMoney(totalCents)} ·{' '}
+              {years.length > 1 ? `${years[years.length - 1]}–${years[0]}` : years[0]}
+            </ThemedText>
+          ) : (
+            <ThemedText type="small">Nothing new: every receipt in this file is already logged.</ThemedText>
+          )}
+          {parsed.alreadyLogged && parsed.entries.length ? (
+            <ThemedText type="small" themeColor="textSecondary" tabular>
+              {parsed.alreadyLogged.toLocaleString()} already logged, left as they are.
+            </ThemedText>
+          ) : null}
           {parsed.newCategories.length ? (
             <ThemedText type="small">New categories: {parsed.newCategories.map((c) => c.label).join(', ')}</ThemedText>
           ) : null}
-          <ThemedText type="small" themeColor="textSecondary">
-            Into: {[...new Set(parsed.entries.map((e) => e.categoryId))].map((id) => newLabels.get(id) ?? labelOf(id)).join(', ')}
-          </ThemedText>
+          {parsed.entries.length ? (
+            <ThemedText type="small" themeColor="textSecondary">
+              Into: {[...new Set(parsed.entries.map((e) => e.categoryId))].map((id) => newLabels.get(id) ?? labelOf(id)).join(', ')}
+            </ThemedText>
+          ) : null}
           {parsed.skipped.length ? (
             <View style={{ gap: 2 }}>
               <ThemedText type="smallBold">
