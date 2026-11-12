@@ -13,7 +13,7 @@ import { useUndo } from '@/components/undo-toast';
 import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen, Sheet, TextField, TouchSlop, touchSlop } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
 import { authErrorMessage, useAuth } from '@/data/auth';
-import { addBusiness, deleteBusiness, migrationRunning, saveRegistration, updateBusiness } from '@/data/business-actions';
+import { addBusiness, deleteBusiness, saveRegistration, updateBusiness, useMigrationRunning } from '@/data/business-actions';
 import { useFinance, useRuleCopies, useRules } from '@/data/finance';
 import { useTheme } from '@/hooks/use-theme';
 import { ruleSide } from '@/lib/business';
@@ -160,7 +160,7 @@ function MoveToSharedBusinesses() {
   const { sharing, migration } = useFinance();
   const [confirmDialog, confirm] = useConfirm();
   const [error, setError] = useState<string | null>(null);
-  const running = migrationRunning(migration);
+  const running = useMigrationRunning(migration);
   if (mode === 'demo') return null;
 
   async function start() {
