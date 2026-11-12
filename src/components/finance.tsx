@@ -12,8 +12,8 @@ import { addMonths, formatDay, formatMonth, monthKey, parseDate, todayISO } from
 import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { centsToInput, formatMoney, parseUserMoney } from '@/lib/money';
 import { businessOf, categoryFitsOwner, categoryGroupsFor, ownerPatch, rowsToRefile, ruleSide } from '@/lib/business';
-import { isSplit, remainder, rowNeedsCategory, splitProblem } from '@/lib/splits';
-import { MAX_DESCRIPTION_LENGTH, type Account, type Category, type CategoryGroup, type Split, type Transaction } from '@/lib/types';
+import { isSplit, MAX_SPLITS, remainder, rowNeedsCategory, splitProblem } from '@/lib/splits';
+import { MAX_DESCRIPTION_LENGTH, MAX_NAME_LENGTH, MAX_NOTES_LENGTH, type Account, type Category, type CategoryGroup, type Split, type Transaction } from '@/lib/types';
 
 import { useSheetConfirm } from './confirm';
 import { ReceiptSection } from './receipt';
@@ -304,7 +304,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
     if (!transaction) return;
     const ok = await confirm({
       title: 'Delete transaction?',
-      message: `“${transaction.description}” will be removed. If it came from a CSV, re-importing that file will bring it back.`,
+      message: `“${transaction.description}” will be removed${transaction.receiptId ? ', with its receipt' : ''}. If it came from a CSV, re-importing that file will bring it back${transaction.receiptId ? ' (without the receipt)' : ''}.`,
       confirmLabel: 'Delete',
       destructive: true,
     });
@@ -406,6 +406,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
               value={pattern}
               onChangeText={setPattern}
               autoCapitalize="characters"
+              maxLength={MAX_DESCRIPTION_LENGTH}
               hint={
                 matching.length
                   ? `Also updates ${matching.length} matching transaction${matching.length === 1 ? '' : 's'} on screen.`
@@ -425,7 +426,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
           onSplit={(split) => setParts(split.map((p) => ({ amount: centsToInput(Math.abs(p.amountCents)), categoryId: p.categoryId, owner: null })))}
         />
       ) : null}
-      <TextField label="Notes" value={notes} onChangeText={setNotes} multiline placeholder="Optional" />
+      <TextField label="Notes" value={notes} onChangeText={setNotes} multiline placeholder="Optional" maxLength={MAX_NOTES_LENGTH} />
       {transaction?.transferId ? (
         <View style={styles.rememberBox}>
           <ThemedText type="small" themeColor="textSecondary">
@@ -516,7 +517,7 @@ function SplitParts({ parts, onChange, rowOwner, totalCents, onUnsplit }: { part
           icon="add"
           label="Add a part"
           onPress={() => onChange([...parts, { amount: left > 0 ? centsToInput(left) : '', categoryId: null, owner: null }])}
-          disabled={parts.length >= 20}
+          disabled={parts.length >= MAX_SPLITS}
         />
         <Button size="sm" variant="ghost" label="Don’t split" onPress={onUnsplit} />
       </View>
@@ -598,8 +599,8 @@ function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: Ac
           <Button label="Save" variant="primary" onPress={save} loading={saving} />
         </>
       }>
-      <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Everyday Chequing" />
-      <TextField label="Bank or institution" value={institution} onChangeText={setInstitution} placeholder="e.g. TD, RBC, Wealthsimple" />
+      <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Everyday Chequing" maxLength={MAX_NAME_LENGTH} />
+      <TextField label="Bank or institution" value={institution} onChangeText={setInstitution} placeholder="e.g. TD, RBC, Wealthsimple" maxLength={MAX_NAME_LENGTH} />
       <ChipGroup
         label="Type"
         options={(Object.keys(ACCOUNT_TYPE_LABELS) as Account['type'][]).map((t) => ({ value: t, label: ACCOUNT_TYPE_LABELS[t] }))}

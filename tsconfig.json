@@ -20,7 +20,8 @@
   ],
   "files": [
     "functions/src/__tests__/invoice-webhook.test.ts",
-    "functions/src/__tests__/csp-report.test.ts"
+    "functions/src/__tests__/csp-report.test.ts",
+    "functions/src/__tests__/user-data.test.ts"
   ],
   "include": [
     "**/*.ts",

@@ -21,7 +21,7 @@ import {
 
 import type { FirebaseApp } from 'firebase/app';
 import { getFunctions, httpsCallable } from 'firebase/functions';
-import { getDownloadURL, getStorage, ref, uploadBytes } from 'firebase/storage';
+import { deleteObject, getDownloadURL, getStorage, ref, uploadBytes } from 'firebase/storage';
 
 import { ruleId } from '@/lib/business';
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
@@ -32,7 +32,7 @@ import { webhookUrl } from '@/lib/invoice-sync';
 import { isValidEntry, sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
 import { parseReceiptResult, parseSavedReceipt, receiptErrorMessage } from '@/lib/receipts';
 import { assertRowId } from '@/lib/splits';
-import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
+import { MAX_NAME_LENGTH, type Account, type Category, type DateRange, type ImportBatch, type Invoice, type InvoicePayment, type Profile, type Rule, type Transaction } from '@/lib/types';
 import { rejectedWriteMessage } from '@/lib/write-errors';
 
 import type { FinanceStore } from './store';
@@ -72,6 +72,17 @@ async function getDocsOnline(q: Query) {
     if ((e as { code?: string })?.code === 'unavailable') throw new Error('Can’t reach the server, so nothing was changed. Check your connection and try again.');
     throw e;
   }
+}
+
+/**
+ * A callable function's own message (an HttpsError's, written for the user), or `fallback` where it has none: no
+ * connection, a timeout, or a failure it didn't name, which come with just the code ("internal").
+ */
+function callableErrorMessage(e: unknown, fallback: string): string {
+  const code = (e as { code?: unknown } | null)?.code;
+  const message = e instanceof Error ? e.message.replace(/\s*\[\d+\]$/, '') : '';
+  const own = typeof code === 'string' && code.startsWith('functions/') && message && message.toLowerCase() !== code.slice('functions/'.length);
+  return own && !message.startsWith('Backend error status') ? message : fallback;
 }
 
 /** How long a background write may wait for the server before onUnsynced runs. */
@@ -161,6 +172,12 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
   const logOverlay = new Map<string, { entry: ReceiptLogEntry | null; token: object }>();
   let logSnapshot: ReceiptLogEntry[] | null = null;
   const logWatchers = new Set<(entries: ReceiptLogEntry[]) => void>();
+  /**
+   * The last createdAt given to an entry added here. Two adds in the same millisecond would tie, and sortEntries
+   * would then order them by their random IDs, so ↑ could edit the older one. Each add is stamped at least 1 ms
+   * after the one before.
+   */
+  let lastCreatedAt = 0;
 
   function currentLog(): ReceiptLogEntry[] {
     const byId = new Map((logSnapshot ?? []).map((e) => [e.id, e]));
@@ -202,7 +219,8 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       const snap = await getDoc(userRef);
       if (snap.exists()) return;
       const batch = writeBatch(db);
-      const profile: Profile = { displayName, monthlyIncomeCents: null, targets: DEFAULT_TARGETS, createdAt: Date.now() };
+      // Clipped: a provider's name (or an email's) can be longer than firestore.rules takes.
+      const profile: Profile = { displayName: displayName.slice(0, MAX_NAME_LENGTH), monthlyIncomeCents: null, targets: DEFAULT_TARGETS, createdAt: Date.now() };
       batch.set(userRef, profile);
       for (const c of defaultCategories()) {
         const { id, ...data } = c;
@@ -358,11 +376,17 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       const receiptId = randomId();
       const path = `users/${uid}/receipts/${receiptId}`;
       try {
-        await uploadBytes(ref(getStorage(app), path), file.blob, { contentType: file.contentType });
+        const fileRef = ref(getStorage(app), path);
+        await uploadBytes(fileRef, file.blob, { contentType: file.contentType });
         // Awaited: the function reads it from the server. The function, not the app, links the transaction to
         // it (a first receipt once claimed, a replacement once read), so a refused or failed read leaves any
-        // earlier receipt linked.
-        await setDoc(doc(col('receipts'), receiptId), { transactionId, path, contentType: file.contentType, status: 'pending', createdAt: Date.now() });
+        // earlier receipt linked. A file no document names is deleted here if it can be (the daily sweep otherwise).
+        await setDoc(doc(col('receipts'), receiptId), { transactionId, path, contentType: file.contentType, status: 'pending', createdAt: Date.now() }).catch(
+          async (e: unknown) => {
+            await deleteObject(fileRef).catch(() => undefined);
+            throw e;
+          }
+        );
         // Longer than the function's own 300 s limit, so the app doesn't give up on a read that's still going.
         const { data } = await httpsCallable(getFunctions(app, FUNCTIONS_REGION), 'readReceipt', { timeout: 310_000 })({ receiptId });
         const result = parseReceiptResult((data as { result?: unknown } | null)?.result);
@@ -458,7 +482,8 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
     },
     async addReceiptLogEntry(entry) {
       const ref = doc(col('receiptLog'));
-      const data = receiptLogData({ ...entry, createdAt: Date.now() });
+      const data = receiptLogData({ ...entry, createdAt: Math.max(Date.now(), lastCreatedAt + 1) });
+      lastCreatedAt = data.createdAt;
       trackLog(ref.id, { id: ref.id, ...data }, setDoc(ref, data), 'save the receipt');
       return ref.id;
     },
@@ -492,6 +517,26 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
         void write.catch(() => undefined).finally(publishLog);
       }
       publishLog();
+    },
+
+    async exportMyData() {
+      if (!app) throw new Error('Downloading your data needs a signed-in account.');
+      try {
+        // Longer than the function's own 120 s limit.
+        const { data } = await httpsCallable(getFunctions(app, FUNCTIONS_REGION), 'exportMyData', { timeout: 130_000 })();
+        return JSON.stringify(data, null, 2);
+      } catch (e) {
+        throw new Error(callableErrorMessage(e, 'Couldn’t get your data. Check your connection and try again.'));
+      }
+    },
+    async deleteMyData() {
+      if (!app) throw new Error('Deleting your account needs a signed-in account.');
+      try {
+        // Longer than the function's own 540 s limit: deleting years of rows takes a while.
+        await httpsCallable(getFunctions(app, FUNCTIONS_REGION), 'deleteMyData', { timeout: 550_000 })();
+      } catch (e) {
+        throw new Error(callableErrorMessage(e, 'Couldn’t delete everything. Check your connection and try again: what’s already gone stays gone.'));
+      }
     },
   };
 }

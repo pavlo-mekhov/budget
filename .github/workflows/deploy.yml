@@ -21,6 +21,8 @@ concurrency:
 
 jobs:
   build-and-deploy:
+    # Firestore rules are deployed only once their tests pass.
+    needs: rules-tests
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -85,3 +87,23 @@ jobs:
             exit 1
           fi
           npx --yes firebase-tools@15.34.0 deploy --only "$ONLY" --project mekhov-budget --non-interactive
+
+  # The security rules against the Firestore and Storage emulators (tests/rules), which need Java. On PRs and,
+  # before the deploy job publishes firestore.rules, on main.
+  rules-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - run: npm ci
+      - run: npm run test:rules

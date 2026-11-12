@@ -113,4 +113,17 @@ export interface FinanceStore {
    * Like the other writes, resolves once applied locally and syncs in the background.
    */
   putReceiptLogEntries(entries: ReceiptLogEntry[]): Promise<void>;
+
+  /**
+   * Everything stored for this user, as JSON text to save as a file: the profile, every collection under it and
+   * the receipt files' names (the exportMyData function; an invoice sync secret is left out). In the demo, the
+   * demo's data. Needs a connection.
+   */
+  exportMyData(): Promise<string>;
+  /**
+   * Deletes every document and file stored for this user, and the account itself (the deleteMyData function, which
+   * needs the user to have signed in again in the last few minutes: useAuth's deleteMyData does that first). In the
+   * demo, clears the demo's data. Can't be undone.
+   */
+  deleteMyData(): Promise<void>;
 }
