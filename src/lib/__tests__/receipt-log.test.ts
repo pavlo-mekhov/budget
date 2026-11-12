@@ -160,6 +160,26 @@ describe('Tracktable import', () => {
       [2026, 'materials', 12345],
     ]);
     expect(r.newCategories).toEqual([]);
+    expect(r.entries.map((e) => e.id)).toEqual(['a', 'b']);
+  });
+
+  it('knows this app’s own CSV again by its IDs: into the same log it adds nothing, into an empty one all', () => {
+    // Typed here (random IDs, twins included) and imported from Tracktable (tt- IDs).
+    const tracktable = parseTracktableCsv(file, cats, 1000).entries;
+    const log = [entry('Xy7kQ2mN9pL4rT6vW8zA', 2025, 'gas', 4000, 1), entry('0a1b2c3d4e5f60718293', 2025, 'gas', 4000, 2), ...tracktable];
+    const csv = receiptLogCsv(log, [...cats, { id: 'tools', label: 'Tools', key: 't' }]);
+    expect(withoutLogged(parseTracktableCsv(csv, cats), log)).toMatchObject({ entries: [], alreadyLogged: log.length });
+    const fresh = withoutLogged(parseTracktableCsv(csv, cats), []);
+    expect(fresh.entries.map((e) => e.id).sort()).toEqual(log.map((e) => e.id).sort());
+    // The Tracktable file itself, into that log, adds nothing either: the receipts typed here don't shift its twins.
+    expect(withoutLogged(parseTracktableCsv(file, cats), fresh.entries).entries).toEqual([]);
+  });
+
+  it('skips a row whose ID isn’t one this app makes, or repeats, and derives one where it’s blank', () => {
+    const csv = ['Year,Category,Amount,ID', '2026,Gas,1,a/b', '2026,Gas,2,__x__', '2026,Gas,3,ok-1', '2026,Gas,4,ok-1', '2026,Gas,5,'].join('\n');
+    const r = parseTracktableCsv(csv, cats);
+    expect(r.entries.map((e) => e.id)).toEqual(['ok-1', expect.stringMatching(/^tt-/)]);
+    expect(r.skipped).toHaveLength(3);
   });
 
   it('refuses a file without the columns', () => {
