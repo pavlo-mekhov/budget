@@ -208,7 +208,7 @@ export function LogPanel({
     const target = e.target as HTMLElement | null;
     // Another text field has the keys; a focused button takes Enter and Space itself.
     if (!inAmount && target?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
-    if (!inAmount && (e.key === 'Enter' || e.key === ' ') && target?.closest?.('button, a, [role="button"], [role="tab"], [role="link"]')) return;
+    if (!inAmount && (e.key === 'Enter' || e.key === ' ') && target?.closest?.('button, a, [role="button"], [role="tab"], [role="link"], [role="radio"], [role="checkbox"]')) return;
 
     const category = categoryForKey(categories, e.key);
     if (category) {
@@ -471,7 +471,9 @@ export function SummaryPanel({ entries, categories }: { entries: ReceiptLogEntry
   async function download() {
     setError(null);
     try {
-      await saveCsv(receiptLogFileName(years), receiptLogCsv(filtered, categories));
+      // Only the categories picked, so the summary has no empty columns for the ones filtered out.
+      const shownCategories = categories.filter((c) => !hidden.includes(c.id));
+      await saveCsv(receiptLogFileName(years), receiptLogCsv(filtered, shownCategories));
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Couldn’t make the file.');
     }
