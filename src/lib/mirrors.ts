@@ -16,6 +16,14 @@ export const isMirror = (t: Pick<Transaction, 'source'>) => t.source === 'mirror
 export const paidByAccountId = (businessId: string, uid: string, currency: Currency) => `paid-by:${businessId}:${uid}:${currency}`;
 
 /**
+ * A row's currency: its account's, else the one a mirror stores, else CAD. A mirror whose payer has left the business
+ * has no made-up account any more (paidByAccounts), yet stays counted, so it must keep the currency it was paid in: a
+ * US$400 bill isn't $400.
+ */
+export const rowCurrency = (t: Pick<Transaction, 'accountId' | 'currency'>, accountsById: Map<string, Pick<Account, 'currency'>>): Currency =>
+  accountsById.get(t.accountId)?.currency ?? t.currency ?? 'CAD';
+
+/**
  * The rows less the mirrors of the viewer's own rows: those rows are among the viewer's, and are counted there (the
  * Business tab counts a personal row filed to a business), so their copy would count them twice.
  */

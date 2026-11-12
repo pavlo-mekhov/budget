@@ -1,6 +1,7 @@
 import { businessOf } from './business';
 import { summarizeBusiness, type BusinessSummary } from './business-summary';
 import { hstPeriods, hstReturn, hstRows, type HstLines, type HstRows, type ReceiptTaxes } from './hst';
+import { rowCurrency } from './mirrors';
 import { categoryColumns, categoryLabeler, summarize, type ReceiptLogCategory, type ReceiptLogEntry } from './receipt-log';
 import {
   invoiceBasis,
@@ -158,7 +159,7 @@ const maybePaysInvoice = (b: Built, t: Transaction, businessId: string) => isUnc
 
 const nameOf = (b: Built, businessId: string) => b.input.businesses.find((x) => x.id === businessId)?.name ?? '';
 const accountName = (b: Built, t: Transaction) => b.input.accountsById.get(t.accountId)?.name ?? '(deleted account)';
-const currencyOf = (b: Built, t: Transaction) => b.input.accountsById.get(t.accountId)?.currency ?? 'CAD';
+const currencyOf = (b: Built, t: Transaction) => rowCurrency(t, b.input.accountsById);
 const categoryName = (b: Built, t: Transaction) => (t.categoryId ? (b.categoriesById.get(t.categoryId)?.name ?? '(deleted category)') : '');
 
 /** "1 of 3" for a split row's part (from expandSplits), else blank. */

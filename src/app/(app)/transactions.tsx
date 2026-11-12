@@ -17,6 +17,7 @@ import { useShortcuts } from '@/hooks/use-shortcuts';
 import { useTheme } from '@/hooks/use-theme';
 import { isSplit, rowNeedsCategory } from '@/lib/splits';
 import { formatDay, formatMonth, monthKey, monthRange, todayISO } from '@/lib/dates';
+import { rowCurrency } from '@/lib/mirrors';
 import { formatMoney } from '@/lib/money';
 import type { Transaction } from '@/lib/types';
 
@@ -142,7 +143,7 @@ export default function TransactionsScreen() {
     let inCents = 0;
     let outCents = 0;
     for (const t of visible) {
-      if ((accountsById.get(t.accountId)?.currency ?? 'CAD') !== 'CAD') continue;
+      if (rowCurrency(t, accountsById) !== 'CAD') continue;
       if (t.amountCents > 0) inCents += t.amountCents;
       else outCents += -t.amountCents;
     }

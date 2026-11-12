@@ -1,5 +1,6 @@
 import { todayISO } from './dates';
 import { possibleInvoicePayments, type InvoiceMatchInput } from './invoice-match';
+import { rowCurrency } from './mirrors';
 import { partOf } from './splits';
 import type { Business, Category, Currency, Invoice, InvoicePayment, RevenueBasis, Transaction } from './types';
 
@@ -121,7 +122,7 @@ export function withUnconfirmedPayments(
     for (const [id, invoiceIds] of possible) {
       const t = byId.get(id);
       const category = t?.categoryId ? categoriesById.get(t.categoryId) : undefined;
-      if (!t || t.date < from || (rows.accountsById.get(t.accountId)?.currency ?? 'CAD') !== 'CAD') continue;
+      if (!t || t.date < from || rowCurrency(t, rows.accountsById) !== 'CAD') continue;
       if (category?.group !== 'business' || category.t2125?.line !== INVOICE_SALES_LINE) continue;
       if (invoiceIds.some((invoiceId) => (basis.issued.get(`${businessId}:${invoiceId}`) ?? from) < from)) continue;
       unconfirmed.set(id, businessId);

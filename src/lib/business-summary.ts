@@ -1,5 +1,6 @@
 import { businessOf } from './business';
 import type { HstRows } from './hst';
+import { rowCurrency } from './mirrors';
 import {
   INVOICE_SALES_LINE,
   invoiceBasis,
@@ -200,7 +201,7 @@ export function summarizeBusiness(
 
   for (const t of transactions) {
     if (t.date.slice(0, 4) !== year || owner(t) !== businessId) continue;
-    const currency = accountsById.get(t.accountId)?.currency ?? 'CAD';
+    const currency = rowCurrency(t, accountsById);
     // Money for invoices, whatever its category: the invoices are the revenue. One in another currency is
     // left out without a word, as its invoice (in that currency too) is the one listed as not counted.
     if (isInvoicePayment(basis, t, businessId)) {

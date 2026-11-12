@@ -1,5 +1,6 @@
 import { businessOf } from './business';
 import { addDays, addMonths, daysBetween, daysInMonth, monthKey } from './dates';
+import { rowCurrency } from './mirrors';
 import { detectRecurring, type RecurringCharge } from './recurring';
 import { expandSplits, isSplit } from './splits';
 import { MAX_DISMISSED_RECURRING, type Account, type Business, type Category, type Transaction } from './types';
@@ -127,7 +128,7 @@ export function ownedRows<T extends Transaction>(
   const byId = new Map(transactions.map((t) => [t.id, t]));
   const result: T[] = [];
   for (const t of transactions) {
-    if ((accountsById.get(t.accountId)?.currency ?? 'CAD') !== 'CAD') continue;
+    if (rowCurrency(t, accountsById) !== 'CAD') continue;
     if (t.transferId || t.noOtherSide) {
       const other = t.transferId ? byId.get(t.transferId) : undefined;
       if (!cashAccountIds.has(t.accountId) || (other && cashAccountIds.has(other.accountId))) continue;

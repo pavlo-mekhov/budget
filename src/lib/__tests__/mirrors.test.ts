@@ -137,6 +137,16 @@ describe('a member counts a mirror as its payer counts the row', () => {
     expect(sam.annual.estimated).toBe(2);
   });
 
+  it('keeps a removed payer’s USD mirror out of the CAD totals', () => {
+    // Pat removed Sam: his mirrors stay, frozen and counted, with no made-up account to say their currency.
+    const left = doc('acme', { members: { pat: member('owner', 'Pat'), alex: member('viewer', 'Alex') }, memberUids: ['pat', 'alex'] });
+    const frozen = { ...alexs, accountsById: new Map([...paidByAccounts([left], 'alex'), acmeChq].map((a) => [a.id, a])) };
+    expect(frozen.accountsById.has(paidByAccountId('acme', 'sam', 'USD'))).toBe(false);
+    const alex = numbers(frozen);
+    expect(alex.summary.otherCurrencies).toEqual([{ currency: 'USD', count: 1, inCents: 0, outCents: 400 }]);
+    expect(alex).toEqual(numbers(alexs));
+  });
+
   it('keeps mirrors out of the member’s household budget', () => {
     expect(householdTransactions(alexs.transactions, alexs.accountsById, businesses).parts).toEqual([]);
   });
