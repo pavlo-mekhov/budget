@@ -133,6 +133,12 @@ export function moveAccountBetween(spaces: Record<SpaceKey, SpaceState>, account
 export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
   let state: State = load() ?? { profile: null, spaces: {}, businesses: {} };
   const listeners = new Set<() => void>();
+  /**
+   * The last createdAt given to a receipt-log entry. Two adds in the same millisecond would tie, and sortEntries
+   * would then order them by their random IDs, so ↑ could edit the older one. Each add is stamped at least 1 ms
+   * after the one before.
+   */
+  let lastCreatedAt = 0;
 
   const commit = (next: State) => {
     state = next;
@@ -340,7 +346,8 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
     watchReceiptLog: (cb) => watch(() => sortEntries(state.receiptLog ?? []), cb),
     async addReceiptLogEntry(entry) {
       const id = randomId();
-      commit({ ...state, receiptLog: [...(state.receiptLog ?? []), { ...entry, id, createdAt: Date.now() }] });
+      lastCreatedAt = Math.max(Date.now(), lastCreatedAt + 1);
+      commit({ ...state, receiptLog: [...(state.receiptLog ?? []), { ...entry, id, createdAt: lastCreatedAt }] });
       return id;
     },
     async updateReceiptLogEntry(id, patch) {
