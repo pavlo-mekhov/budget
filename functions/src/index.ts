@@ -12,8 +12,23 @@ import { roleIn, webhookTarget } from './spaces';
 
 initializeApp();
 
-// Shared businesses (README, "Shared businesses"): creating and deleting one, moving accounts, the migration.
-export { cleanupLegacyBusinessData, createBusiness, deleteBusiness, migrateToSharedBusinesses, moveAccount, rollbackSharedBusinesses } from './sharing';
+// Shared businesses (README, "Shared businesses"): creating and deleting one, moving accounts, the migration, and its
+// members (inviting, accepting, roles, removing, leaving, handing it on).
+export {
+  acceptInvite,
+  cleanupLegacyBusinessData,
+  createBusiness,
+  deleteBusiness,
+  inviteMember,
+  leaveBusiness,
+  migrateToSharedBusinesses,
+  moveAccount,
+  removeMember,
+  revokeInvite,
+  rollbackSharedBusinesses,
+  setMemberRole,
+  transferOwnership,
+} from './sharing';
 
 /** Set with `firebase functions:secrets:set ANTHROPIC_API_KEY`. */
 const anthropicKey = defineSecret('ANTHROPIC_API_KEY');

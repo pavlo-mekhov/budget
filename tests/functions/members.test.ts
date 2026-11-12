@@ -1,0 +1,196 @@
+/**
+ * A shared business's members, end to end on the emulators (`npm run test:functions`): the owner invites someone, who
+ * confirms their address and accepts, gets the role's access and loses it when removed; and the business handed on.
+ * The callables run in the Functions emulator, as the app calls them; the rules in the Firestore emulator.
+ */
+import { initializeTestEnvironment, type RulesTestEnvironment } from '@firebase/rules-unit-testing';
+import { deleteApp, initializeApp, type FirebaseApp } from 'firebase/app';
+import { applyActionCode, connectAuthEmulator, createUserWithEmailAndPassword, getAuth, sendEmailVerification, type Auth } from 'firebase/auth';
+import { collectionGroup, connectFirestoreEmulator, doc, getDoc, getDocs, getFirestore, query, setDoc, updateDoc, where, type Firestore } from 'firebase/firestore';
+import { connectFunctionsEmulator, getFunctions, httpsCallable } from 'firebase/functions';
+
+const PROJECT = 'demo-budget';
+const REGION = 'northamerica-northeast2';
+
+type Hosts = Record<'auth' | 'firestore' | 'functions', { host: string; port: number }>;
+let hosts: Hosts;
+let env: RulesTestEnvironment;
+const apps: FirebaseApp[] = [];
+
+/** Where each emulator listens, from the hub emulators:exec started (FIREBASE_EMULATOR_HUB). */
+async function emulatorHosts(): Promise<Hosts> {
+  const hub = process.env.FIREBASE_EMULATOR_HUB;
+  if (!hub) throw new Error('Run with `npm run test:functions` (the emulators must be running).');
+  const all = (await (await fetch(`http://${hub}/emulators`)).json()) as Record<string, { host: string; port: number }>;
+  const at = (name: string) => ({ host: all[name].host === '::1' || all[name].host === '0.0.0.0' ? '127.0.0.1' : all[name].host, port: all[name].port });
+  return { auth: at('auth'), firestore: at('firestore'), functions: at('functions') };
+}
+
+interface Person {
+  uid: string;
+  auth: Auth;
+  db: Firestore;
+  call<T = unknown>(name: string, data: object): Promise<T>;
+}
+
+/** A user of their own app instance, signed up with this address. */
+async function person(name: string, email: string): Promise<Person> {
+  const app = initializeApp({ projectId: PROJECT, apiKey: 'demo-key', appId: 'demo-app' }, name);
+  apps.push(app);
+  const auth = getAuth(app);
+  connectAuthEmulator(auth, `http://${hosts.auth.host}:${hosts.auth.port}`, { disableWarnings: true });
+  const db = getFirestore(app);
+  connectFirestoreEmulator(db, hosts.firestore.host, hosts.firestore.port);
+  const functions = getFunctions(app, REGION);
+  connectFunctionsEmulator(functions, hosts.functions.host, hosts.functions.port);
+  const { user } = await createUserWithEmailAndPassword(auth, email, 'correct horse battery');
+  return { uid: user.uid, auth, db, call: async (fn, data) => (await httpsCallable(functions, fn)(data)).data as never };
+}
+
+/** Confirms the user's address as its emailed link would: the Auth emulator keeps the code it "sent". */
+async function verify(p: Person) {
+  const user = p.auth.currentUser!;
+  await sendEmailVerification(user);
+  const { oobCodes } = (await (await fetch(`http://${hosts.auth.host}:${hosts.auth.port}/emulator/v1/projects/${PROJECT}/oobCodes`)).json()) as {
+    oobCodes: { email: string; requestType: string; oobCode: string }[];
+  };
+  const code = oobCodes.filter((c) => c.email === user.email && c.requestType === 'VERIFY_EMAIL').pop();
+  await applyActionCode(p.auth, code!.oobCode);
+  // As the join screen's "I've confirmed it": reload, then a new token that says so.
+  await user.reload();
+  await user.getIdToken(true);
+}
+
+/** The callable's error code ('functions/…'), or 'ok'. */
+const outcome = (p: Promise<unknown>) =>
+  p.then(
+    () => 'ok',
+    (e: { code?: string }) => e.code ?? String(e)
+  );
+const readable = (p: Promise<unknown>) =>
+  p.then(
+    () => true,
+    () => false
+  );
+
+const business = async (id: string) => {
+  let data: Record<string, unknown> = {};
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    data = (await getDoc(doc(ctx.firestore() as unknown as Firestore, `businesses/${id}`))).data() ?? {};
+  });
+  return data as { ownerUid: string; ownerName: string; members: Record<string, { role: string; email: string | null }>; memberUids: string[]; hst: unknown };
+};
+
+const tx = { accountId: 'acme-chq', date: '2026-10-01', amountCents: -100, description: 'Paper', categoryId: null, notes: '', source: 'manual', createdAt: 1 };
+
+beforeAll(async () => {
+  hosts = await emulatorHosts();
+  env = await initializeTestEnvironment({ projectId: PROJECT, firestore: { host: hosts.firestore.host, port: hosts.firestore.port } });
+  await env.clearFirestore();
+  await fetch(`http://${hosts.auth.host}:${hosts.auth.port}/emulator/v1/projects/${PROJECT}/accounts`, { method: 'DELETE' });
+});
+
+afterAll(async () => {
+  await Promise.all(apps.map((a) => deleteApp(a)));
+  await env?.cleanup();
+});
+
+it('invites, accepts once confirmed, gives the role’s access, and takes it away again', async () => {
+  const pat = await person('pat', 'pat@example.com');
+  await setDoc(doc(pat.db, `users/${pat.uid}`), { displayName: 'Pat', ownNames: ['Patricia Lee'], layout: 2 });
+  const { id } = await pat.call<{ id: string }>('createBusiness', { name: 'Acme' });
+  await setDoc(doc(pat.db, `businesses/${id}/transactions/t1`), tx);
+
+  // Not until the owner's personal-card expenses are in the business (syncMirrors sets mirrorsSyncedAt).
+  expect(await outcome(pat.call('inviteMember', { businessId: id, email: 'sam@example.com', role: 'viewer' }))).toBe('functions/failed-precondition');
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await updateDoc(doc(ctx.firestore() as unknown as Firestore, `businesses/${id}`), { mirrorsSyncedAt: Date.now() });
+  });
+
+  const sam = await person('sam', 'sam@example.com');
+  await setDoc(doc(sam.db, `users/${sam.uid}`), { displayName: 'Sam', layout: 2 });
+  // Only the owner invites.
+  expect(await outcome(sam.call('inviteMember', { businessId: id, email: 'sam@example.com', role: 'editor' }))).toBe('functions/permission-denied');
+  const invite = await pat.call<{ inviteId: string; url: string }>('inviteMember', { businessId: id, email: ' Sam@Example.com ', role: 'viewer' });
+  expect(invite.url).toBe(`https://mekhov-budget.web.app/join?b=${id}&i=${invite.inviteId}`);
+  // The same address again renews that invitation: a double tap makes one.
+  expect((await pat.call<{ inviteId: string }>('inviteMember', { businessId: id, email: 'sam@example.com', role: 'viewer' })).inviteId).toBe(invite.inviteId);
+
+  // Unconfirmed, Sam can neither see the invitation nor take it.
+  const mine = () => getDocs(query(collectionGroup(sam.db, 'invites'), where('email', '==', 'sam@example.com')));
+  expect(await readable(mine())).toBe(false);
+  expect(await outcome(sam.call('acceptInvite', { businessId: id, inviteId: invite.inviteId }))).toBe('functions/failed-precondition');
+
+  // Someone else, confirmed, with another address can't either.
+  const mallory = await person('mallory', 'mallory@example.com');
+  await verify(mallory);
+  expect(await outcome(mallory.call('acceptInvite', { businessId: id, inviteId: invite.inviteId }))).toBe('functions/permission-denied');
+
+  await verify(sam);
+  expect((await mine()).docs.map((d) => d.id)).toEqual([invite.inviteId]);
+  expect(await readable(getDoc(doc(sam.db, `businesses/${id}/transactions/t1`)))).toBe(false);
+  const accepted = await sam.call<{ businessName: string; role: string }>('acceptInvite', { businessId: id, inviteId: invite.inviteId });
+  expect(accepted).toEqual({ businessId: id, businessName: 'Acme', role: 'viewer' });
+  // A second tap answers the same.
+  expect(await outcome(sam.call('acceptInvite', { businessId: id, inviteId: invite.inviteId }))).toBe('ok');
+  expect((await business(id)).members[sam.uid]).toEqual(expect.objectContaining({ role: 'viewer', email: 'sam@example.com', name: 'Sam' }));
+  expect((await business(id)).memberUids).toEqual([pat.uid, sam.uid]);
+
+  // An accountant reads, and writes nothing.
+  expect(await readable(getDoc(doc(sam.db, `businesses/${id}/transactions/t1`)))).toBe(true);
+  expect(await readable(setDoc(doc(sam.db, `businesses/${id}/transactions/t2`), tx))).toBe(false);
+  // A bookkeeper files its money.
+  await pat.call('setMemberRole', { businessId: id, uid: sam.uid, role: 'editor' });
+  expect(await readable(setDoc(doc(sam.db, `businesses/${id}/transactions/t2`), tx))).toBe(true);
+  // The owner's own space stays closed.
+  expect(await readable(getDoc(doc(sam.db, `users/${pat.uid}`)))).toBe(false);
+
+  // Removed: access ends at once.
+  expect(await outcome(sam.call('removeMember', { businessId: id, uid: pat.uid }))).toBe('functions/permission-denied');
+  await pat.call('removeMember', { businessId: id, uid: sam.uid });
+  expect(await readable(getDoc(doc(sam.db, `businesses/${id}/transactions/t1`)))).toBe(false);
+  expect((await business(id)).memberUids).toEqual([pat.uid]);
+  // The used invitation doesn't let them back in.
+  expect(await outcome(sam.call('acceptInvite', { businessId: id, inviteId: invite.inviteId }))).toBe('ok');
+  expect((await business(id)).memberUids).toEqual([pat.uid]);
+
+  // A withdrawn invitation can't be taken.
+  const again = await pat.call<{ inviteId: string }>('inviteMember', { businessId: id, email: 'sam@example.com', role: 'editor' });
+  await pat.call('revokeInvite', { businessId: id, inviteId: again.inviteId });
+  expect(await outcome(sam.call('acceptInvite', { businessId: id, inviteId: again.inviteId }))).toBe('functions/failed-precondition');
+});
+
+it('hands a business on to a member: the old owner stays as a bookkeeper, and its registration is cleared', async () => {
+  const lee = await person('lee', 'lee@example.com');
+  await setDoc(doc(lee.db, `users/${lee.uid}`), { displayName: 'Lee', layout: 2, hst: { registered: true, method: 'regular', quickRate: null, period: 'annual', registeredFrom: null } });
+  const { id } = await lee.call<{ id: string }>('createBusiness', { name: 'Studio' });
+  expect((await business(id)).hst).toEqual(expect.objectContaining({ registered: true }));
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await updateDoc(doc(ctx.firestore() as unknown as Firestore, `businesses/${id}`), { mirrorsSyncedAt: Date.now() });
+  });
+  const kim = await person('kim', 'kim@example.com');
+  await setDoc(doc(kim.db, `users/${kim.uid}`), { displayName: 'Kim', ownNames: ['Kimberly Ho'], layout: 2 });
+
+  // Only to a member.
+  expect(await outcome(lee.call('transferOwnership', { businessId: id, uid: kim.uid }))).toBe('functions/failed-precondition');
+  const { inviteId } = await lee.call<{ inviteId: string }>('inviteMember', { businessId: id, email: 'kim@example.com', role: 'viewer' });
+  await verify(kim);
+  await kim.call('acceptInvite', { businessId: id, inviteId });
+  expect(await outcome(kim.call('leaveBusiness', { businessId: id }).then(() => kim.call('acceptInvite', { businessId: id, inviteId })))).toBe('ok');
+  // Kim left, so the invitation (used) doesn't let them back in: invited again.
+  const second = await lee.call<{ inviteId: string }>('inviteMember', { businessId: id, email: 'kim@example.com', role: 'viewer' });
+  await kim.call('acceptInvite', { businessId: id, inviteId: second.inviteId });
+
+  await lee.call('transferOwnership', { businessId: id, uid: kim.uid });
+  const after = await business(id);
+  expect(after).toEqual(expect.objectContaining({ ownerUid: kim.uid, ownerName: 'Kim', ownerNames: ['Kim', 'Kimberly Ho'], hst: null }));
+  expect(after.members[kim.uid].role).toBe('owner');
+  expect(after.members[lee.uid].role).toBe('editor');
+  // The new owner runs it now; the old one can't, and the owner can't leave.
+  expect(await outcome(lee.call('removeMember', { businessId: id, uid: kim.uid }))).toBe('functions/permission-denied');
+  expect(await outcome(kim.call('leaveBusiness', { businessId: id }))).toBe('functions/failed-precondition');
+  expect(await readable(updateDoc(doc(kim.db, `businesses/${id}`), { name: 'Kim’s Studio' }))).toBe(true);
+  expect(await readable(updateDoc(doc(lee.db, `businesses/${id}`), { name: 'Lee’s again' }))).toBe(false);
+  await kim.call('removeMember', { businessId: id, uid: lee.uid });
+  expect((await business(id)).memberUids).toEqual([kim.uid]);
+});

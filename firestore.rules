@@ -377,6 +377,23 @@ service cloud.firestore {
           && request.resource.data.createdAt is int;
         allow delete: if isBizOwner(b);
       }
+
+      // Invitations to it (inviteMember writes them; acceptInvite takes one up). Its owner sees them all, and may
+      // delete one; nobody writes one from the app. The person invited reads theirs through the rule below.
+      match /invites/{i} {
+        allow read, delete: if isBizOwner(b);
+      }
+    }
+
+    // An invitation is readable by the person it's for: signed in with the address it was sent to, confirmed
+    // (email_verified), so a stranger's sign-up with someone else's address sees nothing. Invitations store the
+    // address lowercased; the token's is compared lowercased too. For the "Invitations for you" list (a
+    // collection-group query on email, which must ask for the user's own address) and the join screen's get.
+    match /{path=**}/invites/{i} {
+      allow get, list: if request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && resource.data.email == request.auth.token.email.lower();
     }
   }
 }
