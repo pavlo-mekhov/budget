@@ -1,10 +1,10 @@
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { TextInput } from 'react-native';
 
-import { defaultCategories } from '@/lib/defaults';
-import type { Account } from '@/lib/types';
+import { BUSINESS_CATEGORIES, defaultCategories } from '@/lib/defaults';
+import type { Account, BusinessAccess, Category } from '@/lib/types';
 
-import { TransactionEditor } from '../finance';
+import { CategoryPicker, TransactionEditor } from '../finance';
 
 const mockAddTransactions = jest.fn();
 const account: Account = { id: 'chq', name: 'Chequing', institution: '', type: 'chequing', currency: 'CAD', balanceCents: 0, balanceUpdatedAt: null, createdAt: 0 };
@@ -21,7 +21,7 @@ const mockFinance = {
   shared: true,
   categoriesOf: () => categories,
 };
-jest.mock('@/data/finance', () => ({ useFinance: () => mockFinance, useRules: () => [] }));
+jest.mock('@/data/finance', () => ({ useFinance: () => mockFinance, useRulesOf: () => () => [] }));
 // The sheet is a Modal: only its contents and footer matter here.
 jest.mock('../ui', () => {
   const actual = jest.requireActual('../ui');
@@ -74,5 +74,43 @@ describe('adding a transaction by hand', () => {
     const [[first], [second]] = mockAddTransactions.mock.calls;
     expect(first[0].id).toMatch(/^manual-/);
     expect(second[0]).toEqual(first[0]);
+  });
+});
+
+describe('changing whose money a row is', () => {
+  // B1 is the user's own business, with a category of their own; S is someone else's, whose books they keep.
+  const studio: Category = { id: 'studio-rent', name: 'Studio rent', group: 'business', monthlyLimitCents: null, order: 0 };
+  const business = (id: string, role: BusinessAccess['role']) =>
+    ({ id, name: id, role, ownerUid: role === 'owner' ? 'me' : 'them', ownerName: '', hst: null, shared: role !== 'owner' }) as BusinessAccess;
+  const theirs = [...categories, ...(BUSINESS_CATEGORIES as Category[])];
+  const saved = { ...mockFinance };
+  beforeEach(() => {
+    mockAddTransactions.mockReset().mockResolvedValue({ added: 1, skipped: 0, importId: null });
+    Object.assign(mockFinance, {
+      businesses: [business('b1', 'owner'), business('s', 'editor')],
+      categoriesById: new Map([...theirs, studio].map((c) => [c.id, c])),
+      categoriesOf: (id: string | null) => (id === 's' ? theirs : [...theirs, studio]),
+      roleOf: (id: string) => (id === 'b1' ? 'owner' : id === 's' ? 'editor' : null),
+    });
+  });
+  afterAll(() => Object.assign(mockFinance, saved));
+
+  const belongsTo = (r: ReactTestRenderer) => r.root.findAll((n) => n.props.label === 'Belongs to' && typeof n.props.onChange === 'function')[0].props.onChange as (v: string) => void;
+
+  async function fileAs(category: string, from: string, to: string) {
+    const { r } = await addForm();
+    await act(async () => belongsTo(r)(from));
+    await act(async () => r.root.findByType(CategoryPicker).props.onChange(category));
+    await act(async () => belongsTo(r)(to));
+    await act(() => save(r)());
+    return mockAddTransactions.mock.calls[0][0][0].categoryId;
+  }
+
+  it('drops a category the new owner doesn’t have', async () => {
+    expect(await fileAs('studio-rent', 'b1', 's')).toBeNull();
+  });
+
+  it('keeps one they have', async () => {
+    expect(await fileAs('biz-advertising', 'b1', 's')).toBe('biz-advertising');
   });
 });

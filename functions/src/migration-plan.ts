@@ -9,6 +9,8 @@
  * running it again writes the same; invoices and payments are written only where the space has none or an older one.
  */
 
+import { ownerNamesOf } from './members';
+
 /** A stored document: its ID and fields. */
 export interface Doc {
   id: string;
@@ -126,7 +128,7 @@ export function planMigration(s: MigrationSnapshot): MigrationPlan {
   }
 
   const categoryIds = new Set(s.categories.filter((c) => BUSINESS_GROUPS.includes(String(c.data.group))).map((c) => c.id));
-  const ownerNames = [s.profile.displayName, ...(s.profile.ownNames ?? [])].filter((n) => typeof n === 'string' && n.trim());
+  const ownerNames = ownerNamesOf(s.profile.displayName, s.profile.ownNames);
   const businesses: MigrationPlan['businesses'] = [];
 
   for (const business of s.profile.businesses) {

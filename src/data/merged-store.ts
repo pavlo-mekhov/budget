@@ -1,3 +1,4 @@
+import { defaultCategories, OWNER_CATEGORIES } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
 import { isMirror, withoutOwnMirrors } from '@/lib/mirrors';
@@ -114,9 +115,31 @@ export function mergeRules(bySpace: Map<SpaceKey, Rule[]>): Rule[] {
   return [...byId.values()];
 }
 
-/** The categories a business's money is filed with: its own space's, then the personal ones it doesn't have. */
-export function categoriesOfSpace(bySpace: Map<SpaceKey, Category[]>, space: SpaceKey): Category[] {
-  return mergeCategories(new Map([[space, bySpace.get(space) ?? []], [PERSONAL, bySpace.get(PERSONAL) ?? []]]));
+/** The built-in personal categories' IDs: every user has them from setup (and an owner the owner ones with a business). */
+const BUILT_IN_PERSONAL = new Set([...defaultCategories(), ...OWNER_CATEGORIES].map((c) => c.id));
+
+/**
+ * The categories a business's money is filed with: its own space's, then the personal ones it doesn't have. For a
+ * business shared with the user (`shared`), of the user's personal ones only the built-in ones: its owner's own are
+ * in their personal space, which the user can't read, and money on its accounts filed as the owner's own must be on
+ * an ID the owner has too, not on one of the user's own (their business categories, copies their own businesses'
+ * migration left in their space, or one they added), which the owner would see as deleted.
+ */
+export function categoriesOfSpace(bySpace: Map<SpaceKey, Category[]>, space: SpaceKey, shared = false): Category[] {
+  const personal = bySpace.get(PERSONAL) ?? [];
+  return mergeCategories(new Map([[space, bySpace.get(space) ?? []], [PERSONAL, shared ? personal.filter((c) => c.group !== 'business' && BUILT_IN_PERSONAL.has(c.id)) : personal]]));
+}
+
+/**
+ * One person's spaces of `bySpace`: a business shared with the user (`business`, one not in `owned`) alone, else the
+ * user's own (personal and the businesses they own). Categories and learned rules are a person's: someone who keeps
+ * the books of another's business as well as their own keeps two people's, and one's rules and categories mustn't
+ * file the other's money.
+ */
+export function personSpaces<T>(bySpace: Map<SpaceKey, T>, business: string | null, owned: ReadonlySet<string>): Map<SpaceKey, T> {
+  const theirs = business && !owned.has(business) ? bySpace.get(business) : undefined;
+  if (business && theirs) return new Map([[business, theirs]]);
+  return new Map([...bySpace].filter(([key]) => key === PERSONAL || owned.has(key)));
 }
 
 const byCreatedAt = (a: { createdAt: number }, b: { createdAt: number }) => a.createdAt - b.createdAt;
@@ -132,6 +155,30 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
   /** The space a business's own things go to: its space, else (legacy, or a business not open to the user) personal. */
   const spaceForBusiness = (businessId: string | null | undefined): SpaceKey => (businessId && spaces.has(businessId) ? businessId : PERSONAL);
   const asOwner = (key: SpaceKey) => (key === PERSONAL ? null : key);
+  /** The user's own money's spaces: personal, and the businesses they own. */
+  const ownSpace = (key: SpaceKey) => key === PERSONAL || roles.get(key) === 'owner';
+  /**
+   * Refuses a transfer link between spaces `a` and `b` unless they're one person's money: the user's own spaces, or
+   * one business. A bookkeeper's own −$500 linked to the business's +$500 would turn the owner's income into a
+   * transfer from the bookkeeper, with its other side in a space the owner can't open; the rules can't tell, as each
+   * side is a write the user may make. TransfersReview offers no such pair (moneyHolder); this keeps any caller from
+   * writing one. Unlinking stays open, so a link made before (the old owner's, after handing a business on) can go.
+   */
+  const refuseLinkAcross = (a: SpaceKey, b: SpaceKey) => {
+    if (a !== b && !(ownSpace(a) && ownSpace(b))) {
+      throw new Error('Only one person’s money links as a transfer: your own accounts with each other, or a business’s accounts with each other.');
+    }
+  };
+
+  /**
+   * Whether the other side of a transfer linked in space `key` is in a space the user can read. In their own spaces it
+   * is (refuseLinkAcross). In a business shared with them, only when the row says it's in a business open to them
+   * (transferOwner): one in the owner's own money (null) or in a business they aren't in can't be read, so it would
+   * look gone, and freeing it would unlink the owner's draws and contributions, by a bookkeeper (an accountant's write
+   * is refused). Unset there, it's unknown, and left alone too.
+   */
+  const otherSideReadable = (key: SpaceKey, t: Pick<Transaction, 'transferOwner'>) =>
+    ownSpace(key) || (typeof t.transferOwner === 'string' && spaces.has(t.transferOwner));
 
   // Where each thing is, from what the watches and reads have shown, for routing writes to its space.
   const txSpace = new Map<string, SpaceKey>();
@@ -296,8 +343,13 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
    * linked transfer stays put, as its other side's owner would change under it; so does a row with a receipt, whose
    * document and file are in the row's space and would stay behind (moveAccount and deleteBusiness, which move a
    * space's receipts with their rows, look for them only there). A split's space stays with the row's old one.
+   * Only between the user's own spaces (personal, and the businesses they own): a bookkeeper taking a row out of a
+   * business would take it from the owner's books, and putting the user's own money into someone else's business
+   * isn't theirs to do; the rules allow both, as a bookkeeper may add and delete the business's rows (moveTargets
+   * keeps the form from offering it).
    */
   async function moveRow(id: string, from: SpaceKey, to: SpaceKey, patch: TransactionPatch) {
+    if (!ownSpace(from) || !ownSpace(to)) throw new Error('Only the business’s owner can move its money in or out: pick one of its own accounts.');
     const row = await storeOf(from).getTransaction(id);
     if (!row) throw new Error('That transaction isn’t there any more.');
     if (row.transferId) throw new Error('Unlink this transfer first: a linked transfer can’t move between your own and a business’s accounts.');
@@ -351,8 +403,8 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
   }
 
   /** Every space's answer to a one-off read of rows, less the user's old copies, merged by ID (as watchTransactions). */
-  async function readRows(read: (store: SpaceStore) => Promise<Transaction[]>): Promise<Transaction[]> {
-    const found = await Promise.all(keys.map(async (key) => [key, await read(storeOf(key))] as const));
+  async function readRows(read: (store: SpaceStore, key: SpaceKey) => Promise<Transaction[]>): Promise<Transaction[]> {
+    const found = await Promise.all(keys.map(async (key) => [key, await read(storeOf(key), key)] as const));
     const legacy = layout === 2 && spaces.size ? legacyOf((await readEach<Account[]>((s, cb) => s.watchAccounts(cb))).get(PERSONAL) ?? []) : new Set<string>();
     const { rows, spaceOf } = mergeById(withoutOwn(withoutLegacy(new Map(found), legacy)));
     indexTransactions(spaceOf, rows);
@@ -414,7 +466,9 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
     },
     getTransactionsOn: (dates) => readRows((s) => s.getTransactionsOn(dates)),
     getTransactionsById: (ids) => readRows((s) => s.getTransactionsById(ids)),
-    getLinkedTransactions: () => readRows((s) => s.getLinkedTransactions()),
+    // Only the linked rows whose other side the user can read (otherSideReadable): freeDanglingTransferLinks takes a
+    // partner it can't find for one that's gone, and frees the row.
+    getLinkedTransactions: () => readRows(async (s, key) => (await s.getLinkedTransactions()).filter((t) => otherSideReadable(key, t))),
 
     async saveAccount({ id, ...data }) {
       if (!id) {
@@ -465,8 +519,11 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
     async saveRule(pattern, categoryId, side, businessId) {
       await storeOf(layout === 2 ? spaceForBusiness(businessId) : PERSONAL).saveRule(pattern, categoryId, side);
     },
-    async deleteRule(id) {
-      const where = [...(ruleSpaces.get(id) ?? [PERSONAL])].filter((k) => k === PERSONAL || spaces.has(k));
+    async deleteRule(id, businessId) {
+      if (businessId !== undefined) return storeOf(layout === 2 ? spaceForBusiness(businessId) : PERSONAL).deleteRule(id);
+      // Only from the user's own spaces. A business's rule IDs are the same in every business (business--staples), so
+      // the user's own rule would take the one with that ID in a business they keep the books for, which is its owner's.
+      const where = [...(ruleSpaces.get(id) ?? [PERSONAL])].filter((k) => k === PERSONAL || (spaces.has(k) && ownSpace(k)));
       await Promise.all((where.length ? where : [PERSONAL]).map((key) => storeOf(key).deleteRule(id)));
     },
 
@@ -509,6 +566,8 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
       if (!spaces.size) return personal.updateTransactions(writes);
       const placed = await Promise.all(writes.map(async (w) => ({ ...w, space: await txSpaceOf(w.id) })));
       const inSpaces = new Set(placed.map((w) => w.space));
+      const placedSpace = new Map(placed.map((w) => [w.id, w.space]));
+      for (const { space, patch } of placed) if (patch.transferId) refuseLinkAcross(space, placedSpace.get(patch.transferId) ?? (await txSpaceOf(patch.transferId)));
       if (inSpaces.size === 1) return storeOf(placed[0].space).updateTransactions(writes);
       // The two sides of a transfer between the user's money and a business's: one batch, as within a space.
       return across.updateTransactions(placed);
@@ -516,6 +575,7 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
     async addTransferSide(side, original) {
       if (!spaces.size) return personal.addTransferSide(side, original);
       const [sideSpace, originalSpace] = await Promise.all([accountSpaceOf(side.accountId), txSpaceOf(original.id)]);
+      refuseLinkAcross(sideSpace, originalSpace);
       if (sideSpace === originalSpace) await storeOf(sideSpace).addTransferSide(side, original);
       else await across.addTransferSide(side, sideSpace, original, originalSpace);
       txSpace.set(side.id, sideSpace);

@@ -258,7 +258,7 @@ describe('shared businesses', () => {
       doc('a', { createdAt: 1 }),
       doc('moving', { status: 'migrating' }),
       doc('gone', { status: 'rolledBack' }),
-      doc('theirs', { createdAt: 3, ownerUid: 'u2', ownerName: 'Sam', members: { u2: member('owner'), u1: member('viewer') } }),
+      doc('theirs', { createdAt: 3, ownerUid: 'u2', ownerName: 'Sam', ownerNames: ['Sam', 'Samuel Lee'], members: { u2: member('owner'), u1: member('viewer') } }),
       doc('left', { createdAt: 4, members: { u2: member('owner') } }),
     ];
     expect(accessibleBusinesses(docs, 'u1').map((b) => [b.id, b.role, b.shared, b.ownerName])).toEqual([
@@ -268,6 +268,8 @@ describe('shared businesses', () => {
     ]);
     expect(accessibleBusinesses(docs, 'u1')[1]).toEqual(expect.objectContaining({ revenueBasis: 'invoices', dismissedPaymentChecks: ['b:p'] }));
     expect(accessibleBusinesses(docs, 'u1')[0]).not.toHaveProperty('revenueBasis');
+    // The owner's names, so the member's imports into it recognise the owner's own e-Transfers (namesFor).
+    expect(accessibleBusinesses(docs, 'u1')[2].ownerNames).toEqual(['Sam', 'Samuel Lee']);
   });
 
   it('gives a new business’s space the T2125 categories and the user’s transfer ones, not pay from it', () => {

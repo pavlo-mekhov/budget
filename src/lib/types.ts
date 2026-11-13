@@ -456,7 +456,10 @@ export interface BusinessDoc extends Business {
   registrationCovers: number;
   /** As Profile.dismissedPaymentChecks, for this business's payments (moved here from the profile). */
   dismissedPaymentChecks?: string[];
-  /** When the owner's personal-card expenses filed to it were last all mirrored into it (syncMirrors, or the migration's end). */
+  /**
+   * When the owner's personal-card expenses filed to it were last all mirrored into it (syncMirrors, or the migration's
+   * end). Unset: never, and invitations wait for it (a member would see the business without them).
+   */
   mirrorsSyncedAt?: number;
   /** 'migrating' while migrateToSharedBusinesses copies it, then 'active'; 'rolledBack' once copied back to the profile. */
   status: 'migrating' | 'active' | 'rolledBack';
@@ -474,12 +477,23 @@ export type BusinessAccess = Business & {
   role: Role;
   ownerUid: string;
   ownerName: string;
+  /**
+   * As BusinessDoc.ownerNames (layout 2): the names an e-Transfer to or from the owner shows, so a member's import of
+   * the business's statement files the owner's own e-Transfers as transfers, not the member's (namesFor).
+   */
+  ownerNames?: string[];
   /** The owner's GST/HST registration. Null: not registered. */
   hst: HstRegistration | null;
   /** Someone else's business, shared with this user. */
   shared: boolean;
   /** Payment checks dismissed on the Invoices screen: the business's own on layout 2, the profile's in legacy mode. */
   dismissedPaymentChecks?: string[];
+  /** Who can open it, by uid (layout 2; none in legacy mode, where it's the user's alone). */
+  members?: Record<string, Member>;
+  /** How many businesses the owner's GST/HST registration covers (layout 2): a member who sees fewer sees part of the return. */
+  registrationCovers?: number;
+  /** As BusinessDoc.mirrorsSyncedAt: unset, invitations wait. */
+  mirrorsSyncedAt?: number;
 };
 
 export interface DateRange {

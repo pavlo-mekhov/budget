@@ -506,8 +506,10 @@ service cloud.firestore {
       // The owner may also say a row is another business's (isValidTransaction checks it's a string): before shared
       // businesses they could ("Belongs to" another of theirs), and the migration copies such rows with their tag,
       // so refusing it would refuse every later edit of those rows too. A bookkeeper can't: whose a row is, among
-      // businesses they may not even see, isn't theirs to say. (Once members are invited, this may need to allow
-      // only the owner's own businesses.)
+      // businesses they may not even see, isn't theirs to say. The owner isn't held to their own businesses here: a
+      // split part names a business too, and rules can't read each part's business, so a check on the row alone
+      // would stop nothing. The app offers them only their own (ownerChoices); a tag naming someone else's business
+      // changes only how the owner's own app counts this business's row, as it stays here and is never copied there.
       function rowOwnerAllowed(b) {
         return isBizOwner(b) || request.resource.data.get('businessId', b) in [null, b];
       }
@@ -588,6 +590,23 @@ service cloud.firestore {
           && request.resource.data.createdAt is int;
         allow delete: if isBizOwner(b);
       }
+
+      // Invitations to it (inviteMember writes them; acceptInvite takes one up). Its owner sees them all, and may
+      // delete one; nobody writes one from the app. The person invited reads theirs through the rule below.
+      match /invites/{i} {
+        allow read, delete: if isBizOwner(b);
+      }
+    }
+
+    // An invitation is readable by the person it's for: signed in with the address it was sent to, confirmed
+    // (email_verified), so a stranger's sign-up with someone else's address sees nothing. Invitations store the
+    // address lowercased; the token's is compared lowercased too. For the "Invitations for you" list (a
+    // collection-group query on email, which must ask for the user's own address) and the join screen's get.
+    match /{path=**}/invites/{i} {
+      allow get, list: if request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && resource.data.email == request.auth.token.email.lower();
     }
   }
 }

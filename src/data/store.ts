@@ -1,7 +1,7 @@
 import type { ReceiptTaxes } from '@/lib/hst';
 import type { NewReceiptLogEntry, ReceiptLogEntry } from '@/lib/receipt-log';
 import type { ReceiptResult, SavedReceipt } from '@/lib/receipts';
-import type { Account, BusinessDoc, Category, DateRange, ImportBatch, Invoice, InvoicePayment, NewImportBatch, NewTransaction, Profile, Rule, RuleSide, Transaction } from '@/lib/types';
+import type { Account, BusinessDoc, Category, DateRange, ImportBatch, Invite, Invoice, InvoicePayment, NewImportBatch, NewTransaction, Profile, Role, Rule, RuleSide, Transaction } from '@/lib/types';
 
 import type { CrossSpaceWrites, PersonalStore, SpaceStore } from './space-store';
 
@@ -62,7 +62,12 @@ export interface FinanceStore {
    * `businessId`, learned from that business's money: on layout 2 it's kept in the business's space.
    */
   saveRule(pattern: string, categoryId: string, side: RuleSide, businessId?: string | null): Promise<void>;
-  deleteRule(id: string): Promise<void>;
+  /**
+   * With `businessId` (null: the user's own), from the space saveRule keeps that business's rules in, as taking back
+   * a rule just learned does. Without, from every one of the user's own spaces it's in (Settings), never a business
+   * shared with them: a business's rule IDs are the same in every business.
+   */
+  deleteRule(id: string, businessId?: string | null): Promise<void>;
 
   /**
    * Insert transactions, skipping IDs that already exist. With `batch`, the ones added are recorded
@@ -163,7 +168,7 @@ export interface FinanceStore {
 }
 
 /** A business's settings its owner can change from the app (firestore.rules lists the same keys). */
-export type BusinessPatch = Partial<Pick<BusinessDoc, 'name' | 'revenueBasis' | 'revenueBasisFrom' | 'hst' | 'webhookSecretAt' | 'dismissedPaymentChecks'>>;
+export type BusinessPatch = Partial<Pick<BusinessDoc, 'name' | 'revenueBasis' | 'revenueBasisFrom' | 'hst' | 'webhookSecretAt' | 'dismissedPaymentChecks' | 'ownerName' | 'ownerNames'>>;
 
 /** Where the shared-business migration (migrateToSharedBusinesses) is: users/{uid}/meta/migration, written by the function. */
 export interface MigrationStatus {
@@ -178,12 +183,43 @@ export interface MigrationStatus {
   updatedAt: number;
 }
 
+/** What inviteMember answers: the invitation, and the link the owner sends the person (nothing is emailed). */
+export interface InviteLink {
+  inviteId: string;
+  url: string;
+}
+
 /**
  * Shared businesses (businesses/{id}): which ones the user can open, and the changes only the Cloud Functions can
- * make (who owns or can open a business, moving accounts between spaces, the migration). Invitations and members
- * come later; so does everything for someone who isn't the owner.
+ * make (who owns or can open a business, moving accounts between spaces, the migration, inviting people and their
+ * roles). The calls to the functions resolve once the server has done it, and fail offline.
  */
 export interface SharingStore {
+  /**
+   * Invitations to the business (its owner only): every one, waiting or not (pendingInvites picks the open ones).
+   * [] when watching fails.
+   */
+  watchInvites(businessId: string, cb: (invites: Invite[]) => void): Unsubscribe;
+  /**
+   * Invitations sent to `email`, any business, any status: the user's own address, confirmed (firestore.rules shows
+   * them nothing else). [] when watching fails, as it does before the address is confirmed.
+   */
+  watchMyInvites(email: string, cb: (invites: Invite[]) => void): Unsubscribe;
+  /** One invitation, for the join screen: null where there's none, or it isn't the user's to see. */
+  getInvite(businessId: string, inviteId: string): Promise<Invite | null>;
+  /** The owner invites someone by email as a bookkeeper ('editor') or an accountant ('viewer'). */
+  inviteMember(businessId: string, email: string, role: Exclude<Role, 'owner'>): Promise<InviteLink>;
+  revokeInvite(businessId: string, inviteId: string): Promise<void>;
+  /** The person invited takes their place: signed in with the invitation's address, confirmed. */
+  acceptInvite(businessId: string, inviteId: string): Promise<{ businessId: string; businessName: string; role: Exclude<Role, 'owner'> }>;
+  /** The owner takes a member out; their access ends. */
+  removeMember(businessId: string, uid: string): Promise<void>;
+  setMemberRole(businessId: string, uid: string, role: Exclude<Role, 'owner'>): Promise<void>;
+  /** A member (not the owner) leaves a business shared with them. */
+  leaveBusiness(businessId: string): Promise<void>;
+  /** The owner hands the business on to a member; they stay on as a bookkeeper, and its GST/HST registration is cleared. */
+  transferOwnership(businessId: string, uid: string): Promise<void>;
+
   /** The businesses the user is a member of (any status), as stored; [] when watching fails (the rules not deployed yet). */
   watchBusinesses(cb: (businesses: BusinessDoc[]) => void): Unsubscribe;
   /** A new business owned by the user, with these categories in it. Resolves with its ID once the server has it. */
@@ -199,10 +235,23 @@ export interface SharingStore {
   /** The migration's progress; null before it's ever run. */
   watchMigration(cb: (status: MigrationStatus | null) => void): Unsubscribe;
   /**
+   * Once the owner has compared the numbers: deletes the old copies the migration left in their own space
+   * (cleanupLegacyBusinessData). Can't be undone, and the rollback then has nothing of the old layout to fall back on.
+   */
+  cleanupLegacy(): Promise<LegacyResult>;
+  /** Puts the businesses back in the profile, as before the migration (rollbackSharedBusinesses). */
+  rollback(): Promise<LegacyResult>;
+  /**
    * Mirrors every one of the user's own rows filed to a business into it (the syncMirrors function: README, "Mirrors"),
    * and stamps each business they own `mirrorsSyncedAt`. The trigger keeps them in step after; this is the backfill.
    */
   syncMirrors(): Promise<MirrorSync>;
+}
+
+/** What cleanupLegacyBusinessData or rollbackSharedBusinesses did: the businesses it went through, and documents by kind. */
+export interface LegacyResult {
+  businesses: number;
+  counts: Record<string, number>;
 }
 
 /** What syncMirrors did: rows looked at, mirrors written and deleted, receipts shared. */

@@ -12,6 +12,7 @@ import { runningAccountJob, startAccountJob, useAccountBalances, useFinance } fr
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 import { formatDay } from '@/lib/dates';
+import { accountEditable, READ_ONLY_NOTE } from '@/lib/members';
 import { formatMoney } from '@/lib/money';
 import { netWorth, type AccountBalanceInfo } from '@/lib/reconcile';
 import type { Account } from '@/lib/types';
@@ -19,7 +20,7 @@ import type { Account } from '@/lib/types';
 export default function AccountsScreen() {
   const theme = useTheme();
   const { isCompact } = useBreakpoint();
-  const { accounts, store } = useFinance();
+  const { accounts, ownAccounts, businesses, roleOf, store } = useFinance();
   // A year of statements is checked against each other; older ones only when asked (they load more history).
   const [allStatements, setAllStatements] = useState(false);
   const balances = useAccountBalances(allStatements);
@@ -29,12 +30,18 @@ export default function AccountsScreen() {
   const [confirmDialog, confirm] = useConfirm();
   const [error, setError] = useState<string | null>(null);
 
-  // From each account's balance now: its last known one plus the transactions since.
+  // From each account's balance now: its last known one plus the transactions since. The user's own accounts only:
+  // a business shared with them is its owner's money (ownAccounts).
   const totals = useMemo(() => {
     const now = new Map<string, number>();
     for (const [id, b] of balances ?? []) if (b.now) now.set(id, b.now.cents);
-    return netWorth(accounts, now).map(({ currency, ...t }) => [currency, t] as const);
-  }, [accounts, balances]);
+    return netWorth(ownAccounts, now).map(({ currency, ...t }) => [currency, t] as const);
+  }, [ownAccounts, balances]);
+  /** A business's account shared with the user: whose it is, for its row. */
+  const sharedBy = (a: Account) => {
+    const b = a.businessId ? businesses.find((x) => x.id === a.businessId && x.shared) : undefined;
+    return b ? `${b.name}, shared by ${b.ownerName}` : null;
+  };
 
   async function remove(account: Account) {
     const ok = await confirm({
@@ -111,7 +118,7 @@ export default function AccountsScreen() {
                           {a.name}
                         </ThemedText>
                         <ThemedText type="small" themeColor="textSecondary" numberOfLines={1}>
-                          {[a.institution, ACCOUNT_TYPE_LABELS[a.type], a.currency !== 'CAD' ? a.currency : null].filter(Boolean).join(' · ')}
+                          {[a.institution, ACCOUNT_TYPE_LABELS[a.type], a.currency !== 'CAD' ? a.currency : null, sharedBy(a)].filter(Boolean).join(' · ')}
                         </ThemedText>
                       </View>
                       <View style={{ alignItems: 'flex-end' }}>
@@ -120,11 +127,18 @@ export default function AccountsScreen() {
                     </View>
                     <StatementCheck account={a} balance={balances?.get(a.id)} />
                   </View>
-                  <View style={styles.accountActions}>
-                    <Button size="sm" label="Import" icon="import" onPress={() => router.navigate({ pathname: '/import', params: { account: a.id } })} />
-                    <Button size="sm" label="Edit" icon="edit" variant="ghost" onPress={() => setEditing(a)} />
-                    <Button size="sm" icon="delete" variant="ghost" accessibilityLabel={`Delete ${a.name}`} onPress={() => remove(a)} />
-                  </View>
+                  {accountEditable(a, roleOf) ? (
+                    <View style={styles.accountActions}>
+                      <Button size="sm" label="Import" icon="import" onPress={() => router.navigate({ pathname: '/import', params: { account: a.id } })} />
+                      <Button size="sm" label="Edit" icon="edit" variant="ghost" onPress={() => setEditing(a)} />
+                      {/* A business's account is deleted by its owner only (firestore.rules). */}
+                      {!a.businessId || roleOf(a.businessId) !== 'editor' ? (
+                        <Button size="sm" icon="delete" variant="ghost" accessibilityLabel={`Delete ${a.name}`} onPress={() => remove(a)} />
+                      ) : null}
+                    </View>
+                  ) : (
+                    <ThemedText type="caption">{READ_ONLY_NOTE}</ThemedText>
+                  )}
                 </View>
               </View>
             ))}

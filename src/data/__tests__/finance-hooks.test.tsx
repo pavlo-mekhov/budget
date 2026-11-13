@@ -227,6 +227,20 @@ describe('the provider’s businesses', () => {
     expect(last().businesses.map((b) => b.name)).toEqual(['Old Co Ltd']);
     unmount();
   });
+
+  it('copies the owner’s names to the businesses they own, a stale copy on load and a change as it’s saved, for their members’ imports', async () => {
+    const root = createMemoryRoot(() => ({ accounts: [], categories: [], rules: [], transactions: [] }), 'u1');
+    await root.personal.ensureSetup('Pat');
+    await root.sharing.createBusiness('Studio', []);
+    // Changed while the app wasn't open: the business still has the names it was made with.
+    await root.personal.updateProfile({ ownNames: ['Pat Lee'] });
+    const { last, settle, unmount } = await watchBusinesses(root);
+    expect(last().businesses.map((b) => [b.ownerName, b.ownerNames])).toEqual([['Pat', ['Pat', 'Pat Lee']]]);
+
+    await settle(root.personal.updateProfile({ displayName: 'Patricia Lee' }));
+    expect(last().businesses.map((b) => [b.ownerName, b.ownerNames])).toEqual([['Patricia Lee', ['Patricia Lee', 'Pat Lee']]]);
+    unmount();
+  });
 });
 
 describe('business ranges', () => {

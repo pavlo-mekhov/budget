@@ -18,6 +18,7 @@ import { isMirror } from '@/lib/mirrors';
 import { categoryWrites, expandSplits, rowIdOf } from '@/lib/splits';
 import { formatDay, formatMonth, todayISO } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
+import { canEditAs, partialRegistration, READ_ONLY_NOTE, registrantBusinesses, rowEditable } from '@/lib/members';
 import { invoiceBasisFrom, revenueBasisIn, revenueBasisOf } from '@/lib/revenue-basis';
 import { taxReserve, taxReserveYears, taxYears } from '@/lib/tax-reserve';
 import { MAX_DISMISSED_CAPITAL_CHECKS, type Transaction } from '@/lib/types';
@@ -32,12 +33,24 @@ const NO_INVOICES: InvoiceData = { invoices: [], payments: [], failed: false };
  */
 export default function BusinessScreen() {
   const theme = useTheme();
-  const { accountsById, categories, categoriesOf, profile, store, businesses } = useFinance();
-  // GST/HST registration is the user's, covering every business.
-  const registration = profile?.hst;
-  const registered = !!registration?.registered;
+  const { accountsById, ownAccounts, categories, categoriesOf, profile, store, businesses, roleOf } = useFinance();
   const [selected, setSelected] = useState<string | null>(null);
   const business = businesses.find((b) => b.id === selected) ?? businesses[0];
+  // GST/HST registration is a person's, covering every business they own: for the user's own businesses theirs, for
+  // one shared with them its owner's (copied onto the business). One return covers that owner's businesses, of those
+  // the user can open.
+  const own = !business || business.role === 'owner';
+  const registration = (own ? profile?.hst : business.hst) ?? undefined;
+  const registered = !!registration?.registered;
+  const registrant = useMemo(() => (business ? registrantBusinesses(businesses, business) : businesses), [businesses, business]);
+  // That person's category definitions (their T2125 lines, GST/HST treatments), as the return, the small-supplier test,
+  // the set-aside and the year-end pack are theirs: the user's own (categoriesOf(null)), or the shared business's
+  // owner's, in its space. Never `categories`, which takes one definition of a built-in business category from
+  // whichever business holds it, another person's as likely as the owner's.
+  const registrantCategories = useMemo(() => categoriesOf(business && !own ? business.id : null), [categoriesOf, own, business]);
+  // The tax set-aside is the user's, on the businesses they own; an accountant changes nothing.
+  const owned = useMemo(() => businesses.filter((b) => b.role === 'owner'), [businesses]);
+  const canEdit = !business || canEditAs(business.role);
   const today = todayISO();
   const thisYear = today.slice(0, 4);
   const [year, setYear] = useState(thisYear);
@@ -49,6 +62,12 @@ export default function BusinessScreen() {
   const range = useMemo(() => businessYearRange(year), [year]);
   const transactions = useTransactions(range);
   const parts = useMemo(() => (transactions ? expandSplits(transactions) : null), [transactions]);
+  // The stored rows the user may change (rowEditable): not one in another business's space that its owner filed to
+  // this one, which a member of both sees here but only the owner may change. A part's by its row's (rowIdOf).
+  const editableIds = useMemo(
+    () => new Set((transactions ?? []).filter((t) => rowEditable(t, accountsById, roleOf)).map((t) => t.id)),
+    [transactions, accountsById, roleOf]
+  );
   const receipts = useReceiptTaxes(transactions);
   // The set-aside's years, apart: the same range whatever year is shown, and the Plan tab's, so the two share it.
   // It reaches a margin past the first of them (all of last year until its tax is due April 30) and this year.
@@ -73,8 +92,8 @@ export default function BusinessScreen() {
   // While registered, every business's GST/HST from the day registration took effect: one return, and
   // taken out of each business's T2125 amounts.
   const hst = useMemo(
-    () => (registered && parts && receipts && invoices ? hstRows(parts, categories, accountsById, businesses, registration, year, receipts, invoices, payments) : null),
-    [registered, registration, parts, receipts, invoices, payments, categories, accountsById, businesses, year]
+    () => (registered && parts && receipts && invoices ? hstRows(parts, registrantCategories, accountsById, registrant, registration, year, receipts, invoices, payments) : null),
+    [registered, registration, parts, receipts, invoices, payments, registrantCategories, accountsById, registrant, year]
   );
   // Its own space's category definitions (shared businesses), then the personal ones.
   const businessCategories = useMemo(() => (business ? categoriesOf(business.id) : categories), [business, categoriesOf, categories]);
@@ -86,53 +105,58 @@ export default function BusinessScreen() {
     [business, registered, parts, hst, invoices, payments, businessCategories, accountsById, businesses, year, dismissedCapital]
   );
   const supplier = useMemo(
-    () => (!registered && parts && invoices ? smallSupplier(parts, categories, accountsById, businesses, registration, year, todayISO(), invoices, payments) : null),
-    [registered, registration, parts, invoices, payments, categories, accountsById, businesses, year]
+    () => (!registered && parts && invoices ? smallSupplier(parts, registrantCategories, accountsById, registrant, registration, year, todayISO(), invoices, payments) : null),
+    [registered, registration, parts, invoices, payments, registrantCategories, accountsById, registrant, year]
   );
 
   // The set-aside is the person's, across every business. The tax savings account picked in Settings
   // counts while it's still there and is an asset in CAD, as the amounts are; its balance is the one now
-  // (the stored one until the transactions since have loaded).
+  // (the stored one until the transactions since have loaded). Only one of the user's own accounts (ownAccounts): one
+  // picked before its business was handed on to someone else is that person's money now.
   const savingsId = profile?.taxSavingsAccountId;
-  const savingsAccount = savingsId ? accountsById.get(savingsId) : undefined;
+  const savingsAccount = savingsId ? ownAccounts.find((a) => a.id === savingsId) : undefined;
   const savings = savingsAccount && savingsAccount.currency === 'CAD' && !isLiability(savingsAccount) ? savingsAccount : undefined;
   // Only that account's balance: no other account's history, nor statements.
   const balanceIds = useMemo(() => (savings ? [savings.id] : []), [savings]);
   const balances = useBalancesNow(balanceIds);
   const savingsCents = savings ? (balances?.get(savings.id)?.cents ?? savings.balanceCents) : null;
   const percent = profile?.taxSetAsidePercent;
+  const ownRegistration = profile?.hst;
   const reserve = useMemo(() => {
-    if (!reserveParts || !invoices || (registered && !reserveReceipts)) return null;
+    // Only on the user's own businesses, with their own registration (the HST worked out above is theirs only then).
+    if (!own || !owned.length || !reserveParts || !invoices || (ownRegistration?.registered && !reserveReceipts)) return null;
     const years = taxReserveYears({
       years: reserveYears,
       parts: reserveParts,
-      categories,
+      categories: registrantCategories,
       accountsById,
-      businesses,
-      registration,
+      businesses: owned,
+      registration: ownRegistration,
       receipts: reserveReceipts ?? new Map(),
       invoices,
       payments,
       known: hst ? { year, hst } : null,
     });
-    return taxReserve({ years, registration, businesses, today, percent, savingsCents });
-  }, [reserveParts, invoices, payments, registered, reserveReceipts, hst, registration, businesses, categories, accountsById, year, reserveYears, today, percent, savingsCents]);
+    return taxReserve({ years, registration: ownRegistration, businesses: owned, today, percent, savingsCents });
+  }, [own, owned, reserveParts, invoices, payments, reserveReceipts, hst, ownRegistration, registrantCategories, accountsById, year, reserveYears, today, percent, savingsCents]);
   const buildPack =
     parts && receipts && invoices
       ? () =>
           yearEndCsv({
             year,
             today,
-            name: profile?.displayName,
-            businesses,
+            // The owner's pack: their name, their businesses the user can open; the receipt log is the user's own, so
+            // only in a pack of their own businesses.
+            name: own ? profile?.displayName : business?.ownerName,
+            businesses: registrant,
             parts,
-            categories,
+            categories: registrantCategories,
             accountsById,
             registration,
             receipts,
             invoices,
             payments,
-            receiptLog: receiptLog.entries ? { entries: receiptLog.entries, categories: receiptLog.categories } : undefined,
+            receiptLog: own && receiptLog.entries ? { entries: receiptLog.entries, categories: receiptLog.categories } : undefined,
             dismissedCapitalChecks: dismissedCapital,
           })
       : null;
@@ -152,14 +176,17 @@ export default function BusinessScreen() {
     );
   }
 
+  // A split row's parts are re-filed inside its splits. Not a mirror: the business's copy of someone's own row, which
+  // only they re-file. Nor one only its owner may change (editableIds).
+  const refilable = summary ? summary.onPersonalCategories.filter((t) => !isMirror(t) && editableIds.has(rowIdOf(t.id))) : [];
+
   async function refile() {
     if (!summary || !transactions) return;
     setRefiling(true);
     setError(null);
     try {
-      // A split row's parts are re-filed inside its splits.
-      // Not a mirror: the business's copy of someone's own row, which only they re-file.
-      const mapped = toBusinessCategories(summary.onPersonalCategories.filter((t) => !isMirror(t)), categories);
+      // On the business's own categories (its owner's), not another person's with the same purpose.
+      const mapped = toBusinessCategories(refilable, businessCategories);
       await store.updateTransactions(categoryWrites(mapped, transactions));
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Couldn’t re-file them.');
@@ -168,10 +195,11 @@ export default function BusinessScreen() {
     }
   }
 
-  // Where "It's capital" files a purchase: the built-in equipment category, else any business capital one.
+  // Where "It's capital" files a purchase: the built-in equipment category, else any business capital one, of the
+  // business's own categories (its owner's).
   const capitalCategory =
-    categories.find((c) => c.id === 'biz-equipment' && c.group === 'business' && c.t2125?.kind === 'capital') ??
-    categories.find((c) => c.group === 'business' && c.t2125?.kind === 'capital');
+    businessCategories.find((c) => c.id === 'biz-equipment' && c.group === 'business' && c.t2125?.kind === 'capital') ??
+    businessCategories.find((c) => c.group === 'business' && c.t2125?.kind === 'capital');
 
   /** Capital or expense? "It's capital" moves the row (or part) to the capital category; "It's an expense" stops asking. */
   function answerCapital(t: Transaction, to: 'capital' | 'expense') {
@@ -207,7 +235,7 @@ export default function BusinessScreen() {
   return (
     <Screen title="Business" subtitle={`${business.name} · ${onInvoices ? 'revenue from invoices' : 'cash basis'}${registered ? ' · GST/HST registered' : ''}`}>
       {businesses.length > 1 ? (
-        <ChipGroup options={businesses.map((b) => ({ value: b.id, label: b.name }))} value={business.id} onChange={setSelected} />
+        <ChipGroup options={businesses.map((b) => ({ value: b.id, label: b.shared ? `${b.name} · ${b.ownerName}` : b.name }))} value={business.id} onChange={setSelected} />
       ) : null}
       <View style={styles.year}>
         <Button icon="chevronLeft" size="sm" onPress={() => setYear(String(Number(year) - 1))} accessibilityLabel="Previous year" />
@@ -315,7 +343,8 @@ export default function BusinessScreen() {
                           {formatDay(t.date)} · {money(-t.amountCents)} · {categories.find((c) => c.id === t.categoryId)?.name ?? ''}
                         </ThemedText>
                       </View>
-                      {capitalCategory ? (
+                      {/* Moving it is the owner's or a bookkeeper's; "It's an expense" is the user's own note, in their profile. */}
+                      {capitalCategory && canEdit && editableIds.has(rowIdOf(t.id)) ? (
                         <Button size="sm" label="It’s capital" accessibilityLabel={`${t.description}: it’s capital`} onPress={() => answerCapital(t, 'capital')} />
                       ) : null}
                       <Button size="sm" variant="ghost" label="It’s an expense" accessibilityLabel={`${t.description}: it’s an expense`} onPress={() => answerCapital(t, 'expense')} />
@@ -350,11 +379,13 @@ export default function BusinessScreen() {
                     in, {money(summary.uncategorized.outCents)} out) aren’t counted above
                     {summary.uncategorized.months.length > 1 ? `, from ${formatMonth(summary.uncategorized.months[0])} on` : ''}.
                   </ThemedText>
-                  <Button
-                    size="sm"
-                    label={`Categorize ${formatMonth(summary.uncategorized.months[0], 'short')}`}
-                    onPress={() => router.navigate({ pathname: '/transactions', params: { filter: 'uncategorized', month: summary.uncategorized.months[0] } })}
-                  />
+                  {canEdit ? (
+                    <Button
+                      size="sm"
+                      label={`Categorize ${formatMonth(summary.uncategorized.months[0], 'short')}`}
+                      onPress={() => router.navigate({ pathname: '/transactions', params: { filter: 'uncategorized', month: summary.uncategorized.months[0] } })}
+                    />
+                  ) : null}
                 </View>
               ) : null}
               {summary.noLine.count ? (
@@ -362,9 +393,9 @@ export default function BusinessScreen() {
                   <ThemedText type="small" style={{ flex: 1 }}>
                     {summary.noLine.count} transaction{summary.noLine.count === 1 ? '' : 's'} on {summary.noLine.names.join(', ')} ({money(summary.noLine.inCents)}{' '}
                     in, {money(summary.noLine.outCents)} out) aren’t counted above: a business category needs its T2125 line. Edit the category in
-                    Settings to pick one.
+                    Settings to pick one{own ? '' : ` (${business.ownerName}, its owner, defines its categories)`}.
                   </ThemedText>
-                  <Button size="sm" label="Open Settings" onPress={() => router.navigate('/settings')} />
+                  {own ? <Button size="sm" label="Open Settings" onPress={() => router.navigate('/settings')} /> : null}
                 </View>
               ) : null}
               {summary.onPersonalCategories.length ? (
@@ -374,8 +405,11 @@ export default function BusinessScreen() {
                     categories, from before its account was the business’s. Re-filing moves them to the matching T2125 line, or leaves them to
                     categorize.
                   </ThemedText>
-                  <Button size="sm" variant="primary" label="Re-file" loading={refiling} onPress={refile} />
+                  {canEdit && refilable.length ? <Button size="sm" variant="primary" label="Re-file" loading={refiling} onPress={refile} /> : null}
                 </View>
+              ) : null}
+              {!canEdit ? (
+                <ThemedText type="caption">{READ_ONLY_NOTE}</ThemedText>
               ) : null}
               <InlineError message={error} />
             </Card>
@@ -419,11 +453,12 @@ export default function BusinessScreen() {
             <HstReturnCard
               key={`${year}|${registration.period ?? 'annual'}`}
               registration={registration}
-              businesses={businesses}
+              businesses={registrant}
               selectedId={business.id}
               year={year}
               hst={hst}
               today={todayISO()}
+              partialOwner={partialRegistration(business, registrant.length)}
             />
           ) : null}
           {supplier ? <SmallSupplierCard test={supplier} /> : null}
@@ -431,7 +466,7 @@ export default function BusinessScreen() {
             <TaxSetAsideCard
               reserve={reserve}
               today={today}
-              several={businesses.length > 1}
+              several={owned.length > 1}
               savingsName={savings?.name ?? null}
             />
           ) : null}

@@ -5,6 +5,7 @@ import {
   onAuthStateChanged,
   reauthenticateWithCredential,
   reauthenticateWithPopup,
+  sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
@@ -28,6 +29,14 @@ import type { FinanceRoot } from './store';
 export interface AppUser {
   uid: string;
   email: string | null;
+  /**
+   * The email address is confirmed (always, for Google; after the emailed link, for a password account) as the ID
+   * token says: its email_verified claim is what firestore.rules and acceptInvite read, and the token can lag the
+   * account (tokenVerified).
+   */
+  emailVerified: boolean;
+  /** The account says the address is confirmed and the token is being checked, or a new one fetched (tokenVerified). */
+  verifying?: boolean;
   displayName: string;
   /** Right after sign-up, in that tab: the name typed there, which first-time setup must keep. */
   typedName?: string;
@@ -42,6 +51,20 @@ interface AuthContextValue {
   /** The signed-in user's spaces and the shared-business calls; FinanceProvider merges them into one store. */
   root: FinanceRoot | null;
   firebaseReady: boolean;
+  /**
+   * The signed-in user's email, and whether it's confirmed (as the ID token says): an invitation to a business is
+   * only for a confirmed address. `verifying`: the account says it is, and the token is being brought up to date.
+   */
+  email: string | null;
+  emailVerified: boolean;
+  verifying: boolean;
+  /** Emails the link that confirms the address (a password account's: Google's is confirmed already). */
+  sendVerification(): Promise<void>;
+  /**
+   * After the link was opened (in another tab, or on another device): reloads the user and, once it's confirmed,
+   * gets a new ID token, so the server sees the address as confirmed. Resolves with whether it now is.
+   */
+  refreshToken(): Promise<boolean>;
   signInWithEmail(email: string, password: string): Promise<void>;
   signUpWithEmail(name: string, email: string, password: string): Promise<void>;
   signInWithGoogle(): Promise<void>;
@@ -63,10 +86,23 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 const DEMO_FLAG = 'budget-demo-mode';
-const DEMO_USER: AppUser = { uid: 'demo', email: null, displayName: 'Demo' };
+const DEMO_USER: AppUser = { uid: 'demo', email: null, emailVerified: false, displayName: 'Demo' };
 
+/** The user as the app sees it; a confirmed address counts once its token says so too (tokenVerified, run after). */
 function toAppUser(u: User): AppUser {
-  return { uid: u.uid, email: u.email, displayName: u.displayName ?? u.email?.split('@')[0] ?? '' };
+  return { uid: u.uid, email: u.email, emailVerified: false, verifying: u.emailVerified, displayName: u.displayName ?? u.email?.split('@')[0] ?? '' };
+}
+
+/**
+ * Whether the user's ID token says their address is confirmed, getting a new token when the account says so and the
+ * one held doesn't. Firebase reloads the account as the app starts, so once the emailed link was opened elsewhere the
+ * account says confirmed while the token kept from before still says not, until it expires (up to an hour): the rules
+ * would hide the invitation and acceptInvite refuse it, with nothing on screen to set it right.
+ */
+export async function tokenVerified(u: Pick<User, 'emailVerified' | 'getIdTokenResult'>): Promise<boolean> {
+  if (!u.emailVerified) return false;
+  if ((await u.getIdTokenResult()).claims.email_verified === true) return true;
+  return (await u.getIdTokenResult(true)).claims.email_verified === true;
 }
 
 function readDemoFlag() {
@@ -140,6 +176,11 @@ export function AuthProvider({ children }: PropsWithChildren) {
       if (u && signingUp.current) return;
       setFirebaseUser(u ? toAppUser(u) : null);
       setFirebaseLoading(false);
+      if (!u?.emailVerified) return;
+      // Unconfirmed where it can't be checked (offline): the join screen's "I've confirmed it" asks again.
+      void tokenVerified(u)
+        .catch(() => false)
+        .then((verified) => setFirebaseUser((cur) => (cur && cur.uid === u.uid ? { ...cur, emailVerified: verified, verifying: false } : cur)));
     });
   }, []);
 
@@ -197,6 +238,23 @@ export function AuthProvider({ children }: PropsWithChildren) {
 
   const resetPassword = useCallback(async (email: string) => {
     await sendPasswordResetEmail(getFirebase().auth, email.trim());
+  }, []);
+
+  const sendVerification = useCallback(async () => {
+    const current = getFirebase().auth.currentUser;
+    if (!current) throw new Error('Sign in first.');
+    await sendEmailVerification(current);
+  }, []);
+
+  const refreshToken = useCallback(async () => {
+    const current = getFirebase().auth.currentUser;
+    if (!current) return false;
+    await current.reload();
+    // A new token carries email_verified, which the rules and acceptInvite read; Firestore picks it up too.
+    const verified = current.emailVerified && (await current.getIdTokenResult(true)).claims.email_verified === true;
+    // Kept: the name typed at sign-up, which first-time setup may not have stored yet.
+    setFirebaseUser((u) => (u && u.uid === current.uid ? { ...u, emailVerified: verified, verifying: false } : u));
+    return verified;
   }, []);
 
   const enterDemo = useCallback(() => {
@@ -270,6 +328,11 @@ export function AuthProvider({ children }: PropsWithChildren) {
       mode,
       root,
       firebaseReady: isFirebaseConfigured,
+      email: user?.email ?? null,
+      emailVerified: !!user?.emailVerified,
+      verifying: !!user?.verifying,
+      sendVerification,
+      refreshToken,
       signInWithEmail,
       signUpWithEmail,
       signInWithGoogle,
@@ -279,7 +342,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
       reauthWith,
       deleteMyData,
     }),
-    [status, user, mode, root, signInWithEmail, signUpWithEmail, signInWithGoogle, resetPassword, enterDemo, signOut, reauthWith, deleteMyData]
+    [status, user, mode, root, sendVerification, refreshToken, signInWithEmail, signUpWithEmail, signInWithGoogle, resetPassword, enterDemo, signOut, reauthWith, deleteMyData]
   );
 
   return (
