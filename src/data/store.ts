@@ -168,7 +168,7 @@ export interface FinanceStore {
 }
 
 /** A business's settings its owner can change from the app (firestore.rules lists the same keys). */
-export type BusinessPatch = Partial<Pick<BusinessDoc, 'name' | 'revenueBasis' | 'revenueBasisFrom' | 'hst' | 'webhookSecretAt' | 'dismissedPaymentChecks'>>;
+export type BusinessPatch = Partial<Pick<BusinessDoc, 'name' | 'revenueBasis' | 'revenueBasisFrom' | 'hst' | 'webhookSecretAt' | 'dismissedPaymentChecks' | 'ownerName' | 'ownerNames'>>;
 
 /** Where the shared-business migration (migrateToSharedBusinesses) is: users/{uid}/meta/migration, written by the function. */
 export interface MigrationStatus {

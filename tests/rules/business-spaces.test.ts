@@ -83,6 +83,9 @@ describe('the business document', () => {
     await assertSucceeds(updateDoc(owner, { name: 'Acme Ltd.', revenueBasis: 'invoices', revenueBasisFrom: '2026-01-01', webhookSecretAt: 5 }));
     await assertSucceeds(updateDoc(owner, { hst: { registered: true, method: 'quick', quickRate: 'services', period: 'annual', registeredFrom: null } }));
     await assertSucceeds(updateDoc(owner, { dismissedPaymentChecks: [`${B}:p1`] }));
+    // Their names, copied from their profile when they change them (FinanceProvider), for the members' imports.
+    await assertSucceeds(updateDoc(owner, { ownerName: 'Pat Lee', ownerNames: ['Pat Lee', 'Patricia Lee'] }));
+    await assertFails(updateDoc(owner, { ownerNames: Array.from({ length: 12 }, (_, i) => `Pat ${i}`) }));
     await assertFails(updateDoc(owner, { revenueBasis: 'accrual' }));
     await assertFails(updateDoc(owner, { revenueBasisFrom: '2026-03-01' }));
     await assertFails(updateDoc(owner, { hst: { registered: 'yes' } }));
@@ -96,6 +99,7 @@ describe('the business document', () => {
   it('takes only a bookkeeper’s dismissed payment checks, and nothing from an accountant', async () => {
     await assertSucceeds(updateDoc(doc(db(EDITOR), `businesses/${B}`), { dismissedPaymentChecks: [`${B}:p1`] }));
     await assertFails(updateDoc(doc(db(EDITOR), `businesses/${B}`), { name: 'Mine now' }));
+    await assertFails(updateDoc(doc(db(EDITOR), `businesses/${B}`), { ownerNames: ['Pat', 'Kim Ho'] }));
     await assertFails(updateDoc(doc(db(VIEWER), `businesses/${B}`), { dismissedPaymentChecks: [`${B}:p1`] }));
     await assertFails(updateDoc(doc(db(STRANGER), `businesses/${B}`), { dismissedPaymentChecks: [] }));
   });

@@ -354,7 +354,7 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
       name,
       ownerUid: uid,
       ownerName,
-      ownerNames: [ownerName, ...(state.profile?.ownNames ?? [])].filter((n) => n.trim()),
+      ownerNames: [...new Set([ownerName, ...(state.profile?.ownNames ?? [])].filter((n) => n.trim()))],
       members: { [uid]: { role: 'owner', email: null, name: ownerName, since: now, addedBy: uid } },
       memberUids: [uid],
       hst,

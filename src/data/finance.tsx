@@ -11,7 +11,7 @@ import { generateInsights } from '@/lib/insights';
 import { CHEQUE_DAYS_BEFORE, ETRANSFER_DAYS, MATCH_MARGIN_DAYS, reviewInvoices } from '@/lib/invoice-match';
 import { paidByAccounts } from '@/lib/mirrors';
 import { detectRecurring, upcomingCharges } from '@/lib/recurring';
-import { ownAccounts as ownAccountsOf, ownRows, withFormerMembers } from '@/lib/members';
+import { ownAccounts as ownAccountsOf, ownerNamesUpdate, ownRows, withFormerMembers } from '@/lib/members';
 import { receiptCategoriesOf, type ReceiptLogCategory, type ReceiptLogEntry } from '@/lib/receipt-log';
 import { revenueBasisOf } from '@/lib/revenue-basis';
 import { reuse } from '@/lib/stable';
@@ -321,6 +321,23 @@ export function FinanceProvider({ children }: PropsWithChildren) {
       .then(() => store.updateProfile({ transferLinksCheckedAt: Date.now() }))
       .catch((e) => console.warn('Checking transfer links failed', e));
   }, [store, profile, categories]);
+
+  // A business the user owns carries a copy of their names, which its members' imports go by (namesFor): without
+  // this, a bookkeeper's import would take the owner's e-Transfers under a name added in Settings since for income
+  // and spending. Copied when the profile's names change, and on load for a copy gone stale before. Each copy is
+  // tried once a session: one the rules refuse would otherwise be written, and reported, on every change to the
+  // business.
+  const ownerNamesTried = useRef(new Set<string>());
+  useEffect(() => {
+    if (!root || !profile || !shared) return;
+    for (const b of businesses) {
+      const update = b.role === 'owner' ? ownerNamesUpdate(b, profile) : null;
+      const key = `${b.id}:${JSON.stringify(update)}`;
+      if (!update || ownerNamesTried.current.has(key)) continue;
+      ownerNamesTried.current.add(key);
+      root.sharing.updateBusiness(b.id, update).catch((e) => console.warn('Copying your names to the business failed', e));
+    }
+  }, [root, profile, shared, businesses]);
 
   const value = useMemo<FinanceContextValue | null>(() => {
     if (!store || !root) return null;

@@ -1,5 +1,5 @@
 import { isMirror } from './mirrors';
-import type { Account, BusinessAccess, Invite, Member, Role, Transaction } from './types';
+import { ownNamesOf, type Account, type BusinessAccess, type Invite, type Member, type Profile, type Role, type Transaction } from './types';
 
 /**
  * Shared businesses' members as the app shows them: role names, who may change what, and which money is the user's
@@ -177,6 +177,24 @@ export function sameMoneyRows<T extends Pick<Transaction, 'accountId' | 'source'
 export function namesFor(account: Pick<Account, 'businessId'> | undefined, businesses: Pick<BusinessAccess, 'id' | 'shared' | 'ownerNames'>[], ownNames: string[]): string[] {
   const business = account?.businessId ? businesses.find((b) => b.id === account.businessId) : undefined;
   return business?.shared ? (business.ownerNames ?? []) : ownNames;
+}
+
+/**
+ * The owner's names a business they own should carry (ownerName, and ownerNames, which namesFor gives its members),
+ * from their profile now; null when it carries them already. The functions copy them only when they make the
+ * business or hand it on, so the owner's app copies a later change to their names (FinanceProvider), and fixes a
+ * copy gone stale before it did. In the same shape as the functions write them (ownerNamesOf in
+ * functions/src/members.ts), with the business's name for the owner kept when the profile has none, as
+ * transferOwnership does.
+ */
+export function ownerNamesUpdate(
+  business: Pick<BusinessAccess, 'ownerName' | 'ownerNames'>,
+  profile: Pick<Profile, 'displayName' | 'ownNames'>
+): { ownerName: string; ownerNames: string[] } | null {
+  const ownerName = profile.displayName || business.ownerName;
+  const ownerNames = [...new Set(ownNamesOf({ displayName: ownerName, ownNames: profile.ownNames }))];
+  const same = ownerName === business.ownerName && JSON.stringify(ownerNames) === JSON.stringify(business.ownerNames ?? []);
+  return same ? null : { ownerName, ownerNames };
 }
 
 /**

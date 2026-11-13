@@ -13,6 +13,7 @@ import {
   namesFor,
   ownAccounts,
   ownerChoices,
+  ownerNamesUpdate,
   ownRows,
   partialRegistration,
   pendingInvites,
@@ -180,6 +181,18 @@ describe('who may change what', () => {
     expect(namesFor({ businessId: null }, list, own)).toBe(own);
     expect(namesFor({ businessId: 'gone' }, list, own)).toBe(own);
     expect(namesFor(undefined, list, own)).toBe(own);
+  });
+
+  it('copies the owner’s names to their business only when its copy is behind their profile', () => {
+    const current = { ownerName: 'Pavlo', ownerNames: ['Pavlo'] };
+    expect(ownerNamesUpdate(current, { displayName: 'Pavlo' })).toBeNull();
+    expect(ownerNamesUpdate(current, { displayName: 'Pavlo', ownNames: ['Pavlo Mekhov'] })).toEqual({ ownerName: 'Pavlo', ownerNames: ['Pavlo', 'Pavlo Mekhov'] });
+    expect(ownerNamesUpdate(current, { displayName: 'Pavlo M' })).toEqual({ ownerName: 'Pavlo M', ownerNames: ['Pavlo M'] });
+    // As the functions write it (ownerNamesOf): no blanks, no repeats, so a copy they made isn't written again.
+    expect(ownerNamesUpdate({ ownerName: 'Pat Lee', ownerNames: ['Pat Lee', 'Patricia Lee'] }, { displayName: 'Pat Lee', ownNames: ['Patricia Lee', ' ', 'Pat Lee'] })).toBeNull();
+    // A business made before ownerNames, and a profile without a name, which keeps the business's name for the owner.
+    expect(ownerNamesUpdate({ ownerName: 'Pat' }, { displayName: 'Pat' })).toEqual({ ownerName: 'Pat', ownerNames: ['Pat'] });
+    expect(ownerNamesUpdate({ ownerName: 'Pat', ownerNames: ['Pat'] }, { displayName: '' })).toBeNull();
   });
 
   it('still shows the owner a row has, where it couldn’t be picked now', () => {

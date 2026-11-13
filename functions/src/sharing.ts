@@ -145,7 +145,7 @@ export const createBusiness = onCall({ region: REGION, maxInstances: 3, enforceA
     name: name.trim(),
     ownerUid: uid,
     ownerName: displayName,
-    ownerNames: [displayName, ...(Array.isArray(ownNames) ? ownNames : [])].filter((n) => typeof n === 'string' && n.trim()),
+    ownerNames: ownerNamesOf(displayName, ownNames),
     members: { [uid]: ownerMember(uid, request.auth?.token.email ?? null, displayName, now) },
     memberUids: [uid],
     hst: profile.get('hst') ?? null,
