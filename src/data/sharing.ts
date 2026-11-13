@@ -6,7 +6,7 @@ import { rejectedWriteMessage } from '@/lib/write-errors';
 
 import { loadFunctions } from './firebase-lazy';
 import type { WriteNotices } from './firestore-store';
-import type { MigrationStatus, MirrorSync, SharingStore } from './store';
+import type { LegacyResult, MigrationStatus, MirrorSync, SharingStore } from './store';
 
 /** Where the Cloud Functions run (functions/src/index.ts), next to the database. */
 const FUNCTIONS_REGION = 'northamerica-northeast2';
@@ -91,6 +91,8 @@ export function createFirestoreSharing(db: Firestore, uid: string, notices: Writ
     async migrate() {
       return call<MigrationStatus>('migrateToSharedBusinesses', {}, MIGRATION_TIMEOUT_MS, 'The move to shared businesses didn’t finish. Nothing was lost: try again.');
     },
+    cleanupLegacy: () => call<LegacyResult>('cleanupLegacyBusinessData', {}, MIGRATION_TIMEOUT_MS, 'Couldn’t clear the old copies. Check your connection and try again.'),
+    rollback: () => call<LegacyResult>('rollbackSharedBusinesses', {}, MIGRATION_TIMEOUT_MS, 'The move back didn’t finish. Check your connection and try again.'),
 
     watchInvites(businessId, cb) {
       return onSnapshot(

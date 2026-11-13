@@ -235,10 +235,23 @@ export interface SharingStore {
   /** The migration's progress; null before it's ever run. */
   watchMigration(cb: (status: MigrationStatus | null) => void): Unsubscribe;
   /**
+   * Once the owner has compared the numbers: deletes the old copies the migration left in their own space
+   * (cleanupLegacyBusinessData). Can't be undone, and the rollback then has nothing of the old layout to fall back on.
+   */
+  cleanupLegacy(): Promise<LegacyResult>;
+  /** Puts the businesses back in the profile, as before the migration (rollbackSharedBusinesses). */
+  rollback(): Promise<LegacyResult>;
+  /**
    * Mirrors every one of the user's own rows filed to a business into it (the syncMirrors function: README, "Mirrors"),
    * and stamps each business they own `mirrorsSyncedAt`. The trigger keeps them in step after; this is the backfill.
    */
   syncMirrors(): Promise<MirrorSync>;
+}
+
+/** What cleanupLegacyBusinessData or rollbackSharedBusinesses did: the businesses it went through, and documents by kind. */
+export interface LegacyResult {
+  businesses: number;
+  counts: Record<string, number>;
 }
 
 /** What syncMirrors did: rows looked at, mirrors written and deleted, receipts shared. */

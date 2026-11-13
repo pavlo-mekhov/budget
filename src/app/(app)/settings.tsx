@@ -121,6 +121,7 @@ function BusinessesCard() {
         Its money stays out of your personal budget and is filed on the lines of the CRA’s T2125 form.
       </ThemedText>
       {!shared && businesses.length ? <MoveToSharedBusinesses /> : null}
+      {finance.profile?.layout === 2 && finance.profile.businesses?.length ? <FinishTheMove /> : null}
       {businesses.map((b, i) => (
         <View key={b.id}>
           {i > 0 ? <Divider /> : null}
@@ -204,6 +205,65 @@ function MoveToSharedBusinesses() {
       {migration?.state === 'failed' ? <InlineError message={migration.error ?? 'The last try didn’t finish. Nothing was lost: try again.'} /> : null}
       <InlineError message={error} />
       <Button size="sm" label={running ? 'Moving…' : 'Move to shared businesses'} loading={running} disabled={running} onPress={start} style={{ alignSelf: 'flex-start' }} />
+      {confirmDialog}
+    </View>
+  );
+}
+
+/**
+ * After the move, while its old copies are still in the user's own space (the profile keeps `businesses` until
+ * cleanupLegacyBusinessData deletes them): the two ways to finish it. Clearing them once the numbers match, which
+ * can't be undone, so it asks first; or moving back (rollbackSharedBusinesses) if they don't. Both are the server's:
+ * the app shows what it answers, including why a move back is refused (people still in a business, or one joined).
+ */
+function FinishTheMove() {
+  const { mode } = useAuth();
+  const { sharing } = useFinance();
+  const [confirmDialog, confirm] = useConfirm();
+  const [busy, setBusy] = useState<'clear' | 'back' | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  if (mode === 'demo') return null;
+
+  async function run(kind: 'clear' | 'back') {
+    const ok = await confirm(
+      kind === 'clear'
+        ? {
+            title: 'Clear the old copies?',
+            message:
+              'Only once the Business tab’s totals and GST/HST returns match what you noted before the move. This deletes the copies the move left behind, and can’t be undone: after it, moving back starts from your shared businesses as they are.',
+            confirmLabel: 'Clear them',
+            destructive: true,
+          }
+        : {
+            title: 'Move back?',
+            message:
+              'Your businesses go back to how they were before the move, with any changes made since. Anyone you let in has to be removed first, and you leave businesses shared with you.',
+            confirmLabel: 'Move back',
+          }
+    );
+    if (!ok) return;
+    setError(null);
+    setBusy(kind);
+    try {
+      await (kind === 'clear' ? sharing.cleanupLegacy() : sharing.rollback());
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'That didn’t finish. Try again.');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <View style={{ gap: Spacing.two }}>
+      <Badge status="info" label="Check your numbers, then finish the move" />
+      <ThemedText type="small" themeColor="textSecondary">
+        Compare the Business tab’s totals and GST/HST returns with what you noted before the move. If they match, clear the old copies. If they don’t, move back.
+      </ThemedText>
+      <InlineError message={error} />
+      <View style={styles.inline}>
+        <Button size="sm" label={busy === 'clear' ? 'Clearing…' : 'Clear old copies'} loading={busy === 'clear'} disabled={!!busy} onPress={() => run('clear')} />
+        <Button size="sm" variant="secondary" label={busy === 'back' ? 'Moving back…' : 'Move back'} loading={busy === 'back'} disabled={!!busy} onPress={() => run('back')} />
+      </View>
       {confirmDialog}
     </View>
   );

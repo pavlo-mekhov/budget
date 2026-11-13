@@ -816,7 +816,7 @@ export const transferOwnership = onCall(MEMBER_OPTIONS, async (request) => {
   // spaces: handed on, then left or removed from, they'd come back as the caller's own money, for good. So they go
   // first. Refused rather than deleted here: they're kept until the owner has compared the numbers.
   const copies = await db.collection(`users/${uid}/accounts`).where('businessId', '==', businessId).limit(1).get();
-  if (!copies.empty) throw new HttpsError('failed-precondition', 'Your account still has the old copies of this business from the move to shared businesses. Clear them first (cleanupLegacyBusinessData), then hand it on.');
+  if (!copies.empty) throw new HttpsError('failed-precondition', 'Your account still has the old copies of this business from the move to shared businesses. Clear them first (Settings → Businesses → Clear old copies), then hand it on.');
   const ref = db.doc(`businesses/${businessId}`);
   const targetProfile = db.doc(`users/${target}`);
   await db.runTransaction(async (tx) => {

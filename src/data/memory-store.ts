@@ -464,6 +464,12 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
     async migrate() {
       throw new Error('Not available in the demo.');
     },
+    async cleanupLegacy() {
+      throw new Error('Not available in the demo.');
+    },
+    async rollback() {
+      throw new Error('Not available in the demo.');
+    },
     watchMigration: (cb) => watch(() => null, cb),
 
     // There's no one else to sign in as in the demo: inviting, accepting and handing a business on need real

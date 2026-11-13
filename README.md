@@ -185,8 +185,8 @@ A business can be a space of its own, so its owner can let a bookkeeper or an ac
 2. Check `firebase functions:list` shows the shared-business callables, `cleanUpBusinessReceipts` and `revokeLeaversReceiptLinks`.
 3. Back up first: `gcloud firestore export gs://<bucket>/pre-sharing`.
 4. Note each business's totals on the Business tab and the GST/HST returns for 2025 and 2026, then Settings → Businesses → Move to shared businesses.
-5. Compare the numbers. If they're off, run `rollbackSharedBusinesses` and report it. (A user who migrated before the mirror functions were deployed runs `syncMirrors` once.)
-6. Days later, once they match: run `cleanupLegacyBusinessData`.
+5. Compare the numbers. If they're off, press Move back (Settings → Businesses; it calls `rollbackSharedBusinesses`) and report it. (A user who migrated before the mirror functions were deployed runs `syncMirrors` once.)
+6. Days later, once they match: press Clear old copies (Settings → Businesses; it calls `cleanupLegacyBusinessData`, and can't be undone). Both buttons show only while the old copies are there (layout 2 with the profile's `businesses` still set).
 
 Your data: `exportMyData` includes every business the user owns (its document, collections and receipt files' names; not its invoice sync secret), and `deleteMyData` deletes them with the account and takes the user out of every business shared with them, as leaving does (the confirmation names both). Receipts in a business's space are cleaned up like the user's own: `cleanUpBusinessReceipts` when a row is deleted, and the daily `sweepReceipts` covers both `users/` and `businesses/`. The shared-business callables follow `ENFORCE_APP_CHECK` like the others.
 

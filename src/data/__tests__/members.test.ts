@@ -49,6 +49,9 @@ describe('the demo’s members', () => {
     await expect(root.sharing.acceptInvite(id, 'i1')).rejects.toThrow(/^Not available in the demo/);
     await expect(root.sharing.transferOwnership(id, 'demo-accountant')).rejects.toThrow(/^Not available in the demo/);
     await expect(root.sharing.leaveBusiness(id)).rejects.toThrow(/^Not available in the demo/);
+    // Nothing was ever moved in the demo, so there's nothing to clear or move back.
+    await expect(root.sharing.cleanupLegacy()).rejects.toThrow(/^Not available in the demo/);
+    await expect(root.sharing.rollback()).rejects.toThrow(/^Not available in the demo/);
     expect(await latest<Invite[]>((cb) => root.sharing.watchInvites(id, cb))).toEqual([]);
     expect(await latest<Invite[]>((cb) => root.sharing.watchMyInvites('demo@example.com', cb))).toEqual([]);
     expect(await root.sharing.getInvite(id, 'i1')).toBeNull();

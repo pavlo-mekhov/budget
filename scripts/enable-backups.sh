@@ -20,6 +20,11 @@
 #   5. A monthly budget alert on the billing account (50%, 90% and 100%), emailed to its billing admins.
 #
 # Costs: backups, exports and the bucket are billed by size; this database is a few MB, so cents a month.
+#
+# On Windows (Git Bash), gcloud goes through a .cmd file that breaks on the "(default)" database name ("was
+# unexpected at this time"). Run gcloud's own Python instead, for this shell and the script:
+#   gcloud() { "$CLOUDSDK/platform/bundledpython/python.exe" "$CLOUDSDK/lib/gcloud.py" "$@"; }; export -f gcloud
+# with CLOUDSDK the google-cloud-sdk folder. setup-github-deploy.sh is the same.
 set -euo pipefail
 
 PROJECT=mekhov-budget
@@ -98,10 +103,12 @@ done
 BILLING=$(gcloud billing projects describe "$PROJECT" --format='value(billingAccountName)' | sed 's|^billingAccounts/||')
 if [ -z "$BILLING" ]; then
   echo "No billing account linked to $PROJECT: skipped the budget alert." >&2
-elif gcloud billing budgets list --billing-account="$BILLING" --format='value(displayName)' | grep -qxF "$BUDGET_NAME"; then
+# --billing-project: the Budget API is billed to a project of the caller's choosing, gcloud's active one by default,
+# which may be another project with the API off.
+elif gcloud billing budgets list --billing-account="$BILLING" --billing-project="$PROJECT" --format='value(displayName)' | grep -qxF "$BUDGET_NAME"; then
   echo "budget alert \"$BUDGET_NAME\" already there"
 else
-  gcloud billing budgets create --billing-account="$BILLING" --display-name="$BUDGET_NAME" \
+  gcloud billing budgets create --billing-account="$BILLING" --billing-project="$PROJECT" --display-name="$BUDGET_NAME" \
     --budget-amount="$BUDGET_AMOUNT" --filter-projects="projects/$PROJECT" \
     --threshold-rule=percent=0.5 --threshold-rule=percent=0.9 --threshold-rule=percent=1.0 >/dev/null
   echo "budget alert \"$BUDGET_NAME\": $BUDGET_AMOUNT a month, at 50%, 90% and 100%"
