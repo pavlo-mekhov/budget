@@ -1,5 +1,6 @@
+import { router, usePathname } from 'expo-router';
 import { TabList, TabSlot, TabTrigger, Tabs, type TabListProps, type TabTriggerSlotProps } from 'expo-router/ui';
-import { forwardRef, useState, type ReactNode } from 'react';
+import { forwardRef, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -12,6 +13,7 @@ import { useOpenSharedFiles } from '@/data/pwa';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { isMac, keyLabel } from '@/hooks/use-shortcuts';
 import { useTheme } from '@/hooks/use-theme';
+import { landsOnBusiness } from '@/lib/members';
 
 import { CommandPalette, openCommandPalette } from './command-palette';
 import { Icon, type IconName } from './icon';
@@ -26,11 +28,20 @@ import { Badge, Button } from './ui';
 export function AppShell() {
   const { hasSidebar } = useBreakpoint();
   const variant = hasSidebar ? 'sidebar' : 'bar';
-  const { businesses, migration } = useFinance();
+  const { businesses, migration, accounts } = useFinance();
   const hasBusiness = businesses.length > 0;
   const migrating = useMigrationRunning(migration);
   // Web: files shared to the app while signed out wait until now.
   useOpenSharedFiles();
+  // Someone who only keeps a business's books (no accounts of their own) starts on it, not on an empty Overview.
+  // Once, as the app opens: after that the Overview is theirs to choose.
+  const pathname = usePathname();
+  const landed = useRef(false);
+  useEffect(() => {
+    if (landed.current) return;
+    landed.current = true;
+    if (pathname === '/' && landsOnBusiness(accounts, businesses)) router.replace('/business');
+  }, [pathname, accounts, businesses]);
 
   return (
     <Tabs style={[styles.flex, { flexDirection: hasSidebar ? 'row' : 'column-reverse' }]}>

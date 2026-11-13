@@ -45,8 +45,32 @@ export interface Account {
   businessId?: string | null;
   /** The latest balance a statement file stated, stored like balanceCents. */
   balanceAnchor?: BalanceAnchor;
+  /**
+   * Transfers from this account whose other side is added to another account by itself (auto-transfers.ts): a
+   * monthly TFSA deposit from chequing, so the TFSA needs no statement of its own. Kept on the account the money
+   * leaves or lands in, so it's in that account's space and moves with it. At most MAX_AUTO_TRANSFERS.
+   */
+  autoTransfers?: AutoTransfer[];
   createdAt: number;
 }
+
+/**
+ * "Every time": a transfer on its account whose description contains `pattern` (normalized, as a rule's), going
+ * the same way, gets its other side added to `toAccountId` and linked, as "Add the other side" does by hand.
+ */
+export interface AutoTransfer {
+  pattern: string;
+  toAccountId: string;
+  /** 'out': money leaving this account (a negative row); 'in': money coming in. */
+  direction: 'out' | 'in';
+  createdAt: number;
+}
+
+/**
+ * firestore.rules rejects more auto-transfers on one account: it checks each by its index, as rules can't loop, and
+ * more would take an account's check past the 1,000 expressions a rule may evaluate.
+ */
+export const MAX_AUTO_TRANSFERS = 5;
 
 /**
  * firestore.rules rejects a longer CSV layout signature or more description columns in an import profile. A file
@@ -156,7 +180,20 @@ export interface Business {
    * on the cash basis, as they were filed. Unset (or null) on 'invoices': this year (see invoiceBasisFrom).
    */
   revenueBasisFrom?: string | null;
+  /**
+   * The owner's money put into the business, and taken out of it, before the app's records start (whole cents, 0
+   * to MAX_BEFORE_APP_CENTS), as the owner typed them: added to the all-time totals the transfers in the app make
+   * (ownerMoney in owner-money.ts). Unset: none. Only the owner changes them.
+   */
+  putInBeforeCents?: number;
+  takenOutBeforeCents?: number;
 }
+
+/** The most putInBeforeCents or takenOutBeforeCents may be: $100,000,000.00 (firestore.rules checks the same). */
+export const MAX_BEFORE_APP_CENTS = 10_000_000_000;
+
+/** A business's money before the app, in the profile (legacy mode: Profile.moneyBeforeApp). */
+export type MoneyBeforeApp = { id: string } & Pick<Business, 'putInBeforeCents' | 'takenOutBeforeCents'>;
 
 /**
  * firestore.rules rejects a longer list of businesses: it checks each one by its index, as rules can't loop, and
@@ -352,6 +389,12 @@ export interface Profile {
   ownNames?: string[];
   /** The businesses the user runs. */
   businesses?: Business[];
+  /**
+   * Legacy mode: the money put into and taken out of each of `businesses` before the app (Business.putInBeforeCents
+   * and takenOutBeforeCents), by business ID, at most one entry each. Kept apart from `businesses`, whose checks in
+   * firestore.rules are at the cap of what a rule may evaluate. On layout 2 they're on the business's document.
+   */
+  moneyBeforeApp?: MoneyBeforeApp[];
   /** The user's GST/HST registration, which covers all of their businesses. Unset: not registered. */
   hst?: HstRegistration;
   /** The share of net business income to keep aside for income tax and CPP, 0 to 100. Unset: DEFAULT_TAX_SET_ASIDE_PERCENT. */
@@ -456,7 +499,10 @@ export interface BusinessDoc extends Business {
   registrationCovers: number;
   /** As Profile.dismissedPaymentChecks, for this business's payments (moved here from the profile). */
   dismissedPaymentChecks?: string[];
-  /** When the owner's personal-card expenses filed to it were last all mirrored into it (syncMirrors, or the migration's end). */
+  /**
+   * When the owner's personal-card expenses filed to it were last all mirrored into it (syncMirrors, or the migration's
+   * end). Unset: never, and invitations wait for it (a member would see the business without them).
+   */
   mirrorsSyncedAt?: number;
   /** 'migrating' while migrateToSharedBusinesses copies it, then 'active'; 'rolledBack' once copied back to the profile. */
   status: 'migrating' | 'active' | 'rolledBack';
@@ -474,12 +520,23 @@ export type BusinessAccess = Business & {
   role: Role;
   ownerUid: string;
   ownerName: string;
+  /**
+   * As BusinessDoc.ownerNames (layout 2): the names an e-Transfer to or from the owner shows, so a member's import of
+   * the business's statement files the owner's own e-Transfers as transfers, not the member's (namesFor).
+   */
+  ownerNames?: string[];
   /** The owner's GST/HST registration. Null: not registered. */
   hst: HstRegistration | null;
   /** Someone else's business, shared with this user. */
   shared: boolean;
   /** Payment checks dismissed on the Invoices screen: the business's own on layout 2, the profile's in legacy mode. */
   dismissedPaymentChecks?: string[];
+  /** Who can open it, by uid (layout 2; none in legacy mode, where it's the user's alone). */
+  members?: Record<string, Member>;
+  /** How many businesses the owner's GST/HST registration covers (layout 2): a member who sees fewer sees part of the return. */
+  registrationCovers?: number;
+  /** As BusinessDoc.mirrorsSyncedAt: unset, invitations wait. */
+  mirrorsSyncedAt?: number;
 };
 
 export interface DateRange {

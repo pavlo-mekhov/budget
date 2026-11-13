@@ -133,6 +133,19 @@ describe('yearEndCsv', () => {
     expect(t2125.find((r) => r.Business === 'All businesses')?.Amount).toBe('685.03');
   });
 
+  it('counts money moved between the owner and the business without a transfer, as the Business tab does', () => {
+    // Costco's $80 of groceries on Acme's chequing, filed as personal: Acme's money spent on the owner, taken out. And a
+    // $40 Acme cost on the owner's personal chequing: put in.
+    const paid = [...rows, tx('pcost', 'chq', '2026-07-01', -4000, 'biz-office', { businessId: 'acme' })];
+    const owners = new Map(businesses.map((b) => [b.id, { ownerUid: 'pavlo', viewerIsOwner: true }]));
+    const acme = section(yearEndCsv(input(undefined, { parts: expandSplits(paid), owners })), 'T2125 summary').filter((r) => r.Business === 'Acme');
+    const amount = (label: string) => acme.find((r) => r.Categories.startsWith(label))?.Amount;
+    expect(amount('Money you took out')).toBe('580.00');
+    expect(amount('  of which business money')).toBe('80.00');
+    expect(amount('Money you put in')).toBe('40.00');
+    expect(amount('  of which business costs')).toBe('40.00');
+  });
+
   it('includes the HST in the amounts while not registered, and says there’s no return', () => {
     const csv = yearEndCsv(input(undefined));
     expect(section(csv, 'T2125 summary').find((r) => r.Business === 'Acme' && r.Line === '8000')?.Amount).toBe('1130.00');

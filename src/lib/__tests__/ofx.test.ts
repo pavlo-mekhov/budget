@@ -1,12 +1,13 @@
 import { readFileSync } from 'fs';
 import { join } from 'path';
 
-import { anchorPatch, editedBalanceCents, editedBalanceToSave, editedBalanceUpdatedAt, storedBalanceCents } from '../balances';
+import { anchorPatch, balanceAt, editedBalanceCents, editedBalanceToSave, editedBalanceUpdatedAt, storedBalanceCents } from '../balances';
 import { defaultCategories } from '../defaults';
 import { stableHash } from '../hash';
 import { crossFormatLookupDates, findCrossFormatRows } from '../imports';
 import { centsToInput, parseUserMoney } from '../money';
 import { accountFor, accountLast4, buildOfxTransactions, decodeBankFile, looksLikeOfx, parseOfx, parseOfxDate, rekeyReusedFitIds, type OfxStatement } from '../ofx';
+import { computedBalance } from '../reconcile';
 import { MAX_TRANSFER_DAYS } from '../transfers';
 import type { NewTransaction, Transaction } from '../types';
 
@@ -224,6 +225,26 @@ describe('statement balances', () => {
     expect(renamed.balanceUpdatedAt).toBe(imported.balanceUpdatedAt);
     expect(anchorPatch(renamed, { cents: 99000, date: '2026-10-15', source: 'ofx' })?.balanceCents).toBe(99000);
     expect(editedBalanceUpdatedAt(imported, 100000, true, now)).toBe(now);
+  });
+
+  it('enters a balance as of an earlier day, so every row imported after it counts on top', () => {
+    const now = new Date(2026, 10, 13, 18).getTime();
+    const stored = { balanceCents: 0, balanceUpdatedAt: new Date(2026, 9, 24, 9).getTime() };
+    // A statement's opening balance of $1,200 on Sep 1 is the balance at the end of Aug 31.
+    const at = editedBalanceUpdatedAt(stored, 120000, true, now, true, 0, '2026-08-31');
+    expect(at).toBe(new Date(2026, 7, 31, 12).getTime());
+    const account = { id: 'chq', type: 'chequing' as const, balanceCents: 120000, balanceUpdatedAt: at };
+    const rows = [
+      { accountId: 'chq', date: '2026-08-31', amountCents: -5000 },
+      { accountId: 'chq', date: '2026-09-02', amountCents: -2500 },
+      { accountId: 'chq', date: '2026-10-01', amountCents: 300000 },
+    ];
+    expect(computedBalance(account, rows)).toEqual({ cents: 120000 - 2500 + 300000, from: '2026-08-31', since: 2, basis: 'entered' });
+    // A new account too; today's day keeps the moment it was typed.
+    expect(editedBalanceUpdatedAt(null, 120000, true, now, true, 0, '2026-08-31')).toBe(at);
+    expect(balanceAt('2026-11-13', now)).toBe(now);
+    // A later statement still replaces it (anchorPatch: its day is after the balance's).
+    expect(anchorPatch(account, { cents: 400000, date: '2026-10-31', source: 'ofx' })?.balanceCents).toBe(400000);
   });
 
   it('counts a balance typed over the balance now as entered, and leaves an untouched one as stored', () => {

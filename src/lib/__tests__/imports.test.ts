@@ -1,5 +1,6 @@
 import { anchorPatch } from '../balances';
-import { accountChange, accountRestore, importRecord, statementRowsToClear } from '../imports';
+import { accountChange, accountRestore, goesWithImport, importRecord, sidesTakenOver, statementRowsToClear } from '../imports';
+import { sideIdFor } from '../transfers';
 
 describe('importRecord', () => {
   const batch = { accountId: 'chq', format: 'csv' as const, fileName: 'september.csv' };
@@ -52,6 +53,53 @@ describe('statementRowsToClear', () => {
     ];
     expect(statementRowsToClear(record, sides)).toEqual(['xfer-1']);
     expect(statementRowsToClear({}, sides)).toEqual([]);
+  });
+});
+
+describe('goesWithImport', () => {
+  const side = (patch: object = {}) => ({ id: sideIdFor('chq-1', 'tfsa'), accountId: 'tfsa', source: 'transfer' as const, transferId: 'chq-1', ...patch });
+
+  it('is every row the file added, and each side its auto-transfers added still standing for its row alone', () => {
+    expect(goesWithImport({ id: 'chq-1', accountId: 'chq', source: 'csv', transferId: side().id, statementRowId: undefined })).toBe(true);
+    expect(goesWithImport(side())).toBe(true);
+    // Unlinked since: made up by the import all the same.
+    expect(goesWithImport(side({ transferId: null }))).toBe(true);
+  });
+
+  it('isn’t a side a statement has since been found to have, one linked to another row, or one moved to another account', () => {
+    expect(goesWithImport(side({ statementRowId: 'tfsa-stmt-1' }))).toBe(false);
+    expect(goesWithImport(side({ transferId: 'chq-2' }))).toBe(false);
+    expect(goesWithImport(side({ accountId: 'rrsp' }))).toBe(false);
+  });
+
+  it('is a side whose mark the import being undone made itself: it took the side over', () => {
+    const marked = side({ transferId: null, statementRowId: 'tfsa-stmt-1' });
+    expect(goesWithImport(marked, { statementRows: { [marked.id]: 'tfsa-stmt-1' } })).toBe(true);
+    expect(goesWithImport(marked, { statementRows: { [marked.id]: 'tfsa-stmt-2' } })).toBe(false);
+    expect(goesWithImport(marked, {})).toBe(false);
+    // Linked to another row since, it stays all the same.
+    expect(goesWithImport({ ...marked, transferId: 'chq-2' }, { statementRows: { [marked.id]: 'tfsa-stmt-1' } })).toBe(false);
+  });
+});
+
+describe('sidesTakenOver', () => {
+  it('hands each kept side to the import whose statement was found to have it, when there is a record of one', () => {
+    const records: { id: string; statementRows?: Record<string, string> }[] = [
+      { id: 'tfsa-oct', statementRows: { a: 'stmt-a', b: 'stmt-old' } },
+      { id: 'tfsa-sep', statementRows: { c: 'stmt-c' } },
+      { id: 'sav-oct' },
+    ];
+    const kept = [
+      { id: 'a', statementRowId: 'stmt-a' },
+      // Marked since by an import that added no rows: no record, so nothing takes it over.
+      { id: 'b', statementRowId: 'stmt-b' },
+      { id: 'c', statementRowId: 'stmt-c' },
+      { id: 'd' },
+    ];
+    expect(sidesTakenOver(kept, records)).toEqual([
+      { id: 'a', importId: 'tfsa-oct' },
+      { id: 'c', importId: 'tfsa-sep' },
+    ]);
   });
 });
 

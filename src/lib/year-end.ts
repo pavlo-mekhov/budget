@@ -2,6 +2,7 @@ import { businessOf } from './business';
 import { summarizeBusiness, type BusinessSummary } from './business-summary';
 import { hstPeriods, hstReturn, hstRows, type HstLines, type HstRows, type ReceiptTaxes } from './hst';
 import { rowCurrency } from './mirrors';
+import { paidPersonally, type OwnerOf, type PaidPersonally } from './owner-money';
 import { categoryColumns, categoryLabeler, summarize, type ReceiptLogCategory, type ReceiptLogEntry } from './receipt-log';
 import {
   invoiceBasis,
@@ -93,12 +94,17 @@ export interface YearEndInput {
   receiptLog?: { entries: ReceiptLogEntry[]; categories: ReceiptLogCategory[] };
   /** Rows the user said are expenses, not capital (Profile.dismissedCapitalChecks): not asked about again. */
   dismissedCapitalChecks?: string[];
+  /**
+   * Whose each business is (ownerOf), by ID, so money moved between the owner and it without a transfer counts as put
+   * in or taken out (paidPersonally), as the Business tab's card counts it. A business missing from it counts transfers only.
+   */
+  owners?: Map<string, OwnerOf>;
 }
 
 interface Built {
   input: YearEndInput;
   hst: HstRows | null;
-  summaries: { business: Business; summary: BusinessSummary }[];
+  summaries: { business: Business; summary: BusinessSummary; personal: PaidPersonally | null }[];
   categoriesById: Map<string, Category>;
   /** The businesses' rows dated in the year, each with its owner, in business order then date order. */
   rows: { t: Transaction; businessId: string }[];
@@ -125,6 +131,7 @@ function build(input: YearEndInput): Built {
       payments,
       dismissedCapitalChecks: input.dismissedCapitalChecks,
     }),
+    personal: ((who) => (who ? paidPersonally(parts, categories, accountsById, businesses, business.id, who, year) : null))(input.owners?.get(business.id)),
   }));
   const capitalChecks = new Set(summaries.flatMap((s) => s.summary.capitalChecks.map((t) => t.id)));
   const order = new Map(businesses.map((b, i) => [b.id, i]));
@@ -225,14 +232,19 @@ function t2125Section(b: Built): Field[][] {
     money(deductible),
     null,
   ];
-  for (const { business, summary: s } of b.summaries) {
+  for (const { business, summary: s, personal } of b.summaries) {
     for (const l of s.lines) rows.push([business.name, l.line, KIND_LABEL[l.kind], l.names.join('; '), money(l.amountCents), money(l.deductibleCents), l.count]);
     rows.push(total(business.name, 'Total', 'Revenue', s.revenueCents, s.revenueCents));
     rows.push(total(business.name, 'Total', 'Expenses (meals at 50% deductible)', s.expensesCents, s.deductibleCents));
     rows.push(total(business.name, 'Total', 'Net income (before CCA)', s.netIncomeCents, s.netIncomeCents));
     if (s.capitalCents) rows.push(total(business.name, 'Total', 'Capital purchases (claimed as CCA)', s.capitalCents));
-    rows.push(total(business.name, 'Not counted', 'Money you put in (not income)', s.contributionsCents));
-    rows.push(total(business.name, 'Not counted', 'Money you took out (draws: not an expense)', s.drawsCents));
+    // As the Business tab's card counts them: transfers, and money moved without one (paidPersonally).
+    const paid = personal?.paidCents ?? 0;
+    const received = personal?.receivedCents ?? 0;
+    rows.push(total(business.name, 'Not counted', 'Money you put in (not income)', s.contributionsCents + paid));
+    if (paid) rows.push(total(business.name, 'Not counted', '  of which business costs paid from your own cards and accounts', paid));
+    rows.push(total(business.name, 'Not counted', 'Money you took out (draws: not an expense)', s.drawsCents + received));
+    if (received) rows.push(total(business.name, 'Not counted', '  of which business money spent on you or paid to you', received));
     if (s.unconfirmed.count) {
       rows.push(total(business.name, 'Not counted', `Deposits not matched to an invoice (${s.unconfirmed.count}): may pay invoices; confirm them on the Invoices screen`, s.unconfirmed.cents));
     }

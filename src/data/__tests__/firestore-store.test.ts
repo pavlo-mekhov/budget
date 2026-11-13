@@ -2,7 +2,7 @@ import type { FirebaseApp } from 'firebase/app';
 import type { Firestore } from 'firebase/firestore';
 
 import { defaultCategories } from '@/lib/defaults';
-import { SIDE_TAKEN } from '@/lib/transfers';
+import { sideIdFor, SIDE_TAKEN } from '@/lib/transfers';
 import type { NewTransaction } from '@/lib/types';
 
 import { createFirestoreStore } from '../firestore-store';
@@ -322,6 +322,69 @@ describe('createFirestoreStore: transactions written together', () => {
     ]);
   });
 
+  it('deletes the other sides the undone import’s auto-transfers added, but frees one a statement has since been found to have', async () => {
+    const store = createFirestoreStore({} as Firestore, 'u1', {});
+    const side = (of: string, data: object = {}) =>
+      row(sideIdFor(of, 'tfsa'), { accountId: 'tfsa', amountCents: 100, source: 'transfer', importId: 'i1', transferId: of, categoryId: 'transfer', ...data });
+    mockServer.transactions = [
+      row('a', { importId: 'i1', transferId: sideIdFor('a', 'tfsa') }),
+      side('a'),
+      row('b', { importId: 'i1', transferId: sideIdFor('b', 'tfsa') }),
+      side('b', { statementRowId: 'tfsa-row' }),
+      // Linked by the user to another row since: theirs now.
+      side('c', { transferId: 'x' }),
+      row('x', { accountId: 'sav', transferId: sideIdFor('c', 'tfsa') }),
+    ];
+    mockServer.imports = [{ id: 'i1', accountId: 'chq', format: 'csv', fileName: 'chq.csv', count: 2, createdAt: 0 }];
+    await store.undoImport('i1');
+    expect(mockBatches).toEqual([
+      [
+        ['delete', 'transactions/a'],
+        ['delete', `transactions/${sideIdFor('a', 'tfsa')}`],
+        ['delete', 'transactions/b'],
+        ['update', `transactions/${sideIdFor('b', 'tfsa')}`, { transferId: null }],
+      ],
+    ]);
+  });
+
+  it('hands a side a statement stood in for to that statement’s import, so undoing both takes it back in either order', async () => {
+    const store = createFirestoreStore({} as Firestore, 'u1', {});
+    const sideId = sideIdFor('a', 'tfsa');
+    const side = (data: object) => row(sideId, { accountId: 'tfsa', amountCents: 100, source: 'transfer', categoryId: 'transfer', statementRowId: 'tfsa-oct', ...data });
+    const source = { id: 'i1', accountId: 'chq', format: 'csv', fileName: 'chq.csv', count: 1, createdAt: 0 };
+    const statement = { id: 'i2', accountId: 'tfsa', format: 'pdf', fileName: 'tfsa.pdf', count: 1, createdAt: 1, statementRows: { [sideId]: 'tfsa-oct' } };
+
+    // The chequing import first: its row goes, and the side stays as the statement's row.
+    mockServer.transactions = [row('a', { importId: 'i1', transferId: sideId }), side({ importId: 'i1', transferId: 'a' })];
+    mockServer.imports = [source, statement, { id: 'i3', accountId: 'sav', format: 'csv', fileName: 'sav.csv', count: 1, createdAt: 2 }];
+    await store.undoImport('i1');
+    expect(mockBatches).toEqual([
+      [
+        ['delete', 'transactions/a'],
+        ['update', `transactions/${sideId}`, { transferId: null }],
+      ],
+      [['update', `transactions/${sideId}`, { importId: 'i2' }]],
+    ]);
+    // Then the statement's: the side goes with it, as the row it skipped would have.
+    mockBatches = [];
+    mockServer.transactions = [side({ importId: 'i2', transferId: null }), row('tfsa-int', { accountId: 'tfsa', importId: 'i2' })];
+    mockServer.imports = [statement];
+    await store.undoImport('i2');
+    expect(mockBatches).toEqual([[['delete', `transactions/${sideId}`], ['delete', 'transactions/tfsa-int']]]);
+
+    // The statement's first: only its mark goes, and the side then goes with the chequing import.
+    mockBatches = [];
+    mockServer.transactions = [row('a', { importId: 'i1', transferId: sideId }), side({ importId: 'i1', transferId: 'a' }), row('tfsa-int', { accountId: 'tfsa', importId: 'i2' })];
+    mockServer.imports = [source, statement];
+    await store.undoImport('i2');
+    expect(mockBatches).toEqual([[['delete', 'transactions/tfsa-int']], [['update', `transactions/${sideId}`, { statementRowId: '<deleted>' }]]]);
+    mockBatches = [];
+    mockServer.transactions = [row('a', { importId: 'i1', transferId: sideId }), side({ importId: 'i1', transferId: 'a', statementRowId: undefined })];
+    mockServer.imports = [source];
+    await store.undoImport('i1');
+    expect(mockBatches).toEqual([[['delete', 'transactions/a'], ['delete', `transactions/${sideId}`]]]);
+  });
+
   it('never splits a deleted row and its freed other side across two batches', async () => {
     const store = createFirestoreStore({} as Firestore, 'u1', {});
     mockServer.transactions = [
@@ -373,6 +436,12 @@ describe('createFirestoreStore: transactions written together', () => {
     mockServer.transactions = [mockServer.transactions[0], { ...side, transferId: 'someone-else' }];
     await expect(store.addTransferSide(side, original)).rejects.toThrow(SIDE_TAKEN);
     expect(mockBatches).toEqual([]);
+  });
+
+  it('reads one account’s transactions from the server', async () => {
+    const store = createFirestoreStore({} as Firestore, 'u1', {});
+    mockServer.transactions = [row('a', { accountId: 'chq' }), row('b', { accountId: 'tfsa' }), row('c', { accountId: 'chq' })];
+    expect((await store.getAccountTransactions('chq')).map((t) => t.id)).toEqual(['a', 'c']);
   });
 
   it('reads the linked transactions and others by ID from the server', async () => {

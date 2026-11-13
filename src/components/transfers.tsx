@@ -2,12 +2,13 @@ import { useMemo, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
 import { ThemedText } from '@/components/themed-text';
-import { Button, Card, ChipGroup, Divider, InlineError } from '@/components/ui';
+import { OtherSidePicker, reportEveryTime } from '@/components/auto-transfers';
+import { Button, Card, Divider, InlineError } from '@/components/ui';
 import { useUndo } from '@/components/undo-toast';
 import { Spacing } from '@/constants/theme';
 import { useFinance, useOwnNames, useTransactions } from '@/data/finance';
 import {
-  addOtherSide,
+  addOtherSideEveryTime,
   linkPair,
   linkPairs,
   markNotPair,
@@ -18,11 +19,13 @@ import {
   undoNotTransfer,
   undoOneSided,
 } from '@/data/transfer-actions';
+import { canAutoTransferTo } from '@/lib/auto-transfers';
 import { formatDay } from '@/lib/dates';
+import { accountEditable, moneyHolder, namesFor, rowEditable } from '@/lib/members';
 import { isMirror } from '@/lib/mirrors';
 import { formatMoney } from '@/lib/money';
 import { findOneSidedTransfers, findTransferPairs, MAX_TRANSFER_DAYS, type TransferPair } from '@/lib/transfers';
-import type { DateRange, Transaction } from '@/lib/types';
+import type { Account, DateRange, Transaction } from '@/lib/types';
 
 const shown = 5;
 
@@ -37,7 +40,10 @@ function widen({ from, to }: DateRange): DateRange {
  * leave the budget: a card payment isn't spending, and money from savings isn't income.
  */
 export function TransfersReview({ range }: { range: DateRange }) {
-  const { accounts, accountsById, categories, store, businesses, shared } = useFinance();
+  const { accounts: allAccounts, accountsById, categories, store, businesses, shared, roleOf } = useFinance();
+  // Only what the user may change is offered: not a business's rows shared with them as its accountant, nor its
+  // accounts for an other side (firestore.rules refuses both).
+  const accounts = useMemo(() => allAccounts.filter((a) => accountEditable(a, roleOf)), [allAccounts, roleOf]);
   const ownNames = useOwnNames();
   const wide = useMemo(() => widen(range), [range]);
   const transactions = useTransactions(wide);
@@ -52,12 +58,30 @@ export function TransfersReview({ range }: { range: DateRange }) {
     // A mirror is the business's copy of a purchase someone paid personally, not a movement between accounts; and read-only.
     const all = (transactions ?? []).filter((t) => !isMirror(t));
     const inMonth = (t: Transaction) => t.date >= range.from && t.date <= range.to;
-    const found = findTransferPairs(all);
+    // Rows the user may change: not on an accountant's business, nor one its owner filed to another of their
+    // businesses, which only they change (rowEditable).
+    const editable = (t: Transaction) => rowEditable(t, accountsById, roleOf);
+    // Pairs only within one person's money (moneyHolder): a bookkeeper's own rows sit next to the business's, and
+    // a pair across them would file the owner's income as a transfer from the bookkeeper. Paired holder by holder,
+    // so such a row is still free to pair with one of its own.
+    const byHolder = new Map<string, Transaction[]>();
+    for (const t of all) {
+      const holder = moneyHolder(accountsById.get(t.accountId), roleOf);
+      const rows = byHolder.get(holder);
+      if (rows) rows.push(t);
+      else byHolder.set(holder, [t]);
+    }
+    const found = [...byHolder.values()].flatMap((rows) => findTransferPairs(rows));
+    // An e-Transfer is to or from "themselves" by that person's names (namesFor): on a business shared with the
+    // user, its owner's, so the bookkeeper's fee isn't taken for a transfer and the owner's own money is.
+    const oneSided = [...byHolder.values()].flatMap((rows) =>
+      findOneSidedTransfers(rows, found, categories, namesFor(accountsById.get(rows[0].accountId), businesses, ownNames))
+    );
     return {
-      pairs: found.filter((p) => inMonth(p.out) || inMonth(p.in)),
-      oneSided: findOneSidedTransfers(all, found, categories, ownNames).filter(inMonth),
+      pairs: found.filter((p) => (inMonth(p.out) || inMonth(p.in)) && editable(p.out) && editable(p.in)),
+      oneSided: oneSided.filter((t) => inMonth(t) && editable(t)),
     };
-  }, [transactions, categories, ownNames, range]);
+  }, [transactions, categories, ownNames, range, accountsById, roleOf, businesses]);
 
   const total = pairs.length + oneSided.length;
   if (!total) return null;
@@ -94,6 +118,19 @@ export function TransfersReview({ range }: { range: DateRange }) {
         undo: () => undoLinkPairs(store, free),
       }
     );
+
+  /** Where a one-sided transfer's other side may go: the same person's other accounts (moneyHolder). */
+  const otherSides = (t: Transaction) => {
+    const holder = moneyHolder(accountsById.get(t.accountId), roleOf);
+    return accounts.filter((a) => a.id !== t.accountId && moneyHolder(a, roleOf) === holder);
+  };
+
+  /** Adds the other side to `target`, as picked, and with `pattern` keeps doing so ("Do this every time"). */
+  const addSide = (t: Transaction, target: Account, pattern: string | null) =>
+    run([t.id], async () => {
+      const done = await addOtherSideEveryTime(store, t, target, pattern, { accountsById, categories, businesses, roleOf, shared });
+      if (pattern && done) reportEveryTime(undo, t, accountsById.get(t.accountId)?.name ?? 'this account', target.name, pattern, done);
+    }).then(() => setSideFor(null));
 
   const items: ({ kind: 'pair'; pair: TransferPair } | { kind: 'one'; t: Transaction })[] = [
     ...pairs.map((pair) => ({ kind: 'pair' as const, pair })),
@@ -147,49 +184,53 @@ export function TransfersReview({ range }: { range: DateRange }) {
                   This looks like money {item.t.amountCents < 0 ? 'to' : 'from'} another of your accounts. If you track that account here,
                   add the other side to it.
                 </ThemedText>
+                {/* While its other side is being added, the row's other actions wait: one choice at a time. */}
                 {sideFor === item.t.id ? (
-                  <ChipGroup
-                    label="Other side in"
-                    options={accounts.filter((a) => a.id !== item.t.accountId).map((a) => ({ value: a.id, label: a.name }))}
-                    value={null}
-                    disabled={rowBusy}
-                    onChange={(id) => {
-                      const target = accountsById.get(id);
-                      if (target) void run([key], () => addOtherSide(store, item.t, target, accountsById, categories, businesses, { shared })).then(() => setSideFor(null));
+                  <OtherSidePicker
+                    t={item.t}
+                    sourceName={accountsById.get(item.t.accountId)?.name ?? 'this account'}
+                    targets={otherSides(item.t)}
+                    remembers={(a) => {
+                      const source = accountsById.get(item.t.accountId);
+                      return !!source && canAutoTransferTo(source, a, roleOf);
                     }}
+                    busy={rowBusy}
+                    onAdd={(target, pattern) => void addSide(item.t, target, pattern)}
+                    onCancel={() => setSideFor(null)}
                   />
-                ) : null}
-                <View style={styles.actions}>
-                  {accounts.length > 1 && sideFor !== item.t.id ? (
-                    <Button size="sm" label="Add the other side" disabled={rowBusy} onPress={() => setSideFor(item.t.id)} />
-                  ) : null}
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    icon="check"
-                    label="Mark as a transfer"
-                    loading={rowBusy}
-                    disabled={rowBusy}
-                    onPress={() =>
-                      run([key], () => markOneSided(store, item.t, accountsById, categories), {
-                        message: `Marked ${item.t.description} as a transfer`,
-                        undo: () => undoOneSided(store, item.t),
-                      })
-                    }
-                  />
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    label="Not a transfer"
-                    disabled={rowBusy}
-                    onPress={() =>
-                      run([key], () => markNotTransfer(store, [item.t]), {
-                        message: 'Won’t suggest it as a transfer again',
-                        undo: () => undoNotTransfer(store, [item.t]),
-                      })
-                    }
-                  />
-                </View>
+                ) : (
+                  <View style={styles.actions}>
+                    {otherSides(item.t).length > 0 ? (
+                      <Button size="sm" label="Add the other side" disabled={rowBusy} onPress={() => setSideFor(item.t.id)} />
+                    ) : null}
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      icon="check"
+                      label="Mark as a transfer"
+                      loading={rowBusy}
+                      disabled={rowBusy}
+                      onPress={() =>
+                        run([key], () => markOneSided(store, item.t, accountsById, categories), {
+                          message: `Marked ${item.t.description} as a transfer`,
+                          undo: () => undoOneSided(store, item.t),
+                        })
+                      }
+                    />
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      label="Not a transfer"
+                      disabled={rowBusy}
+                      onPress={() =>
+                        run([key], () => markNotTransfer(store, [item.t]), {
+                          message: 'Won’t suggest it as a transfer again',
+                          undo: () => undoNotTransfer(store, [item.t]),
+                        })
+                      }
+                    />
+                  </View>
+                )}
               </>
             )}
           </View>

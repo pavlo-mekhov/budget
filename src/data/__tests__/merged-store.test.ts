@@ -1,15 +1,16 @@
 import { businessSpaceCategories, missingOwnerCategories } from '@/lib/business';
 import { summarizeBusiness } from '@/lib/business-summary';
 import { defaultCategories } from '@/lib/defaults';
+import { crossFormatLookupDates, findCrossFormatRows } from '@/lib/imports';
 import { findTransferPairs } from '@/lib/transfers';
 import type { Account, BusinessDoc, Category, ImportBatch, Invoice, Rule, Transaction } from '@/lib/types';
 
 import { buildDemoData } from '../demo-data';
-import { categoriesOfSpace, createMergedStore, mergeCategories, mergeRules, type MergedStore } from '../merged-store';
+import { categoriesOfSpace, createMergedStore, mergeCategories, mergeRules, personSpaces, type MergedStore } from '../merged-store';
 import { clearDemoData, createMemoryRoot, type Seed } from '../memory-store';
 import { PERSONAL } from '../space-store';
 import type { FinanceRoot } from '../store';
-import { addOtherSide, deleteTransaction, freeDanglingTransferLinks, linkPair, unlink } from '../transfer-actions';
+import { addOtherSide, autoTransfersAfterImport, deleteTransaction, freeDanglingTransferLinks, linkPair, unlink } from '../transfer-actions';
 
 const account = (id: string, patch: Partial<Account> = {}): Account => ({
   id,
@@ -148,6 +149,42 @@ describe('createMergedStore: reading', () => {
     expect(await latest<Category[]>(store.watchCategories)).toEqual(all);
   });
 
+  it('keeps each person’s categories and rules to their own money', () => {
+    const category = (id: string, group: Category['group'], name = id): Category => ({ id, name, group, monthlyLimitCents: null, order: 0 });
+    const rule = (id: string, categoryId: string): Rule => ({ id, pattern: id.toUpperCase(), categoryId, createdAt: 1 });
+    // The user owns 'mine' and keeps the books of 'books', someone else's; their own space still has a copy of a
+    // business category from before their business moved to its space.
+    const categories = new Map<string, Category[]>([
+      [PERSONAL, [category('groceries', 'needs'), category('household', 'needs'), category('biz-software', 'business', 'Software subs')]],
+      ['mine', [category('biz-meals', 'business'), category('biz-software', 'business', 'Software subs')]],
+      ['books', [category('biz-meals', 'business'), category('biz-studio', 'business')]],
+    ]);
+    const owned = new Set(['mine']);
+    const ids = (list: Category[]) => list.map((c) => c.id).sort();
+    // The user's own money: their space's and their businesses', never the shared business's.
+    expect(ids(mergeCategories(personSpaces(categories, null, owned)))).toEqual(['biz-meals', 'biz-software', 'groceries', 'household']);
+    expect(ids(mergeCategories(personSpaces(categories, 'mine', owned)))).toEqual(['biz-meals', 'biz-software', 'groceries', 'household']);
+    // The shared business's: its owner's, with the built-in personal ones its owner has too (their own money on its
+    // accounts), but not the user's business ones, nor a personal one the user added, which the owner doesn't have.
+    expect(ids(categoriesOfSpace(categories, 'books', true))).toEqual(['biz-meals', 'biz-studio', 'groceries']);
+    expect(ids(categoriesOfSpace(categories, 'mine'))).toEqual(['biz-meals', 'biz-software', 'groceries', 'household']);
+
+    const rules = new Map<string, Rule[]>([
+      [PERSONAL, [rule('coffee', 'groceries')]],
+      ['mine', [rule('business--adobe', 'biz-software')]],
+      ['books', [rule('business--rent', 'biz-studio')]],
+    ]);
+    const ruleIds = (business: string | null) => mergeRules(personSpaces(rules, business, owned)).map((r) => r.id).sort();
+    // A bookkeeper's own ADOBE rule doesn't file the business's statement, and its rules don't file theirs.
+    expect(ruleIds('books')).toEqual(['business--rent']);
+    expect(ruleIds(null)).toEqual(['business--adobe', 'coffee']);
+    expect(ruleIds('mine')).toEqual(['business--adobe', 'coffee']);
+    // With no business of anyone else's, the user's own are every space's, as before shared businesses.
+    expect(mergeRules(personSpaces(new Map([[PERSONAL, rules.get(PERSONAL)!], ['mine', rules.get('mine')!]]), null, owned))).toEqual(
+      mergeRules(new Map([[PERSONAL, rules.get(PERSONAL)!], ['mine', rules.get('mine')!]]))
+    );
+  });
+
   it('keeps the latest of a rule saved in several spaces', () => {
     const rule = (createdAt: number, categoryId: string): Rule => ({ id: 'business--tim', pattern: 'TIM', categoryId, createdAt });
     expect(mergeRules(new Map([[PERSONAL, [rule(1, 'biz-meals')]], ['acme', [rule(2, 'biz-supplies')]]]))).toEqual([rule(2, 'biz-supplies')]);
@@ -254,6 +291,21 @@ describe('createMergedStore: writes go to the thing’s space', () => {
     expect(rules.get('acme')).toHaveLength(1);
   });
 
+  it('deletes a rule from the user’s own spaces only, unless told which business’s it is', async () => {
+    // A business's rule IDs are the same in every business: the user's own Acme and Beta, which they keep the books for.
+    const { root } = await setup();
+    await root.spaceFor('acme').saveRule('STAPLES', 'biz-office', 'business');
+    await root.spaceFor('beta').saveRule('STAPLES', 'biz-office', 'business');
+    const store = merged(root, ['acme', 'beta'], { beta: 'editor' });
+    await latest(store.watchRulesBySpace);
+    await store.deleteRule('business--staples');
+    expect(await latest<Rule[]>(root.spaceFor('acme').watchRules)).toEqual([]);
+    expect((await latest<Rule[]>(root.spaceFor('beta').watchRules)).map((r) => r.id)).toEqual(['business--staples']);
+    // Taking back a rule just learned from Beta's money deletes it there.
+    await store.deleteRule('business--staples', 'beta');
+    expect(await latest<Rule[]>(root.spaceFor('beta').watchRules)).toEqual([]);
+  });
+
   it('moves an account to the space of its new owner, with its rows', async () => {
     const { root, store, rows } = await setup();
     await latest(store.watchAccounts);
@@ -295,6 +347,20 @@ describe('createMergedStore: writes go to the thing’s space', () => {
     expect((await root.spaceFor('acme').getTransaction('coffee'))?.notes).toBe('a business coffee');
     expect(await root.personal.getTransaction('coffee')).toBeNull();
     await expect(store.updateTransaction('linked', { accountId: 'acme-chq' })).rejects.toThrow('Unlink this transfer first');
+  });
+
+  it('moves no row into or out of a business the user only keeps the books for', async () => {
+    const { root } = await setup();
+    await root.spaceFor('beta').putTransaction(row('fee', 'beta-chq', -2400));
+    const store = merged(root, ['acme', 'beta'], { beta: 'editor' });
+    await expect(store.updateTransaction('fee', { accountId: 'chq' })).rejects.toThrow('Only the business’s owner');
+    await expect(store.updateTransaction('coffee', { accountId: 'beta-chq' })).rejects.toThrow('Only the business’s owner');
+    expect(await root.spaceFor('beta').getTransaction('fee')).not.toBeNull();
+    expect(await root.personal.getTransaction('coffee')).not.toBeNull();
+    expect(await root.personal.getTransaction('fee')).toBeNull();
+    // Between their own spaces, as before.
+    await store.updateTransaction('coffee', { accountId: 'acme-chq' });
+    expect(await root.spaceFor('acme').getTransaction('coffee')).not.toBeNull();
   });
 
   it('keeps a row with a receipt in its space, with the receipt', async () => {
@@ -361,6 +427,24 @@ describe('createMergedStore: writes go to the thing’s space', () => {
 });
 
 describe('createMergedStore: writes across spaces', () => {
+  it('reads an account’s rows from its own space, not the old copies, and keeps an auto-transfer on a business’s account there', async () => {
+    const { root, store } = await setup({
+      accounts: [account('chq'), account('acme-chq', { businessId: 'acme', name: 'old copy' })],
+      transactions: [row('coffee', 'chq'), row('old-sale', 'acme-chq', 1)],
+    });
+    expect((await store.getAccountTransactions('acme-chq')).map((t) => t.id)).toEqual(['sale']);
+    expect((await store.getAccountTransactions('chq')).map((t) => t.id)).toEqual(['coffee']);
+    // Read this way, a row's space is known: a write to it goes there.
+    await store.updateTransaction('sale', { notes: 'seen' });
+    expect((await root.spaceFor('acme').getTransaction('sale'))?.notes).toBe('seen');
+
+    const autoTransfers = [{ pattern: 'TRANSFER TO SAVINGS', toAccountId: 'acme-sav', direction: 'out' as const, createdAt: 1 }];
+    await store.updateAccount('acme-chq', { autoTransfers });
+    const [inSpace] = await latest<Account[]>(root.spaceFor('acme').watchAccounts);
+    expect(inSpace).toMatchObject({ id: 'acme-chq', autoTransfers });
+    expect(inSpace).not.toHaveProperty('businessId');
+  });
+
   it('reads rows by ID and every linked row from every space, without the old copies', async () => {
     const { store } = await setup({
       accounts: [account('chq'), account('acme-chq', { businessId: 'acme', name: 'old copy' })],
@@ -372,6 +456,23 @@ describe('createMergedStore: writes across spaces', () => {
       ['sale', 5000],
     ]);
     expect((await store.getLinkedTransactions()).map((t) => t.id).sort()).toEqual(['pay', 'sale']);
+  });
+
+  it('frees no link in a business shared with the user whose other side they can’t read', async () => {
+    const { root } = await setup({ transactions: [row('pay', 'chq', 300, { transferId: 'gone' })] });
+    // Beta is shared with the user as its bookkeeper. Its draw's other side is in its owner's own money; the move's
+    // in Acme, which the user opens; the old row's, unknown.
+    await root.spaceFor('beta').putTransaction(row('draw', 'beta-chq', -5000, { transferId: 'owners-own', transferOwner: null }));
+    await root.spaceFor('beta').putTransaction(row('move', 'beta-chq', -700, { transferId: 'acme-gone', transferOwner: 'acme' }));
+    await root.spaceFor('beta').putTransaction(row('old', 'beta-chq', -100, { transferId: 'somewhere' }));
+    const store = merged(root, ['acme', 'beta'], { beta: 'editor' });
+    expect((await store.getLinkedTransactions()).map((t) => t.id).sort()).toEqual(['move', 'pay']);
+    const categories = mergeCategories(await latest<Map<string, Category[]>>(store.watchCategoriesBySpace));
+    expect(await freeDanglingTransferLinks(store, categories)).toBe(2);
+    expect((await root.spaceFor('beta').getTransaction('draw'))?.transferId).toBe('owners-own');
+    expect((await root.spaceFor('beta').getTransaction('old'))?.transferId).toBe('somewhere');
+    expect((await root.spaceFor('beta').getTransaction('move'))?.transferId).toBeNull();
+    expect((await root.personal.getTransaction('pay'))?.transferId).toBeNull();
   });
 
   it('updates rows in several spaces in one write', async () => {
@@ -393,6 +494,114 @@ describe('createMergedStore: writes across spaces', () => {
     const added = (await latest<Transaction[]>(root.spaceFor('acme').watchTransactions.bind(null, RANGE))).find((t) => t.transferId === 'pay');
     expect(added).toEqual(expect.objectContaining({ accountId: 'acme-chq', amountCents: -3000, transferOwner: null }));
     expect(await root.personal.getTransaction('pay')).toEqual(expect.objectContaining({ transferId: added!.id, transferOwner: 'acme' }));
+  });
+
+  it('undoing an import deletes the other side its auto-transfer added in another of the user’s spaces', async () => {
+    const { root, store } = await setup();
+    const accountsById = new Map((await latest<Account[]>(store.watchAccounts)).map((a) => [a.id, a]));
+    // The owner's personal chequing puts money into their business's chequing.
+    accountsById.set('chq', { ...accountsById.get('chq')!, autoTransfers: [{ pattern: 'ACME', toAccountId: 'acme-chq', direction: 'out', createdAt: 1 }] });
+    const categories = mergeCategories(await latest<Map<string, Category[]>>(store.watchCategoriesBySpace));
+    const file = [{ ...row('loan', 'chq', -50000), description: 'TRANSFER TO ACME' }];
+    const { importId } = await store.addTransactions(file, { accountId: 'chq', format: 'csv', fileName: 'oct.csv' });
+    const ctx = { accountsById, categories, businesses: [{ id: 'acme' }, { id: 'beta' }], roleOf: () => 'owner' as const, shared: true };
+    expect(await autoTransfersAfterImport(store, 'chq', importId, file, ctx)).toEqual({ linked: 1, failed: 0, error: null });
+    const sideId = (await root.personal.getTransaction('loan'))!.transferId!;
+    expect(await root.spaceFor('acme').getTransaction(sideId)).toMatchObject({ accountId: 'acme-chq', amountCents: 50000, importId });
+
+    // A new store (a reload), as the undo button may be pressed any time later.
+    await merged(root).undoImport(importId!);
+    expect([await root.personal.getTransaction('loan'), await root.spaceFor('acme').getTransaction(sideId)]).toEqual([null, null]);
+    expect(await latest<ImportBatch[]>(root.personal.watchImports)).toEqual([]);
+  });
+
+  it('takes back a side in another space that its statement stood in for once both imports are undone, in either order', async () => {
+    for (const order of ['source first', 'statement first'] as const) {
+      clearDemoData();
+      const { root, store } = await setup();
+      const accountsById = new Map((await latest<Account[]>(store.watchAccounts)).map((a) => [a.id, a]));
+      accountsById.set('chq', { ...accountsById.get('chq')!, autoTransfers: [{ pattern: 'ACME', toAccountId: 'acme-chq', direction: 'out', createdAt: 1 }] });
+      const categories = mergeCategories(await latest<Map<string, Category[]>>(store.watchCategoriesBySpace));
+      const file = [{ ...row('loan', 'chq', -50000), description: 'TRANSFER TO ACME' }];
+      const source = (await store.addTransactions(file, { accountId: 'chq', format: 'csv', fileName: 'oct.csv' })).importId!;
+      const ctx = { accountsById, categories, businesses: [{ id: 'acme' }, { id: 'beta' }], roleOf: () => 'owner' as const, shared: true };
+      expect(await autoTransfersAfterImport(store, 'chq', source, file, ctx)).toMatchObject({ linked: 1 });
+      const sideId = (await root.personal.getTransaction('loan'))!.transferId!;
+      // The business chequing's statement, as the import screen brings it in: its $500 is the side, so it's skipped.
+      const statement = [row('acme-loan', 'acme-chq', 50000, { source: 'pdf', date: '2026-10-02' }), row('acme-fee', 'acme-chq', -500, { source: 'pdf' })];
+      const { twins, statementRows } = findCrossFormatRows(statement, await store.getTransactionsOn(crossFormatLookupDates(statement)));
+      expect(statementRows).toEqual(new Map([[sideId, 'acme-loan']]));
+      const target = (
+        await store.addTransactions(
+          statement.filter((t) => !twins.has(t.id)),
+          { accountId: 'acme-chq', format: 'pdf', fileName: 'acme.pdf', statementRows: Object.fromEntries(statementRows) }
+        )
+      ).importId!;
+      await store.updateTransaction(sideId, { statementRowId: 'acme-loan' });
+
+      // A new store (a reload) for each, as the undo button may be pressed any time later.
+      await merged(root).undoImport(order === 'source first' ? source : target);
+      expect(await root.spaceFor('acme').getTransaction(sideId)).toMatchObject({ amountCents: 50000 });
+      await merged(root).undoImport(order === 'source first' ? target : source);
+      expect([order, await root.spaceFor('acme').getTransaction(sideId), await root.personal.getTransaction('loan')]).toEqual([order, null, null]);
+    }
+  });
+
+  it('a bookkeeper’s import fills an account of the business, and their undo of the owner’s import takes its side back', async () => {
+    const { root } = await setup({
+      businesses: [
+        {
+          id: 'acme',
+          name: 'Acme',
+          accounts: [account('acme-chq', { createdAt: 1 }), account('acme-sav', { type: 'savings', createdAt: 2 })],
+          categories: businessSpaceCategories(defaultCategories()),
+          transactions: [],
+        },
+      ],
+    });
+    const store = merged(root, ['acme']);
+    const setting = { pattern: 'TO SAVINGS', toAccountId: 'acme-sav', direction: 'out' as const, createdAt: 1 };
+    await store.updateAccount('acme-chq', { autoTransfers: [setting] });
+    const categories = mergeCategories(await latest<Map<string, Category[]>>(store.watchCategoriesBySpace));
+    const bookkeeper = merged(root, ['acme'], { acme: 'editor' });
+    const accountsById = new Map((await latest<Account[]>(bookkeeper.watchAccounts)).map((a) => [a.id, a]));
+    const ctx = { accountsById, categories, businesses: [{ id: 'acme' }], roleOf: () => 'editor' as const, shared: true };
+    const importInto = async (s: MergedStore, id: string) => {
+      const file = [{ ...row(id, 'acme-chq', -20000), description: 'TRANSFER TO SAVINGS' }];
+      const { importId } = await s.addTransactions(file, { accountId: 'acme-chq', format: 'csv', fileName: `${id}.csv` });
+      expect(await autoTransfersAfterImport(s, 'acme-chq', importId, file, { ...ctx, roleOf: s === bookkeeper ? ctx.roleOf : () => 'owner' })).toEqual({ linked: 1, failed: 0, error: null });
+      return { importId: importId!, sideId: (await root.spaceFor('acme').getTransaction(id))!.transferId! };
+    };
+    // The bookkeeper's own import: the side is in the business, where they can read it.
+    const theirs = await importInto(bookkeeper, 'oct');
+    expect(await root.spaceFor('acme').getTransaction(theirs.sideId)).toMatchObject({ accountId: 'acme-sav', amountCents: 20000 });
+    // The owner's import, undone by the bookkeeper: its side goes with it.
+    const owners = await importInto(store, 'nov');
+    await bookkeeper.undoImport(owners.importId);
+    expect([await root.spaceFor('acme').getTransaction('nov'), await root.spaceFor('acme').getTransaction(owners.sideId)]).toEqual([null, null]);
+  });
+
+  it('links no transfer between the user’s own money and a business they only keep the books for', async () => {
+    const { root } = await setup({ transactions: [row('mine', 'chq', -50000)] });
+    await root.spaceFor('beta').putTransaction(row('fee', 'beta-chq', 50000));
+    await root.spaceFor('beta').putTransaction(row('refund', 'beta-chq', -800));
+    await root.spaceFor('beta').putTransaction(row('back', 'beta-chq', 800));
+    const store = merged(root, ['acme', 'beta'], { beta: 'editor' });
+    const accountsById = new Map((await latest<Account[]>(store.watchAccounts)).map((a) => [a.id, a]));
+    const categories = mergeCategories(await latest<Map<string, Category[]>>(store.watchCategoriesBySpace));
+    const businesses = [{ id: 'acme' }, { id: 'beta' }];
+    const mine = (await root.personal.getTransaction('mine'))!;
+    const fee = (await root.spaceFor('beta').getTransaction('fee'))!;
+    const refuse = 'Only one person’s money links as a transfer';
+    await expect(linkPair(store, { out: mine, in: fee, days: 0 }, accountsById, categories, businesses, { shared: true })).rejects.toThrow(refuse);
+    await expect(addOtherSide(store, mine, accountsById.get('beta-chq')!, accountsById, categories, businesses, { shared: true })).rejects.toThrow(refuse);
+    expect([(await root.personal.getTransaction('mine'))?.transferId, (await root.spaceFor('beta').getTransaction('fee'))?.transferId]).toEqual([undefined, undefined]);
+    // Inside the business, and between their own spaces, as before.
+    const [refund, back] = await Promise.all([root.spaceFor('beta').getTransaction('refund'), root.spaceFor('beta').getTransaction('back')]);
+    await linkPair(store, { out: refund!, in: back!, days: 0 }, accountsById, categories, businesses, { shared: true });
+    expect((await root.spaceFor('beta').getTransaction('refund'))?.transferId).toBe('back');
+    await linkPair(store, { out: mine, in: (await root.spaceFor('acme').getTransaction('sale'))!, days: 0 }, accountsById, categories, businesses, { shared: true });
+    expect((await root.personal.getTransaction('mine'))?.transferId).toBe('sale');
   });
 
   it('deletes a side and puts it back with its other side, in another space, relinked as it was', async () => {

@@ -1,24 +1,27 @@
 import { useIsFocused } from 'expo-router';
 import { useMemo, useRef, useState } from 'react';
-import { Pressable, StyleSheet, View } from 'react-native';
+import { Linking, Pressable, StyleSheet, View } from 'react-native';
 
 import { Spacing, type Theme } from '@/constants/theme';
-import { useFinance, useRules } from '@/data/finance';
+import { useFinance, useRulesOf } from '@/data/finance';
 import { undoRule } from '@/data/rule-actions';
-import { deleteTransaction, isCreatedSide, unlink } from '@/data/transfer-actions';
+import { addOtherSideEveryTime, deleteTransaction, isCreatedSide, unlink } from '@/data/transfer-actions';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useShortcuts } from '@/hooks/use-shortcuts';
 import { useTheme } from '@/hooks/use-theme';
+import { canAutoTransferTo, canTargetAccount } from '@/lib/auto-transfers';
 import { editedBalanceCents, editedBalanceToSave, editedBalanceUpdatedAt } from '@/lib/balances';
 import { normalizePattern, rulePatternFor } from '@/lib/categorize';
 import { addDays, addMonths, formatDay, formatMonth, monthKey, parseDate, todayISO } from '@/lib/dates';
 import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
-import { rowCurrency } from '@/lib/mirrors';
+import { isMirror, rowCurrency } from '@/lib/mirrors';
 import { centsToInput, formatMoney, parseUserMoney } from '@/lib/money';
 import { businessOf, categoryFitsOwner, categoryGroupsFor, ownerPatch, ruleId, rowsToRefile, ruleSide } from '@/lib/business';
+import { filedElsewhere, filingBusiness, learnsRules, moveTargets, ownerChoices, READ_ONLY_NOTE, rowEditable, sameMoneyRows } from '@/lib/members';
 import { isSplit, MAX_SPLITS, remainder, rowNeedsCategory, splitProblem } from '@/lib/splits';
 import { MAX_DESCRIPTION_LENGTH, MAX_NAME_LENGTH, MAX_NOTES_LENGTH, type Account, type Category, type CategoryGroup, type Split, type Transaction } from '@/lib/types';
 
+import { AutoTransfersSection, OtherSidePicker, reportEveryTime } from './auto-transfers';
 import { useSheetConfirm } from './confirm';
 import { ReceiptSection } from './receipt';
 import { Icon } from './icon';
@@ -96,14 +99,21 @@ export function CategoryPicker({
   onChange,
   allowNone = true,
   groups = GROUP_ORDER,
+  businessId,
 }: {
   value: string | null;
   onChange: (id: string | null) => void;
   allowNone?: boolean;
   groups?: CategoryGroup[];
+  /**
+   * Whose categories are offered (filingBusiness): a business's, or null for the user's own. A business shared with
+   * the user is filed with its owner's, and the user's own money never with those.
+   */
+  businessId: string | null;
 }) {
   const theme = useTheme();
-  const { categories } = useFinance();
+  const { categoriesOf } = useFinance();
+  const categories = useMemo(() => categoriesOf(businessId), [categoriesOf, businessId]);
   return (
     <View style={{ gap: Spacing.three }}>
       {allowNone ? (
@@ -205,22 +215,90 @@ interface TransactionEditorProps {
  * transaction's current values.
  */
 export function TransactionEditor(props: TransactionEditorProps) {
+  const { accountsById, roleOf } = useFinance();
   if (!props.visible) return null;
   // A business's copy of someone's own row: read-only, theirs to change.
   if (props.transaction?.source === 'mirror') return <MirrorSheet transaction={props.transaction} onClose={props.onClose} />;
+  // An accountant reads a business's money; only its owner or a bookkeeper changes it (firestore.rules). A row its
+  // owner filed to another of their businesses only they change (rowEditable).
+  if (props.transaction && !rowEditable(props.transaction, accountsById, roleOf)) {
+    return <TransactionDetails transaction={props.transaction} visible={props.visible} onClose={props.onClose} />;
+  }
   return <TransactionForm key={props.transaction?.id ?? 'new'} {...props} />;
 }
 
+/**
+ * A transaction shown, not edited: on a business's account shared with the user as its accountant, or one its owner
+ * filed to another of their businesses (filedElsewhere), which reads as that business, not the owner's own, even
+ * where the user can't open it.
+ */
+function TransactionDetails({ transaction: t, visible, onClose }: { transaction: Transaction; visible: boolean; onClose: () => void }) {
+  const { store, accountsById, categoriesById, businesses, roleOf } = useFinance();
+  const [error, setError] = useState<string | null>(null);
+  const account = accountsById.get(t.accountId);
+  const owner = businessOf(t, accountsById, businesses);
+  const elsewhere = filedElsewhere(t, account, roleOf);
+  const ownerName = businesses.find((b) => b.id === account?.businessId)?.ownerName || 'the owner';
+  const money = (cents: number) => formatMoney(cents, { currency: account?.currency });
+  const category = (id: string | null) => (id ? (categoriesById.get(id)?.name ?? 'Deleted category') : 'Uncategorized');
+  const lines: [string, string][] = [
+    ['Date', formatDay(t.date)],
+    ['Amount', money(t.amountCents)],
+    ['Account', account?.name ?? 'Unknown account'],
+    ['Belongs to', owner ? (businesses.find((b) => b.id === owner)?.name ?? 'A business') : elsewhere ? `Another of ${ownerName}’s businesses` : 'Personal'],
+    ...(isSplit(t) ? t.splits!.map((p, i): [string, string] => ['Part ' + (i + 1), money(p.amountCents) + ' · ' + category(p.categoryId)]) : [['Category', category(t.categoryId)] as [string, string]]),
+    ...(t.notes ? [['Notes', t.notes] as [string, string]] : []),
+  ];
+
+  // The accountant reads the business's receipts too (storage.rules), as MirrorSheet's "View receipt" does.
+  async function viewReceipt() {
+    if (!t.receiptId) return;
+    setError(null);
+    try {
+      const url = await store.receiptUrl(t.receiptId);
+      if (url) await Linking.openURL(url);
+      else setError('The receipt isn’t there any more.');
+    } catch {
+      setError('The receipt couldn’t be opened. Check your connection and try again.');
+    }
+  }
+
+  return (
+    <Sheet visible={visible} onClose={onClose} title={t.description} footer={<Button label="Close" onPress={onClose} />}>
+      {lines.map(([label, value]) => (
+        <View key={label} style={styles.detailRow}>
+          <ThemedText type="small" themeColor="textSecondary" style={{ width: 96 }}>
+            {label}
+          </ThemedText>
+          <ThemedText type="small" tabular style={{ flex: 1 }}>
+            {value}
+          </ThemedText>
+        </View>
+      ))}
+      {t.receiptId ? <Button size="sm" variant="ghost" label="View receipt" onPress={viewReceipt} style={{ alignSelf: 'flex-start', paddingHorizontal: 8 }} /> : null}
+      <InlineError message={error} />
+      <ThemedText type="caption">{elsewhere ? `Filed to another of ${ownerName}’s businesses: only they can change it.` : READ_ONLY_NOTE}</ThemedText>
+    </Sheet>
+  );
+}
+
 function TransactionForm({ visible, transaction, onClose, defaultAccountId, siblings = [] }: TransactionEditorProps) {
-  const { store, accounts, accountsById, categories, categoriesById, businesses } = useFinance();
-  const rules = useRules();
+  const { store, accounts: allAccounts, accountsById, categories, categoriesById, categoriesOf, businesses, roleOf, shared } = useFinance();
+  // The accounts the user may add a row to (not a business's shared with them as its accountant), or move this one
+  // to: within the business, for a bookkeeper; among the user's own, for their own money (moveTargets).
+  const from = transaction ? accountsById.get(transaction.accountId) : undefined;
+  const accounts = useMemo(() => moveTargets(allAccounts, from, roleOf), [allAccounts, from, roleOf]);
+  const rulesOf = useRulesOf();
   const undo = useUndo();
   const [confirmFooter, confirm] = useSheetConfirm();
   const [description, setDescription] = useState(transaction?.description ?? '');
   const [amount, setAmount] = useState(transaction ? centsToInput(transaction.amountCents) : '');
   const [direction, setDirection] = useState<'out' | 'in'>(transaction && transaction.amountCents > 0 ? 'in' : 'out');
   const [date, setDate] = useState(transaction?.date ?? todayISO());
-  const [accountId, setAccountId] = useState<string | null>(transaction?.accountId ?? defaultAccountId ?? accounts[0]?.id ?? null);
+  // The screen's account for a new row, unless it's one the user can't add to (an accountant's).
+  const [accountId, setAccountId] = useState<string | null>(
+    transaction?.accountId ?? (accounts.some((a) => a.id === defaultAccountId) ? defaultAccountId : undefined) ?? accounts[0]?.id ?? null
+  );
   const [categoryId, setCategoryId] = useState<string | null>(transaction?.categoryId ?? null);
   const [notes, setNotes] = useState(transaction?.notes ?? '');
   // Who the money belongs to, when the user picks it: '' personal, or a business. Null follows the account.
@@ -256,24 +334,38 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   const ownerOf = (t: Pick<Transaction, 'accountId' | 'businessId'>) => businessOf(t, accountsById, businesses) ?? '';
   const shownOwnerIn = (id: string) => ownerOf({ accountId: id, businessId: transaction?.accountId === id ? transaction?.businessId : undefined });
   const owner = pickedOwner ?? (accountId ? shownOwnerIn(accountId) : '');
-  // A category the new owner can't use goes (a business's meals on personal money would count nowhere).
-  const keepCategoryFor = (next: string) => {
-    if (!categoryFitsOwner(categoryId, next || null, categoriesById)) setCategoryId(null);
-    // Parts that follow the row's owner too.
-    setParts((ps) => ps && ps.map((p) => (p.owner === null && !categoryFitsOwner(p.categoryId, next || null, categoriesById) ? { ...p, categoryId: null } : p)));
+  // Whose the money can be, given the account's business and the user's role in it (ownerChoices).
+  const accountBusiness = businesses.find((b) => b.id === (accountId ? accountsById.get(accountId)?.businessId : undefined));
+  const choices = ownerChoices(accountBusiness, businesses, owner);
+  // Whose categories and rules file money of this owner on this account: never another person's (filingBusiness).
+  const filingFor = (o: string, account = accountId) => filingBusiness(o, account ? accountsById.get(account) : undefined, roleOf);
+  const filing = filingFor(owner);
+  // Remember is offered only where a rule may be learned (learnsRules): not from a business owner's own money on its
+  // account, where the user keeps the books.
+  const learning = categoryChanged && learnsRules(owner, accountId ? accountsById.get(accountId) : undefined, roleOf);
+  // A category the new owner can't use goes (a business's meals on personal money would count nowhere), and so does
+  // one not among those their money is filed with (filingBusiness): another person's, which theirs can't count, and
+  // which the picker wouldn't show.
+  const keepCategoryFor = (next: string, account: string | null) => {
+    const keeps = (id: string | null, o: string) => !id || categoriesOf(filingFor(o, account)).some((c) => c.id === id);
+    if (!categoryFitsOwner(categoryId, next || null, categoriesById) || !keeps(categoryId, next)) setCategoryId(null);
+    // Parts that follow the row's owner too, and any part whose filing moves with the account.
+    setParts((ps) => ps && ps.map((p) => ((p.owner === null && !categoryFitsOwner(p.categoryId, next || null, categoriesById)) || !keeps(p.categoryId, p.owner ?? next) ? { ...p, categoryId: null } : p)));
   };
   const pickOwner = (next: string) => {
     setPickedOwner(next);
-    keepCategoryFor(next);
+    keepCategoryFor(next, accountId);
   };
   const pickAccount = (id: string) => {
     setAccountId(id);
-    keepCategoryFor(pickedOwner ?? shownOwnerIn(id));
+    keepCategoryFor(pickedOwner ?? shownOwnerIn(id), id);
   };
   const matching = useMemo(() => {
-    if (!transaction || !categoryChanged || !remember || cleanPattern.length < 3) return [];
-    return rowsToRefile(siblings, transaction, cleanPattern, owner || null, accountsById, businesses);
-  }, [categoryChanged, remember, cleanPattern, siblings, transaction, accountsById, businesses, owner]);
+    if (!transaction || !learning || !remember || cleanPattern.length < 3) return [];
+    // Only the same person's money, on rows the user may change (sameMoneyRows).
+    const candidates = sameMoneyRows(siblings, accountId ? accountsById.get(accountId) : undefined, accountsById, roleOf);
+    return rowsToRefile(candidates, transaction, cleanPattern, owner || null, accountsById, businesses);
+  }, [learning, remember, cleanPattern, siblings, transaction, accountsById, businesses, owner, accountId, roleOf]);
 
   async function save() {
     if (savingNow.current) return;
@@ -309,13 +401,13 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
           ...ownerPatch(transaction, accountId, owner || null, accountsById, businesses),
           ...splitPatch,
         });
-        if (categoryChanged && remember && cleanPattern.length >= 3) {
+        if (learning && remember && cleanPattern.length >= 3) {
           // Saved for the side its category is on, next to the other side's rule for this merchant; with a business's
-          // money, in its space (shared businesses).
+          // money, in its space (shared businesses), and the rule it replaces is found among the same person's.
           const side = ruleSide(categoryId!, categoriesById);
-          const replaced = rules.find((r) => r.id === ruleId(cleanPattern, side));
+          const replaced = rulesOf(filing).find((r) => r.id === ruleId(cleanPattern, side));
           const refiled = matching.map((t) => ({ id: t.id, categoryId: t.categoryId }));
-          await store.saveRule(cleanPattern, categoryId!, side, owner || null);
+          await store.saveRule(cleanPattern, categoryId!, side, filing);
           if (refiled.length) await store.recategorize(refiled.map((t) => t.id), categoryId);
           const name = categoriesById.get(categoryId!)?.name ?? 'that category';
           // The edit itself stays; Undo takes back the rule and what it re-filed.
@@ -323,7 +415,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
             message: refiled.length
               ? `Remembered ${cleanPattern} as ${name}, and filed ${refiled.length} more like it`
               : `Remembered ${cleanPattern} as ${name}`,
-            undo: () => undoRule(store, cleanPattern, side, replaced, refiled, owner || null),
+            undo: () => undoRule(store, cleanPattern, side, replaced, refiled, filing),
           });
         }
       } else {
@@ -394,6 +486,41 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
     }
   }
 
+  /**
+   * "Moved to another of my accounts": the other side added there and linked, as the Transfers review's "Add the other
+   * side" does, for any row, not only those the review lists (looksLikeOwnTransfer): a TFSA deposit paid as a
+   * pre-authorized debit to the institution reads like a bill. Where it may go is as there (canTargetAccount), and
+   * "Do this every time" only where an auto-transfer may fill (canAutoTransferTo).
+   */
+  const sideTargets = useMemo(() => (from ? allAccounts.filter((a) => canTargetAccount(from, a, roleOf)) : []), [allAccounts, from, roleOf]);
+  const offersSide =
+    !!transaction &&
+    !transaction.transferId &&
+    !transaction.notTransfer &&
+    !isSplit(transaction) &&
+    !parts &&
+    transaction.amountCents !== 0 &&
+    transaction.source !== 'transfer' &&
+    !isMirror(transaction) &&
+    sideTargets.length > 0;
+  const [sidePicking, setSidePicking] = useState(false);
+  const [addingSide, setAddingSide] = useState(false);
+
+  async function addSide(target: Account, pattern: string | null) {
+    if (!transaction || !from) return;
+    setAddingSide(true);
+    setError(null);
+    try {
+      const done = await addOtherSideEveryTime(store, transaction, target, pattern, { accountsById, categories, businesses, roleOf, shared });
+      onClose();
+      if (pattern && done) reportEveryTime(undo, transaction, from.name, target.name, pattern, done);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Couldn’t add the other side.');
+    } finally {
+      setAddingSide(false);
+    }
+  }
+
   async function suggestTransferAgain() {
     if (!transaction) return;
     await store.updateTransaction(transaction.id, { notTransfer: false });
@@ -458,20 +585,13 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
       {accounts.length > 1 || !transaction ? (
         <ChipGroup label="Account" options={accounts.map((a) => ({ value: a.id, label: a.name }))} value={accountId} onChange={pickAccount} />
       ) : null}
-      {businesses.length ? (
-        <ChipGroup
-          label="Belongs to"
-          options={[{ value: '', label: 'Personal' }, ...businesses.map((b) => ({ value: b.id, label: b.name }))]}
-          value={owner}
-          onChange={pickOwner}
-        />
-      ) : null}
+      {businesses.length ? <ChipGroup label="Belongs to" options={choices} value={owner} onChange={pickOwner} /> : null}
       {parts ? (
-        <SplitParts parts={parts} onChange={setParts} rowOwner={owner} totalCents={parseUserMoney(amount) ?? 0} onUnsplit={() => setParts(null)} />
+        <SplitParts parts={parts} onChange={setParts} rowOwner={owner} choices={choices} filingFor={filingFor} totalCents={parseUserMoney(amount) ?? 0} onUnsplit={() => setParts(null)} />
       ) : (
       <View style={{ gap: 6 }}>
         <ThemedText type="smallBold">Category</ThemedText>
-        <CategoryPicker value={categoryId} onChange={setCategoryId} groups={categoryGroupsFor(owner || null)} />
+        <CategoryPicker value={categoryId} onChange={setCategoryId} groups={categoryGroupsFor(owner || null)} businessId={filing} />
         {/* A linked transfer is one movement of money; it isn't split. */}
         {transaction && !transaction.transferId ? (
           <Button
@@ -484,7 +604,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
         ) : null}
       </View>
       )}
-      {categoryChanged ? (
+      {learning ? (
         <View style={styles.rememberBox}>
           <ChipGroup
             multiple
@@ -532,6 +652,36 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
           <Button size="sm" label="Unlink" onPress={unlinkTransfer} style={{ alignSelf: 'flex-start' }} />
         </View>
       ) : null}
+      {offersSide && from ? (
+        <View style={styles.rememberBox}>
+          {sidePicking ? (
+            <OtherSidePicker
+              t={transaction}
+              sourceName={from.name}
+              targets={sideTargets}
+              remembers={(a) => canAutoTransferTo(from, a, roleOf)}
+              busy={addingSide}
+              onAdd={(target, pattern) => void addSide(target, pattern)}
+              onCancel={() => setSidePicking(false)}
+            />
+          ) : (
+            <>
+              {/* The stored row's side is added, and the sheet closes: edits made here first would be lost. */}
+              <ThemedText type="small" themeColor="textSecondary">
+                Money {transaction.amountCents < 0 ? 'to' : 'from'} another account you track here, like a TFSA deposit? Add its other side
+                there and link the two{dirty ? ', once you’ve saved or cancelled your changes.' : '.'}
+              </ThemedText>
+              <Button
+                size="sm"
+                label={transaction.amountCents < 0 ? 'Moved to another of my accounts…' : 'Moved from another of my accounts…'}
+                disabled={dirty}
+                onPress={() => setSidePicking(true)}
+                style={{ alignSelf: 'flex-start' }}
+              />
+            </>
+          )}
+        </View>
+      ) : null}
       {transaction?.notTransfer ? (
         <View style={styles.rememberBox}>
           <ThemedText type="small" themeColor="textSecondary">
@@ -567,8 +717,26 @@ function toSplits(parts: PartDraft[], direction: 'out' | 'in'): Split[] {
 }
 
 /** A row's parts, each with an amount, a category and (with a business) whose money it is. */
-function SplitParts({ parts, onChange, rowOwner, totalCents, onUnsplit }: { parts: PartDraft[]; onChange: (parts: PartDraft[]) => void; rowOwner: string; totalCents: number; onUnsplit: () => void }) {
-  const { categoriesById, businesses } = useFinance();
+function SplitParts({
+  parts,
+  onChange,
+  rowOwner,
+  choices,
+  filingFor,
+  totalCents,
+  onUnsplit,
+}: {
+  parts: PartDraft[];
+  onChange: (parts: PartDraft[]) => void;
+  rowOwner: string;
+  /** Whose a part can be, as for the row (ownerChoices). */
+  choices: { value: string; label: string }[];
+  /** Whose categories file a part of this owner (filingBusiness, on the row's account). */
+  filingFor: (owner: string) => string | null;
+  totalCents: number;
+  onUnsplit: () => void;
+}) {
+  const { categoriesById, categoriesOf, businesses } = useFinance();
   const left = remainder(parts.map((p) => ({ amountCents: parseUserMoney(p.amount) ?? 0 })), totalCents);
   const update = (i: number, patch: Partial<PartDraft>) => onChange(parts.map((p, j) => (j === i ? { ...p, ...patch } : p)));
   return (
@@ -587,16 +755,23 @@ function SplitParts({ parts, onChange, rowOwner, totalCents, onUnsplit }: { part
             {businesses.length ? (
               <ChipGroup
                 label="Belongs to"
-                options={[{ value: 'row', label: 'Same as the row' }, { value: '', label: 'Personal' }, ...businesses.map((b) => ({ value: b.id, label: b.name }))]}
+                options={[
+                  { value: 'row', label: 'Same as the row' },
+                  ...choices,
+                  // A part's own owner stays shown, even where it couldn't be picked now.
+                  ...(p.owner && !choices.some((c) => c.value === p.owner) ? businesses.filter((b) => b.id === p.owner).map((b) => ({ value: b.id, label: b.name })) : []),
+                ]}
                 value={p.owner ?? 'row'}
                 onChange={(v) => {
                   const owner = v === 'row' ? null : v;
-                  // A category the part's new owner can't use goes, as for the whole row.
-                  update(i, { owner, ...(!categoryFitsOwner(p.categoryId, (owner ?? rowOwner) || null, categoriesById) && { categoryId: null }) });
+                  // A category the part's new owner can't use goes, or one not among theirs, as for the whole row.
+                  const next = owner ?? rowOwner;
+                  const keeps = !p.categoryId || (categoryFitsOwner(p.categoryId, next || null, categoriesById) && categoriesOf(filingFor(next)).some((c) => c.id === p.categoryId));
+                  update(i, { owner, ...(!keeps && { categoryId: null }) });
                 }}
               />
             ) : null}
-            <CategoryPicker value={p.categoryId} onChange={(categoryId) => update(i, { categoryId })} groups={categoryGroupsFor(partOwner || null)} />
+            <CategoryPicker value={p.categoryId} onChange={(categoryId) => update(i, { categoryId })} groups={categoryGroupsFor(partOwner || null)} businessId={filingFor(partOwner)} />
           </View>
         );
       })}
@@ -635,7 +810,11 @@ export function AccountEditor(props: AccountEditorProps) {
 }
 
 function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: AccountEditorProps) {
-  const { store, businesses, shared } = useFinance();
+  const { store, businesses, shared, roleOf } = useFinance();
+  // Moving an account into a business needs its owner or a bookkeeper; out of one, its owner (the moveAccount function).
+  const inBusiness = account?.businessId && businesses.some((b) => b.id === account.businessId) ? account.businessId : null;
+  const canMove = !inBusiness || roleOf(inBusiness) === 'owner';
+  const movable = businesses.filter((b) => b.role === 'owner' || b.role === 'editor');
   const [confirmFooter, confirm] = useSheetConfirm();
   const [name, setName] = useState(account?.name ?? '');
   const [institution, setInstitution] = useState(account?.institution ?? '');
@@ -649,9 +828,13 @@ function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: Ac
   const [balance, setBalance] = useState(account ? centsToInput(shownCents) : '');
   const [balanceNegative, setBalanceNegative] = useState(shownCents < 0);
   const [balanceTouched, setBalanceTouched] = useState(false);
+  // The day the balance is as of: today's at first. Picking an earlier one (a statement's opening balance) makes
+  // every transaction after it count on top, however late it's imported.
+  const today = todayISO();
+  const [asOf, setAsOf] = useState(today);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const draft = JSON.stringify([name, institution, businessId, type, currency, balance, balanceNegative]);
+  const draft = JSON.stringify([name, institution, businessId, type, currency, balance, balanceNegative, asOf]);
   const [opened] = useState(draft);
 
   const liability = isLiability({ type });
@@ -660,6 +843,12 @@ function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: Ac
     if (!name.trim()) return setError('Give the account a name.');
     const cents = balance.trim() ? parseUserMoney(balance) : 0;
     if (cents == null) return setError('Balance should be a number, like 1250.00.');
+    // A day other than today: parsed, never later than today, and with the balance typed for it (the one shown is today's).
+    const day = asOf === today ? today : parseDate(asOf, 'YMD');
+    if (!day) return setError('Pick the day the balance is from (YYYY-MM-DD).');
+    if (day > today) return setError('The balance’s day can’t be after today.');
+    const pastDay = day !== today;
+    if (pastDay && !balanceTouched) return setError(`Type the balance as it was at the end of ${formatDay(day)}.`);
     const balanceCents = editedBalanceToSave(account, editedBalanceCents(cents, balanceNegative), balanceTouched);
     // Shared businesses: another owner means another space, and the account moves there with all its money.
     const before = account?.businessId && businesses.some((b) => b.id === account.businessId) ? account.businessId : '';
@@ -681,7 +870,7 @@ function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: Ac
         type,
         currency,
         balanceCents,
-        balanceUpdatedAt: editedBalanceUpdatedAt(account, balanceCents, !!balance.trim(), Date.now(), balanceTouched, shownCents),
+        balanceUpdatedAt: editedBalanceUpdatedAt(account, balanceCents, !!balance.trim(), Date.now(), balanceTouched, shownCents, pastDay ? day : undefined),
         businessId: businessId || null,
       });
       onSaved?.(id, type);
@@ -724,16 +913,22 @@ function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: Ac
         value={currency}
         onChange={setCurrency}
       />
-      {businesses.length ? (
+      {businesses.length && canMove ? (
         <ChipGroup
           label="Belongs to"
-          options={[{ value: '', label: 'Personal' }, ...businesses.map((b) => ({ value: b.id, label: b.name }))]}
+          options={[{ value: '', label: 'Personal' }, ...movable.map((b) => ({ value: b.id, label: b.name }))]}
           value={businessId}
           onChange={setBusinessId}
         />
+      ) : inBusiness ? (
+        <ThemedText type="small" themeColor="textSecondary">
+          Belongs to {businesses.find((b) => b.id === inBusiness)?.name}. Only its owner can move it out.
+        </ThemedText>
       ) : null}
       <TextField
-        label={liability ? (balanceNegative ? 'Amount in credit' : 'Amount owed') : 'Current balance'}
+        label={
+          liability ? (balanceNegative ? 'Amount in credit' : 'Amount owed') : asOf === today ? 'Current balance' : 'Balance'
+        }
         prefix="$"
         value={balance}
         onChangeText={(text) => {
@@ -742,7 +937,7 @@ function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: Ac
         }}
         inputMode="decimal"
         placeholder="0.00"
-        hint="Update this whenever you check your bank. Automatic balances come with bank linking."
+        hint="Set it once: transactions you import after its day are added to it."
       />
       <ChipGroup
         multiple
@@ -753,11 +948,19 @@ function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: Ac
           setBalanceTouched(true);
         }}
       />
+      <View style={{ gap: Spacing.two }}>
+        <DateField label="As of the end of" value={asOf} onChange={setAsOf} onSubmit={save} />
+        <ChipGroup options={[{ value: 'today', label: 'Today' }]} value={asOf === today ? 'today' : null} onChange={() => setAsOf(today)} />
+        <ThemedText type="small" themeColor="textSecondary">
+          From a statement? Type its opening balance and pick the day before its first day: everything you import from then on counts.
+        </ThemedText>
+      </View>
       {currency === 'USD' ? (
         <ThemedText type="small" themeColor="textSecondary">
           USD accounts are tracked separately and don’t count toward your CAD budget (no currency conversion yet).
         </ThemedText>
       ) : null}
+      {account ? <AutoTransfersSection accountId={account.id} /> : null}
       <InlineError message={error} />
     </Sheet>
   );
@@ -810,6 +1013,7 @@ export function CategorySpendRow({ category, spentCents, onPress }: { category: 
 }
 
 const styles = StyleSheet.create({
+  detailRow: { flexDirection: 'row', gap: Spacing.two, alignItems: 'flex-start' },
   flex: { flex: 1 },
   monthSwitcher: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, flexWrap: 'wrap' },
   monthLabel: { minWidth: 130, textAlign: 'center' },

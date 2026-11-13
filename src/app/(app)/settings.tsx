@@ -1,11 +1,12 @@
 import { router } from 'expo-router';
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
 import { useConfirm, useSheetConfirm } from '@/components/confirm';
 import { groupColor, isLiability } from '@/components/finance';
 import { Icon } from '@/components/icon';
 import { InvoiceSyncCard } from '@/components/invoices';
+import { InvitationsCard, MembersSheet } from '@/components/members';
 import { InstallCard } from '@/components/pwa';
 import { saveJson } from '@/components/save-csv';
 import { ThemedText } from '@/components/themed-text';
@@ -14,7 +15,7 @@ import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen, Sheet, Te
 import { Spacing } from '@/constants/theme';
 import { authErrorMessage, useAuth } from '@/data/auth';
 import { addBusiness, deleteBusiness, saveRegistration, updateBusiness, useMigrationRunning } from '@/data/business-actions';
-import { useFinance, useRuleCopies, useRules } from '@/data/finance';
+import { useFinance, useRuleCopies, useRulesOf } from '@/data/finance';
 import { useTheme } from '@/hooks/use-theme';
 import { ruleSide } from '@/lib/business';
 import { todayISO, toISODate } from '@/lib/dates';
@@ -22,21 +23,26 @@ import { BUSINESS_CATEGORIES, GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import { defaultHstFor, QUICK_RATE_PERMILLE } from '@/lib/hst';
 import { OPEN_QUESTIONS } from '@/lib/open-questions';
+import { accessLabel } from '@/lib/members';
 import { DEFAULT_TAX_SET_ASIDE_PERCENT, setAsidePercent } from '@/lib/tax-reserve';
-import { MAX_BUSINESSES, MAX_NAME_LENGTH, ownNamesProblem, type Business, type Category, type CategoryGroup, type HstRegistration, type HstTreatment, type Role, type Rule } from '@/lib/types';
+import { MAX_BUSINESSES, MAX_NAME_LENGTH, ownNamesProblem, type Business, type BusinessAccess, type Category, type CategoryGroup, type HstRegistration, type HstTreatment, type Rule } from '@/lib/types';
 
 export default function SettingsScreen() {
   const { mode, signOut } = useAuth();
   const { profile, businesses } = useFinance();
+  // GST/HST registration, the tax set-aside and invoice sync are an owner's: a business shared with the user is
+  // someone else's to set up.
+  const owns = businesses.some((b) => b.role === 'owner');
 
   return (
     <Screen title="Settings">
       <ProfileCard key={`${profile?.displayName ?? ''}|${(profile?.ownNames ?? []).join('|')}`} />
 
+      <InvitationsCard />
       <BusinessesCard />
-      {businesses.length ? <HstCard key={JSON.stringify(profile?.hst ?? null)} /> : null}
-      {businesses.length ? <TaxSetAsideCard key={`${profile?.taxSetAsidePercent ?? ''}|${profile?.taxSavingsAccountId ?? ''}`} /> : null}
-      {businesses.length ? <InvoiceSyncCard /> : null}
+      {owns ? <HstCard key={JSON.stringify(profile?.hst ?? null)} /> : null}
+      {owns ? <TaxSetAsideCard key={`${profile?.taxSetAsidePercent ?? ''}|${profile?.taxSavingsAccountId ?? ''}`} /> : null}
+      {owns ? <InvoiceSyncCard /> : null}
       <CategoriesCard />
       <RulesCard />
       <OpenQuestionsCard />
@@ -93,8 +99,6 @@ function ProfileCard() {
 
 const splitNames = (s: string) => s.split(',').map((n) => n.trim()).filter(Boolean);
 
-const ROLE_LABELS: Record<Role, string> = { owner: 'Owner', editor: 'Bookkeeper', viewer: 'Accountant' };
-
 /**
  * A sole proprietor's businesses: their accounts and money stay out of the household budget. On layout 2 each is a
  * space of its own (shared businesses); in legacy mode they're in the profile, with the offer to move them.
@@ -103,6 +107,9 @@ function BusinessesCard() {
   const finance = useFinance();
   const { accounts, categories, businesses, shared } = finance;
   const [editing, setEditing] = useState<Business | 'new' | null>(null);
+  // The business whose people are shown (MembersSheet): its ID, so the sheet follows the business as it changes.
+  const [people, setPeople] = useState<string | null>(null);
+  const peopleOf: BusinessAccess | undefined = businesses.find((b) => b.id === people);
   const owned = businesses.filter((b) => b.role === 'owner');
 
   return (
@@ -114,24 +121,29 @@ function BusinessesCard() {
         Its money stays out of your personal budget and is filed on the lines of the CRA’s T2125 form.
       </ThemedText>
       {!shared && businesses.length ? <MoveToSharedBusinesses /> : null}
+      {finance.profile?.layout === 2 && finance.profile.businesses?.length ? <FinishTheMove /> : null}
       {businesses.map((b, i) => (
         <View key={b.id}>
           {i > 0 ? <Divider /> : null}
-          <Pressable
-            onPress={() => b.role === 'owner' && setEditing(b)}
-            disabled={b.role !== 'owner'}
-            accessibilityRole="button"
-            accessibilityLabel={`Edit ${b.name}`}
-            style={styles.businessRow}>
-            <View style={{ flex: 1, minWidth: 0 }}>
+          <View style={styles.businessRow}>
+            <Pressable
+              onPress={() => b.role === 'owner' && setEditing(b)}
+              disabled={b.role !== 'owner'}
+              accessibilityRole="button"
+              accessibilityLabel={`Edit ${b.name}`}
+              style={styles.businessName}>
               <ThemedText numberOfLines={1}>{b.name}</ThemedText>
               <ThemedText type="small" themeColor="textSecondary">
-                {shared ? `${b.shared ? `Shared by ${b.ownerName} · ${ROLE_LABELS[b.role]}` : ROLE_LABELS.owner} · ` : ''}
+                {shared ? `${accessLabel(b)} · ` : ''}
                 {accounts.filter((a) => a.businessId === b.id).length} account
                 {accounts.filter((a) => a.businessId === b.id).length === 1 ? '' : 's'}
+                {shared && b.members && Object.keys(b.members).length > 1 ? ` · ${Object.keys(b.members).length} people` : ''}
               </ThemedText>
-            </View>
-          </Pressable>
+            </Pressable>
+            {shared ? (
+              <Button size="sm" icon="person" label={b.role === 'owner' ? 'People' : 'Who’s in it'} onPress={() => setPeople(b.id)} accessibilityLabel={`People in ${b.name}`} />
+            ) : null}
+          </View>
         </View>
       ))}
       <BusinessEditor
@@ -146,6 +158,7 @@ function BusinessesCard() {
         }}
         onDelete={(b) => deleteBusiness(finance, b.id, accounts)}
       />
+      {peopleOf ? <MembersSheet business={peopleOf} visible onClose={() => setPeople(null)} /> : null}
     </Card>
   );
 }
@@ -192,6 +205,65 @@ function MoveToSharedBusinesses() {
       {migration?.state === 'failed' ? <InlineError message={migration.error ?? 'The last try didn’t finish. Nothing was lost: try again.'} /> : null}
       <InlineError message={error} />
       <Button size="sm" label={running ? 'Moving…' : 'Move to shared businesses'} loading={running} disabled={running} onPress={start} style={{ alignSelf: 'flex-start' }} />
+      {confirmDialog}
+    </View>
+  );
+}
+
+/**
+ * After the move, while its old copies are still in the user's own space (the profile keeps `businesses` until
+ * cleanupLegacyBusinessData deletes them): the two ways to finish it. Clearing them once the numbers match, which
+ * can't be undone, so it asks first; or moving back (rollbackSharedBusinesses) if they don't. Both are the server's:
+ * the app shows what it answers, including why a move back is refused (people still in a business, or one joined).
+ */
+function FinishTheMove() {
+  const { mode } = useAuth();
+  const { sharing } = useFinance();
+  const [confirmDialog, confirm] = useConfirm();
+  const [busy, setBusy] = useState<'clear' | 'back' | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  if (mode === 'demo') return null;
+
+  async function run(kind: 'clear' | 'back') {
+    const ok = await confirm(
+      kind === 'clear'
+        ? {
+            title: 'Clear the old copies?',
+            message:
+              'Only once the Business tab’s totals and GST/HST returns match what you noted before the move. This deletes the copies the move left behind, and can’t be undone: after it, moving back starts from your shared businesses as they are.',
+            confirmLabel: 'Clear them',
+            destructive: true,
+          }
+        : {
+            title: 'Move back?',
+            message:
+              'Your businesses go back to how they were before the move, with any changes made since. Anyone you let in has to be removed first, and you leave businesses shared with you.',
+            confirmLabel: 'Move back',
+          }
+    );
+    if (!ok) return;
+    setError(null);
+    setBusy(kind);
+    try {
+      await (kind === 'clear' ? sharing.cleanupLegacy() : sharing.rollback());
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'That didn’t finish. Try again.');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <View style={{ gap: Spacing.two }}>
+      <Badge status="info" label="Check your numbers, then finish the move" />
+      <ThemedText type="small" themeColor="textSecondary">
+        Compare the Business tab’s totals and GST/HST returns with what you noted before the move. If they match, clear the old copies. If they don’t, move back.
+      </ThemedText>
+      <InlineError message={error} />
+      <View style={styles.inline}>
+        <Button size="sm" label={busy === 'clear' ? 'Clearing…' : 'Clear old copies'} loading={busy === 'clear'} disabled={!!busy} onPress={() => run('clear')} />
+        <Button size="sm" variant="secondary" label={busy === 'back' ? 'Moving back…' : 'Move back'} loading={busy === 'back'} disabled={!!busy} onPress={() => run('back')} />
+      </View>
       {confirmDialog}
     </View>
   );
@@ -316,7 +388,8 @@ function HstCard() {
  * and the account it's kept in (an asset in CAD, as the amounts are).
  */
 function TaxSetAsideCard() {
-  const { profile, accounts, store } = useFinance();
+  // The user's own accounts only (ownAccounts): a business shared with them is someone else's money.
+  const { profile, ownAccounts: accounts, store } = useFinance();
   const storedPercent = setAsidePercent(profile?.taxSetAsidePercent);
   const storedAccount = profile?.taxSavingsAccountId ?? null;
   const [percent, setPercent] = useState(String(storedPercent));
@@ -444,8 +517,17 @@ function BusinessForm({ business, visible, shared, onClose, onSave, onDelete }: 
 
 function CategoriesCard() {
   const theme = useTheme();
-  const { categories, store } = useFinance();
+  const { categories: all, categoriesOf, store, shared, businesses } = useFinance();
   const [editing, setEditing] = useState<Category | 'new' | null>(null);
+  // A business category's definition (its T2125 line) is its owner's: someone who owns no business sees those of the
+  // businesses shared with them, and can't change them (firestore.rules).
+  const lockBusiness = shared && businesses.length > 0 && !businesses.some((b) => b.role === 'owner');
+  // The user's own (categoriesOf(null)), then the business categories only a business shared with them has, which
+  // show but can't be changed here: a save would write a copy into the user's own businesses, not change its owner's.
+  const own = useMemo(() => categoriesOf(null), [categoriesOf]);
+  const ownIds = useMemo(() => new Set(own.map((c) => c.id)), [own]);
+  const categories = useMemo(() => [...own, ...all.filter((c) => c.group === 'business' && !ownIds.has(c.id))].sort((a, b) => a.order - b.order), [own, ownIds, all]);
+  const locked = (c: Category) => c.group === 'business' && (lockBusiness || !ownIds.has(c.id));
 
   return (
     <Card title="Categories" action={<Button size="sm" icon="add" label="Add" onPress={() => setEditing('new')} />}>
@@ -458,11 +540,15 @@ function CategoriesCard() {
         return (
           <View key={g} style={{ gap: 4 }}>
             <ThemedText type="label">{GROUP_LABELS[g]}</ThemedText>
+            {g === 'business' && list.some(locked) ? (
+              <ThemedText type="caption">Each business’s owner defines its categories.</ThemedText>
+            ) : null}
             <View style={styles.categoryWrap}>
               {list.map((c) => (
                 <Pressable
                   key={c.id}
                   onPress={() => setEditing(c)}
+                  disabled={locked(c)}
                   hitSlop={CATEGORY_CHIP_SLOP}
                   accessibilityRole="button"
                   accessibilityLabel={`Edit ${c.name}`}
@@ -470,7 +556,7 @@ function CategoriesCard() {
                   <TouchSlop slop={CATEGORY_CHIP_SLOP} />
                   <View style={[styles.dot, { backgroundColor: groupColor(theme, g) }]} />
                   <ThemedText type="small">{c.name}</ThemedText>
-                  <Icon name="edit" size={12} color={theme.textMuted} />
+                  {locked(c) ? null : <Icon name="edit" size={12} color={theme.textMuted} />}
                 </Pressable>
               ))}
             </View>
@@ -481,6 +567,7 @@ function CategoriesCard() {
         category={editing === 'new' ? null : editing}
         visible={editing !== null}
         nextOrder={categories.length}
+        groups={lockBusiness ? GROUP_ORDER.filter((g) => g !== 'business') : GROUP_ORDER}
         onClose={() => setEditing(null)}
         onDelete={(c) => store.deleteCategory(c.id)}
       />
@@ -492,6 +579,8 @@ interface CategoryEditorProps {
   category: Category | null;
   visible: boolean;
   nextOrder: number;
+  /** The groups a category can be put in. */
+  groups: CategoryGroup[];
   onClose: () => void;
   onDelete: (c: Category) => Promise<void>;
 }
@@ -518,7 +607,7 @@ const HST_TREATMENTS: { value: HstTreatment; label: string; hint: string }[] = [
   },
 ];
 
-function CategoryForm({ category, visible, nextOrder, onClose, onDelete }: CategoryEditorProps) {
+function CategoryForm({ category, visible, nextOrder, groups, onClose, onDelete }: CategoryEditorProps) {
   const { store } = useFinance();
   const [confirmFooter, confirm] = useSheetConfirm();
   const [name, setName] = useState(category?.name ?? '');
@@ -588,7 +677,7 @@ function CategoryForm({ category, visible, nextOrder, onClose, onDelete }: Categ
         )
       }>
       <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Pet care" autoFocus maxLength={MAX_NAME_LENGTH} />
-      <ChipGroup label="Group" options={GROUP_ORDER.map((g) => ({ value: g, label: GROUP_LABELS[g] }))} value={group} onChange={setGroup} />
+      <ChipGroup label="Group" options={groups.map((g) => ({ value: g, label: GROUP_LABELS[g] }))} value={group} onChange={setGroup} />
       {group === 'business' ? (
         <>
           <ChipGroup
@@ -614,15 +703,19 @@ function CategoryForm({ category, visible, nextOrder, onClose, onDelete }: Categ
 }
 
 function RulesCard() {
-  const { categoriesById, store } = useFinance();
-  const rules = useRules();
+  const { categoriesById, store, roleOf } = useFinance();
+  const rulesOf = useRulesOf();
   const copiesOf = useRuleCopies();
   const undo = useUndo();
-  const sorted = [...rules].sort((a, b) => a.pattern.localeCompare(b.pattern));
+  // The user's own rules: their personal ones and those of the businesses they own, the only ones the store deletes.
+  // A business shared with them keeps its rules (its owner's), which an accountant can't delete and a bookkeeper
+  // shouldn't from here, where one row stands for every copy of a rule ID.
+  const ownCopiesOf = (id: string) => copiesOf(id).filter(({ businessId }) => businessId === null || roleOf(businessId) === 'owner');
+  const sorted = [...rulesOf(null)].sort((a, b) => a.pattern.localeCompare(b.pattern));
   // One tap deletes; Undo saves it again, on the side its category is on (as the editor saved it), in each space
   // it was deleted from.
   const remove = (r: Rule) => {
-    const copies = copiesOf(r.id);
+    const copies = ownCopiesOf(r.id);
     store.deleteRule(r.id).catch(() => undefined);
     undo({
       message: `Deleted the rule for ${r.pattern}`,
@@ -721,9 +814,11 @@ function YourDataCard() {
 /** Deleting everything can't be undone, so it's a dialog: the word typed out, and the password (or Google) again. */
 function DeleteMyDataSheet({ onClose }: { onClose: () => void }) {
   const { mode, user, reauthWith, deleteMyData } = useAuth();
-  // The businesses the user owns in spaces of their own go too (deleteMyData): named, so it's not a surprise.
+  // The businesses the user owns in spaces of their own go too (deleteMyData), and they leave those shared with them:
+  // named, so it's not a surprise.
   const { businesses, shared } = useFinance();
   const owned = businesses.filter((b) => b.role === 'owner');
+  const joined = businesses.filter((b) => b.role !== 'owner');
   const [typed, setTyped] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
@@ -758,7 +853,7 @@ function DeleteMyDataSheet({ onClose }: { onClose: () => void }) {
       <ThemedText themeColor="textSecondary">
         {demo
           ? 'This deletes the sample data and your changes to it from this browser, and leaves the demo. It can’t be undone.'
-          : `This deletes your account${user?.email ? ` (${user.email})` : ''} and everything stored for it: settings, accounts, transactions, categories, rules, imports, receipts and their files, the receipt log, and synced invoices and payments.${shared && owned.length ? ` Your ${owned.length === 1 ? 'business' : 'businesses'} (${owned.map((b) => b.name).join(', ')}) ${owned.length === 1 ? 'is' : 'are'} deleted too, with everything in ${owned.length === 1 ? 'it' : 'them'}.` : ''} Your invoicing platform’s sync for it stops working. It can’t be undone, so download your data first if you want a copy.`}
+          : `This deletes your account${user?.email ? ` (${user.email})` : ''} and everything stored for it: settings, accounts, transactions, categories, rules, imports, receipts and their files, the receipt log, and synced invoices and payments.${shared && owned.length ? ` Your ${owned.length === 1 ? 'business' : 'businesses'} (${owned.map((b) => b.name).join(', ')}) ${owned.length === 1 ? 'is' : 'are'} deleted too, with everything in ${owned.length === 1 ? 'it' : 'them'}.` : ''}${joined.length ? ` You leave ${joined.map((b) => b.name).join(', ')}, shared with you: ${joined.length === 1 ? 'it stays its owner’s' : 'they stay their owners’'}.` : ''} Your invoicing platform’s sync for it stops working. It can’t be undone, so download your data first if you want a copy.`}
       </ThemedText>
       <TextField label={`Type ${DELETE_WORD} to confirm`} value={typed} onChangeText={setTyped} autoCapitalize="characters" autoCorrect={false} autoComplete="off" />
       {reauthWith === 'password' ? (
@@ -787,5 +882,6 @@ const styles = StyleSheet.create({
   categoryChip: { flexDirection: 'row', alignItems: 'center', gap: 6, minHeight: CATEGORY_CHIP_HEIGHT, paddingHorizontal: 10, borderRadius: 999, borderWidth: 1 },
   dot: { width: 8, height: 8, borderRadius: 4 },
   ruleRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, paddingVertical: 4 },
-  businessRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, paddingVertical: Spacing.two },
+  businessRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two },
+  businessName: { flex: 1, minWidth: 0, paddingVertical: Spacing.two },
 });

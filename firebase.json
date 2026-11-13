@@ -9,6 +9,8 @@
   "emulators": {
     "firestore": { "port": 8187, "websocketPort": 9157 },
     "storage": { "port": 9197 },
+    "auth": { "port": 9107 },
+    "functions": { "port": 5007 },
     "hub": { "port": 4407 },
     "logging": { "port": 4507 },
     "ui": { "enabled": false },

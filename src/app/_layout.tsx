@@ -57,6 +57,8 @@ function RootNavigator() {
       <Stack.Protected guard={!signedIn}>
         <Stack.Screen name="sign-in" />
       </Stack.Protected>
+      {/* An invitation's link: opened signed in or out (it signs in there), so it isn't guarded. Last, so it's never the anchor. */}
+      <Stack.Screen name="join" />
     </Stack>
   );
 }

@@ -36,8 +36,11 @@ export function editedBalanceUpdatedAt(
   typed: boolean,
   now: number,
   touched = true,
-  shownCents: number = account?.balanceCents ?? 0
+  shownCents: number = account?.balanceCents ?? 0,
+  asOf?: string
 ): number | null {
+  // A day picked for the balance ("Balance on"): it's entered as of the end of that day, whatever else changed.
+  if (asOf && (account || typed)) return balanceAt(asOf, now);
   if (!account) return typed ? now : null;
   if (!touched) return account.balanceUpdatedAt;
   return balanceCents === account.balanceCents && balanceCents === shownCents ? account.balanceUpdatedAt : now;
@@ -46,6 +49,14 @@ export function editedBalanceUpdatedAt(
 /** balanceCents for a save from the account editor: the stored one when the balance field wasn't touched. */
 export function editedBalanceToSave(account: Pick<Account, 'balanceCents'> | null, balanceCents: number, touched: boolean): number {
   return account && !touched ? account.balanceCents : balanceCents;
+}
+
+/**
+ * balanceUpdatedAt for a balance as of the end of `date` (YYYY-MM-DD): `now` when it's today's, so a balance typed
+ * today keeps the moment it was typed; else that day's noon (anchoredAt). computedBalance adds the rows dated after it.
+ */
+export function balanceAt(date: string, now: number): number {
+  return date === todayISO(new Date(now)) ? now : anchoredAt(date);
 }
 
 // Noon local time, so "as of" shows the statement's day in any time zone near this one.

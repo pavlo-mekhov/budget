@@ -152,6 +152,15 @@ describe('memory store imports', () => {
     expect((await imports()).map((b) => b.fileName)).toEqual(['visa.csv']);
   });
 
+  it('reads every row of one account, whatever its date, and keeps its auto-transfers', async () => {
+    const { store } = await setup();
+    await store.addTransactions([tx('a', '2020-01-02'), tx('b', '2026-09-02'), tx('v', '2026-09-02', 'visa')]);
+    expect((await store.getAccountTransactions('chq')).map((t) => t.id).sort()).toEqual(['a', 'b']);
+    const autoTransfers = [{ pattern: 'TFSA CONTRIBUTION', toAccountId: 'visa', direction: 'out' as const, createdAt: 1 }];
+    await store.updateAccount('chq', { autoTransfers });
+    expect((await latest<Account[]>(store.watchAccounts))[0]).toMatchObject({ name: 'Chequing', autoTransfers });
+  });
+
   it('updates only the account fields given, and never brings back a deleted account', async () => {
     const { store } = await setup();
     const mapping = { hasHeader: true, dateColumn: 0, dateFormat: 'YMD' as const, descriptionColumns: [1], amountMode: 'single' as const, amountColumn: 2, debitColumn: -1, creditColumn: -1, invertAmounts: false };

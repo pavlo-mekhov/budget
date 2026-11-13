@@ -3,11 +3,11 @@ import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
 import { sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
-import { accountRestore, importRecord, statementRowsToClear } from '@/lib/imports';
+import { accountRestore, goesWithImport, importRecord, sidesTakenOver, statementRowsToClear } from '@/lib/imports';
 import { isMirror } from '@/lib/mirrors';
 import { assertRowId } from '@/lib/splits';
 import { freePartners, SIDE_TAKEN } from '@/lib/transfers';
-import { MAX_NAME_LENGTH, type Account, type BusinessDoc, type Category, type DateRange, type ImportBatch, type Invoice, type InvoicePayment, type Profile, type Rule, type Transaction } from '@/lib/types';
+import { MAX_NAME_LENGTH, type Account, type BusinessDoc, type Category, type DateRange, type ImportBatch, type Invite, type Invoice, type InvoicePayment, type Profile, type Rule, type Transaction } from '@/lib/types';
 
 import { createMergedStore } from './merged-store';
 import { PERSONAL, type CrossSpaceWrites, type PersonalStore, type SpaceKey, type SpaceStore } from './space-store';
@@ -54,6 +54,9 @@ const STORAGE_KEY = 'budget-demo-v2';
 
 /** The demo's pretend accountant, a member of its business: there's no one to sign in as them. */
 const DEMO_ACCOUNTANT = 'demo-accountant';
+
+/** What the sharing calls that need other people's accounts say in the demo. */
+const NOT_IN_DEMO = 'Not available in the demo: inviting people needs real accounts.';
 
 const NO_RECEIPT_TAXES: ReceiptTaxes = new Map();
 const EMPTY_SPACE: SpaceState = { accounts: [], categories: [], rules: [], transactions: [], imports: [] };
@@ -200,6 +203,9 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
       async getLinkedTransactions() {
         return s().transactions.filter((t) => t.transferId);
       },
+      async getAccountTransactions(accountId) {
+        return s().transactions.filter((t) => t.accountId === accountId);
+      },
       async getTransaction(id) {
         return s().transactions.find((t) => t.id === id) ?? null;
       },
@@ -276,10 +282,14 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
         });
         // The added transfer sides it found to be its rows aren't those rows any more.
         const clear = new Set(record ? statementRowsToClear(record, s().transactions) : []);
-        const transactions = withoutRows((t) => t.importId === id).map((t) => {
-          if (!clear.has(t.id)) return t;
-          const cleared = { ...t };
-          delete cleared.statementRowId;
+        // A side it keeps because a statement was found to have it is that statement's import's row from now on.
+        const kept = s().transactions.filter((t) => t.importId === id && !goesWithImport(t, record));
+        const takenOver = new Map(sidesTakenOver(kept, s().imports.filter((b) => b.id !== id)).map((o) => [o.id, o.importId]));
+        const transactions = withoutRows((t) => t.importId === id && goesWithImport(t, record)).map((t) => {
+          const importId = takenOver.get(t.id);
+          if (!clear.has(t.id) && !importId) return t;
+          const cleared = { ...t, ...(importId && { importId }) };
+          if (clear.has(t.id)) delete cleared.statementRowId;
           return cleared;
         });
         update(key, { accounts, transactions, imports: s().imports.filter((b) => b.id !== id) });
@@ -351,7 +361,7 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
       name,
       ownerUid: uid,
       ownerName,
-      ownerNames: [ownerName, ...(state.profile?.ownNames ?? [])].filter((n) => n.trim()),
+      ownerNames: [...new Set([ownerName, ...(state.profile?.ownNames ?? [])].filter((n) => n.trim()))],
       members: { [uid]: { role: 'owner', email: null, name: ownerName, since: now, addedBy: uid } },
       memberUids: [uid],
       hst,
@@ -461,7 +471,51 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
     async migrate() {
       throw new Error('Not available in the demo.');
     },
+    async cleanupLegacy() {
+      throw new Error('Not available in the demo.');
+    },
+    async rollback() {
+      throw new Error('Not available in the demo.');
+    },
     watchMigration: (cb) => watch(() => null, cb),
+
+    // There's no one else to sign in as in the demo: inviting, accepting and handing a business on need real
+    // accounts. Its pretend accountant can still be given another role or removed.
+    watchInvites: (_b, cb) => watch((): Invite[] => [], cb),
+    watchMyInvites: (_email, cb) => watch((): Invite[] => [], cb),
+    async getInvite() {
+      return null;
+    },
+    async inviteMember() {
+      throw new Error(NOT_IN_DEMO);
+    },
+    async revokeInvite() {},
+    async acceptInvite() {
+      throw new Error(NOT_IN_DEMO);
+    },
+    async removeMember(businessId, memberUid) {
+      const doc = state.businesses[businessId];
+      const member = doc?.members[memberUid];
+      if (!doc || !member) return;
+      if (doc.ownerUid !== uid) throw new Error('Only the business’s owner can remove people.');
+      if (member.role === 'owner') throw new Error('The owner can’t be removed.');
+      const { [memberUid]: _, ...members } = doc.members;
+      commit({ ...state, businesses: { ...state.businesses, [businessId]: { ...doc, members, memberUids: doc.memberUids.filter((m) => m !== memberUid) } } });
+    },
+    async setMemberRole(businessId, memberUid, role) {
+      const doc = state.businesses[businessId];
+      const member = doc?.members[memberUid];
+      if (!doc || !member) throw new Error('That person isn’t a member any more.');
+      if (doc.ownerUid !== uid) throw new Error('Only the business’s owner can change roles.');
+      if (member.role === 'owner') throw new Error('To hand the business on, make someone else its owner.');
+      commit({ ...state, businesses: { ...state.businesses, [businessId]: { ...doc, members: { ...doc.members, [memberUid]: { ...member, role } } } } });
+    },
+    async leaveBusiness() {
+      throw new Error(NOT_IN_DEMO);
+    },
+    async transferOwnership() {
+      throw new Error(NOT_IN_DEMO);
+    },
     // The demo has one person, whose own rows are never mirrored to them: there's nothing to copy.
     async syncMirrors() {
       return { rows: 0, written: 0, removed: 0, shared: 0 };

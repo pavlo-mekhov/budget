@@ -6,6 +6,7 @@ import {
   categoryFitsOwner,
   legacyBusinesses,
   missingBusinessCategories,
+  moneyBeforeAppWith,
   needsCategory,
   ownerPatch,
   rowsToRefile,
@@ -252,13 +253,43 @@ describe('shared businesses', () => {
     expect(legacyBusinesses({ displayName: 'Pat' }, 'u1')).toEqual([]);
   });
 
+  it('gives a legacy business its money from before the app, kept in the profile’s own list', () => {
+    const profile = {
+      displayName: 'Pat',
+      businesses: [{ id: 'acme', name: 'Acme' }, { id: 'beta', name: 'Beta' }],
+      moneyBeforeApp: [{ id: 'acme', putInBeforeCents: 1250000, takenOutBeforeCents: 0 }],
+    };
+    const [acme, beta] = legacyBusinesses(profile, 'u1');
+    expect([acme.putInBeforeCents, acme.takenOutBeforeCents]).toEqual([1250000, 0]);
+    expect(beta).not.toHaveProperty('putInBeforeCents');
+  });
+
+  it('changes one business’s money before the app, keeping only the businesses still in the profile', () => {
+    const profile = {
+      businesses: [{ id: 'acme', name: 'Acme' }, { id: 'beta', name: 'Beta' }],
+      moneyBeforeApp: [
+        { id: 'gone', putInBeforeCents: 100 },
+        { id: 'beta', putInBeforeCents: 500, takenOutBeforeCents: 20 },
+      ],
+    };
+    expect(moneyBeforeAppWith(profile, 'acme', { putInBeforeCents: 1250000, takenOutBeforeCents: 0 })).toEqual([
+      { id: 'beta', putInBeforeCents: 500, takenOutBeforeCents: 20 },
+      { id: 'acme', putInBeforeCents: 1250000, takenOutBeforeCents: 0 },
+    ]);
+    // An amount not given stays as it was; both at nothing leaves no entry.
+    expect(moneyBeforeAppWith(profile, 'beta', { takenOutBeforeCents: 40 })).toEqual([{ id: 'beta', putInBeforeCents: 500, takenOutBeforeCents: 40 }]);
+    expect(moneyBeforeAppWith(profile, 'beta', { putInBeforeCents: 0, takenOutBeforeCents: 0 })).toEqual([]);
+    // Never for a business that isn't there.
+    expect(moneyBeforeAppWith(profile, 'gone', { putInBeforeCents: 1 })).toEqual([{ id: 'beta', putInBeforeCents: 500, takenOutBeforeCents: 20 }]);
+  });
+
   it('lists the active businesses the user is a member of, oldest first, with their role and whose they are', () => {
     const docs = [
       doc('b', { createdAt: 2, revenueBasis: 'invoices', dismissedPaymentChecks: ['b:p'] }),
       doc('a', { createdAt: 1 }),
       doc('moving', { status: 'migrating' }),
       doc('gone', { status: 'rolledBack' }),
-      doc('theirs', { createdAt: 3, ownerUid: 'u2', ownerName: 'Sam', members: { u2: member('owner'), u1: member('viewer') } }),
+      doc('theirs', { createdAt: 3, ownerUid: 'u2', ownerName: 'Sam', ownerNames: ['Sam', 'Samuel Lee'], members: { u2: member('owner'), u1: member('viewer') } }),
       doc('left', { createdAt: 4, members: { u2: member('owner') } }),
     ];
     expect(accessibleBusinesses(docs, 'u1').map((b) => [b.id, b.role, b.shared, b.ownerName])).toEqual([
@@ -268,6 +299,8 @@ describe('shared businesses', () => {
     ]);
     expect(accessibleBusinesses(docs, 'u1')[1]).toEqual(expect.objectContaining({ revenueBasis: 'invoices', dismissedPaymentChecks: ['b:p'] }));
     expect(accessibleBusinesses(docs, 'u1')[0]).not.toHaveProperty('revenueBasis');
+    // The owner's names, so the member's imports into it recognise the owner's own e-Transfers (namesFor).
+    expect(accessibleBusinesses(docs, 'u1')[2].ownerNames).toEqual(['Sam', 'Samuel Lee']);
   });
 
   it('gives a new business’s space the T2125 categories and the user’s transfer ones, not pay from it', () => {

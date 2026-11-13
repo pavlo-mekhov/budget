@@ -140,10 +140,35 @@ service cloud.firestore {
         && isTextList(m.mapping.get('descriptionColumns', []), 50, 6);
     }
 
+    // One auto-transfer (AutoTransfer, from the auto-transfer-sides PR): a transfer on the account whose description
+    // contains `pattern` (normalized from a description, so at most MAX_DESCRIPTION_LENGTH) gets its other side added
+    // to the account `toAccountId` (an ID, at most 128 characters); `direction` is the way the money goes. Always
+    // written whole: reading a field that's missing fails the check, so each is required without a hasAll. Kept this
+    // short on purpose, as is the cap: a new account with every field at its largest (tests/rules has one) and 8 of
+    // these went past the 1,000 expressions a rule may evaluate (10 did with isId and a minimum pattern length too).
+    function isValidAutoTransfer(m) {
+      return m.keys().hasOnly(['pattern', 'toAccountId', 'direction', 'createdAt'])
+        && m.pattern is string && m.pattern.size() <= 500
+        && m.toAccountId is string && m.toAccountId.size() <= 128
+        && m.direction in ['out', 'in']
+        && m.createdAt is int;
+    }
+
+    function isValidAutoTransferAt(list, i) {
+      return list.size() <= i || isValidAutoTransfer(list[i]);
+    }
+
+    // At most 5 (MAX_AUTO_TRANSFERS), each checked by its index, as for businesses: rules can't loop.
+    function isValidAutoTransfers(v) {
+      return v is list && v.size() <= 5
+        && isValidAutoTransferAt(v, 0) && isValidAutoTransferAt(v, 1) && isValidAutoTransferAt(v, 2)
+        && isValidAutoTransferAt(v, 3) && isValidAutoTransferAt(v, 4);
+    }
+
     // An account (Account).
     function isValidAccount(data, changed) {
       return changed.hasOnly(['name', 'institution', 'type', 'currency', 'balanceCents', 'balanceUpdatedAt',
-          'importProfile', 'accountNumberLast4', 'businessId', 'balanceAnchor', 'createdAt'])
+          'importProfile', 'accountNumberLast4', 'businessId', 'balanceAnchor', 'autoTransfers', 'createdAt'])
         && (!('name' in changed) || isName(data.name))
         && (!('institution' in changed) || isName(data.institution))
         && (!('type' in changed)
@@ -156,6 +181,7 @@ service cloud.firestore {
           || (data.accountNumberLast4 is string && data.accountNumberLast4.size() <= 4))
         && (!('businessId' in changed) || isIdOrNull(data.get('businessId', null)))
         && (!('balanceAnchor' in changed) || data.get('balanceAnchor', null) == null || isValidBalanceAnchor(data.balanceAnchor))
+        && (!('autoTransfers' in changed) || data.get('autoTransfers', null) == null || isValidAutoTransfers(data.autoTransfers))
         && (!('createdAt' in changed) || data.createdAt is number);
     }
 
@@ -253,6 +279,40 @@ service cloud.firestore {
           && isValidBusinessAt(data.businesses, 8) && isValidBusinessAt(data.businesses, 9));
     }
 
+    // Money the owner put into a business, or took out of it, before the app's records start
+    // (Business.putInBeforeCents, takenOutBeforeCents): whole cents, from 0 to MAX_BEFORE_APP_CENTS
+    // ($100,000,000.00). A fraction of a cent, a negative amount or a string is refused.
+    function isBeforeAppCents(v) {
+      return v is int && v >= 0 && v <= 10000000000;
+    }
+
+    // In legacy mode, those amounts for the profile's businesses (the profile's moneyBeforeApp): a list of at most 10
+    // (MAX_BUSINESSES), each the business's ID (a string of at most 128 characters) and its two amounts, when set. Not
+    // on the businesses' own entries: the checks there are at the 1,000-expression cap already (isValidBusiness), and
+    // a field of its own is checked only when it changes. A list, not a map by ID, so a merging write replaces it
+    // whole, without the entries of a business deleted since. Checked by index, as for businesses, and no more than
+    // this: ten entries at their largest, beside the rest of the profile, are near the cap too (tests/rules has it).
+    function isValidMoneyBeforeApp(m) {
+      return m.keys().hasOnly(['id', 'putInBeforeCents', 'takenOutBeforeCents'])
+        && m.id is string && m.id.size() <= 128
+        && isBeforeAppCents(m.get('putInBeforeCents', 0))
+        && isBeforeAppCents(m.get('takenOutBeforeCents', 0));
+    }
+
+    function isValidMoneyBeforeAppAt(list, i) {
+      return list.size() <= i || isValidMoneyBeforeApp(list[i]);
+    }
+
+    function isValidMoneyBeforeAppList(data) {
+      return data.get('moneyBeforeApp', null) == null
+        || (data.moneyBeforeApp is list && data.moneyBeforeApp.size() <= 10
+          && isValidMoneyBeforeAppAt(data.moneyBeforeApp, 0) && isValidMoneyBeforeAppAt(data.moneyBeforeApp, 1)
+          && isValidMoneyBeforeAppAt(data.moneyBeforeApp, 2) && isValidMoneyBeforeAppAt(data.moneyBeforeApp, 3)
+          && isValidMoneyBeforeAppAt(data.moneyBeforeApp, 4) && isValidMoneyBeforeAppAt(data.moneyBeforeApp, 5)
+          && isValidMoneyBeforeAppAt(data.moneyBeforeApp, 6) && isValidMoneyBeforeAppAt(data.moneyBeforeApp, 7)
+          && isValidMoneyBeforeAppAt(data.moneyBeforeApp, 8) && isValidMoneyBeforeAppAt(data.moneyBeforeApp, 9));
+    }
+
     // The receipt log's categories (the profile's receiptCategories, receipt-log.ts): at most 9
     // (MAX_RECEIPT_CATEGORIES), each an ID, a name of up to 30 characters and a one-character key. Checked by index,
     // as for businesses.
@@ -286,7 +346,7 @@ service cloud.firestore {
     function isValidProfile(data, changed) {
       return changed.hasOnly(['displayName', 'monthlyIncomeCents', 'targets', 'ownNames', 'businesses', 'hst',
           'taxSetAsidePercent', 'taxSavingsAccountId', 'dismissedRecurring', 'dismissedPaymentChecks',
-          'dismissedCapitalChecks', 'receiptCategories', 'transferLinksCheckedAt', 'layout', 'createdAt'])
+          'dismissedCapitalChecks', 'receiptCategories', 'transferLinksCheckedAt', 'layout', 'moneyBeforeApp', 'createdAt'])
         && (!('displayName' in changed) || isName(data.displayName))
         && (!('monthlyIncomeCents' in changed) || data.get('monthlyIncomeCents', null) == null || data.monthlyIncomeCents is number)
         && (!('targets' in changed) || (data.targets is map
@@ -305,6 +365,7 @@ service cloud.firestore {
         && (!('layout' in changed) || data.get('layout', null) in [null, 1, 2])
         && (!('businesses' in changed) || isValidBusinesses(data))
         && (!('receiptCategories' in changed) || isValidReceiptCategories(data))
+        && (!('moneyBeforeApp' in changed) || isValidMoneyBeforeAppList(data))
         && (!('createdAt' in changed) || data.createdAt is number);
     }
 
@@ -460,16 +521,19 @@ service cloud.firestore {
     // an import of hundreds of rows costs one read, and it depends only on the business and the caller, so a query
     // over a date range is allowed or refused as a whole.
     // A business's settings on its document (businesses/{b}), as the owner changes them: the same checks as a business
-    // in the profile (isValidBusiness) and the registration (isValidHst), field by field as changed, and the owner's
-    // names as they're copied from the profile. The members, owner and status aren't among them: only the functions
-    // change those.
+    // in the profile (isValidBusiness) and the registration (isValidHst), field by field as changed, the money put in
+    // and taken out before the app (isBeforeAppCents; null clears it), and the owner's names as they're copied from
+    // the profile. The members, owner and status aren't among them: only the functions change those.
     function isValidBusinessSettings(data, changed) {
-      return changed.hasOnly(['name', 'revenueBasis', 'revenueBasisFrom', 'hst', 'webhookSecretAt', 'dismissedPaymentChecks', 'ownerName', 'ownerNames'])
+      return changed.hasOnly(['name', 'revenueBasis', 'revenueBasisFrom', 'hst', 'webhookSecretAt', 'dismissedPaymentChecks', 'ownerName', 'ownerNames',
+          'putInBeforeCents', 'takenOutBeforeCents'])
         && (!('name' in changed) || (isName(data.name) && data.name.size() >= 1))
         && (!('revenueBasis' in changed) || data.get('revenueBasis', null) in [null, 'cash', 'invoices'])
         && (!('revenueBasisFrom' in changed) || data.get('revenueBasisFrom', null) == null
           || (data.revenueBasisFrom is string && data.revenueBasisFrom.matches('^[0-9]{4}-01-01$')))
         && (!('webhookSecretAt' in changed) || data.get('webhookSecretAt', null) == null || data.webhookSecretAt is number)
+        && (!('putInBeforeCents' in changed) || data.get('putInBeforeCents', null) == null || isBeforeAppCents(data.putInBeforeCents))
+        && (!('takenOutBeforeCents' in changed) || data.get('takenOutBeforeCents', null) == null || isBeforeAppCents(data.takenOutBeforeCents))
         && (!('hst' in changed) || data.get('hst', null) == null || isValidHst(data.hst))
         && (!('dismissedPaymentChecks' in changed) || isValidDismissedPaymentChecks(data))
         && (!('ownerName' in changed) || isName(data.ownerName))
@@ -506,8 +570,10 @@ service cloud.firestore {
       // The owner may also say a row is another business's (isValidTransaction checks it's a string): before shared
       // businesses they could ("Belongs to" another of theirs), and the migration copies such rows with their tag,
       // so refusing it would refuse every later edit of those rows too. A bookkeeper can't: whose a row is, among
-      // businesses they may not even see, isn't theirs to say. (Once members are invited, this may need to allow
-      // only the owner's own businesses.)
+      // businesses they may not even see, isn't theirs to say. The owner isn't held to their own businesses here: a
+      // split part names a business too, and rules can't read each part's business, so a check on the row alone
+      // would stop nothing. The app offers them only their own (ownerChoices); a tag naming someone else's business
+      // changes only how the owner's own app counts this business's row, as it stays here and is never copied there.
       function rowOwnerAllowed(b) {
         return isBizOwner(b) || request.resource.data.get('businessId', b) in [null, b];
       }
@@ -588,6 +654,23 @@ service cloud.firestore {
           && request.resource.data.createdAt is int;
         allow delete: if isBizOwner(b);
       }
+
+      // Invitations to it (inviteMember writes them; acceptInvite takes one up). Its owner sees them all, and may
+      // delete one; nobody writes one from the app. The person invited reads theirs through the rule below.
+      match /invites/{i} {
+        allow read, delete: if isBizOwner(b);
+      }
+    }
+
+    // An invitation is readable by the person it's for: signed in with the address it was sent to, confirmed
+    // (email_verified), so a stranger's sign-up with someone else's address sees nothing. Invitations store the
+    // address lowercased; the token's is compared lowercased too. For the "Invitations for you" list (a
+    // collection-group query on email, which must ask for the user's own address) and the join screen's get.
+    match /{path=**}/invites/{i} {
+      allow get, list: if request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && resource.data.email == request.auth.token.email.lower();
     }
   }
 }

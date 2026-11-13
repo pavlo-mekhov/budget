@@ -14,6 +14,8 @@ import { MAX_INVOICE_PAYMENT_IDS, MAX_NOT_INVOICE_MATCH } from '@/lib/invoice-ma
 import { DEFAULT_RECEIPT_CATEGORIES, MAX_RECEIPT_CATEGORIES } from '@/lib/receipt-log';
 import { MAX_SPLITS } from '@/lib/splits';
 import {
+  MAX_AUTO_TRANSFERS,
+  MAX_BEFORE_APP_CENTS,
   MAX_BUSINESSES,
   MAX_DESCRIPTION_COLUMNS,
   MAX_DESCRIPTION_LENGTH,
@@ -131,6 +133,7 @@ describe('profile', () => {
     dismissedPaymentChecks: Array.from({ length: MAX_DISMISSED_PAYMENT_CHECKS }, (_, i) => `${ID_128}:${ID_128.slice(0, 120)}${i}`),
     dismissedCapitalChecks: Array.from({ length: MAX_DISMISSED_CAPITAL_CHECKS }, (_, i) => `${ID_128.slice(0, 120)}${i}`),
     receiptCategories: Array.from({ length: MAX_RECEIPT_CATEGORIES }, (_, i) => ({ ...DEFAULT_RECEIPT_CATEGORIES[0], id: `c-${i}`, label: 'L'.repeat(30) })),
+    moneyBeforeApp: Array.from({ length: MAX_BUSINESSES }, () => ({ id: ID_128, putInBeforeCents: MAX_BEFORE_APP_CENTS, takenOutBeforeCents: MAX_BEFORE_APP_CENTS })),
     transferLinksCheckedAt: Date.now(),
     layout: 2,
     createdAt: Date.now(),
@@ -146,6 +149,7 @@ describe('profile', () => {
 
   test('Settings’ merging writes are accepted, even with no profile yet', async () => {
     await assertSucceeds(setDoc(doc(db, path()), { taxSetAsidePercent: 30 }, { merge: true }));
+    await assertSucceeds(setDoc(doc(db, path()), { moneyBeforeApp: [{ id: 'acme', putInBeforeCents: 1250000, takenOutBeforeCents: 0 }] }, { merge: true }));
     await assertSucceeds(setDoc(doc(db, path()), { businesses: [business(0)] }, { merge: true }));
     await assertSucceeds(setDoc(doc(db, path()), { ownNames: ['Pavel Mekhov'] }, { merge: true }));
   });
@@ -184,6 +188,14 @@ describe('profile', () => {
     ['a business whose name isn’t a string', { businesses: [{ ...business(0), name: 1 }] }],
     ['a business with no ID', { businesses: [{ name: 'Acme' }] }],
     ['a business’s revenue basis mid-year', { businesses: [{ ...business(0), revenueBasisFrom: '2026-03-01' }] }],
+    ['a business entry holding money put in before the app (it goes in moneyBeforeApp)', { businesses: [{ ...business(0), putInBeforeCents: 100 }] }],
+    ['money put in before the app with a fraction of a cent', { moneyBeforeApp: [{ id: 'acme', putInBeforeCents: 100.5 }] }],
+    ['money put in before the app over MAX_BEFORE_APP_CENTS', { moneyBeforeApp: [{ id: 'acme', putInBeforeCents: MAX_BEFORE_APP_CENTS + 1 }] }],
+    ['money taken out before the app that’s negative', { moneyBeforeApp: [{ id: 'acme', takenOutBeforeCents: -100 }] }],
+    ['money taken out before the app as text', { moneyBeforeApp: [{ id: 'acme', takenOutBeforeCents: '100' }] }],
+    ['money before the app with no business ID', { moneyBeforeApp: [{ putInBeforeCents: 100 }] }],
+    ['money before the app with an unknown field', { moneyBeforeApp: [{ id: 'acme', putInBeforeCents: 100, note: 'loan' }] }],
+    ['money before the app for more than MAX_BUSINESSES businesses', { moneyBeforeApp: Array.from({ length: MAX_BUSINESSES + 1 }, (_, i) => ({ id: `b${i}`, putInBeforeCents: 1 })) }],
     ['too many dismissed merchants', { dismissedRecurring: Array.from({ length: MAX_DISMISSED_RECURRING + 1 }, () => 'X') }],
     ['dismissed merchants too long in all', { dismissedRecurring: ['X'.repeat(MAX_DISMISSED_RECURRING * MAX_DESCRIPTION_LENGTH + 1)] }],
     ['too many dismissed payment checks', { dismissedPaymentChecks: Array.from({ length: MAX_DISMISSED_PAYMENT_CHECKS + 1 }, () => 'a:b') }],
@@ -228,9 +240,11 @@ describe('transactions', () => {
     await assertSucceeds(batch.commit());
   });
 
-  test('an added transfer side can be marked as a statement’s row, and the mark cleared on undo', async () => {
+  test('an added transfer side can be marked as a statement’s row, handed to its import, and the mark cleared on undo', async () => {
     await assertSucceeds(setDoc(doc(db, path('transactions', 'xfer-2')), { ...imported, source: 'transfer', transferId: 'csv-1', categoryId: 'transfer' }));
     await assertSucceeds(updateDoc(doc(db, path('transactions', 'xfer-2')), { statementRowId: 'pdf-0123456789abcdef' }));
+    // Its own import undone first (sidesTakenOver).
+    await assertSucceeds(updateDoc(doc(db, path('transactions', 'xfer-2')), { importId: 'imp2' }));
     await assertSucceeds(updateDoc(doc(db, path('transactions', 'xfer-2')), { statementRowId: deleteField() }));
     await assertFails(updateDoc(doc(db, path('transactions', 'xfer-2')), { statementRowId: 'x'.repeat(129) }));
   });
@@ -324,6 +338,15 @@ describe('accounts', () => {
     businessId: null,
     createdAt: Date.now(),
   };
+  /** An auto-transfer (AutoTransfer) as "Do this every time" saves it. */
+  const autoTransfer = (i = 0) => ({ pattern: `TFSA CONTRIBUTION ${i}`, toAccountId: `tfsa${i}`, direction: 'out', createdAt: Date.now() });
+  /** MAX_AUTO_TRANSFERS of them, each at its largest. */
+  const largestAutoTransfers = Array.from({ length: MAX_AUTO_TRANSFERS }, (_, i) => ({
+    ...autoTransfer(i),
+    pattern: 'P'.repeat(MAX_DESCRIPTION_LENGTH),
+    toAccountId: ID_128,
+    direction: i % 2 ? 'in' : 'out',
+  }));
 
   test('a new account is accepted, and one with every field at its largest', async () => {
     await assertSucceeds(setDoc(doc(db, path('accounts', 'a')), account));
@@ -336,6 +359,7 @@ describe('accounts', () => {
         balanceUpdatedAt: Date.now(),
         accountNumberLast4: '1234',
         balanceAnchor: { cents: 100, date: '2026-10-31', source: 'pdf' },
+        autoTransfers: largestAutoTransfers,
         importProfile: {
           signature: 'S'.repeat(MAX_IMPORT_SIGNATURE_LENGTH),
           mapping: {
@@ -360,6 +384,35 @@ describe('accounts', () => {
       updateDoc(doc(db, path('accounts', 'a')), { accountNumberLast4: '9876', balanceAnchor: { cents: 5000, date: '2026-10-31', source: 'ofx' } })
     );
     await assertSucceeds(updateDoc(doc(db, path('accounts', 'a')), { accountNumberLast4: deleteField(), balanceAnchor: deleteField(), balanceCents: 1 }));
+  });
+
+  test('auto-transfers are accepted up to MAX_AUTO_TRANSFERS, at their largest, and can be removed', async () => {
+    await seed(path('accounts', 'a'), account);
+    await assertSucceeds(updateDoc(doc(db, path('accounts', 'a')), { autoTransfers: [autoTransfer()] }));
+    await assertSucceeds(
+      updateDoc(doc(db, path('accounts', 'a')), { autoTransfers: largestAutoTransfers, name: 'N'.repeat(MAX_NAME_LENGTH), businessId: ID_128 })
+    );
+    await assertSucceeds(updateDoc(doc(db, path('accounts', 'a')), { autoTransfers: [] }));
+    await assertSucceeds(setDoc(doc(db, path('accounts', 'b')), { ...account, autoTransfers: [autoTransfer()] }));
+  });
+
+  test.each([
+    ['too many auto-transfers', Array.from({ length: MAX_AUTO_TRANSFERS + 1 }, (_, i) => autoTransfer(i))],
+    ['an auto-transfer that isn’t a list', autoTransfer()],
+    ['an auto-transfer with an unknown field', [{ ...autoTransfer(), amountCents: 50000 }]],
+    ['an auto-transfer missing its target', [{ pattern: 'TFSA', direction: 'out', createdAt: 1 }]],
+    ['an auto-transfer with a pattern that isn’t text', [{ ...autoTransfer(), pattern: ['TFSA'] }]],
+    ['an auto-transfer with a target that isn’t text', [{ ...autoTransfer(), toAccountId: 7 }]],
+    ['an auto-transfer with a long pattern', [{ ...autoTransfer(), pattern: 'P'.repeat(MAX_DESCRIPTION_LENGTH + 1) }]],
+    ['an auto-transfer with a long target ID', [{ ...autoTransfer(), toAccountId: `${ID_128}x` }]],
+    ['an auto-transfer with an unknown direction', [{ ...autoTransfer(), direction: 'both' }]],
+    ['an auto-transfer with a fractional time', [{ ...autoTransfer(), createdAt: 1.5 }]],
+    ['a bad auto-transfer past the first', [autoTransfer(0), autoTransfer(1), { ...autoTransfer(2), direction: 'sideways' }]],
+    ['a bad auto-transfer in the last place', [...Array.from({ length: MAX_AUTO_TRANSFERS - 1 }, (_, i) => autoTransfer(i)), { ...autoTransfer(MAX_AUTO_TRANSFERS), note: 'x' }]],
+  ])('%s is refused', async (_, autoTransfers) => {
+    await seed(path('accounts', 'a'), account);
+    await assertFails(setDoc(doc(db, path('accounts', 'b')), { ...account, autoTransfers }));
+    await assertFails(updateDoc(doc(db, path('accounts', 'a')), { autoTransfers }));
   });
 
   test('an older account, missing fields added since, stays updatable', async () => {

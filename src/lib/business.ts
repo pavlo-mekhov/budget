@@ -1,6 +1,6 @@
 import { matchesPattern } from './categorize';
 import { BUSINESS_CATEGORIES, GROUP_ORDER, OWNER_CATEGORIES, PERSONAL_TO_BUSINESS } from './defaults';
-import type { Account, Business, BusinessAccess, BusinessDoc, Category, CategoryGroup, NewTransaction, Profile, Rule, RuleSide, Transaction } from './types';
+import type { Account, Business, BusinessAccess, BusinessDoc, Category, CategoryGroup, MoneyBeforeApp, NewTransaction, Profile, Rule, RuleSide, Transaction } from './types';
 
 /**
  * Personal money and a sole proprietor's businesses kept apart. A transaction belongs to its account's
@@ -173,18 +173,42 @@ export function missingOwnerCategories(categories: Category[]): Category[] {
 
 /**
  * The businesses as the user sees them in legacy mode (Profile.layout unset, businesses in the profile): all their
- * own, with the profile's GST/HST registration and dismissed payment checks.
+ * own, with the profile's GST/HST registration and dismissed payment checks, and each one's money from before the
+ * app (Profile.moneyBeforeApp).
  */
-export function legacyBusinesses(profile: Pick<Profile, 'businesses' | 'displayName' | 'hst' | 'dismissedPaymentChecks'>, uid: string): BusinessAccess[] {
-  return (profile.businesses ?? []).map((b) => ({
-    ...b,
-    role: 'owner',
-    ownerUid: uid,
-    ownerName: profile.displayName,
-    hst: profile.hst ?? null,
-    shared: false,
-    dismissedPaymentChecks: profile.dismissedPaymentChecks,
-  }));
+export function legacyBusinesses(profile: Pick<Profile, 'businesses' | 'displayName' | 'hst' | 'dismissedPaymentChecks' | 'moneyBeforeApp'>, uid: string): BusinessAccess[] {
+  return (profile.businesses ?? []).map((b) => {
+    const before = profile.moneyBeforeApp?.find((m) => m.id === b.id);
+    return {
+      ...b,
+      ...(before?.putInBeforeCents !== undefined && { putInBeforeCents: before.putInBeforeCents }),
+      ...(before?.takenOutBeforeCents !== undefined && { takenOutBeforeCents: before.takenOutBeforeCents }),
+      role: 'owner',
+      ownerUid: uid,
+      ownerName: profile.displayName,
+      hst: profile.hst ?? null,
+      shared: false,
+      dismissedPaymentChecks: profile.dismissedPaymentChecks,
+    };
+  });
+}
+
+/**
+ * Profile.moneyBeforeApp with business `id`'s amounts changed (an amount left undefined stays as it was), for a
+ * legacy profile. Only the businesses still in the profile keep an entry, so the list never outgrows them (the rules
+ * allow MAX_BUSINESSES), and one with nothing in or out has none.
+ */
+export function moneyBeforeAppWith(
+  profile: Pick<Profile, 'businesses' | 'moneyBeforeApp'> | null,
+  id: string,
+  patch: Pick<Business, 'putInBeforeCents' | 'takenOutBeforeCents'>
+): MoneyBeforeApp[] {
+  const ids = new Set((profile?.businesses ?? []).map((b) => b.id));
+  const kept = (profile?.moneyBeforeApp ?? []).filter((m) => ids.has(m.id) && m.id !== id);
+  const was = profile?.moneyBeforeApp?.find((m) => m.id === id);
+  const putInBeforeCents = patch.putInBeforeCents ?? was?.putInBeforeCents ?? 0;
+  const takenOutBeforeCents = patch.takenOutBeforeCents ?? was?.takenOutBeforeCents ?? 0;
+  return ids.has(id) && (putInBeforeCents || takenOutBeforeCents) ? [...kept, { id, putInBeforeCents, takenOutBeforeCents }] : kept;
 }
 
 /** The business spaces the user can open (members of, and migrated or made: 'active'), in the order they were made. */
@@ -198,11 +222,17 @@ export function accessibleBusinesses(docs: BusinessDoc[], uid: string): Business
       ...(d.webhookSecretAt !== undefined && { webhookSecretAt: d.webhookSecretAt }),
       ...(d.revenueBasis !== undefined && { revenueBasis: d.revenueBasis }),
       ...(d.revenueBasisFrom !== undefined && { revenueBasisFrom: d.revenueBasisFrom }),
+      ...(d.putInBeforeCents !== undefined && { putInBeforeCents: d.putInBeforeCents }),
+      ...(d.takenOutBeforeCents !== undefined && { takenOutBeforeCents: d.takenOutBeforeCents }),
       role: d.members[uid].role,
       ownerUid: d.ownerUid,
       ownerName: d.ownerName,
+      ...(d.ownerNames !== undefined && { ownerNames: d.ownerNames }),
       hst: d.hst ?? null,
       shared: d.ownerUid !== uid,
       dismissedPaymentChecks: d.dismissedPaymentChecks,
+      members: d.members,
+      ...(d.registrationCovers !== undefined && { registrationCovers: d.registrationCovers }),
+      ...(d.mirrorsSyncedAt !== undefined && { mirrorsSyncedAt: d.mirrorsSyncedAt }),
     }));
 }

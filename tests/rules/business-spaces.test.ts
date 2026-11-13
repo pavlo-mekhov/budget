@@ -83,6 +83,16 @@ describe('the business document', () => {
     await assertSucceeds(updateDoc(owner, { name: 'Acme Ltd.', revenueBasis: 'invoices', revenueBasisFrom: '2026-01-01', webhookSecretAt: 5 }));
     await assertSucceeds(updateDoc(owner, { hst: { registered: true, method: 'quick', quickRate: 'services', period: 'annual', registeredFrom: null } }));
     await assertSucceeds(updateDoc(owner, { dismissedPaymentChecks: [`${B}:p1`] }));
+    // Their names, copied from their profile when they change them (FinanceProvider), for the members' imports.
+    await assertSucceeds(updateDoc(owner, { ownerName: 'Pat Lee', ownerNames: ['Pat Lee', 'Patricia Lee'] }));
+    await assertFails(updateDoc(owner, { ownerNames: Array.from({ length: 12 }, (_, i) => `Pat ${i}`) }));
+    // The money put in and taken out before the app: whole cents, 0 to $100,000,000.00, or cleared.
+    await assertSucceeds(updateDoc(owner, { putInBeforeCents: 1250000, takenOutBeforeCents: 0 }));
+    await assertSucceeds(updateDoc(owner, { putInBeforeCents: 10_000_000_000, takenOutBeforeCents: null }));
+    await assertFails(updateDoc(owner, { putInBeforeCents: 10_000_000_001 }));
+    await assertFails(updateDoc(owner, { putInBeforeCents: 12.5 }));
+    await assertFails(updateDoc(owner, { takenOutBeforeCents: -1 }));
+    await assertFails(updateDoc(owner, { takenOutBeforeCents: '500' }));
     await assertFails(updateDoc(owner, { revenueBasis: 'accrual' }));
     await assertFails(updateDoc(owner, { revenueBasisFrom: '2026-03-01' }));
     await assertFails(updateDoc(owner, { hst: { registered: 'yes' } }));
@@ -96,6 +106,10 @@ describe('the business document', () => {
   it('takes only a bookkeeper’s dismissed payment checks, and nothing from an accountant', async () => {
     await assertSucceeds(updateDoc(doc(db(EDITOR), `businesses/${B}`), { dismissedPaymentChecks: [`${B}:p1`] }));
     await assertFails(updateDoc(doc(db(EDITOR), `businesses/${B}`), { name: 'Mine now' }));
+    await assertFails(updateDoc(doc(db(EDITOR), `businesses/${B}`), { ownerNames: ['Pat', 'Kim Ho'] }));
+    // The owner's money put in before the app is theirs to say: a bookkeeper or accountant sees it, never changes it.
+    await assertFails(updateDoc(doc(db(EDITOR), `businesses/${B}`), { putInBeforeCents: 100 }));
+    await assertFails(updateDoc(doc(db(VIEWER), `businesses/${B}`), { takenOutBeforeCents: 100 }));
     await assertFails(updateDoc(doc(db(VIEWER), `businesses/${B}`), { dismissedPaymentChecks: [`${B}:p1`] }));
     await assertFails(updateDoc(doc(db(STRANGER), `businesses/${B}`), { dismissedPaymentChecks: [] }));
   });
@@ -123,6 +137,7 @@ describe('a business’s space', () => {
     await assertFails(updateDoc(space(VIEWER, 'transactions/t1'), { categoryId: 'biz-sales' }));
     await assertFails(deleteDoc(space(VIEWER, 'transactions/t1')));
     await assertFails(updateDoc(space(VIEWER, 'accounts/acme-chq'), { name: 'x' }));
+    await assertFails(updateDoc(space(VIEWER, 'accounts/acme-chq'), { autoTransfers: [] }));
     await assertFails(setDoc(space(VIEWER, 'rules/r1'), { pattern: 'X', categoryId: 'biz-sales', createdAt: 1 }));
   });
 
@@ -132,6 +147,8 @@ describe('a business’s space', () => {
     await assertSucceeds(setDoc(space(EDITOR, 'transactions/t3'), tx({ businessId: null })));
     await assertSucceeds(setDoc(space(EDITOR, 'rules/r1'), { pattern: 'X', categoryId: 'biz-sales', createdAt: 1 }));
     await assertSucceeds(updateDoc(space(EDITOR, 'accounts/acme-chq'), { name: 'Main' }));
+    // "Do this every time" on a business's transfer: kept on its account, in its space.
+    await assertSucceeds(updateDoc(space(EDITOR, 'accounts/acme-chq'), { autoTransfers: [{ pattern: 'TRANSFER TO SAVINGS', toAccountId: 'acme-sav', direction: 'out', createdAt: 1 }] }));
     await assertSucceeds(setDoc(space(EDITOR, 'imports/i1'), { accountId: 'acme-chq', format: 'csv', fileName: 'oct.csv', count: 1, from: '2026-10-01', to: '2026-10-01', createdAt: 1 }));
     await assertSucceeds(deleteDoc(space(EDITOR, 'transactions/t1')));
     // Mirrors are the functions'.

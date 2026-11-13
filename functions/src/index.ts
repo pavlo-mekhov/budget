@@ -1,9 +1,9 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
-import { getFirestore, type DocumentReference } from 'firebase-admin/firestore';
+import { FieldValue, getFirestore, type DocumentReference } from 'firebase-admin/firestore';
 import { getStorage } from 'firebase-admin/storage';
-import { onDocumentDeleted } from 'firebase-functions/firestore';
+import { onDocumentDeleted, onDocumentUpdated } from 'firebase-functions/firestore';
 import { HttpsError, onCall, onRequest } from 'firebase-functions/https';
 import { logger } from 'firebase-functions/logger';
 import { defineSecret } from 'firebase-functions/params';
@@ -12,15 +12,31 @@ import { onSchedule } from 'firebase-functions/scheduler';
 import { isReportContentType, MAX_REPORT_BYTES, parseCspReports } from './csp-report';
 import { authenticateWebhook, invoiceWrite, MAX_BODY_BYTES, parseWebhookEvent, storedId, timestampFresh } from './invoice-webhook';
 import { syncRow } from './mirror-sync';
+import { removedMembers } from './members';
 import { mediaTypeOf, RECEIPT_PROMPT, RECEIPT_SCHEMA } from './receipt';
 import { enforceAppCheck } from './params';
-import { roleIn, spaceReceiptFileOf, webhookTarget } from './spaces';
+import { revokeReceiptLinks, roleIn, spaceReceiptFileOf, webhookTarget } from './spaces';
 import { exportFields, oldEnough, receiptLeftBehind, signedInRecently } from './user-data';
 
 initializeApp();
 
-// Shared businesses (README, "Shared businesses"): creating and deleting one, moving accounts, the migration.
-export { cleanupLegacyBusinessData, createBusiness, deleteBusiness, migrateToSharedBusinesses, moveAccount, rollbackSharedBusinesses } from './sharing';
+// Shared businesses (README, "Shared businesses"): creating and deleting one, moving accounts, the migration, and its
+// members (inviting, accepting, roles, removing, leaving, handing it on).
+export {
+  acceptInvite,
+  cleanupLegacyBusinessData,
+  createBusiness,
+  deleteBusiness,
+  inviteMember,
+  leaveBusiness,
+  migrateToSharedBusinesses,
+  moveAccount,
+  removeMember,
+  revokeInvite,
+  rollbackSharedBusinesses,
+  setMemberRole,
+  transferOwnership,
+} from './sharing';
 // Mirrors (README, "Mirrors"): a business's read-only copy of a personal-card business expense.
 export { mirrorAccountChange, mirrorPersonalTransaction, syncMirrors } from './mirror-sync';
 
@@ -356,6 +372,19 @@ export const cleanUpBusinessReceipts = onDocumentDeleted({ document: 'businesses
 });
 
 /**
+ * When someone is taken out of a business (removed, left, deleted their data, or a rollback), the receipt links they
+ * already had stop working: storage.rules stop them asking for new ones at once, but a link handed out earlier carries
+ * its own access. A trigger, not a step in each of those callables, so every way out is covered, and retried, since
+ * a failure here would leave the links working with nobody told.
+ */
+export const revokeLeaversReceiptLinks = onDocumentUpdated({ document: 'businesses/{businessId}', region: REGION, retry: true, timeoutSeconds: 540, maxInstances: 3 }, async (event) => {
+  const gone = removedMembers(event.data?.before.data(), event.data?.after.data());
+  if (!gone.length) return;
+  const files = await revokeReceiptLinks(getStorage().bucket(), event.params.businessId);
+  logger.info('Receipt links revoked after a member left', { businessId: event.params.businessId, members: gone.length, files });
+});
+
+/**
  * Once a day, what's been left behind for a day (ORPHAN_AFTER_MS): receipt documents whose transaction is gone
  * (after a cleanUpReceipts that failed, a transaction deleted before it was deployed, or one deleted while its
  * receipt was uploading or being read), with their files; and files under users/{uid}/receipts/ or a business's
@@ -451,11 +480,12 @@ export const exportMyData = onCall({ region: REGION, memory: '512MiB', timeoutSe
 
 /**
  * Delete the signed-in user's account and everything stored for them: every document under users/{uid}, every
- * file under users/{uid}/ in Storage, every business they own (businesses/{b}, its documents and files: until
- * businesses can be shared, there's no one else to hand one to), their receiptReaders entry, and last the sign-in
- * itself, so a failure part way leaves an account that can try again (what's already gone stays gone). Only right
- * after signing in again (signedInRecently), so a session left open somewhere can't do it. It can't be undone: the
- * app has it typed out.
+ * file under users/{uid}/ in Storage, every business they own (businesses/{b}, its documents and files: anyone it's
+ * shared with loses it too, so to keep one going the owner hands it on first), their place in every business shared
+ * with them (members.{uid}, with their name and address, and memberUids, as leaving does: the business is its
+ * owner's, and stays), their receiptReaders entry, and last the sign-in itself, so a failure part way leaves an
+ * account that can try again (what's already gone stays gone). Only right after signing in again (signedInRecently),
+ * so a session left open somewhere can't do it. It can't be undone: the app has it typed out.
  */
 export const deleteMyData = onCall({ region: REGION, memory: '512MiB', timeoutSeconds: 540, maxInstances: 2, enforceAppCheck }, async (request) => {
   const uid = request.auth?.uid;
@@ -466,6 +496,11 @@ export const deleteMyData = onCall({ region: REGION, memory: '512MiB', timeoutSe
     for (const b of (await db.collection('businesses').where('ownerUid', '==', uid).get()).docs) {
       await db.recursiveDelete(b.ref);
       await getStorage().bucket().deleteFiles({ prefix: `businesses/${b.id}/` });
+    }
+    // Those they own are gone by now; one handed to them since is left as it is, as an owner can't leave.
+    for (const b of (await db.collection('businesses').where('memberUids', 'array-contains', uid).get()).docs) {
+      if (roleIn(b, uid) === 'owner') continue;
+      await b.ref.update({ [`members.${uid}`]: FieldValue.delete(), memberUids: FieldValue.arrayRemove(uid) });
     }
     await db.recursiveDelete(db.doc(`users/${uid}`));
     await getStorage().bucket().deleteFiles({ prefix: `users/${uid}/` });

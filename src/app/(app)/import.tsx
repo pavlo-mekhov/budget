@@ -9,8 +9,9 @@ import { AccountEditor, groupColor } from '@/components/finance';
 import { ThemedText } from '@/components/themed-text';
 import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
-import { runningAccountJob, startAccountJob, useFinance, useImports, useOwnNames, useRules } from '@/data/finance';
+import { runningAccountJob, startAccountJob, useFinance, useImports, useOwnNames, useRulesOf } from '@/data/finance';
 import { discardSharedReceipt, keepSharedReceipt, takeSharedFiles, useSharedReceipt, type SharedFile } from '@/data/pwa';
+import { autoTransfersAfterImport, type AutoTransferResult } from '@/data/transfer-actions';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 import { applyMapping, buildTransactions, chooseMapping, columnLabels, detectInvertAmounts, findRemappedRows, importSignature, type CsvMapping, type ParsedCsv } from '@/lib/csv';
@@ -18,6 +19,7 @@ import { anchorPatch, storedBalanceCents } from '@/lib/balances';
 import { businessOf, rulesFor, toBusinessCategories, toPersonalCategories } from '@/lib/business';
 import { detectDateFormat, formatDay, type DateFormat } from '@/lib/dates';
 import { accountChange, crossFormatLookupDates, findCrossFormatRows } from '@/lib/imports';
+import { accountEditable, filingBusiness, namesFor, rowEditable } from '@/lib/members';
 import { formatMoney } from '@/lib/money';
 import { buildPdfTransactions, looksLikePdf, NeoStatementError, parseNeoStatement, statementBalanceDate, type NeoStatement } from '@/lib/neo-pdf';
 import { accountFor, accountLast4, buildOfxTransactions, decodeBankFile, looksLikeOfx, lossyUtf8Text, parseOfx, rekeyReusedFitIds, type OfxStatement } from '@/lib/ofx';
@@ -36,9 +38,11 @@ export default function ImportScreen() {
   const navigation = useNavigation<NavigationProp<{ import: { account?: string; shared?: string } }>>();
   const theme = useTheme();
   const { isCompact } = useBreakpoint();
-  const { accounts, accountsById, categories, categoriesById, store, businesses } = useFinance();
-  const rules = useRules();
-  const ownNames = useOwnNames();
+  const { accounts: allAccounts, accountsById, categories: allCategories, categoriesOf, categoriesById, store, businesses, roleOf, shared } = useFinance();
+  // Not a business's shared with the user as its accountant: they read its money, and import none (firestore.rules).
+  const accounts = useMemo(() => allAccounts.filter((a) => accountEditable(a, roleOf)), [allAccounts, roleOf]);
+  const rulesOf = useRulesOf();
+  const profileNames = useOwnNames();
   const imports = useImports();
   const [confirmDialog, confirm] = useConfirm();
   const [selectedAccountId, setAccountId] = useState<string | null>(params.account ?? accounts[0]?.id ?? null);
@@ -61,14 +65,30 @@ export default function ImportScreen() {
   const [dragging, setDragging] = useState(false);
   // loadFile reads the file after awaiting the picker, so its `importing` can be stale by then.
   const importingRef = useRef(false);
-  const [result, setResult] = useState<{ added: number; skipped: number; remapped: number; crossFormat: number; rekeyed: number; importId: string | null } | null>(null);
+  const [result, setResult] = useState<{
+    added: number;
+    skipped: number;
+    remapped: number;
+    crossFormat: number;
+    rekeyed: number;
+    importId: string | null;
+    /** What the account's auto-transfers did to the rows added ("Do this every time"). */
+    auto: AutoTransferResult;
+  } | null>(null);
   const [undoing, setUndoing] = useState<string | null>(null);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [showAllHistory, setShowAllHistory] = useState(false);
 
   // Tabs stay mounted, so the selection can outlive its account (deleted on the Accounts tab) or predate the accounts loading.
-  const accountId = selectedAccountId && accountsById.has(selectedAccountId) ? selectedAccountId : (accounts[0]?.id ?? null);
+  const accountId = selectedAccountId && accounts.some((a) => a.id === selectedAccountId) ? selectedAccountId : (accounts[0]?.id ?? null);
   const account = accountId ? accountsById.get(accountId) : undefined;
+  // Whose own-name e-Transfers count as transfers: the owner's, on a business's account shared with the user.
+  const ownNames = useMemo(() => namesFor(account, businesses, profileNames), [account, businesses, profileNames]);
+  // Whose categories and learned rules file its rows: on a business's account shared with the user, its owner's;
+  // otherwise the user's own (filingBusiness). Never the other person's.
+  const filing = filingBusiness(null, account, roleOf);
+  const categories = useMemo(() => categoriesOf(filing), [categoriesOf, filing]);
+  const rules = useMemo(() => rulesOf(filing), [rulesOf, filing]);
   // When the account shown is deleted, its file and result mustn't carry over to the account shown instead.
   // Track the one shown, not the selection, which can be unset or stale while the first account shows.
   // The account shown is always listed (a new account shows only once it is), so one that's no longer listed was deleted.
@@ -337,7 +357,7 @@ export default function ImportScreen() {
   const labels = useMemo(() => (parsed && mapping ? columnLabels(parsed, mapping.hasHeader) : []), [parsed, mapping]);
   const mapped = useMemo(() => (parsed && mapping ? applyMapping(parsed, mapping) : []), [parsed, mapping]);
   const lossyMapped = useMemo(() => (lossy && mapping ? applyMapping(lossy, mapping) : null), [lossy, mapping]);
-  const validCategoryIds = useMemo(() => new Set(categoriesById.keys()), [categoriesById]);
+  const validCategoryIds = useMemo(() => new Set(categories.map((c) => c.id)), [categories]);
   const statement = ofx ? ofx.statements[ofx.index] : null;
   // A business account's rows are filed by the rules learned from a business's money, a personal one's by
   // the personal rules: the same merchant can be a client lunch on one side and a coffee on the other.
@@ -407,7 +427,10 @@ export default function ImportScreen() {
       const rows = reused?.transactions ?? ready;
       // Only CSV rows move with column settings; OFX IDs come from the bank, PDF ones from the printed rows.
       const remapped = fromOfx || fromPdf ? new Set<string>() : findRemappedRows(rows, stored);
-      const { twins: crossFormat, statementRows } = findCrossFormatRows(rows.filter((t) => !remapped.has(t.id)), stored);
+      const { twins: crossFormat, statementRows: found } = findCrossFormatRows(rows.filter((t) => !remapped.has(t.id)), stored);
+      // Marked only on sides the user may change (rowEditable): the store refuses a mark on one its owner filed to
+      // another of their businesses, and the import with it. Still that statement row's twin, just left unmarked.
+      const statementRows = new Map([...found].filter(([id]) => stored.some((s) => s.id === id && rowEditable(s, accountsById, roleOf))));
       // The number picks this account for the next file; the balance is the statement's.
       const patch = fromOfx
         ? { ...(last4 && { accountNumberLast4: last4 }), ...(anchor && anchorPatch(account, anchor)) }
@@ -416,8 +439,9 @@ export default function ImportScreen() {
           : null;
       // Kept on the import's record, so undoing it puts the account back as well.
       const change = patch && accountChange(account, patch);
+      const imported = rows.filter((t) => !remapped.has(t.id) && !crossFormat.has(t.id));
       const added = await store.addTransactions(
-        rows.filter((t) => !remapped.has(t.id) && !crossFormat.has(t.id)),
+        imported,
         {
           accountId,
           format: fromOfx ? 'ofx' : fromPdf ? 'pdf' : 'csv',
@@ -444,7 +468,22 @@ export default function ImportScreen() {
         // The next file of this layout starts from these settings (unless its header is too long to keep).
         await store.updateAccount(accountId, { importProfile: { signature, mapping } });
       }
-      setResult({ ...added, remapped: remapped.size, crossFormat: crossFormat.size, rekeyed: [...(reused?.rekeyed ?? [])].filter((id) => !crossFormat.has(id)).length });
+      // "Do this every time": the transfers it added that fall under the account's auto-transfers get their other side,
+      // as the Transfers review's "Add the other side" would. Once the import is stored: a failure here is said as
+      // such, and leaves those rows for the review.
+      let auto: AutoTransferResult;
+      try {
+        auto = await autoTransfersAfterImport(store, accountId, added.importId, imported, { accountsById, categories: allCategories, businesses, roleOf, shared });
+      } catch (e) {
+        auto = { linked: 0, failed: 1, error: e instanceof Error ? e.message : 'Couldn’t add the other sides.' };
+      }
+      setResult({
+        ...added,
+        remapped: remapped.size,
+        crossFormat: crossFormat.size,
+        rekeyed: [...(reused?.rekeyed ?? [])].filter((id) => !crossFormat.has(id)).length,
+        auto,
+      });
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Import failed.');
     } finally {
@@ -467,6 +506,7 @@ export default function ImportScreen() {
       message:
         `This deletes the ${plural(batch.count, 'transaction')} that ${batch.fileName} added to ${accountName}, including any you’ve ` +
         'edited since (category, notes, date or amount), and any receipts attached to them. Transactions that were already there before this import stay. ' +
+        'Any other sides it added to your other accounts by itself (“Do this every time”) go too, unless a statement has since been found to have one. ' +
         (batch.accountChange ? `It also puts back the balance or account number it changed on ${accountName}, unless they’ve changed since. ` : '') +
         'This can’t be undone.',
       confirmLabel: `Delete ${plural(batch.count, 'transaction')}`,
@@ -822,6 +862,17 @@ export default function ImportScreen() {
                   than skipped as already there. If one really is a duplicate, delete it.
                 </ThemedText>
               ) : null}
+              {result.auto.linked ? (
+                <ThemedText type="small" themeColor="textSecondary">
+                  {result.auto.linked === 1 ? '1 transfer got its' : `${result.auto.linked} transfers got their`} other side added to another
+                  account and linked, as you set with “Do this every time” (see {account?.name ?? 'this account'}’s Edit on the Accounts tab).
+                </ThemedText>
+              ) : null}
+              {result.auto.failed ? (
+                <InlineError
+                  message={`${result.auto.failed === 1 ? '1 transfer’s' : `${result.auto.failed} transfers’`} other side couldn’t be added automatically: ${result.auto.error}`}
+                />
+              ) : null}
               <View style={styles.result}>
                 <Badge
                   status={result.remapped || result.crossFormat || result.rekeyed ? 'warning' : 'good'}
@@ -869,16 +920,18 @@ export default function ImportScreen() {
                       Imported {new Date(b.createdAt).toLocaleDateString('en-CA', { month: 'short', day: 'numeric', year: 'numeric' })}
                     </ThemedText>
                   </View>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    icon="undo"
-                    label="Undo"
-                    accessibilityLabel={`Undo the import of ${b.fileName}`}
-                    onPress={() => undoImport(b)}
-                    loading={undoing === b.id}
-                    disabled={importing || (undoing !== null && undoing !== b.id)}
-                  />
+                  {accountEditable(accountsById.get(b.accountId), roleOf) ? (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      icon="undo"
+                      label="Undo"
+                      accessibilityLabel={`Undo the import of ${b.fileName}`}
+                      onPress={() => undoImport(b)}
+                      loading={undoing === b.id}
+                      disabled={importing || (undoing !== null && undoing !== b.id)}
+                    />
+                  ) : null}
                 </View>
               </View>
             ))}

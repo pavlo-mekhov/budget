@@ -3,11 +3,12 @@ import { useEffect, useRef, useState } from 'react';
 import { Linking, Platform, View } from 'react-native';
 
 import { Spacing } from '@/constants/theme';
-import { useFinance, useRules } from '@/data/finance';
+import { useFinance, useRulesOf } from '@/data/finance';
 import { discardSharedReceipt, useSharedReceipt } from '@/data/pwa';
 import { rulesFor, toBusinessCategories } from '@/lib/business';
 import { categorize } from '@/lib/categorize';
 import { formatDay } from '@/lib/dates';
+import { filingBusiness, namesFor } from '@/lib/members';
 import { formatMoney } from '@/lib/money';
 import { receiptParts, STILL_READING, STILL_READING_REPLACEMENT, type ReceiptResult } from '@/lib/receipts';
 import { ownNamesOf, type Split, type Transaction } from '@/lib/types';
@@ -51,8 +52,8 @@ async function prepare(blob: Blob, type: string): Promise<{ blob: Blob; contentT
  * is whose money the row is ('' personal, or a business), so lines get categories that fit it.
  */
 export function ReceiptSection({ transaction, owner, amountCents, onSplit }: { transaction: Transaction; owner: string; amountCents: number; onSplit: (parts: Split[]) => void }) {
-  const { store, categories, categoriesById, profile } = useFinance();
-  const rules = useRules();
+  const { store, categoriesOf, categoriesById, profile, accountsById, businesses, roleOf } = useFinance();
+  const rulesOf = useRulesOf();
   const [reading, setReading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ReceiptResult | null>(null);
@@ -151,10 +152,13 @@ export function ReceiptSection({ transaction, owner, amountCents, onSplit }: { t
     else setError('That receipt’s file isn’t available.');
   }
 
-  const validIds = new Set(categoriesById.keys());
-  const sideRules = rulesFor(owner ? 'business' : 'personal', rules, categoriesById);
+  // Lines are filed with the categories and rules of the person whose money it is (filingBusiness).
+  const filing = filingBusiness(owner, accountsById.get(transaction.accountId), roleOf);
+  const categories = categoriesOf(filing);
+  const validIds = new Set(categories.map((c) => c.id));
+  const sideRules = rulesFor(owner ? 'business' : 'personal', rulesOf(filing), categoriesById);
   const categoryFor = (line: { description: string; amountCents: number }) => {
-    const id = categorize(line.description, Math.sign(amountCents) * line.amountCents, sideRules, validIds, ownNamesOf(profile)).categoryId;
+    const id = categorize(line.description, Math.sign(amountCents) * line.amountCents, sideRules, validIds, namesFor(accountsById.get(transaction.accountId), businesses, ownNamesOf(profile))).categoryId;
     return owner ? toBusinessCategories([{ categoryId: id }], categories)[0].categoryId : id;
   };
   const parts = result ? receiptParts(result, amountCents, categoryFor) : null;

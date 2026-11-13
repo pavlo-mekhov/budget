@@ -1,6 +1,6 @@
 import { useEffect, useReducer } from 'react';
 
-import { businessSpaceCategories, missingBusinessCategories, missingOwnerCategories } from '@/lib/business';
+import { businessSpaceCategories, missingBusinessCategories, missingOwnerCategories, moneyBeforeAppWith } from '@/lib/business';
 import { randomId } from '@/lib/hash';
 import { paymentCheckKey } from '@/lib/invoice-match';
 import { MAX_DISMISSED_PAYMENT_CHECKS, type Account, type BusinessAccess, type Category, type InvoicePayment, type Profile } from '@/lib/types';
@@ -39,11 +39,20 @@ export async function addBusiness({ store, sharing, shared, profile }: BusinessC
   return id;
 }
 
-/** The owner's settings for a business: its name, revenue basis, invoice sync's date, dismissed payment checks, registration. */
+/**
+ * The owner's settings for a business: its name, revenue basis, invoice sync's date, money put in and taken out
+ * before the app, dismissed payment checks, registration. In legacy mode the money before the app goes in the
+ * profile's moneyBeforeApp, not the business's entry (see Profile.moneyBeforeApp), and a patch of only those leaves
+ * the businesses as they are.
+ */
 export async function updateBusiness({ store, sharing, shared, profile }: BusinessContext, id: string, patch: BusinessPatch): Promise<void> {
   if (shared) return sharing.updateBusiness(id, patch);
-  const { hst: _, dismissedPaymentChecks: __, ...own } = patch;
-  await store.updateProfile({ businesses: withBusiness(profile, id, own) });
+  const { hst: _, dismissedPaymentChecks: __, putInBeforeCents, takenOutBeforeCents, ...own } = patch;
+  const before = putInBeforeCents !== undefined || takenOutBeforeCents !== undefined;
+  await store.updateProfile({
+    ...(!before || Object.keys(own).length ? { businesses: withBusiness(profile, id, own) } : {}),
+    ...(before ? { moneyBeforeApp: moneyBeforeAppWith(profile, id, { putInBeforeCents, takenOutBeforeCents }) } : {}),
+  });
 }
 
 /**
