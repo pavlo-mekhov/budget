@@ -9,7 +9,7 @@ import { categoriesOfSpace, createMergedStore, mergeCategories, mergeRules, pers
 import { clearDemoData, createMemoryRoot, type Seed } from '../memory-store';
 import { PERSONAL } from '../space-store';
 import type { FinanceRoot } from '../store';
-import { addOtherSide, deleteTransaction, freeDanglingTransferLinks, linkPair, unlink } from '../transfer-actions';
+import { addOtherSide, autoTransfersAfterImport, deleteTransaction, freeDanglingTransferLinks, linkPair, unlink } from '../transfer-actions';
 
 const account = (id: string, patch: Partial<Account> = {}): Account => ({
   id,
@@ -493,6 +493,25 @@ describe('createMergedStore: writes across spaces', () => {
     const added = (await latest<Transaction[]>(root.spaceFor('acme').watchTransactions.bind(null, RANGE))).find((t) => t.transferId === 'pay');
     expect(added).toEqual(expect.objectContaining({ accountId: 'acme-chq', amountCents: -3000, transferOwner: null }));
     expect(await root.personal.getTransaction('pay')).toEqual(expect.objectContaining({ transferId: added!.id, transferOwner: 'acme' }));
+  });
+
+  it('undoing an import deletes the other side its auto-transfer added in another of the user’s spaces', async () => {
+    const { root, store } = await setup({ accounts: [account('chq'), account('tfsa', { type: 'tfsa' })] });
+    const accountsById = new Map((await latest<Account[]>(store.watchAccounts)).map((a) => [a.id, a]));
+    // The business's chequing fills the owner's personal TFSA.
+    accountsById.set('acme-chq', { ...accountsById.get('acme-chq')!, autoTransfers: [{ pattern: 'TFSA', toAccountId: 'tfsa', direction: 'out', createdAt: 1 }] });
+    const categories = mergeCategories(await latest<Map<string, Category[]>>(store.watchCategoriesBySpace));
+    const file = [{ ...row('draw', 'acme-chq', -50000), description: 'TFSA CONTRIBUTION' }];
+    const { importId } = await store.addTransactions(file, { accountId: 'acme-chq', format: 'csv', fileName: 'oct.csv' });
+    const ctx = { accountsById, categories, businesses: [{ id: 'acme' }, { id: 'beta' }], roleOf: () => 'owner' as const, shared: true };
+    expect(await autoTransfersAfterImport(store, 'acme-chq', importId, file, ctx)).toEqual({ linked: 1, failed: 0, error: null });
+    const sideId = (await root.spaceFor('acme').getTransaction('draw'))!.transferId!;
+    expect(await root.personal.getTransaction(sideId)).toMatchObject({ accountId: 'tfsa', amountCents: 50000, importId });
+
+    // A new store (a reload), as the undo button may be pressed any time later.
+    await merged(root).undoImport(importId!);
+    expect([await root.spaceFor('acme').getTransaction('draw'), await root.personal.getTransaction(sideId)]).toEqual([null, null]);
+    expect(await latest<ImportBatch[]>(root.spaceFor('acme').watchImports)).toEqual([]);
   });
 
   it('links no transfer between the user’s own money and a business they only keep the books for', async () => {

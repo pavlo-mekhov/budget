@@ -2,7 +2,7 @@ import type { FirebaseApp } from 'firebase/app';
 import type { Firestore } from 'firebase/firestore';
 
 import { defaultCategories } from '@/lib/defaults';
-import { SIDE_TAKEN } from '@/lib/transfers';
+import { sideIdFor, SIDE_TAKEN } from '@/lib/transfers';
 import type { NewTransaction } from '@/lib/types';
 
 import { createFirestoreStore } from '../firestore-store';
@@ -318,6 +318,31 @@ describe('createFirestoreStore: transactions written together', () => {
         ['update', 'transactions/v', { transferId: null, categoryId: 'dining' }],
         ['delete', 'transactions/b'],
         ['delete', 'transactions/c'],
+      ],
+    ]);
+  });
+
+  it('deletes the other sides the undone import’s auto-transfers added, but frees one a statement has since been found to have', async () => {
+    const store = createFirestoreStore({} as Firestore, 'u1', {});
+    const side = (of: string, data: object = {}) =>
+      row(sideIdFor(of, 'tfsa'), { accountId: 'tfsa', amountCents: 100, source: 'transfer', importId: 'i1', transferId: of, categoryId: 'transfer', ...data });
+    mockServer.transactions = [
+      row('a', { importId: 'i1', transferId: sideIdFor('a', 'tfsa') }),
+      side('a'),
+      row('b', { importId: 'i1', transferId: sideIdFor('b', 'tfsa') }),
+      side('b', { statementRowId: 'tfsa-row' }),
+      // Linked by the user to another row since: theirs now.
+      side('c', { transferId: 'x' }),
+      row('x', { accountId: 'sav', transferId: sideIdFor('c', 'tfsa') }),
+    ];
+    mockServer.imports = [{ id: 'i1', accountId: 'chq', format: 'csv', fileName: 'chq.csv', count: 2, createdAt: 0 }];
+    await store.undoImport('i1');
+    expect(mockBatches).toEqual([
+      [
+        ['delete', 'transactions/a'],
+        ['delete', `transactions/${sideIdFor('a', 'tfsa')}`],
+        ['delete', 'transactions/b'],
+        ['update', `transactions/${sideIdFor('b', 'tfsa')}`, { transferId: null }],
       ],
     ]);
   });

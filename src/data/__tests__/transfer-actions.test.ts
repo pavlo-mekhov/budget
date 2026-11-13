@@ -633,6 +633,28 @@ describe('auto-transfers ("Do this every time")', () => {
     expect(await autoTransfersAfterImport(store, 'chq', null, file, context)).toEqual({ linked: 0, failed: 0, error: null });
   });
 
+  it('undoing the import deletes the sides it added, not one a statement was found to have since, nor one added by hand', async () => {
+    const { store, byId, ctx, inTfsa } = await setupAuto([deposit('aug', '2026-08-15')], [setting]);
+    // August's side added with the button: no import's.
+    await addOtherSide(store, (await byId()).get('aug')!, accountsById.get('tfsa')!, accountsById, categories, []);
+    const file = [deposit('sep', '2026-09-15'), deposit('oct', '2026-10-15')];
+    const { importId } = await store.addTransactions(file, { accountId: 'chq', format: 'csv', fileName: 'fall.csv' });
+    expect(await autoTransfersAfterImport(store, 'chq', importId, file, await ctx())).toEqual({ linked: 2, failed: 0, error: null });
+    let rows = await byId();
+    const [sepSide, octSide] = [rows.get('sep')!.transferId!, rows.get('oct')!.transferId!];
+    expect(rows.get(sepSide)).toMatchObject({ accountId: 'tfsa', importId });
+    // The TFSA's October statement, imported since, skipped its row for October's side.
+    await store.updateTransaction(octSide, { statementRowId: 'tfsa-oct' });
+    expect(await inTfsa()).toHaveLength(3);
+
+    await store.undoImport(importId!);
+    rows = await byId();
+    expect([rows.has('sep'), rows.has('oct'), rows.has(sepSide)]).toEqual([false, false, false]);
+    expect(rows.get(octSide)).toMatchObject({ transferId: null, statementRowId: 'tfsa-oct' });
+    expect(rows.get(rows.get('aug')!.transferId!)).toMatchObject({ accountId: 'tfsa', transferId: 'aug' });
+    expect(await inTfsa()).toHaveLength(2);
+  });
+
   it('counts a row it couldn’t link, and links the rest', async () => {
     const { store, byId, ctx } = await setupAuto([deposit('sep', '2026-09-15'), deposit('oct', '2026-10-15')], [setting]);
     // The side September's row would get (its ID comes from the row's) is there, linked to another row.

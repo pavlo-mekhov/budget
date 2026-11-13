@@ -1,5 +1,5 @@
 import { addDays, daysBetween } from './dates';
-import { MAX_TRANSFER_DAYS } from './transfers';
+import { MAX_TRANSFER_DAYS, sideIdFor } from './transfers';
 import {
   MAX_FILE_NAME_LENGTH,
   type Account,
@@ -45,6 +45,17 @@ export function importRecord(batch: NewImportBatch, added: Pick<NewTransaction, 
 export function statementRowsToClear(record: Pick<ImportBatch, 'statementRows'>, sides: Pick<Transaction, 'id' | 'statementRowId'>[]): string[] {
   const marks = record.statementRows ?? {};
   return sides.filter((t) => t.statementRowId != null && marks[t.id] === t.statementRowId).map((t) => t.id);
+}
+
+/**
+ * Whether undoing an import deletes this row of it (importId). Every row the file added goes, and so does each other
+ * side its account's auto-transfers added to another account (autoTransfersAfterImport): the import put that money
+ * there, and nothing would list it once its row is gone. Not a side that has since become more than that: one a
+ * statement of its account was found to have (statementRowId, so that import skipped the row), or one linked to
+ * another row than the one it was added for. Those stay, and are freed as any other side of a deleted row.
+ */
+export function goesWithImport(t: Pick<Transaction, 'id' | 'accountId' | 'source' | 'transferId' | 'statementRowId'>): boolean {
+  return t.source !== 'transfer' || (!t.statementRowId && (!t.transferId || t.id === sideIdFor(t.transferId, t.accountId)));
 }
 
 type AccountFields = Pick<Account, ImportedAccountField>;

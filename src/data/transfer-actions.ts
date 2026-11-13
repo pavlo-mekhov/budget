@@ -119,7 +119,9 @@ export async function markOneSided(store: FinanceStore, t: Transaction, accounts
 
 /**
  * Add the other side of a one-sided transfer to `target` (an account with no statement of its own, like
- * Neo Savings) and link the two, in one write. Adding needs the server, as imports do.
+ * Neo Savings) and link the two, in one write. Adding needs the server, as imports do. `importId`: the import
+ * whose auto-transfers add it, so undoing that import deletes it too (goesWithImport); a side added by hand
+ * has none, and stays when its row's import is undone, as before. One there already keeps what it had.
  */
 export async function addOtherSide(
   store: FinanceStore,
@@ -128,7 +130,7 @@ export async function addOtherSide(
   accountsById: Map<string, Account>,
   categories: Category[],
   businesses: Pick<Business, 'id'>[],
-  { shared }: LinkOptions = {}
+  { shared, importId }: LinkOptions & { importId?: string } = {}
 ) {
   const own = accountsById.get(t.accountId);
   const sides = { own: businessOf(t, accountsById, businesses), other: businessOf({ accountId: target.id }, accountsById, businesses) };
@@ -137,7 +139,7 @@ export async function addOtherSide(
   const side = otherSide(t, target, own?.name ?? 'another account', 'transfer');
   side.categoryId = linkCategory({ ...side, categoryId: t.categoryId, createdAt: 0 }, target, own, categories, { own: sides.other, other: sides.own });
   await store.addTransferSide(
-    { ...side, ...owners(shared, sides.own) },
+    { ...side, ...owners(shared, sides.own), ...(importId && { importId }) },
     { id: t.id, patch: { transferId: side.id, categoryId: linkCategory(t, own, target, categories, sides), categoryBeforeTransfer: t.categoryId, ...owners(shared, sides.other) } }
   );
 }
@@ -166,9 +168,11 @@ const ADD_AT_ONCE = 8;
  * each). Rows on the days around them are read first, in every account, so a side that's there isn't added again.
  * Safe to run twice, from a retry or another tab: a linked row is skipped, and an added side's ID comes from its
  * row's (otherSide), so a second add finds the first and links it rather than making another. A row that fails (its
- * side linked elsewhere meanwhile, SIDE_TAKEN) is counted, and the rest still go.
+ * side linked elsewhere meanwhile, SIDE_TAKEN) is counted, and the rest still go. `importId`: the import the rows
+ * came from, kept on each side added for them, so undoing it deletes those too (goesWithImport). The catch-up when
+ * one is turned on has none: the user added those, as with the button.
  */
-export async function applyAutoTransfers(store: FinanceStore, rows: Transaction[], ctx: AutoTransferContext): Promise<AutoTransferResult> {
+export async function applyAutoTransfers(store: FinanceStore, rows: Transaction[], ctx: AutoTransferContext, importId?: string): Promise<AutoTransferResult> {
   const { accountsById, categories, businesses, roleOf, shared } = ctx;
   const candidates = rows.filter((t) => awaitsOtherSide(t) && autoTransferFor(t, accountsById.get(t.accountId)?.autoTransfers));
   const result: AutoTransferResult = { linked: 0, failed: 0, error: null };
@@ -181,7 +185,7 @@ export async function applyAutoTransfers(store: FinanceStore, rows: Transaction[
   }
   for (let i = 0; i < plan.add.length; i += ADD_AT_ONCE) {
     const settled = await Promise.allSettled(
-      plan.add.slice(i, i + ADD_AT_ONCE).map(({ t, target }) => addOtherSide(store, t, target, accountsById, categories, businesses, { shared }))
+      plan.add.slice(i, i + ADD_AT_ONCE).map(({ t, target }) => addOtherSide(store, t, target, accountsById, categories, businesses, { shared, importId }))
     );
     for (const s of settled) {
       if (s.status === 'fulfilled') result.linked++;
@@ -197,7 +201,8 @@ export async function applyAutoTransfers(store: FinanceStore, rows: Transaction[
 /**
  * After an import into `accountId`: auto-transfers for the rows it added (`importId`, null when it added none). Only
  * those: a row of the file that was there already may have been unlinked by the user since, and stays so. Read back
- * by ID first, for their state on the server; only the rows that fall under a setting are read.
+ * by ID first, for their state on the server; only the rows that fall under a setting are read. The sides it adds
+ * carry `importId`, so undoing the import takes back what it put in the other accounts too.
  */
 export async function autoTransfersAfterImport(
   store: FinanceStore,
@@ -210,7 +215,7 @@ export async function autoTransfersAfterImport(
   const ids = importId && settings?.length ? imported.filter((t) => autoTransferFor(t, settings)).map((t) => t.id) : [];
   if (!ids.length) return { linked: 0, failed: 0, error: null };
   const added = (await store.getTransactionsById(ids)).filter((t) => t.importId === importId && t.accountId === accountId);
-  return applyAutoTransfers(store, added, ctx);
+  return applyAutoTransfers(store, added, ctx, importId ?? undefined);
 }
 
 /**

@@ -3,7 +3,7 @@ import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
 import { sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
-import { accountRestore, importRecord, statementRowsToClear } from '@/lib/imports';
+import { accountRestore, goesWithImport, importRecord, statementRowsToClear } from '@/lib/imports';
 import { isMirror } from '@/lib/mirrors';
 import { assertRowId } from '@/lib/splits';
 import { freePartners, SIDE_TAKEN } from '@/lib/transfers';
@@ -282,7 +282,7 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
         });
         // The added transfer sides it found to be its rows aren't those rows any more.
         const clear = new Set(record ? statementRowsToClear(record, s().transactions) : []);
-        const transactions = withoutRows((t) => t.importId === id).map((t) => {
+        const transactions = withoutRows((t) => t.importId === id && goesWithImport(t)).map((t) => {
           if (!clear.has(t.id)) return t;
           const cleared = { ...t };
           delete cleared.statementRowId;

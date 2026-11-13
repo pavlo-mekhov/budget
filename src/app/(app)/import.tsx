@@ -506,6 +506,7 @@ export default function ImportScreen() {
       message:
         `This deletes the ${plural(batch.count, 'transaction')} that ${batch.fileName} added to ${accountName}, including any you’ve ` +
         'edited since (category, notes, date or amount), and any receipts attached to them. Transactions that were already there before this import stay. ' +
+        'Any other sides it added to your other accounts by itself (“Do this every time”) go too, unless a statement has since been found to have one. ' +
         (batch.accountChange ? `It also puts back the balance or account number it changed on ${accountName}, unless they’ve changed since. ` : '') +
         'This can’t be undone.',
       confirmLabel: `Delete ${plural(batch.count, 'transaction')}`,

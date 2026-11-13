@@ -25,7 +25,7 @@ import { ruleId } from '@/lib/business';
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
-import { accountRestore, importRecord, statementRowsToClear } from '@/lib/imports';
+import { accountRestore, goesWithImport, importRecord, statementRowsToClear } from '@/lib/imports';
 import { webhookUrl } from '@/lib/invoice-sync';
 import { isMirror } from '@/lib/mirrors';
 import { isValidEntry, sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
@@ -521,7 +521,8 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
         getDocsOnline(query(col('imports'), where(documentId(), '==', id))),
       ]);
       const record = records.docs[0] ? fromDoc<ImportBatch>(records.docs[0]) : null;
-      await deleteRowsFreeingPartners(txs.docs);
+      // An added side that has become more than the import's (goesWithImport) stays, freed if its row goes.
+      await deleteRowsFreeingPartners(txs.docs.filter((d) => goesWithImport(fromDoc<Transaction>(d))));
       if (record?.accountChange) {
         // Before the record goes, so a failed write leaves the undo to try again.
         const accounts = await getDocsOnline(query(col('accounts'), where(documentId(), '==', record.accountId)));

@@ -129,13 +129,16 @@ export function linkCategory(
   return categories.some((c) => c.id === wanted) ? wanted : (categories.find((c) => c.group === 'transfer')?.id ?? wanted);
 }
 
+/** The ID otherSide gives the side it adds to account `accountId` for the row `originalId`. */
+export const sideIdFor = (originalId: string, accountId: string) => `xfer-${stableHash(`${originalId}|${accountId}`)}`;
+
 /**
  * The other side of a one-sided transfer, in `account`: the same day, the opposite amount, linked back.
  * Its ID comes from the original's, so adding it twice can't create two.
  */
 export function otherSide(t: Transaction, account: Pick<Account, 'id'>, fromAccountName: string, categoryId: string): NewTransaction {
   return {
-    id: `xfer-${stableHash(`${t.id}|${account.id}`)}`,
+    id: sideIdFor(t.id, account.id),
     accountId: account.id,
     date: t.date,
     amountCents: -t.amountCents || 0,

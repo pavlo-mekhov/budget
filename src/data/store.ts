@@ -81,8 +81,9 @@ export interface FinanceStore {
    */
   addTransactions(transactions: NewTransaction[], batch?: NewImportBatch): Promise<{ added: number; skipped: number; importId: string | null }>;
   /**
-   * Deletes the transactions the import added, edited or not, then the import itself. The other sides of
-   * transfers linked to them are freed in the same writes, as unlinking frees them (freePartners).
+   * Deletes the transactions the import added, edited or not, then the import itself. Those include the other
+   * sides its auto-transfers added to other accounts, unless one has become more than that (goesWithImport). The
+   * other sides of transfers linked to them are freed in the same writes, as unlinking frees them (freePartners).
    */
   undoImport(id: string): Promise<void>;
   updateTransaction(id: string, patch: TransactionPatch): Promise<void>;
