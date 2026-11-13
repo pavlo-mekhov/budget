@@ -5,11 +5,24 @@ import { StyleSheet, View } from 'react-native';
 import { isLiability } from '@/components/finance';
 import { HstReturnCard, SmallSupplierCard } from '@/components/hst';
 import { InvoicesSummaryCard } from '@/components/invoices';
+import { OwnerMoneyCard } from '@/components/owner-money';
 import { TaxSetAsideCard, YearEndPackCard } from '@/components/tax';
 import { ThemedText } from '@/components/themed-text';
 import { Button, Card, ChipGroup, Divider, EmptyState, Grid, InlineError, Loading, Money, Screen, SkeletonCard } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
-import { businessYearRange, planRange, useBalancesNow, useFinance, useInvoiceData, useReceiptLog, useReceiptTaxes, useTransactions, type InvoiceData } from '@/data/finance';
+import { updateBusiness } from '@/data/business-actions';
+import {
+  businessYearRange,
+  planRange,
+  useAllTransactions,
+  useBalancesNow,
+  useFinance,
+  useInvoiceData,
+  useReceiptLog,
+  useReceiptTaxes,
+  useTransactions,
+  type InvoiceData,
+} from '@/data/finance';
 import { useTheme } from '@/hooks/use-theme';
 import { toBusinessCategories } from '@/lib/business';
 import { summarizeBusiness } from '@/lib/business-summary';
@@ -19,6 +32,7 @@ import { categoryWrites, expandSplits, rowIdOf } from '@/lib/splits';
 import { formatDay, formatMonth, todayISO } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
 import { canEditAs, partialRegistration, READ_ONLY_NOTE, registrantBusinesses } from '@/lib/members';
+import { ownerMoney, ownerMoneyAllTime, safeToTakeOut } from '@/lib/owner-money';
 import { invoiceBasisFrom, revenueBasisIn, revenueBasisOf } from '@/lib/revenue-basis';
 import { taxReserve, taxReserveYears, taxYears } from '@/lib/tax-reserve';
 import { MAX_DISMISSED_CAPITAL_CHECKS, type Transaction } from '@/lib/types';
@@ -33,7 +47,8 @@ const NO_INVOICES: InvoiceData = { invoices: [], payments: [], failed: false };
  */
 export default function BusinessScreen() {
   const theme = useTheme();
-  const { accountsById, ownAccounts, categories, categoriesOf, profile, store, businesses } = useFinance();
+  const finance = useFinance();
+  const { accountsById, ownAccounts, categories, categoriesOf, profile, store, businesses } = finance;
   const [selected, setSelected] = useState<string | null>(null);
   const business = businesses.find((b) => b.id === selected) ?? businesses[0];
   // GST/HST registration is a person's, covering every business they own: for the user's own businesses theirs, for
@@ -110,8 +125,14 @@ export default function BusinessScreen() {
   const savingsId = profile?.taxSavingsAccountId;
   const savingsAccount = savingsId ? ownAccounts.find((a) => a.id === savingsId) : undefined;
   const savings = savingsAccount && savingsAccount.currency === 'CAD' && !isLiability(savingsAccount) ? savingsAccount : undefined;
-  // Only that account's balance: no other account's history, nor statements.
-  const balanceIds = useMemo(() => (savings ? [savings.id] : []), [savings]);
+  // What's safe to take out is the owner's, across the businesses they own (safeToTakeOut): their accounts' balances
+  // now, with the tax savings account's, in one load. Only those accounts' balances: no other account's history, nor
+  // statements.
+  const ownedAccounts = useMemo(() => {
+    const ids = new Set(owned.map((b) => b.id));
+    return own ? ownAccounts.filter((a) => a.businessId != null && ids.has(a.businessId)) : [];
+  }, [own, owned, ownAccounts]);
+  const balanceIds = useMemo(() => [...(savings ? [savings.id] : []), ...ownedAccounts.map((a) => a.id)], [savings, ownedAccounts]);
   const balances = useBalancesNow(balanceIds);
   const savingsCents = savings ? (balances?.get(savings.id)?.cents ?? savings.balanceCents) : null;
   const percent = profile?.taxSetAsidePercent;
@@ -133,6 +154,23 @@ export default function BusinessScreen() {
     });
     return taxReserve({ years, registration: ownRegistration, businesses: owned, today, percent, savingsCents });
   }, [own, owned, reserveParts, invoices, payments, reserveReceipts, hst, ownRegistration, registrantCategories, accountsById, year, reserveYears, today, percent, savingsCents]);
+  // The cash in the owner's businesses less the tax the set-aside keeps for them, once the balances have loaded.
+  const safe = useMemo(() => {
+    if (!reserve || !balances) return null;
+    const now = new Map([...balances].flatMap(([id, b]) => (b ? [[id, b.cents] as const] : [])));
+    return safeToTakeOut({ accounts: ownedAccounts, businessIds: owned.map((b) => b.id), now, reserve, savingsAccountId: savings?.id });
+  }, [reserve, balances, ownedAccounts, owned, savings]);
+
+  // Money put in and taken out, all time: the whole history, asked for after the year's ranges so they show first.
+  const allTransactions = useAllTransactions(!!business);
+  const allParts = useMemo(() => (allTransactions ? expandSplits(allTransactions) : null), [allTransactions]);
+  const allTime = useMemo(
+    () =>
+      business && allParts && invoices
+        ? ownerMoney(ownerMoneyAllTime(allParts, businessCategories, accountsById, businesses, business.id, { invoices, payments }), business)
+        : null,
+    [business, allParts, invoices, payments, businessCategories, accountsById, businesses]
+  );
   const buildPack =
     parts && receipts && invoices
       ? () =>
@@ -463,18 +501,18 @@ export default function BusinessScreen() {
             />
           ) : null}
 
-          <Grid columns={2} minItemWidth={160}>
-            <Card>
-              <ThemedText type="label">You put in</ThemedText>
-              <Money cents={summary.contributionsCents} />
-              <ThemedText type="caption">Your money lent to the business: not income.</ThemedText>
-            </Card>
-            <Card>
-              <ThemedText type="label">You took out</ThemedText>
-              <Money cents={summary.drawsCents} />
-              <ThemedText type="caption">Draws: not an expense. Tax is on net income.</ThemedText>
-            </Card>
-          </Grid>
+          <OwnerMoneyCard
+            business={business}
+            year={year}
+            yearTotals={summary}
+            allTime={allTime}
+            safe={own ? safe : undefined}
+            several={owned.length > 1}
+            businessName={(id) => businesses.find((b) => b.id === id)?.name ?? 'Business'}
+            savingsName={savings?.name ?? null}
+            registered={!!ownRegistration?.registered}
+            onSaveBefore={own ? (amounts) => updateBusiness(finance, business.id, amounts) : undefined}
+          />
 
           {summary.months.length ? (
             <Card title="By month" padded={false}>

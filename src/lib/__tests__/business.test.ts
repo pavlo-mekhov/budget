@@ -6,6 +6,7 @@ import {
   categoryFitsOwner,
   legacyBusinesses,
   missingBusinessCategories,
+  moneyBeforeAppWith,
   needsCategory,
   ownerPatch,
   rowsToRefile,
@@ -250,6 +251,36 @@ describe('shared businesses', () => {
       { id: 'acme', name: 'Acme', revenueBasis: 'cash', role: 'owner', ownerUid: 'u1', ownerName: 'Pat', hst, shared: false, dismissedPaymentChecks: ['acme:p1'] },
     ]);
     expect(legacyBusinesses({ displayName: 'Pat' }, 'u1')).toEqual([]);
+  });
+
+  it('gives a legacy business its money from before the app, kept in the profile’s own list', () => {
+    const profile = {
+      displayName: 'Pat',
+      businesses: [{ id: 'acme', name: 'Acme' }, { id: 'beta', name: 'Beta' }],
+      moneyBeforeApp: [{ id: 'acme', putInBeforeCents: 1250000, takenOutBeforeCents: 0 }],
+    };
+    const [acme, beta] = legacyBusinesses(profile, 'u1');
+    expect([acme.putInBeforeCents, acme.takenOutBeforeCents]).toEqual([1250000, 0]);
+    expect(beta).not.toHaveProperty('putInBeforeCents');
+  });
+
+  it('changes one business’s money before the app, keeping only the businesses still in the profile', () => {
+    const profile = {
+      businesses: [{ id: 'acme', name: 'Acme' }, { id: 'beta', name: 'Beta' }],
+      moneyBeforeApp: [
+        { id: 'gone', putInBeforeCents: 100 },
+        { id: 'beta', putInBeforeCents: 500, takenOutBeforeCents: 20 },
+      ],
+    };
+    expect(moneyBeforeAppWith(profile, 'acme', { putInBeforeCents: 1250000, takenOutBeforeCents: 0 })).toEqual([
+      { id: 'beta', putInBeforeCents: 500, takenOutBeforeCents: 20 },
+      { id: 'acme', putInBeforeCents: 1250000, takenOutBeforeCents: 0 },
+    ]);
+    // An amount not given stays as it was; both at nothing leaves no entry.
+    expect(moneyBeforeAppWith(profile, 'beta', { takenOutBeforeCents: 40 })).toEqual([{ id: 'beta', putInBeforeCents: 500, takenOutBeforeCents: 40 }]);
+    expect(moneyBeforeAppWith(profile, 'beta', { putInBeforeCents: 0, takenOutBeforeCents: 0 })).toEqual([]);
+    // Never for a business that isn't there.
+    expect(moneyBeforeAppWith(profile, 'gone', { putInBeforeCents: 1 })).toEqual([{ id: 'beta', putInBeforeCents: 500, takenOutBeforeCents: 20 }]);
   });
 
   it('lists the active businesses the user is a member of, oldest first, with their role and whose they are', () => {

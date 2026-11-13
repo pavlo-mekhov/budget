@@ -14,6 +14,7 @@ import { MAX_INVOICE_PAYMENT_IDS, MAX_NOT_INVOICE_MATCH } from '@/lib/invoice-ma
 import { DEFAULT_RECEIPT_CATEGORIES, MAX_RECEIPT_CATEGORIES } from '@/lib/receipt-log';
 import { MAX_SPLITS } from '@/lib/splits';
 import {
+  MAX_BEFORE_APP_CENTS,
   MAX_BUSINESSES,
   MAX_DESCRIPTION_COLUMNS,
   MAX_DESCRIPTION_LENGTH,
@@ -131,6 +132,7 @@ describe('profile', () => {
     dismissedPaymentChecks: Array.from({ length: MAX_DISMISSED_PAYMENT_CHECKS }, (_, i) => `${ID_128}:${ID_128.slice(0, 120)}${i}`),
     dismissedCapitalChecks: Array.from({ length: MAX_DISMISSED_CAPITAL_CHECKS }, (_, i) => `${ID_128.slice(0, 120)}${i}`),
     receiptCategories: Array.from({ length: MAX_RECEIPT_CATEGORIES }, (_, i) => ({ ...DEFAULT_RECEIPT_CATEGORIES[0], id: `c-${i}`, label: 'L'.repeat(30) })),
+    moneyBeforeApp: Array.from({ length: MAX_BUSINESSES }, () => ({ id: ID_128, putInBeforeCents: MAX_BEFORE_APP_CENTS, takenOutBeforeCents: MAX_BEFORE_APP_CENTS })),
     transferLinksCheckedAt: Date.now(),
     layout: 2,
     createdAt: Date.now(),
@@ -146,6 +148,7 @@ describe('profile', () => {
 
   test('Settings’ merging writes are accepted, even with no profile yet', async () => {
     await assertSucceeds(setDoc(doc(db, path()), { taxSetAsidePercent: 30 }, { merge: true }));
+    await assertSucceeds(setDoc(doc(db, path()), { moneyBeforeApp: [{ id: 'acme', putInBeforeCents: 1250000, takenOutBeforeCents: 0 }] }, { merge: true }));
     await assertSucceeds(setDoc(doc(db, path()), { businesses: [business(0)] }, { merge: true }));
     await assertSucceeds(setDoc(doc(db, path()), { ownNames: ['Pavel Mekhov'] }, { merge: true }));
   });
@@ -184,6 +187,14 @@ describe('profile', () => {
     ['a business whose name isn’t a string', { businesses: [{ ...business(0), name: 1 }] }],
     ['a business with no ID', { businesses: [{ name: 'Acme' }] }],
     ['a business’s revenue basis mid-year', { businesses: [{ ...business(0), revenueBasisFrom: '2026-03-01' }] }],
+    ['a business entry holding money put in before the app (it goes in moneyBeforeApp)', { businesses: [{ ...business(0), putInBeforeCents: 100 }] }],
+    ['money put in before the app with a fraction of a cent', { moneyBeforeApp: [{ id: 'acme', putInBeforeCents: 100.5 }] }],
+    ['money put in before the app over MAX_BEFORE_APP_CENTS', { moneyBeforeApp: [{ id: 'acme', putInBeforeCents: MAX_BEFORE_APP_CENTS + 1 }] }],
+    ['money taken out before the app that’s negative', { moneyBeforeApp: [{ id: 'acme', takenOutBeforeCents: -100 }] }],
+    ['money taken out before the app as text', { moneyBeforeApp: [{ id: 'acme', takenOutBeforeCents: '100' }] }],
+    ['money before the app with no business ID', { moneyBeforeApp: [{ putInBeforeCents: 100 }] }],
+    ['money before the app with an unknown field', { moneyBeforeApp: [{ id: 'acme', putInBeforeCents: 100, note: 'loan' }] }],
+    ['money before the app for more than MAX_BUSINESSES businesses', { moneyBeforeApp: Array.from({ length: MAX_BUSINESSES + 1 }, (_, i) => ({ id: `b${i}`, putInBeforeCents: 1 })) }],
     ['too many dismissed merchants', { dismissedRecurring: Array.from({ length: MAX_DISMISSED_RECURRING + 1 }, () => 'X') }],
     ['dismissed merchants too long in all', { dismissedRecurring: ['X'.repeat(MAX_DISMISSED_RECURRING * MAX_DESCRIPTION_LENGTH + 1)] }],
     ['too many dismissed payment checks', { dismissedPaymentChecks: Array.from({ length: MAX_DISMISSED_PAYMENT_CHECKS + 1 }, () => 'a:b') }],
