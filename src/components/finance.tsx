@@ -828,9 +828,13 @@ function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: Ac
   const [balance, setBalance] = useState(account ? centsToInput(shownCents) : '');
   const [balanceNegative, setBalanceNegative] = useState(shownCents < 0);
   const [balanceTouched, setBalanceTouched] = useState(false);
+  // The day the balance is as of: today's at first. Picking an earlier one (a statement's opening balance) makes
+  // every transaction after it count on top, however late it's imported.
+  const today = todayISO();
+  const [asOf, setAsOf] = useState(today);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const draft = JSON.stringify([name, institution, businessId, type, currency, balance, balanceNegative]);
+  const draft = JSON.stringify([name, institution, businessId, type, currency, balance, balanceNegative, asOf]);
   const [opened] = useState(draft);
 
   const liability = isLiability({ type });
@@ -839,6 +843,12 @@ function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: Ac
     if (!name.trim()) return setError('Give the account a name.');
     const cents = balance.trim() ? parseUserMoney(balance) : 0;
     if (cents == null) return setError('Balance should be a number, like 1250.00.');
+    // A day other than today: parsed, never later than today, and with the balance typed for it (the one shown is today's).
+    const day = asOf === today ? today : parseDate(asOf, 'YMD');
+    if (!day) return setError('Pick the day the balance is from (YYYY-MM-DD).');
+    if (day > today) return setError('The balance’s day can’t be after today.');
+    const pastDay = day !== today;
+    if (pastDay && !balanceTouched) return setError(`Type the balance as it was at the end of ${formatDay(day)}.`);
     const balanceCents = editedBalanceToSave(account, editedBalanceCents(cents, balanceNegative), balanceTouched);
     // Shared businesses: another owner means another space, and the account moves there with all its money.
     const before = account?.businessId && businesses.some((b) => b.id === account.businessId) ? account.businessId : '';
@@ -860,7 +870,7 @@ function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: Ac
         type,
         currency,
         balanceCents,
-        balanceUpdatedAt: editedBalanceUpdatedAt(account, balanceCents, !!balance.trim(), Date.now(), balanceTouched, shownCents),
+        balanceUpdatedAt: editedBalanceUpdatedAt(account, balanceCents, !!balance.trim(), Date.now(), balanceTouched, shownCents, pastDay ? day : undefined),
         businessId: businessId || null,
       });
       onSaved?.(id, type);
@@ -916,7 +926,9 @@ function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: Ac
         </ThemedText>
       ) : null}
       <TextField
-        label={liability ? (balanceNegative ? 'Amount in credit' : 'Amount owed') : 'Current balance'}
+        label={
+          liability ? (balanceNegative ? 'Amount in credit' : 'Amount owed') : asOf === today ? 'Current balance' : 'Balance'
+        }
         prefix="$"
         value={balance}
         onChangeText={(text) => {
@@ -925,7 +937,7 @@ function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: Ac
         }}
         inputMode="decimal"
         placeholder="0.00"
-        hint="Update this whenever you check your bank. Automatic balances come with bank linking."
+        hint="Set it once: transactions you import after its day are added to it."
       />
       <ChipGroup
         multiple
@@ -936,6 +948,13 @@ function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: Ac
           setBalanceTouched(true);
         }}
       />
+      <View style={{ gap: Spacing.two }}>
+        <DateField label="As of the end of" value={asOf} onChange={setAsOf} onSubmit={save} />
+        <ChipGroup options={[{ value: 'today', label: 'Today' }]} value={asOf === today ? 'today' : null} onChange={() => setAsOf(today)} />
+        <ThemedText type="small" themeColor="textSecondary">
+          From a statement? Type its opening balance and pick the day before its first day: everything you import from then on counts.
+        </ThemedText>
+      </View>
       {currency === 'USD' ? (
         <ThemedText type="small" themeColor="textSecondary">
           USD accounts are tracked separately and don’t count toward your CAD budget (no currency conversion yet).

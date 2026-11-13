@@ -192,7 +192,7 @@ function AccountBalance({ account: a, balance }: { account: Account; balance: Ac
       </ThemedText>
       {now ? (
         <ThemedText type="caption" style={{ textAlign: 'right' }}>
-          {now.basis === 'statement' ? 'Statement' : 'Entered'} {formatDay(now.from)}
+          {now.basis === 'statement' ? 'Statement' : 'Balance on'} {formatDay(now.from)}
           {now.since ? ` + ${now.since} since` : ''}
         </ThemedText>
       ) : null}
