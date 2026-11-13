@@ -1,6 +1,6 @@
 import { matchesPattern } from './categorize';
 import { BUSINESS_CATEGORIES, GROUP_ORDER, OWNER_CATEGORIES, PERSONAL_TO_BUSINESS } from './defaults';
-import type { Account, Business, Category, CategoryGroup, NewTransaction, Rule, RuleSide, Transaction } from './types';
+import type { Account, Business, BusinessAccess, BusinessDoc, Category, CategoryGroup, NewTransaction, Profile, Rule, RuleSide, Transaction } from './types';
 
 /**
  * Personal money and a sole proprietor's businesses kept apart. A transaction belongs to its account's
@@ -150,4 +150,59 @@ export function missingBusinessCategories(categories: Category[]): Category[] {
   const next = categories.reduce((max, c) => Math.max(max, c.order), -1) + 1;
   return [...OWNER_CATEGORIES, ...BUSINESS_CATEGORIES]
     .filter((c) => !have.has(c.id)).map((c, i) => ({ ...c, monthlyLimitCents: null, order: next + i }));
+}
+
+/**
+ * A new business's own categories, for its space (shared businesses): the user's business and transfer ones as they
+ * are now (`categories`, the same IDs, so a transfer's two sides agree and money filed to a business category the
+ * user made, or changed, counts in the new business as in the others), then the T2125 ones they don't have. The
+ * personal ones for pay from and money into a business stay in the user's own space (missingBusinessCategories).
+ */
+export function businessSpaceCategories(categories: Category[]): Category[] {
+  const own = categories.filter((c) => (c.group === 'transfer' || c.group === 'business') && !OWNER_CATEGORIES.some((o) => o.id === c.id));
+  const have = new Set(own.map((c) => c.id));
+  // Numbered as missingBusinessCategories does: the user's keep their place, the rest come after.
+  const next = categories.reduce((max, c) => Math.max(max, c.order), -1) + 1;
+  return [...own, ...BUSINESS_CATEGORIES.filter((c) => !have.has(c.id)).map((c, i) => ({ ...c, monthlyLimitCents: null, order: next + i }))];
+}
+
+/** missingBusinessCategories, for the user's own space when their businesses have spaces of their own: only pay from and money into a business. */
+export function missingOwnerCategories(categories: Category[]): Category[] {
+  return missingBusinessCategories(categories).filter((c) => OWNER_CATEGORIES.some((o) => o.id === c.id));
+}
+
+/**
+ * The businesses as the user sees them in legacy mode (Profile.layout unset, businesses in the profile): all their
+ * own, with the profile's GST/HST registration and dismissed payment checks.
+ */
+export function legacyBusinesses(profile: Pick<Profile, 'businesses' | 'displayName' | 'hst' | 'dismissedPaymentChecks'>, uid: string): BusinessAccess[] {
+  return (profile.businesses ?? []).map((b) => ({
+    ...b,
+    role: 'owner',
+    ownerUid: uid,
+    ownerName: profile.displayName,
+    hst: profile.hst ?? null,
+    shared: false,
+    dismissedPaymentChecks: profile.dismissedPaymentChecks,
+  }));
+}
+
+/** The business spaces the user can open (members of, and migrated or made: 'active'), in the order they were made. */
+export function accessibleBusinesses(docs: BusinessDoc[], uid: string): BusinessAccess[] {
+  return docs
+    .filter((d) => d.status === 'active' && d.members?.[uid]?.role)
+    .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+    .map((d) => ({
+      id: d.id,
+      name: d.name,
+      ...(d.webhookSecretAt !== undefined && { webhookSecretAt: d.webhookSecretAt }),
+      ...(d.revenueBasis !== undefined && { revenueBasis: d.revenueBasis }),
+      ...(d.revenueBasisFrom !== undefined && { revenueBasisFrom: d.revenueBasisFrom }),
+      role: d.members[uid].role,
+      ownerUid: d.ownerUid,
+      ownerName: d.ownerName,
+      hst: d.hst ?? null,
+      shared: d.ownerUid !== uid,
+      dismissedPaymentChecks: d.dismissedPaymentChecks,
+    }));
 }

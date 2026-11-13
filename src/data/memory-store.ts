@@ -2,14 +2,19 @@ import { ruleId } from '@/lib/business';
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
-import { accountRestore, importRecord } from '@/lib/imports';
+import { sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
+import { accountRestore, importRecord, statementRowsToClear } from '@/lib/imports';
+import { isMirror } from '@/lib/mirrors';
 import { assertRowId } from '@/lib/splits';
-import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, Profile, Rule, Transaction } from '@/lib/types';
+import { freePartners, SIDE_TAKEN } from '@/lib/transfers';
+import { MAX_NAME_LENGTH, type Account, type BusinessDoc, type Category, type DateRange, type ImportBatch, type Invoice, type InvoicePayment, type Profile, type Rule, type Transaction } from '@/lib/types';
 
-import type { FinanceStore } from './store';
+import { createMergedStore } from './merged-store';
+import { PERSONAL, type CrossSpaceWrites, type PersonalStore, type SpaceKey, type SpaceStore } from './space-store';
+import type { FinanceRoot, FinanceStore, SharingStore, TransactionPatch } from './store';
 
-interface State {
-  profile: Profile | null;
+/** One space's data (space-store.ts): the user's own, or a business's. */
+interface SpaceState {
   accounts: Account[];
   categories: Category[];
   rules: Rule[];
@@ -23,15 +28,40 @@ interface State {
   invoicePayments?: InvoicePayment[];
 }
 
-const STORAGE_KEY = 'budget-demo-v1';
+interface State {
+  profile: Profile | null;
+  /** By space: PERSONAL, and each business's ID. */
+  spaces: Record<SpaceKey, SpaceState>;
+  /** The businesses (businesses/{id}), by ID. */
+  businesses: Record<string, BusinessDoc>;
+  receiptLog?: ReceiptLogEntry[];
+}
+
+/** What a business in the demo starts with. */
+export interface SeedBusiness {
+  id: string;
+  name: string;
+  accounts: Account[];
+  categories: Category[];
+  transactions: Transaction[];
+}
+
+/** What a new demo user starts with: their own space's data, the receipt log, and any businesses. */
+export type Seed = Omit<SpaceState, 'imports'> & { receiptLog?: ReceiptLogEntry[]; businesses?: SeedBusiness[] };
+
+/** v2: spaces. Demo data saved before shared businesses is left behind, and the demo starts afresh. */
+const STORAGE_KEY = 'budget-demo-v2';
+
+/** The demo's pretend accountant, a member of its business: there's no one to sign in as them. */
+const DEMO_ACCOUNTANT = 'demo-accountant';
 
 const NO_RECEIPT_TAXES: ReceiptTaxes = new Map();
+const EMPTY_SPACE: SpaceState = { accounts: [], categories: [], rules: [], transactions: [], imports: [] };
 
 function load(): State | null {
   try {
     const raw = globalThis.localStorage?.getItem(STORAGE_KEY);
-    // Demo data saved before import history existed has no imports.
-    return raw ? { imports: [], ...(JSON.parse(raw) as Omit<State, 'imports'>) } : null;
+    return raw ? (JSON.parse(raw) as State) : null;
   } catch {
     return null;
   }
@@ -48,18 +78,72 @@ function persist(state: State) {
 export function clearDemoData() {
   try {
     globalThis.localStorage?.removeItem(STORAGE_KEY);
+    // And the demo's data from before shared businesses, if it's still there.
+    globalThis.localStorage?.removeItem('budget-demo-v1');
   } catch {
     // ignore
   }
 }
 
+/** Whose money a row is, in this space: its own setting, else the space's (null: personal). */
+const ownerIn = (t: Pick<Transaction, 'businessId'>, space: SpaceKey) => (t.businessId !== undefined ? t.businessId : space === PERSONAL ? null : space);
+
 /**
- * In-browser store for demo mode. Same contract as the Firestore store, so
- * every screen can be exercised without a Firebase project.
+ * Moves an account, its rows and its imports to another space, as the moveAccount function does
+ * (functions/src/spaces.ts). Each side of a linked transfer the move splits across spaces says whose the other is.
  */
-export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>): FinanceStore {
-  let state: State = load() ?? { profile: null, accounts: [], categories: [], rules: [], transactions: [], imports: [] };
+export function moveAccountBetween(spaces: Record<SpaceKey, SpaceState>, accountId: string, from: SpaceKey, to: SpaceKey): Record<SpaceKey, SpaceState> {
+  const source = spaces[from] ?? EMPTY_SPACE;
+  const account = source.accounts.find((a) => a.id === accountId);
+  if (!account) throw new Error('That account isn’t there any more.');
+  const moving = source.transactions.filter((t) => t.accountId === accountId);
+  const movingIds = new Set(moving.map((t) => t.id));
+  // Each moved row's other side (if it isn't moving too), by the other side's ID.
+  const partnerOf = new Map(moving.filter((t) => t.transferId && !movingIds.has(t.transferId)).map((t) => [t.transferId!, t]));
+  const partnerOwner = new Map<string, string | null>();
+  const next: Record<SpaceKey, SpaceState> = {};
+  for (const [key, space] of Object.entries(spaces)) {
+    next[key] = {
+      ...space,
+      transactions: space.transactions.flatMap((t) => {
+        if (key === from && movingIds.has(t.id)) return [];
+        const moved = partnerOf.get(t.id);
+        if (!moved) return [t];
+        partnerOwner.set(moved.id, ownerIn(t, key));
+        return [{ ...t, transferOwner: ownerIn(moved, to) }];
+      }),
+    };
+  }
+  const { businessId: _, ...fields } = account;
+  const target = next[to] ?? EMPTY_SPACE;
+  // The user's own space may still hold a migration's old copy of the account, its rows and its imports: the
+  // moved ones replace it, and the rest (deleted from the business since) go, as on the server.
+  const withoutOld = <T extends { accountId: string }>(rows: T[]) => (to === PERSONAL ? rows.filter((r) => r.accountId !== accountId) : rows);
+  next[from] = { ...next[from], accounts: source.accounts.filter((a) => a.id !== accountId), imports: source.imports.filter((b) => b.accountId !== accountId) };
+  next[to] = {
+    ...target,
+    accounts: [...target.accounts.filter((a) => a.id !== accountId), to === PERSONAL ? { ...fields, businessId: null } : fields],
+    transactions: [...withoutOld(target.transactions), ...moving.map((t) => (partnerOwner.has(t.id) ? { ...t, transferOwner: partnerOwner.get(t.id)! } : t))],
+    imports: [...withoutOld(target.imports), ...source.imports.filter((b) => b.accountId === accountId)],
+  };
+  return next;
+}
+
+/**
+ * In-browser store for demo mode. Same contract as the Firestore store, so every screen can be exercised without
+ * a Firebase project: the user's space and each business's, merged by the same createMergedStore, and the sharing
+ * calls that work on one device (adding, changing and deleting a business, moving an account). The migration
+ * needs the server: there's nothing to migrate in the demo.
+ */
+export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
+  let state: State = load() ?? { profile: null, spaces: {}, businesses: {} };
   const listeners = new Set<() => void>();
+  /**
+   * The last createdAt given to a receipt-log entry. Two adds in the same millisecond would tie, and sortEntries
+   * would then order them by their random IDs, so ↑ could edit the older one. Each add is stamped at least 1 ms
+   * after the one before.
+   */
+  let lastCreatedAt = 0;
 
   const commit = (next: State) => {
     state = next;
@@ -77,145 +161,370 @@ export function createMemoryStore(seed: () => Omit<State, 'profile' | 'imports'>
     };
   }
 
-  return {
+  const spaceOf = (key: SpaceKey): SpaceState => state.spaces[key] ?? EMPTY_SPACE;
+  /** Commit a change to one space's data. */
+  const update = (key: SpaceKey, patch: Partial<SpaceState>) => commit({ ...state, spaces: { ...state.spaces, [key]: { ...spaceOf(key), ...patch } } });
+
+  function spaceStore(key: SpaceKey): SpaceStore {
+    const s = () => spaceOf(key);
+    /**
+     * The space's transactions left once `gone` are deleted, with the other sides linked to them freed as unlinking
+     * frees them (freePartners), as the Firestore store does.
+     */
+    function withoutRows(gone: (t: Transaction) => boolean): Transaction[] {
+      const deleted = s().transactions.filter(gone);
+      const freed = new Map(freePartners(deleted, s().transactions, s().categories).map((f) => [f.id, f.patch]));
+      return s().transactions.flatMap((t) => (gone(t) ? [] : [freed.has(t.id) ? { ...t, ...freed.get(t.id) } : t]));
+    }
+    return {
+      watchAccounts: (cb) => watch(() => [...s().accounts].sort((a, b) => a.createdAt - b.createdAt), cb),
+      watchCategories: (cb) => watch(() => [...s().categories].sort((a, b) => a.order - b.order), cb),
+      watchRules: (cb) => watch(() => s().rules, cb),
+      watchImports: (cb) => watch(() => [...s().imports].sort((a, b) => b.createdAt - a.createdAt), cb),
+      watchTransactions: (range: DateRange, cb) =>
+        watch(
+          () =>
+            s()
+              .transactions.filter((t) => t.date >= range.from && t.date <= range.to)
+              .sort((a, b) => b.date.localeCompare(a.date)),
+          cb
+        ),
+      async getTransactionsOn(dates) {
+        const days = new Set(dates);
+        return s().transactions.filter((t) => days.has(t.date));
+      },
+      async getTransactionsById(ids) {
+        const wanted = new Set(ids);
+        return s().transactions.filter((t) => wanted.has(t.id));
+      },
+      async getLinkedTransactions() {
+        return s().transactions.filter((t) => t.transferId);
+      },
+      async getTransaction(id) {
+        return s().transactions.find((t) => t.id === id) ?? null;
+      },
+      async putTransaction(row) {
+        assertRowId(row.id);
+        update(key, { transactions: [...s().transactions.filter((t) => t.id !== row.id), row] });
+      },
+
+      async saveAccount({ id, ...data }) {
+        if (id) {
+          update(key, { accounts: s().accounts.map((a) => (a.id === id ? { ...a, ...data } : a)) });
+          return id;
+        }
+        const account: Account = { ...data, id: randomId(), createdAt: Date.now() };
+        update(key, { accounts: [...s().accounts, account] });
+        return account.id;
+      },
+      async updateAccount(id, patch) {
+        update(key, { accounts: s().accounts.map((a) => (a.id === id ? { ...a, ...patch } : a)) });
+      },
+      async deleteAccount(id) {
+        update(key, {
+          accounts: s().accounts.filter((a) => a.id !== id),
+          transactions: withoutRows((t) => t.accountId === id),
+          imports: s().imports.filter((b) => b.accountId !== id),
+        });
+      },
+
+      async saveCategory({ id, ...data }) {
+        if (id && s().categories.some((c) => c.id === id)) {
+          update(key, { categories: s().categories.map((c) => (c.id === id ? { ...c, ...data } : c)) });
+          return id;
+        }
+        const category: Category = { ...data, id: id ?? randomId() };
+        update(key, { categories: [...s().categories, category] });
+        return category.id;
+      },
+      async deleteCategory(id) {
+        update(key, {
+          categories: s().categories.filter((c) => c.id !== id),
+          rules: s().rules.filter((r) => r.categoryId !== id),
+          // A mirror keeps it, as in Firestore: only the trigger writes one, from its payer's row.
+          transactions: s().transactions.map((t) => (t.categoryId === id && !isMirror(t) ? { ...t, categoryId: null } : t)),
+        });
+      },
+
+      async saveRule(pattern, categoryId, side) {
+        const rule: Rule = { id: ruleId(pattern, side), pattern, categoryId, createdAt: Date.now() };
+        update(key, { rules: [...s().rules.filter((r) => r.id !== rule.id), rule] });
+      },
+      async deleteRule(id) {
+        update(key, { rules: s().rules.filter((r) => r.id !== id) });
+      },
+
+      async addTransactions(transactions, batch) {
+        const existing = new Set(s().transactions.map((t) => t.id));
+        const fresh = transactions.filter((t) => !existing.has(t.id));
+        const now = Date.now();
+        const record = batch ? importRecord(batch, fresh, randomId(), now) : null;
+        update(key, {
+          transactions: [...s().transactions, ...fresh.map((t) => ({ ...t, ...(record && { importId: record.id }), createdAt: now }))],
+          imports: record ? [...s().imports, record] : s().imports,
+        });
+        return { added: fresh.length, skipped: transactions.length - fresh.length, importId: record?.id ?? null };
+      },
+      async undoImport(id) {
+        const record = s().imports.find((b) => b.id === id);
+        const accounts = s().accounts.map((a) => {
+          const restore = a.id === record?.accountId ? accountRestore(a, record.accountChange) : null;
+          if (!restore) return a;
+          const restored = { ...a, ...restore.set };
+          restore.unset.forEach((k) => delete restored[k]);
+          return restored;
+        });
+        // The added transfer sides it found to be its rows aren't those rows any more.
+        const clear = new Set(record ? statementRowsToClear(record, s().transactions) : []);
+        const transactions = withoutRows((t) => t.importId === id).map((t) => {
+          if (!clear.has(t.id)) return t;
+          const cleared = { ...t };
+          delete cleared.statementRowId;
+          return cleared;
+        });
+        update(key, { accounts, transactions, imports: s().imports.filter((b) => b.id !== id) });
+      },
+      async updateTransaction(id, patch) {
+        assertRowId(id);
+        update(key, { transactions: s().transactions.map((t) => (t.id === id ? { ...t, ...patch } : t)) });
+      },
+      async updateTransactions(writes) {
+        writes.forEach((w) => assertRowId(w.id));
+        // In order, so a later patch to the same row wins, as with separate writes.
+        const patches = new Map<string, TransactionPatch>();
+        for (const { id, patch } of writes) patches.set(id, { ...patches.get(id), ...patch });
+        update(key, { transactions: s().transactions.map((t) => (patches.has(t.id) ? { ...t, ...patches.get(t.id) } : t)) });
+      },
+      async addTransferSide(side, original) {
+        assertRowId(original.id);
+        const existing = s().transactions.find((t) => t.id === side.id);
+        if (existing?.transferId && existing.transferId !== side.transferId) throw new Error(SIDE_TAKEN);
+        const transactions = existing
+          ? s().transactions.map((t) => (t.id === side.id ? { ...t, transferId: side.transferId } : t))
+          : [...s().transactions, { ...side, createdAt: Date.now() }];
+        update(key, { transactions: transactions.map((t) => (t.id === original.id ? { ...t, ...original.patch } : t)) });
+      },
+      async recategorize(ids, categoryId) {
+        ids.forEach(assertRowId);
+        const set = new Set(ids);
+        update(key, { transactions: s().transactions.map((t) => (set.has(t.id) ? { ...t, categoryId } : t)) });
+      },
+      async readReceipt() {
+        throw new Error('Reading receipts needs a signed-in account. It isn’t available in the demo.');
+      },
+      async getReceipt() {
+        return null;
+      },
+      // The demo can't read receipts, so there are none.
+      watchReceiptTaxes: (cb) => watch(() => NO_RECEIPT_TAXES, cb),
+      async receiptUrl() {
+        return null;
+      },
+      async deleteTransaction(id) {
+        assertRowId(id);
+        update(key, { transactions: s().transactions.filter((t) => t.id !== id) });
+      },
+      async restoreTransaction(row, relink) {
+        assertRowId(row.id);
+        if (relink) assertRowId(relink.id);
+        const others = s()
+          .transactions.filter((t) => t.id !== row.id)
+          .map((t) => (t.id === relink?.id ? { ...t, ...relink.patch } : t));
+        update(key, { transactions: [...others, row] });
+      },
+
+      watchInvoices: (cb) => watch(() => s().invoices ?? [], cb),
+      watchInvoicePayments: (cb) => watch(() => s().invoicePayments ?? [], cb),
+      // There's no function to post to in the demo.
+      invoiceWebhookUrl: () => null,
+      async setWebhookSecret() {
+        throw new Error('Invoice sync needs a signed-in account. It isn’t available in the demo.');
+      },
+      async deleteWebhookSecret() {},
+    };
+  }
+
+  /** A business document as the createBusiness function makes it, with its owner as its only member. */
+  function newBusiness(id: string, name: string, ownerName: string, hst: BusinessDoc['hst'], now: number): BusinessDoc {
+    return {
+      id,
+      name,
+      ownerUid: uid,
+      ownerName,
+      ownerNames: [ownerName, ...(state.profile?.ownNames ?? [])].filter((n) => n.trim()),
+      members: { [uid]: { role: 'owner', email: null, name: ownerName, since: now, addedBy: uid } },
+      memberUids: [uid],
+      hst,
+      registrationCovers: 1,
+      status: 'active',
+      createdAt: now,
+      schema: 1,
+    };
+  }
+
+  /** The owner's registration covers all their businesses: each says how many there are. */
+  const withCovers = (docs: Record<string, BusinessDoc>) => {
+    const count = Object.values(docs).filter((b) => b.ownerUid === uid).length;
+    return Object.fromEntries(Object.entries(docs).map(([id, b]) => [id, b.ownerUid === uid ? { ...b, registrationCovers: count } : b]));
+  };
+
+  const personal: PersonalStore = {
+    ...spaceStore(PERSONAL),
+
     async ensureSetup(displayName) {
       if (state.profile) return;
-      const seeded = seed();
+      const { receiptLog, businesses = [], ...own } = seed();
+      const now = Date.now();
+      const spaces: Record<SpaceKey, SpaceState> = { [PERSONAL]: { ...own, imports: [], categories: own.categories.length ? own.categories : defaultCategories() } };
+      const docs: Record<string, BusinessDoc> = {};
+      for (const b of businesses) {
+        spaces[b.id] = { ...EMPTY_SPACE, accounts: b.accounts, categories: b.categories, transactions: b.transactions };
+        const doc = newBusiness(b.id, b.name, displayName, null, now);
+        // A pretend accountant, so the business shows as shared with someone.
+        doc.members[DEMO_ACCOUNTANT] = { role: 'viewer', email: 'accountant@example.com', name: 'Sam (accountant)', since: now, addedBy: uid };
+        doc.memberUids.push(DEMO_ACCOUNTANT);
+        docs[b.id] = doc;
+      }
       commit({
-        profile: { displayName, monthlyIncomeCents: null, targets: DEFAULT_TARGETS, createdAt: Date.now() },
-        imports: [],
-        ...seeded,
-        categories: seeded.categories.length ? seeded.categories : defaultCategories(),
+        profile: { displayName: displayName.slice(0, MAX_NAME_LENGTH), monthlyIncomeCents: null, targets: DEFAULT_TARGETS, layout: 2, createdAt: now },
+        spaces,
+        businesses: withCovers(docs),
+        receiptLog,
       });
     },
 
     watchProfile: (cb) => watch(() => state.profile, cb),
-    watchAccounts: (cb) => watch(() => [...state.accounts].sort((a, b) => a.createdAt - b.createdAt), cb),
-    watchCategories: (cb) => watch(() => [...state.categories].sort((a, b) => a.order - b.order), cb),
-    watchRules: (cb) => watch(() => state.rules, cb),
-    watchImports: (cb) => watch(() => [...state.imports].sort((a, b) => b.createdAt - a.createdAt), cb),
-    watchTransactions: (range: DateRange, cb) =>
-      watch(
-        () =>
-          state.transactions
-            .filter((t) => t.date >= range.from && t.date <= range.to)
-            .sort((a, b) => b.date.localeCompare(a.date)),
-        cb
-      ),
-    async getTransactionsOn(dates) {
-      const days = new Set(dates);
-      return state.transactions.filter((t) => days.has(t.date));
-    },
-
     async updateProfile(patch) {
       if (state.profile) commit({ ...state, profile: { ...state.profile, ...patch } });
-    },
-
-    async saveAccount({ id, ...data }) {
-      if (id) {
-        commit({ ...state, accounts: state.accounts.map((a) => (a.id === id ? { ...a, ...data } : a)) });
-        return id;
-      }
-      const account: Account = { ...data, id: randomId(), createdAt: Date.now() };
-      commit({ ...state, accounts: [...state.accounts, account] });
-      return account.id;
-    },
-    async updateAccount(id, patch) {
-      commit({ ...state, accounts: state.accounts.map((a) => (a.id === id ? { ...a, ...patch } : a)) });
-    },
-    async deleteAccount(id) {
-      commit({
-        ...state,
-        accounts: state.accounts.filter((a) => a.id !== id),
-        transactions: state.transactions.filter((t) => t.accountId !== id),
-        imports: state.imports.filter((b) => b.accountId !== id),
-      });
-    },
-
-    async saveCategory({ id, ...data }) {
-      if (id && state.categories.some((c) => c.id === id)) {
-        commit({ ...state, categories: state.categories.map((c) => (c.id === id ? { ...c, ...data } : c)) });
-        return id;
-      }
-      const category: Category = { ...data, id: id ?? randomId() };
-      commit({ ...state, categories: [...state.categories, category] });
-      return category.id;
-    },
-    async deleteCategory(id) {
-      commit({
-        ...state,
-        categories: state.categories.filter((c) => c.id !== id),
-        rules: state.rules.filter((r) => r.categoryId !== id),
-        transactions: state.transactions.map((t) => (t.categoryId === id ? { ...t, categoryId: null } : t)),
-      });
-    },
-
-    async saveRule(pattern, categoryId, side) {
-      const rule: Rule = { id: ruleId(pattern, side), pattern, categoryId, createdAt: Date.now() };
-      commit({ ...state, rules: [...state.rules.filter((r) => r.id !== rule.id), rule] });
-    },
-    async deleteRule(id) {
-      commit({ ...state, rules: state.rules.filter((r) => r.id !== id) });
-    },
-
-    async addTransactions(transactions, batch) {
-      const existing = new Set(state.transactions.map((t) => t.id));
-      const fresh = transactions.filter((t) => !existing.has(t.id));
-      const now = Date.now();
-      const record = batch ? importRecord(batch, fresh, randomId(), now) : null;
-      commit({
-        ...state,
-        transactions: [...state.transactions, ...fresh.map((t) => ({ ...t, ...(record && { importId: record.id }), createdAt: now }))],
-        imports: record ? [...state.imports, record] : state.imports,
-      });
-      return { added: fresh.length, skipped: transactions.length - fresh.length, importId: record?.id ?? null };
-    },
-    async undoImport(id) {
-      const record = state.imports.find((b) => b.id === id);
-      const accounts = state.accounts.map((a) => {
-        const restore = a.id === record?.accountId ? accountRestore(a, record.accountChange) : null;
-        if (!restore) return a;
-        const restored = { ...a, ...restore.set };
-        restore.unset.forEach((k) => delete restored[k]);
-        return restored;
-      });
-      commit({ ...state, accounts, transactions: state.transactions.filter((t) => t.importId !== id), imports: state.imports.filter((b) => b.id !== id) });
-    },
-    async updateTransaction(id, patch) {
-      assertRowId(id);
-      commit({ ...state, transactions: state.transactions.map((t) => (t.id === id ? { ...t, ...patch } : t)) });
-    },
-    async recategorize(ids, categoryId) {
-      ids.forEach(assertRowId);
-      const set = new Set(ids);
-      commit({ ...state, transactions: state.transactions.map((t) => (set.has(t.id) ? { ...t, categoryId } : t)) });
     },
     async canReadReceipts() {
       return false;
     },
-    async readReceipt() {
-      throw new Error('Reading receipts needs a signed-in account. It isn’t available in the demo.');
+
+    watchReceiptLog: (cb) => watch(() => sortEntries(state.receiptLog ?? []), cb),
+    async addReceiptLogEntry(entry) {
+      const id = randomId();
+      lastCreatedAt = Math.max(Date.now(), lastCreatedAt + 1);
+      commit({ ...state, receiptLog: [...(state.receiptLog ?? []), { ...entry, id, createdAt: lastCreatedAt }] });
+      return id;
     },
-    async getReceipt() {
-      return null;
+    async updateReceiptLogEntry(id, patch) {
+      commit({ ...state, receiptLog: (state.receiptLog ?? []).map((e) => (e.id === id ? { ...e, ...patch } : e)) });
     },
-    // The demo can't read receipts, so there are none.
-    watchReceiptTaxes: (cb) => watch(() => NO_RECEIPT_TAXES, cb),
-    async receiptUrl() {
-      return null;
+    async deleteReceiptLogEntry(id) {
+      commit({ ...state, receiptLog: (state.receiptLog ?? []).filter((e) => e.id !== id) });
     },
-    async deleteTransaction(id) {
-      assertRowId(id);
-      commit({ ...state, transactions: state.transactions.filter((t) => t.id !== id) });
+    async putReceiptLogEntries(entries) {
+      const byId = new Map((state.receiptLog ?? []).map((e) => [e.id, e]));
+      for (const e of entries) byId.set(e.id, e);
+      commit({ ...state, receiptLog: [...byId.values()] });
     },
 
-    watchInvoices: (cb) => watch(() => state.invoices ?? [], cb),
-    watchInvoicePayments: (cb) => watch(() => state.invoicePayments ?? [], cb),
-    // There's no function to post to in the demo.
-    invoiceWebhookUrl: () => null,
-    async setWebhookSecret() {
-      throw new Error('Invoice sync needs a signed-in account. It isn’t available in the demo.');
+    async exportMyData() {
+      return JSON.stringify({ exportedAt: new Date().toISOString(), demo: true, ...state }, null, 2);
     },
-    async deleteWebhookSecret() {},
+    async deleteMyData() {
+      clearDemoData();
+      // Not commit: that would save the emptied state again. The app exits the demo next (useAuth's deleteMyData).
+      state = { profile: null, spaces: {}, businesses: {} };
+      queueMicrotask(() => listeners.forEach((l) => l()));
+    },
   };
+
+  const sharing: SharingStore = {
+    watchBusinesses: (cb) => watch(() => Object.values(state.businesses).filter((b) => b.memberUids.includes(uid)), cb),
+    async createBusiness(name, categories) {
+      const id = randomId();
+      const doc = newBusiness(id, name.trim(), state.profile?.displayName ?? '', state.profile?.hst ?? null, Date.now());
+      commit({
+        ...state,
+        profile: state.profile && { ...state.profile, layout: 2 },
+        businesses: withCovers({ ...state.businesses, [id]: doc }),
+        spaces: { ...state.spaces, [id]: { ...EMPTY_SPACE, categories } },
+      });
+      return id;
+    },
+    async updateBusiness(id, patch) {
+      const doc = state.businesses[id];
+      if (doc) commit({ ...state, businesses: { ...state.businesses, [id]: { ...doc, ...patch } } });
+    },
+    async deleteBusiness(id) {
+      let spaces = state.spaces;
+      for (const a of spaceOf(id).accounts) spaces = moveAccountBetween(spaces, a.id, id, PERSONAL);
+      const { [id]: _space, ...kept } = spaces;
+      const { [id]: _doc, ...businesses } = state.businesses;
+      commit({ ...state, spaces: kept, businesses: withCovers(businesses) });
+    },
+    async moveAccount(accountId, from, to) {
+      commit({ ...state, spaces: moveAccountBetween(state.spaces, accountId, from ?? PERSONAL, to ?? PERSONAL) });
+    },
+    async migrate() {
+      throw new Error('Not available in the demo.');
+    },
+    watchMigration: (cb) => watch(() => null, cb),
+    // The demo has one person, whose own rows are never mirrored to them: there's nothing to copy.
+    async syncMirrors() {
+      return { rows: 0, written: 0, removed: 0, shared: 0 };
+    },
+  };
+
+  const across: CrossSpaceWrites = {
+    async updateTransactions(writes) {
+      writes.forEach((w) => assertRowId(w.id));
+      // In order, so a later patch to the same row wins, as with separate writes; one commit, as one batch.
+      const patches = new Map<string, Map<string, TransactionPatch>>();
+      for (const { space, id, patch } of writes) {
+        const inSpace = patches.get(space) ?? new Map<string, TransactionPatch>();
+        inSpace.set(id, { ...inSpace.get(id), ...patch });
+        patches.set(space, inSpace);
+      }
+      const next = { ...state.spaces };
+      for (const [space, byId] of patches) {
+        const s = spaceOf(space);
+        next[space] = { ...s, transactions: s.transactions.map((t) => (byId.has(t.id) ? { ...t, ...byId.get(t.id) } : t)) };
+      }
+      commit({ ...state, spaces: next });
+    },
+    async addTransferSide(side, sideSpace, original, originalSpace) {
+      assertRowId(original.id);
+      const target = spaceOf(sideSpace);
+      const existing = target.transactions.find((t) => t.id === side.id);
+      if (existing?.transferId && existing.transferId !== side.transferId) throw new Error(SIDE_TAKEN);
+      const sideRows = existing
+        ? target.transactions.map((t) => (t.id === side.id ? { ...t, transferId: side.transferId } : t))
+        : [...target.transactions, { ...side, createdAt: Date.now() }];
+      const next = { ...state.spaces, [sideSpace]: { ...target, transactions: sideRows } };
+      const source = next[originalSpace] ?? EMPTY_SPACE;
+      next[originalSpace] = { ...source, transactions: source.transactions.map((t) => (t.id === original.id ? { ...t, ...original.patch } : t)) };
+      commit({ ...state, spaces: next });
+    },
+    async restoreTransaction(row, rowSpace, relink, relinkSpace) {
+      assertRowId(row.id);
+      assertRowId(relink.id);
+      const target = spaceOf(rowSpace);
+      const next = { ...state.spaces, [rowSpace]: { ...target, transactions: [...target.transactions.filter((t) => t.id !== row.id), row] } };
+      const other = next[relinkSpace] ?? EMPTY_SPACE;
+      next[relinkSpace] = { ...other, transactions: other.transactions.map((t) => (t.id === relink.id ? { ...t, ...relink.patch } : t)) };
+      commit({ ...state, spaces: next });
+    },
+  };
+
+  const spaces = new Map<string, SpaceStore>();
+  return {
+    uid,
+    personal,
+    spaceFor(businessId) {
+      let store = spaces.get(businessId);
+      if (!store) spaces.set(businessId, (store = spaceStore(businessId)));
+      return store;
+    },
+    across,
+    sharing,
+  };
+}
+
+/** The user's own space as one store, with no business spaces (legacy mode): what the tests of a single store use. */
+export function createMemoryStore(seed: () => Seed): FinanceStore {
+  const root = createMemoryRoot(seed);
+  return createMergedStore(root.personal, new Map(), { layout: 1, roles: new Map(), moveAccount: root.sharing.moveAccount, across: root.across });
 }

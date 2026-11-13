@@ -4,7 +4,7 @@ import { StyleSheet, View } from 'react-native';
 
 import { CategorySpendRow, groupColor, MonthSwitcher } from '@/components/finance';
 import { ThemedText } from '@/components/themed-text';
-import { Button, Card, Divider, EmptyState, Meter, Screen, StatusIcon } from '@/components/ui';
+import { Button, Card, Divider, EmptyState, Loading, Meter, Screen, SkeletonCard, StatusIcon } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
 import { useFinance, useMonthOverview } from '@/data/finance';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
@@ -31,7 +31,11 @@ const INCOME_LABEL: Record<MonthSummary['incomeBasis'], string> = {
 
 export default function OverviewScreen() {
   const { accounts, profile } = useFinance();
-  const { isWide } = useBreakpoint();
+  const { isWide, hasSidebar } = useBreakpoint();
+  // On phones Settings isn't in the tab bar: it's this gear, here on the first screen.
+  const settings = hasSidebar ? null : (
+    <Button size="sm" variant="ghost" icon="settings" accessibilityLabel="Settings" onPress={() => router.navigate('/settings')} />
+  );
   const [month, setMonth] = useState(() => monthKey(todayISO()));
   const overview = useMonthOverview(month);
   const isCurrent = month === monthKey(todayISO());
@@ -40,7 +44,7 @@ export default function OverviewScreen() {
 
   if (accounts.length === 0) {
     return (
-      <Screen title={greeting}>
+      <Screen title={greeting} actions={settings}>
         <Card>
           <EmptyState
             icon="accounts"
@@ -72,9 +76,16 @@ export default function OverviewScreen() {
   ) : null;
 
   return (
-    <Screen title={greeting} actions={<MonthSwitcher month={month} onChange={setMonth} />}>
+    <Screen
+      title={greeting}
+      actions={
+        <>
+          <MonthSwitcher month={month} onChange={setMonth} />
+          {settings}
+        </>
+      }>
       {!overview ? (
-        <ThemedText themeColor="textSecondary">Loading…</ThemedText>
+        <OverviewSkeleton wide={isWide} />
       ) : noData ? (
         // Plan is still worth a look: it goes by every month imported, not this one.
         <View style={styles.column}>
@@ -100,6 +111,37 @@ export default function OverviewScreen() {
         </View>
       )}
     </Screen>
+  );
+}
+
+/** The Overview's cards while the month loads, in the same columns. */
+function OverviewSkeleton({ wide }: { wide: boolean }) {
+  const left = (
+    <View style={styles.column}>
+      <SkeletonCard lines={3} />
+      <SkeletonCard lines={6} hero={false} />
+    </View>
+  );
+  const right = (
+    <View style={styles.column}>
+      <SkeletonCard lines={4} hero={false} />
+      <SkeletonCard lines={2} hero={false} />
+    </View>
+  );
+  return (
+    <Loading label="Loading the month" style={wide ? styles.wideRow : styles.column}>
+      {wide ? (
+        <>
+          <View style={{ flex: 3, minWidth: 0 }}>{left}</View>
+          <View style={{ flex: 2, minWidth: 0 }}>{right}</View>
+        </>
+      ) : (
+        <>
+          {left}
+          {right}
+        </>
+      )}
+    </Loading>
   );
 }
 
@@ -266,7 +308,7 @@ function InsightsCard({ insights, month }: { insights: Insight[]; month: string 
                     <Button
                       size="sm"
                       label="Not a duplicate"
-                      onPress={() => Promise.all(i.transactionIds!.map((id) => store.updateTransaction(id, { notDuplicate: true })))}
+                      onPress={() => store.updateTransactions(i.transactionIds!.map((id) => ({ id, patch: { notDuplicate: true } })))}
                     />
                   </View>
                 ) : i.kind === 'uncategorized' ? (

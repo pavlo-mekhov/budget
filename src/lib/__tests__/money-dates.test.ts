@@ -1,4 +1,4 @@
-import { detectDateFormat, parseDate } from '../dates';
+import { detectDateFormat, formatDay, formatMonth, parseDate } from '../dates';
 import { formatMoney, formatTotals, parseAmountToCents, totalsByCurrency } from '../money';
 
 describe('parseAmountToCents', () => {
@@ -86,5 +86,17 @@ describe('detectDateFormat', () => {
   });
   it('handles ISO dates', () => {
     expect(detectDateFormat(['2026-03-04'])).toEqual({ format: 'YMD', ambiguous: false });
+  });
+});
+
+describe('formatting days and months', () => {
+  it('formats in UTC, whatever the time zone, with the same formatter each call', () => {
+    expect(formatDay('2026-01-05')).toBe(new Date(Date.UTC(2026, 0, 5)).toLocaleDateString('en-CA', { month: 'short', day: 'numeric', timeZone: 'UTC' }));
+    expect(formatDay('2026-01-05', true)).toBe(
+      new Date(Date.UTC(2026, 0, 5)).toLocaleDateString('en-CA', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' })
+    );
+    expect(formatDay('2026-01-05', true)).toMatch(/Mon/);
+    expect(formatMonth('2026-11')).toMatch(/November.*2026/);
+    expect(formatMonth('2026-11', 'short')).toMatch(/Nov.*2026/);
   });
 });

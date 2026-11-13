@@ -1,7 +1,11 @@
+import { businessSpaceCategories, missingOwnerCategories } from '@/lib/business';
 import { categorize } from '@/lib/categorize';
 import { addMonths, daysInMonth, monthKey, toISODate, todayISO } from '@/lib/dates';
 import { defaultCategories } from '@/lib/defaults';
+import type { ReceiptLogEntry } from '@/lib/receipt-log';
 import type { Account, Category, Rule, Transaction } from '@/lib/types';
+
+import type { Seed, SeedBusiness } from './memory-store';
 
 /** Deterministic pseudo-random numbers so the demo looks the same every time. */
 function rng(seed: number) {
@@ -12,8 +16,8 @@ function rng(seed: number) {
   };
 }
 
-/** Four months of realistic Canadian spending, ending today. */
-export function buildDemoData(now: Date = new Date()) {
+/** Four months of realistic Canadian spending, ending today, and a small business with its own account. */
+export function buildDemoData(now: Date = new Date()): Seed {
   const rand = rng(42);
   const between = (min: number, max: number) => Math.round((min + rand() * (max - min)) * 100);
   const pick = <T,>(xs: T[]) => xs[Math.floor(rand() * xs.length)];
@@ -100,5 +104,58 @@ export function buildDemoData(now: Date = new Date()) {
   // One the categorizer can't place, to show the "needs a category" flow.
   add('demo-chq', toISODate(Number(current.slice(0, 4)), Number(current.slice(5, 7)), 1), -6000, 'E-TRANSFER SENT ALEX P');
 
-  return { accounts, categories, rules, transactions };
+  // A few paper receipts in the log, this year and last, so the Receipts screen has totals to show.
+  const year = Number(today.slice(0, 4));
+  const receiptLog: ReceiptLogEntry[] = [];
+  const logged: [number, string, number, number][] = [
+    [year - 1, 'gas', 40, 90],
+    [year - 1, 'materials', 25, 180],
+    [year - 1, 'food', 12, 45],
+    [year, 'gas', 40, 95],
+    [year, 'gas', 40, 95],
+    [year, 'materials', 20, 240],
+    [year, 'food', 10, 40],
+    [year, 'personal', 15, 80],
+  ];
+  for (const [y, categoryId, min, max] of logged) {
+    receiptLog.push({ id: `demo-receipt-${receiptLog.length}`, year: y, categoryId, cents: between(min, max), createdAt: created + receiptLog.length });
+  }
+
+  const business = demoBusiness(now, created);
+  // Pay from the business lands in personal chequing, linked to its side in the business.
+  for (const draw of business.transactions.filter((t) => t.transferId)) {
+    transactions.push({ ...draw, id: draw.transferId!, accountId: 'demo-chq', amountCents: -draw.amountCents, description: 'E-TRANSFER RECEIVED DEMO STUDIO', categoryId: 'owner-draw', transferId: draw.id, transferOwner: business.id });
+  }
+  return { accounts, categories: [...categories, ...missingOwnerCategories(categories)], rules, transactions, receiptLog, businesses: [business] };
+}
+
+/**
+ * The demo's business, in a space of its own (shared businesses): a chequing account with clients' payments, a few
+ * costs and a monthly draw. Its own random numbers, so the personal data above stays as it was.
+ */
+function demoBusiness(now: Date, created: number): SeedBusiness {
+  const rand = rng(7);
+  const between = (min: number, max: number) => Math.round((min + rand() * (max - min)) * 100);
+  const today = todayISO(now);
+  const id = 'demo-studio';
+  const accountId = 'demo-studio-chq';
+  const transactions: Transaction[] = [];
+  const add = (date: string | null, amountCents: number, description: string, categoryId: string, extra: Partial<Transaction> = {}) => {
+    if (!date || date > today) return;
+    transactions.push({ id: `demo-studio-${transactions.length}`, accountId, date, amountCents, description, categoryId, notes: '', source: 'demo', createdAt: created, ...extra });
+  };
+  const current = monthKey(today);
+  for (let i = 3; i >= 0; i--) {
+    const month = addMonths(current, -i);
+    const [y, m] = month.split('-').map(Number);
+    const day = (d: number) => toISODate(y, m, Math.min(d, daysInMonth(month)));
+    add(day(4), between(1200, 2400), 'E-TRANSFER RECEIVED NORTHWIND LTD', 'biz-sales');
+    add(day(18), between(800, 1600), 'MOBILE DEPOSIT CHEQUE', 'biz-sales');
+    add(day(6), -2999, 'ADOBE CREATIVE CLD', 'biz-licences');
+    add(day(12), -between(40, 120), 'STAPLES #224', 'biz-office');
+    add(day(27), -1500, 'MONTHLY ACCOUNT FEE', 'biz-interest');
+    add(day(25), -150000, 'E-TRANSFER SENT DEMO', 'transfer', { transferId: `demo-draw-${i}`, transferOwner: null });
+  }
+  const accounts: Account[] = [{ id: accountId, name: 'Studio Chequing', institution: 'Demo Bank', type: 'chequing', currency: 'CAD', balanceCents: 640000, balanceUpdatedAt: created, createdAt: created + 3 }];
+  return { id, name: 'Demo Studio', accounts, categories: businessSpaceCategories(defaultCategories()), transactions };
 }

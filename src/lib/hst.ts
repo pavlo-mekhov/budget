@@ -1,7 +1,9 @@
 import { businessOf } from './business';
-import { BUSINESS_CATEGORIES } from './defaults';
+import { matchesPattern } from './categorize';
+import { BUSINESS_CATEGORIES, FOREIGN_SOFTWARE_KEYWORDS } from './defaults';
+import { rowCurrency } from './mirrors';
 import type { ReceiptResult } from './receipts';
-import { invoiceBasis, invoiceBasisIds, invoiceRowId, invoicesIn, isInvoicePayment } from './revenue-basis';
+import { invoiceBasis, invoiceBasisIds, invoiceRowId, invoicesIn, isInvoicePayment, isUnconfirmedPayment, withUnconfirmedPayments } from './revenue-basis';
 import { partOf } from './splits';
 import type { Account, Business, Category, Currency, HstRegistration, HstTreatment, Invoice, InvoicePayment, Transaction } from './types';
 
@@ -13,7 +15,11 @@ import type { Account, Business, Category, Currency, HstRegistration, HstTreatme
  * collects each invoice's own tax, exactly, in the period of its issue date (when we believe the tax
  * generally becomes collectible: see revenue-basis.ts), and the deposits paying its invoices add nothing.
  * A purchase's tax is its receipt's when one was read, else 13/113 too. That estimate is wrong for a vendor who charged 5% GST (another province),
- * another province's HST, or none (many foreign ones), which is why a receipt's tax wins.
+ * another province's HST, or none (many foreign ones), which is why a receipt's tax wins. Two guards on it:
+ * software billed from abroad (FOREIGN_SOFTWARE_KEYWORDS, on the licences line) gets no estimate, and the
+ * user can claim ITCs only from receipts read (HstRegistration.itcSource), leaving the estimates as what
+ * isn't claimed. Whether to claim estimated ITCs at all is for an accountant: the CRA expects the supplier's
+ * invoice or receipt to back each one.
  *
  * Each row's tax is rounded to the cent, half away from zero (Math.round, as the rest of the app, on the
  * amount without its sign, so a refund is its sale's exact opposite), and the totals are sums of rows. The
@@ -69,6 +75,12 @@ function share(cents: number, num: number, den: number): number {
 
 /** The HST in an amount that includes it: 13/113 of it. */
 export const hstIn = (cents: number) => share(cents, HST_PERCENT, 100 + HST_PERCENT);
+
+/** The T2125 line for licences, memberships and subscriptions, where software lands (PERSONAL_TO_BUSINESS). */
+export const LICENCES_LINE = '8760';
+
+/** Is this purchase from software billed, as far as we know, from outside Canada (FOREIGN_SOFTWARE_KEYWORDS)? */
+export const isForeignSoftware = (description: string) => FOREIGN_SOFTWARE_KEYWORDS.some((k) => matchesPattern(description, k));
 
 const DEFAULT_BY_LINE = new Map(BUSINESS_CATEGORIES.flatMap((c) => (c.t2125 && c.hst ? [[c.t2125.line, c.hst] as const] : [])));
 
@@ -130,14 +142,17 @@ export interface RowHst {
   taxCents: number;
   /** The ITC claimed on a purchase: the tax paid, at 50% for meals. Quick Method: on capital purchases only. */
   itcCents: number;
+  /** An estimated ITC not claimed, as the user claims ITCs only from receipts read (itcSource 'receipts'). */
+  itcNotClaimedCents: number;
   /** Quick Method, on a taxable sale: the remittance at the flat rate, and the part of the 1% credit it earns. */
   quickCents: number;
   quickCreditCents: number;
   /**
-   * Where the tax came from: on a taxable purchase, the receipt read for this row or 13/113 of the amount;
-   * on a sale, the invoice's own tax ('invoice', an 'invoices' business's invoice). A sale deposit's: null.
+   * Where the tax came from: on a taxable purchase, the receipt read for this row, 13/113 of the amount, or
+   * none for software billed from abroad with no receipt ('foreign', isForeignSoftware); on a sale, the
+   * invoice's own tax ('invoice', an 'invoices' business's invoice). A sale deposit's: null.
    */
-  taxFrom: 'receipt' | 'estimate' | 'invoice' | null;
+  taxFrom: 'receipt' | 'estimate' | 'foreign' | 'invoice' | null;
   /** What comes off the T2125 amount: the HST collected (Quick Method: the remittance less the credit), or the ITC. */
   offT2125Cents: number;
 }
@@ -152,6 +167,8 @@ export interface HstRows {
   otherCurrencyInvoices: { id: string; date: string; businessId: string; currency: Currency; totalCents: number }[];
   /** Their rows while registered with no category, one with no T2125 line, or a personal one: left out until filed. */
   unfiled: { id: string; date: string; businessId: string }[];
+  /** Sales deposits that may pay invoices, not confirmed yet (withUnconfirmedPayments): left out, as the invoice has the tax. */
+  unconfirmed: { id: string; date: string; businessId: string; amountCents: number }[];
 }
 
 /**
@@ -165,7 +182,8 @@ export interface HstRows {
  * issued in the year while registered, not void and in CAD, is a sale of its total with its own tax (none:
  * zero-rated, as far as we can tell; an exempt supply can't be told apart, and isn't expected on an
  * invoice). Its deposits that pay those invoices are left out altogether (isInvoicePayment, with `payments`
- * saying which invoice each pays); its other deposits count as above.
+ * saying which invoice each pays); its other deposits count as above, except a sales deposit that may pay
+ * one of them and isn't confirmed yet (withUnconfirmedPayments), which is left out and listed in `unconfirmed`.
  */
 export function hstRows(
   transactions: Transaction[],
@@ -181,17 +199,23 @@ export function hstRows(
   const categoriesById = new Map(categories.map((c) => [c.id, c]));
   const quick = registration?.method === 'quick';
   const quickPermille = QUICK_RATE_PERMILLE[registration?.quickRate ?? 'services'];
-  const basis = invoiceBasis(businesses, invoices, payments);
+  const receiptsOnly = registration?.itcSource === 'receipts';
+  const basis = withUnconfirmedPayments(invoiceBasis(businesses, invoices, payments), { transactions, categories, accountsById, businesses, invoices, payments });
   const onInvoices = invoiceBasisIds(basis, year);
   const rows: RowHst[] = [];
-  const result: HstRows = { rows, byId: new Map(), otherCurrencies: [], otherCurrencyInvoices: [], unfiled: [] };
+  const result: HstRows = { rows, byId: new Map(), otherCurrencies: [], otherCurrencyInvoices: [], unfiled: [], unconfirmed: [] };
 
   for (const t of transactions) {
     const businessId = businessOf(t, accountsById, businesses);
     if (t.date.slice(0, 4) !== year || !businessId || !registeredOn(registration, t.date)) continue;
     // A payment on an invoice: the invoice has the tax.
     if (isInvoicePayment(basis, t, businessId)) continue;
-    const currency = accountsById.get(t.accountId)?.currency ?? 'CAD';
+    // Maybe one, not confirmed yet: the invoice it likely pays has the tax.
+    if (isUnconfirmedPayment(basis, t, businessId)) {
+      result.unconfirmed.push({ id: t.id, date: t.date, businessId, amountCents: t.amountCents });
+      continue;
+    }
+    const currency = rowCurrency(t, accountsById);
     if (currency !== 'CAD') {
       result.otherCurrencies.push({ id: t.id, date: t.date, businessId, currency, amountCents: t.amountCents });
       continue;
@@ -215,6 +239,7 @@ export function hstRows(
       grossCents: gross,
       taxCents: 0,
       itcCents: 0,
+      itcNotClaimedCents: 0,
       quickCents: 0,
       quickCreditCents: 0,
       taxFrom: null,
@@ -229,10 +254,16 @@ export function hstRows(
         // A receipt in another currency, or with more tax than the purchase, isn't this row's HST.
         const fromReceipt =
           receipt?.taxCents != null && receipt.taxCents >= 0 && receipt.taxCents <= Math.abs(gross) && (!receipt.currency || receipt.currency === 'CAD');
-        row.taxCents = fromReceipt ? (gross < 0 ? -receipt.taxCents! || 0 : receipt.taxCents!) : hstIn(gross);
-        row.taxFrom = fromReceipt ? 'receipt' : 'estimate';
+        // Software billed from abroad with no receipt: no HST estimated, so no ITC (isForeignSoftware).
+        const foreign = !fromReceipt && line.line === LICENCES_LINE && isForeignSoftware(t.description);
+        row.taxCents = fromReceipt ? (gross < 0 ? -receipt.taxCents! || 0 : receipt.taxCents!) : foreign ? 0 : hstIn(gross);
+        row.taxFrom = fromReceipt ? 'receipt' : foreign ? 'foreign' : 'estimate';
         // The ITC on meals and entertainment is limited to 50%, as the deduction is (ETA s. 236).
-        if (!quick || kind === 'capital') row.itcCents = share(row.taxCents, line.deductiblePercent ?? 100, 100);
+        const itc = !quick || kind === 'capital' ? share(row.taxCents, line.deductiblePercent ?? 100, 100) : 0;
+        // Claiming only from receipts read, an estimate is noted as not claimed, and the purchase is counted
+        // with its HST, as a cost.
+        if (receiptsOnly && row.taxFrom === 'estimate') row.itcNotClaimedCents = itc;
+        else row.itcCents = itc;
       }
     }
     rows.push(row);
@@ -253,6 +284,7 @@ export function hstRows(
         grossCents: i.totalCents,
         taxCents: i.taxCents,
         itcCents: 0,
+        itcNotClaimedCents: 0,
         quickCents: quick && treatment === 'taxable' ? share(i.totalCents, quickPermille, 1000) : 0,
         quickCreditCents: 0,
         taxFrom: 'invoice',
@@ -303,6 +335,13 @@ export interface HstLines {
   /** Taxable purchases whose claimed tax came from a read receipt, and those estimated at 13/113 (Quick Method: capital ones only). */
   fromReceipts: number;
   estimated: number;
+  /** Line 106 split by where it came from: receipts read, and estimates (none when claiming only from receipts). They add up to it. */
+  itcFromReceiptsCents: number;
+  itcEstimatedCents: number;
+  /** Claiming only from receipts read: the estimated ITCs left out, on `estimated` purchases. */
+  itcNotClaimedCents: number;
+  /** Purchases of software billed from abroad with no receipt read: no HST estimated, so no ITC (isForeignSoftware). */
+  foreignSoftware: number;
   /** Sales from invoices (an 'invoices' business's), whose tax is the invoice's own. */
   invoices: number;
 }
@@ -317,6 +356,8 @@ export interface HstReturn extends HstLines {
   /** Left out too: the 'invoices' businesses' invoices in another currency, by currency. */
   otherCurrencyInvoices: { currency: Currency; count: number; totalCents: number }[];
   unfiledCount: number;
+  /** Left out: sales deposits that may pay invoices, not confirmed yet (HstRows.unconfirmed). */
+  unconfirmed: { count: number; cents: number };
   /** When registration took effect inside the period: rows before that day aren't counted. */
   registeredFrom: string | null;
 }
@@ -330,6 +371,10 @@ const noLines = (): HstLines => ({
   quickCreditCents: 0,
   fromReceipts: 0,
   estimated: 0,
+  itcFromReceiptsCents: 0,
+  itcEstimatedCents: 0,
+  itcNotClaimedCents: 0,
+  foreignSoftware: 0,
   invoices: 0,
 });
 
@@ -343,8 +388,14 @@ function addRow(lines: HstLines, row: RowHst, quick: boolean) {
     lines.line106Cents += row.itcCents;
     // Quick Method: only capital purchases' tax is claimed, so only theirs matters.
     if (quick && row.kind !== 'capital') return;
-    if (row.taxFrom === 'receipt') lines.fromReceipts++;
-    else if (row.taxFrom === 'estimate') lines.estimated++;
+    if (row.taxFrom === 'receipt') {
+      lines.fromReceipts++;
+      lines.itcFromReceiptsCents += row.itcCents;
+    } else if (row.taxFrom === 'estimate') {
+      lines.estimated++;
+      lines.itcEstimatedCents += row.itcCents;
+      lines.itcNotClaimedCents += row.itcNotClaimedCents;
+    } else if (row.taxFrom === 'foreign') lines.foreignSoftware++;
   }
 }
 
@@ -367,6 +418,7 @@ export function hstReturn(hst: HstRows, registration: HstRegistration | undefine
     otherCurrencies: [],
     otherCurrencyInvoices: [],
     unfiledCount: hst.unfiled.filter(within).length,
+    unconfirmed: hst.unconfirmed.filter(within).reduce((u, d) => ({ count: u.count + 1, cents: u.cents + d.amountCents }), { count: 0, cents: 0 }),
     registeredFrom: from && from > period.from && from <= period.to ? from : null,
   };
   for (const row of hst.rows.filter(within)) {
@@ -416,8 +468,9 @@ export interface SmallSupplier {
  * while registered counts without its HST. `transactions` should run from April 1 of the year before (the
  * first run starts there), with split rows as their parts. A business on the 'invoices' basis counts its
  * `invoices` instead (not void, in CAD; their totals, as no HST is charged before registering), on their
- * issue dates, and not the deposits that pay them (`payments` say which invoice a deposit pays): in the
- * quarters from its switch on, as a run of four can start before it, where its deposits count.
+ * issue dates, and not the deposits that pay them (`payments` say which invoice a deposit pays) or may pay
+ * them, not confirmed yet (withUnconfirmedPayments): in the quarters from its switch on, as a run of four can
+ * start before it, where its deposits count.
  */
 export function smallSupplier(
   transactions: Transaction[],
@@ -440,16 +493,16 @@ export function smallSupplier(
     }
   }
   const totals = new Map(keys.map((k) => [k, 0]));
-  const basis = invoiceBasis(businesses, invoices, payments);
+  const basis = withUnconfirmedPayments(invoiceBasis(businesses, invoices, payments), { transactions, categories, accountsById, businesses, invoices, payments });
   const onInvoices = invoiceBasisIds(basis, year);
 
   for (const t of transactions) {
     const quarter = quarterOf(t.date);
-    if (!totals.has(quarter) || t.transferId || (accountsById.get(t.accountId)?.currency ?? 'CAD') !== 'CAD') continue;
+    if (!totals.has(quarter) || t.transferId || rowCurrency(t, accountsById) !== 'CAD') continue;
     const category = t.categoryId ? categoriesById.get(t.categoryId) : undefined;
     const businessId = businessOf(t, accountsById, businesses);
     if (!businessId || category?.group !== 'business' || category.t2125?.kind !== 'income') continue;
-    if (isInvoicePayment(basis, t, businessId)) continue;
+    if (isInvoicePayment(basis, t, businessId) || isUnconfirmedPayment(basis, t, businessId)) continue;
     const treatment = hstTreatment(category);
     if (treatment === 'exempt') continue;
     const tax = treatment === 'taxable' && registeredOn(registration, t.date) ? hstIn(t.amountCents) : 0;

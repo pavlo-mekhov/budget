@@ -4,8 +4,8 @@ import { StyleSheet, View } from 'react-native';
 
 import { ForecastChart } from '@/components/forecast-chart';
 import { ThemedText } from '@/components/themed-text';
-import { Badge, Button, Card, ChipGroup, Divider, EmptyState, Grid, InlineError, Screen, StatusIcon } from '@/components/ui';
-import { Spacing } from '@/constants/theme';
+import { Badge, Button, Card, ChipGroup, Divider, EmptyState, Grid, InlineError, Loading, Screen, Skeleton, SkeletonCard, StatusIcon } from '@/components/ui';
+import { Radius, Spacing } from '@/constants/theme';
 import { useFinance, usePlan } from '@/data/finance';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
@@ -30,6 +30,41 @@ const signed = (cents: number) => `${cents < 0 ? '−' : cents > 0 ? '+' : ''}${
 /** A balance: no plus sign, and the same minus. */
 const balance = (cents: number) => (cents < 0 ? signed(cents) : money(cents));
 
+/** The forecast with its chart, and the lists beside it, while the plan is worked out. */
+function PlanSkeleton({ wide }: { wide: boolean }) {
+  const theme = useTheme();
+  const forecast = (
+    <View style={[styles.skeletonCard, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+      <Skeleton width={140} height={12} />
+      <Skeleton width={200} height={36} />
+      <Skeleton height={160} />
+      <Skeleton width="70%" height={12} />
+      <Skeleton width="55%" height={12} />
+    </View>
+  );
+  const lists = (
+    <View style={styles.column}>
+      <SkeletonCard lines={6} hero={false} />
+      <SkeletonCard lines={3} hero={false} />
+    </View>
+  );
+  return (
+    <Loading label="Working out the plan" style={wide ? styles.wideRow : styles.column}>
+      {wide ? (
+        <>
+          <View style={{ flex: 3, minWidth: 0 }}>{forecast}</View>
+          <View style={{ flex: 2, minWidth: 0 }}>{lists}</View>
+        </>
+      ) : (
+        <>
+          {forecast}
+          {lists}
+        </>
+      )}
+    </Loading>
+  );
+}
+
 /**
  * Looking ahead: a cash-flow forecast for the next 30, 60 or 90 days from today's balances, and the monthly
  * charges and deposits it's built from, with what they cost a month and a year. Everything here is worked
@@ -37,13 +72,12 @@ const balance = (cents: number) => (cents < 0 ? signed(cents) : money(cents));
  * estimate.
  */
 export default function PlanScreen() {
-  const { accounts, profile, store } = useFinance();
+  const { accounts, profile, store, businesses } = useFinance();
   const { isWide } = useBreakpoint();
   const [horizon, setHorizon] = useState<Horizon>(30);
   const [withEveryday, setWithEveryday] = useState(true);
   const plan = usePlan(horizon, withEveryday);
   const [error, setError] = useState<string | null>(null);
-  const businesses = profile?.businesses ?? [];
 
   if (accounts.length === 0) {
     return (
@@ -91,7 +125,7 @@ export default function PlanScreen() {
     return (
       <Screen title="Plan" subtitle="Estimates from patterns in your transactions">
         {controls}
-        <ThemedText themeColor="textSecondary">Loading…</ThemedText>
+        <PlanSkeleton wide={isWide} />
       </Screen>
     );
   }
@@ -497,6 +531,7 @@ function RecurringRow({ item, owner, onDismiss }: { item: RecurringItem; owner: 
 const styles = StyleSheet.create({
   column: { gap: Spacing.three },
   wideRow: { flexDirection: 'row', gap: Spacing.three, alignItems: 'flex-start' },
+  skeletonCard: { borderWidth: 1, borderRadius: Radius.lg, padding: Spacing.three, gap: Spacing.three },
   controls: { gap: Spacing.three },
   line: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: Spacing.two },
   event: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, paddingHorizontal: Spacing.three, paddingVertical: 10 },

@@ -1,7 +1,10 @@
 import { summarizeMonth } from '../budget';
 import {
+  accessibleBusinesses,
   businessOf,
+  businessSpaceCategories,
   categoryFitsOwner,
+  legacyBusinesses,
   missingBusinessCategories,
   needsCategory,
   ownerPatch,
@@ -14,7 +17,7 @@ import {
 } from '../business';
 import { categorize, isOwnName } from '../categorize';
 import { BUSINESS_CATEGORIES, DEFAULT_TARGETS, defaultCategories, OWNER_CATEGORIES } from '../defaults';
-import type { Category, Rule, RuleSide, Transaction } from '../types';
+import type { BusinessDoc, Category, Rule, RuleSide, Transaction } from '../types';
 
 const personal = defaultCategories();
 const withBusiness: Category[] = [...personal, ...missingBusinessCategories(personal)];
@@ -220,5 +223,73 @@ describe('re-filing with a rule just learned', () => {
     const ids = rowsToRefile(siblings, edited, 'E TRANSFER FROM PAVLO MEKHOV', null, accountsById, businesses).map((t) => t.id);
     expect(ids).toEqual(['loose', 'blank']);
     expect(rowsToRefile(siblings, edited, 'E TRANSFER FROM PAVLO MEKHOV', 'acme', accountsById, businesses).map((t) => t.id)).toEqual(['biz']);
+  });
+});
+
+describe('shared businesses', () => {
+  const member = (role: 'owner' | 'editor' | 'viewer') => ({ role, email: null, name: 'x', since: 0, addedBy: 'u1' });
+  const doc = (id: string, patch: Partial<BusinessDoc> = {}): BusinessDoc => ({
+    id,
+    name: id,
+    ownerUid: 'u1',
+    ownerName: 'Pat',
+    ownerNames: ['Pat'],
+    members: { u1: member('owner') },
+    memberUids: ['u1'],
+    hst: null,
+    registrationCovers: 1,
+    status: 'active',
+    createdAt: 1,
+    schema: 1,
+    ...patch,
+  });
+
+  it('shows a legacy profile’s businesses as the user’s own, with the profile’s registration and dismissed checks', () => {
+    const hst = { registered: true };
+    expect(legacyBusinesses({ displayName: 'Pat', businesses: [{ id: 'acme', name: 'Acme', revenueBasis: 'cash' }], hst, dismissedPaymentChecks: ['acme:p1'] }, 'u1')).toEqual([
+      { id: 'acme', name: 'Acme', revenueBasis: 'cash', role: 'owner', ownerUid: 'u1', ownerName: 'Pat', hst, shared: false, dismissedPaymentChecks: ['acme:p1'] },
+    ]);
+    expect(legacyBusinesses({ displayName: 'Pat' }, 'u1')).toEqual([]);
+  });
+
+  it('lists the active businesses the user is a member of, oldest first, with their role and whose they are', () => {
+    const docs = [
+      doc('b', { createdAt: 2, revenueBasis: 'invoices', dismissedPaymentChecks: ['b:p'] }),
+      doc('a', { createdAt: 1 }),
+      doc('moving', { status: 'migrating' }),
+      doc('gone', { status: 'rolledBack' }),
+      doc('theirs', { createdAt: 3, ownerUid: 'u2', ownerName: 'Sam', members: { u2: member('owner'), u1: member('viewer') } }),
+      doc('left', { createdAt: 4, members: { u2: member('owner') } }),
+    ];
+    expect(accessibleBusinesses(docs, 'u1').map((b) => [b.id, b.role, b.shared, b.ownerName])).toEqual([
+      ['a', 'owner', false, 'Pat'],
+      ['b', 'owner', false, 'Pat'],
+      ['theirs', 'viewer', true, 'Sam'],
+    ]);
+    expect(accessibleBusinesses(docs, 'u1')[1]).toEqual(expect.objectContaining({ revenueBasis: 'invoices', dismissedPaymentChecks: ['b:p'] }));
+    expect(accessibleBusinesses(docs, 'u1')[0]).not.toHaveProperty('revenueBasis');
+  });
+
+  it('gives a new business’s space the T2125 categories and the user’s transfer ones, not pay from it', () => {
+    const own = [...defaultCategories(), ...missingBusinessCategories(defaultCategories())];
+    const space = businessSpaceCategories(own);
+    expect(space.filter((c) => c.group === 'transfer').map((c) => c.id)).toEqual(['transfer', 'cc-payment']);
+    expect(space.some((c) => c.id === 'biz-sales') && !space.some((c) => c.id.startsWith('owner-'))).toBe(true);
+    expect(new Set(space.map((c) => c.order)).size).toBe(space.length);
+  });
+
+  it('gives it the user’s business categories as they are now, their own included, and the T2125 ones they lack', () => {
+    const own: Category[] = [
+      ...defaultCategories(),
+      { id: 'software', name: 'Software', group: 'business', monthlyLimitCents: null, order: 40, t2125: { line: '8810', kind: 'expense' } },
+      { id: 'biz-meals', name: 'Client meals', group: 'business', monthlyLimitCents: null, order: 41, t2125: { line: '8523', kind: 'expense' }, hst: 'exempt' },
+    ];
+    const space = businessSpaceCategories(own);
+    expect(space.find((c) => c.id === 'software')).toEqual(own.at(-2));
+    expect(space.find((c) => c.id === 'biz-meals')).toEqual(own.at(-1));
+    expect(space.filter((c) => c.id === 'biz-meals')).toHaveLength(1);
+    expect(space.filter((c) => c.group === 'business')).toHaveLength(BUSINESS_CATEGORIES.length + 1);
+    // The defaults it lacks come after the user's.
+    expect(Math.min(...space.filter((c) => c.id === 'biz-sales').map((c) => c.order))).toBeGreaterThan(41);
   });
 });

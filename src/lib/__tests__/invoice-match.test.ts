@@ -1,8 +1,27 @@
 import { missingBusinessCategories } from '../business';
 import { defaultCategories } from '../defaults';
-import { depositWindow, invoiceBalances, isBusinessDeposit, nameMatchesClient, paymentCheckKey, reviewInvoices, type InvoiceReviewInput } from '../invoice-match';
+import { addDays } from '../dates';
+import {
+  CHEQUE_DAYS_AFTER,
+  CHEQUE_DAYS_BEFORE,
+  depositWindow,
+  ETRANSFER_DAYS,
+  invoiceBalances,
+  isBusinessDeposit,
+  MATCH_MARGIN_DAYS,
+  nameMatchesClient,
+  OTHER_DAYS_AFTER,
+  OTHER_DAYS_BEFORE,
+  paymentCheckKey,
+  possibleInvoicePayments,
+  reviewInvoices,
+  type InvoiceReviewInput,
+} from '../invoice-match';
 import { newWebhookSecret, syncStatus, webhookUrl, WEBHOOK_SECRET } from '../invoice-sync';
+import { MAX_TRANSFER_DAYS } from '../transfers';
 import type { AccountType, Invoice, InvoicePayment, Transaction } from '../types';
+
+import { possibleInvoicePayments as referencePossibleInvoicePayments, reviewInvoices as referenceReviewInvoices } from './invoice-match-reference';
 
 const personal = defaultCategories();
 const categories = [...personal, ...missingBusinessCategories(personal)];
@@ -59,8 +78,15 @@ const pay = (id: string, invoiceId: string, amountCents: number, date: string, m
   ...patch,
 });
 
+/** reviewInvoices as it was before it was made fast: every test checks the two agree. */
+function sameAsBefore(input: InvoiceReviewInput) {
+  const result = reviewInvoices(input);
+  expect(result).toEqual(referenceReviewInvoices(input));
+  return result;
+}
+
 const review = (patch: Partial<InvoiceReviewInput>) =>
-  reviewInvoices({ businessId: 'acme', invoices: [], payments: [], transactions: [], accountsById, businesses, categories, today: '2026-10-25', ...patch });
+  sameAsBefore({ businessId: 'acme', invoices: [], payments: [], transactions: [], accountsById, businesses, categories, today: '2026-10-25', ...patch });
 
 const ids = (rows: { id: string }[]) => rows.map((r) => r.id);
 
@@ -544,13 +570,130 @@ describe('invoice sync set-up', () => {
   });
 
   it('builds the function’s address for the user and business', () => {
-    expect(webhookUrl('mekhov-budget', 'uid 1', 'b1', 'northamerica-northeast2')).toBe(
+    expect(webhookUrl('mekhov-budget', 'b1', 'northamerica-northeast2', 'uid 1')).toBe(
       'https://northamerica-northeast2-mekhov-budget.cloudfunctions.net/invoiceWebhook?u=uid%201&b=b1'
     );
+  });
+
+  it('builds a shared business’s address from its ID alone', () => {
+    expect(webhookUrl('mekhov-budget', 'b 1', 'northamerica-northeast2')).toBe('https://northamerica-northeast2-mekhov-budget.cloudfunctions.net/invoiceWebhook?b=b%201');
   });
 
   it('reports what’s come in for a business', () => {
     expect(syncStatus([inv('a', 1, { updatedAt: 5 }), inv('b', 1, { updatedAt: 9 }), inv('c', 1, { businessId: 'other', updatedAt: 20 })], 'acme')).toEqual({ count: 2, latestUpdatedAt: 9 });
     expect(syncStatus([], 'acme')).toEqual({ count: 0, latestUpdatedAt: null });
+  });
+});
+
+describe('possibleInvoicePayments', () => {
+  const possible = (patch: Partial<InvoiceReviewInput>) =>
+    possibleInvoicePayments({ businessId: 'acme', invoices: [], payments: [], transactions: [], accountsById, businesses, categories, ...patch });
+
+  it('takes the deposits suggested for recorded payments, with their invoices', () => {
+    const invoices = [inv('inv1', 30000, { status: 'paid' }), inv('inv2', 20000, { status: 'paid' })];
+    const payments = [pay('p1', 'inv1', 30000, '2026-10-01', 'cheque'), pay('p2', 'inv2', 20000, '2026-10-01', 'cheque')];
+    const found = possible({ invoices, payments, transactions: [tx('both', '2026-10-03', 50000)] });
+    expect([...found]).toEqual([['both', ['inv1', 'inv2']]]);
+  });
+
+  it('gives each open invoice’s balance to one deposit, the earliest, on or after its date', () => {
+    const invoices = [inv('inv1', 113000), inv('inv2', 113000, { issueDate: '2026-09-05' })];
+    const deposits = [tx('d3', '2026-09-20', 113000), tx('d1', '2026-09-10', 113000), tx('early', '2026-08-30', 113000), tx('d2', '2026-09-15', 113000)];
+    expect([...possible({ invoices, transactions: deposits })]).toEqual([
+      ['d1', ['inv1']],
+      ['d2', ['inv2']],
+    ]);
+    // What the Invoices screen lists them under is unchanged: every deposit that fits, with every invoice it fits.
+    expect(review({ invoices, transactions: deposits }).depositUnpaid.map((d) => [d.deposit.id, d.invoices.map((b) => b.invoice.id)])).toEqual([
+      ['d3', ['inv2', 'inv1']],
+      ['d2', ['inv2', 'inv1']],
+      ['d1', ['inv2', 'inv1']],
+    ]);
+  });
+
+  it('leaves out confirmed deposits, ones tied to invoices, and ones the user turned down', () => {
+    const invoices = [inv('inv1', 113000)];
+    const transactions = [
+      tx('confirmed', '2026-09-10', 113000, 'DEPOSIT', { invoicePaymentIds: ['p9'] }),
+      tx('not-payment', '2026-09-12', 113000, 'DEPOSIT', { notInvoicePayment: true }),
+      tx('not-this', '2026-09-13', 113000, 'DEPOSIT', { notInvoiceMatch: ['invoice:inv1'] }),
+    ];
+    expect(possible({ invoices, transactions }).size).toBe(0);
+    // Tied by the user to the invoice: it's the invoice's already, so a later deposit of its amount isn't held for it.
+    expect(possible({ invoices, transactions: [tx('tied', '2026-09-11', 113000, 'DEPOSIT', { invoiceIds: ['inv1'] }), tx('later', '2026-09-20', 113000)] }).size).toBe(0);
+  });
+
+  it('needs rows MATCH_MARGIN_DAYS past a period, so a payment confirmed on a deposit outside it doesn’t hold out another sale', () => {
+    expect(MATCH_MARGIN_DAYS).toBeGreaterThanOrEqual(Math.max(ETRANSFER_DAYS, CHEQUE_DAYS_BEFORE, CHEQUE_DAYS_AFTER, OTHER_DAYS_BEFORE, OTHER_DAYS_AFTER, MAX_TRANSFER_DAYS));
+    const invoices = [inv('inv1', 100000, { issueDate: '2025-12-01', status: 'paid' })];
+    // A cheque recorded Dec 29, confirmed on a deposit Jan 8; another sale of the same amount lands Dec 30.
+    const cheque = [pay('p1', 'inv1', 100000, '2025-12-29', 'cheque')];
+    const afterYear = [tx('sale', '2025-12-30', 100000), tx('late', '2026-01-08', 100000, 'DEPOSIT', { invoicePaymentIds: ['p1'] })];
+    const upTo = (days: number) => afterYear.filter((t) => t.date <= addDays('2025-12-31', days));
+    // Rows only to MAX_TRANSFER_DAYS after the year: the cheque looks unmatched, and the other sale is taken for it.
+    expect([...possible({ invoices, payments: cheque, transactions: upTo(MAX_TRANSFER_DAYS) })]).toEqual([['sale', ['inv1']]]);
+    expect(possible({ invoices, payments: cheque, transactions: upTo(MATCH_MARGIN_DAYS) }).size).toBe(0);
+    // The same at the start of a period: a Jan 2 e-Transfer confirmed on a deposit Dec 27, another one Jan 3.
+    const eTransfer = [pay('p2', 'inv1', 100000, '2026-01-02')];
+    const beforeYear = [tx('confirmed', '2025-12-27', 100000, 'E-TRANSFER RYAN XU', { invoicePaymentIds: ['p2'] }), tx('jan', '2026-01-03', 100000, 'E-TRANSFER RYAN XU')];
+    const from = (days: number) => beforeYear.filter((t) => t.date >= addDays('2026-01-01', -days));
+    expect([...possible({ invoices, payments: eTransfer, transactions: from(MAX_TRANSFER_DAYS) })]).toEqual([['jan', ['inv1']]]);
+    expect(possible({ invoices, payments: eTransfer, transactions: from(MATCH_MARGIN_DAYS) }).size).toBe(0);
+  });
+});
+
+/** A small seeded random generator, so a failure can be run again. */
+function random(seed: number) {
+  let x = seed;
+  return () => {
+    x = (x * 1103515245 + 12345) % 2147483648;
+    return x / 2147483648;
+  };
+}
+
+/** Payments and deposits made up at random: amounts from a few values, so several add up to one deposit. */
+function made(seed: number, size: number) {
+  const r = random(seed);
+  const pick = <T,>(list: readonly T[]) => list[Math.floor(r() * list.length)];
+  const day = (n: number) => new Date(Date.UTC(2026, 0, 1 + n)).toISOString().slice(0, 10);
+  const span = Math.max(30, size * 2);
+  const clients = [
+    { id: 'c-ryan', name: 'Ryan Xu' },
+    { id: 'c-acme', name: 'Acme Corporation' },
+    { id: 'c-zoe', name: 'Zoë Tremblay' },
+  ];
+  const amounts = [1000, 2000, 2500, 3000, 4500, 5000, 7500, 10000];
+  const methods = ['etransfer', 'cheque', 'card', 'other', 'cash'] as const;
+  const invoices = Array.from({ length: Math.ceil(size / 2) }, (_, i) =>
+    inv(`inv${i}`, pick(amounts) * 2, { client: pick(clients), issueDate: day(Math.floor(r() * span)), status: pick(['sent', 'partial', 'paid'] as const) })
+  );
+  const payments = Array.from({ length: size }, (_, i) => pay(`p${i}`, pick(invoices).id, pick(amounts), day(Math.floor(r() * span)), pick(methods)));
+  const senders = ['E-TRANSFER RYAN XU', 'E-TRANSFER ACME CORP', 'INTERAC E-TRANSFER ZOE T', 'MOBILE DEPOSIT', 'DEPOSIT', 'STRIPE PAYOUT'];
+  const transactions = Array.from({ length: size }, (_, i) => {
+    const amount = r() < 0.4 ? pick(amounts) + pick(amounts) : pick(amounts);
+    const confirmed = r() < 0.05 ? { invoicePaymentIds: [pick(payments).id] } : r() < 0.05 ? { invoiceIds: [pick(invoices).id] } : {};
+    return tx(`t${i}`, day(Math.floor(r() * span)), amount, pick(senders), { accountId: pick(['biz-chq', 'biz-sav', 'biz-usd']), ...confirmed });
+  });
+  return { invoices, payments, transactions };
+}
+
+describe('reviewInvoices at scale', () => {
+  it('finds exactly what it found before, on made-up books of every size', () => {
+    for (let seed = 1; seed <= 40; seed++) {
+      const books = made(seed, 5 + (seed % 8) * 10);
+      const input = { businessId: 'acme', accountsById, businesses, categories, today: '2026-12-31', ...books };
+      sameAsBefore(input);
+      expect(possibleInvoicePayments(input)).toEqual(referencePossibleInvoicePayments(input));
+    }
+  });
+
+  it('reviews 2,000 payments against 2,000 deposits in well under a second or two', () => {
+    const books = made(7, 2000);
+    const started = Date.now();
+    const result = reviewInvoices({ businessId: 'acme', accountsById, businesses, categories, today: '2026-12-31', ...books });
+    const took = Date.now() - started;
+    expect(result.suggestions.length).toBeGreaterThan(0);
+    // Was about 15 s before; a generous budget, so a slow CI machine doesn't fail it.
+    expect(took).toBeLessThan(3000);
   });
 });

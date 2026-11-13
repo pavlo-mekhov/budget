@@ -1,4 +1,5 @@
 import { businessOf, needsCategory } from './business';
+import { rowCurrency } from './mirrors';
 import type { Account, Business, Category, Split, Transaction } from './types';
 
 /**
@@ -60,7 +61,7 @@ export function householdTransactions<T extends Transaction>(
   businesses: Pick<Business, 'id'>[]
 ): { parts: T[]; rows: T[] } {
   const parts = expandSplits(transactions).filter(
-    (t) => (accountsById.get(t.accountId)?.currency ?? 'CAD') === 'CAD' && businessOf(t, accountsById, businesses) === null
+    (t) => rowCurrency(t, accountsById) === 'CAD' && businessOf(t, accountsById, businesses) === null
   );
   const ids = new Set(parts.map((p) => rowIdOf(p.id)));
   return { parts, rows: transactions.filter((t) => ids.has(t.id)) };
@@ -77,7 +78,9 @@ export function rowsAsSpent<T extends Transaction>(parts: T[], rows: T[], spendi
   for (const p of parts) {
     if (!p.categoryId || !spending(p.categoryId)) continue;
     const id = rowIdOf(p.id);
-    byRow.set(id, [...(byRow.get(id) ?? []), p]);
+    const list = byRow.get(id);
+    if (list) list.push(p);
+    else byRow.set(id, [p]);
   }
   return rows.flatMap((t) => {
     const spent = byRow.get(t.id);

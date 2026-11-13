@@ -1,3 +1,5 @@
+import type { ReceiptLogCategory } from './receipt-log';
+
 /**
  * Core domain types. Money is always stored as integer cents to avoid
  * floating-point drift. Dates are ISO calendar dates ("YYYY-MM-DD") so they
@@ -46,6 +48,18 @@ export interface Account {
   createdAt: number;
 }
 
+/**
+ * firestore.rules rejects a longer CSV layout signature or more description columns in an import profile. A file
+ * whose header runs longer isn't remembered (see importProfileFits).
+ */
+export const MAX_IMPORT_SIGNATURE_LENGTH = 2000;
+export const MAX_DESCRIPTION_COLUMNS = 50;
+
+/** Whether firestore.rules takes this import profile; a longer one is left unsaved, and the next file is guessed again. */
+export function importProfileFits(profile: ImportProfile): boolean {
+  return profile.signature.length <= MAX_IMPORT_SIGNATURE_LENGTH && profile.mapping.descriptionColumns.length <= MAX_DESCRIPTION_COLUMNS;
+}
+
 export interface BalanceAnchor {
   cents: number;
   /** The day the balance is as of, "YYYY-MM-DD". */
@@ -80,6 +94,11 @@ export interface ImportBatch {
    * A PDF's opening balance too, stored the same way, to check it against the statement before.
    */
   statementBalance?: { cents: number; date: string; openingCents?: number };
+  /**
+   * The added transfer sides (source 'transfer') this import skipped a row for, each with the statementRowId
+   * it saved on the side, so undoing it clears those marks again. Absent when it marked none, and on older records.
+   */
+  statementRows?: Record<string, string>;
 }
 
 export type ImportedAccountField = 'balanceCents' | 'balanceUpdatedAt' | 'balanceAnchor' | 'accountNumberLast4';
@@ -90,7 +109,7 @@ export interface AccountChange {
   after: { [K in ImportedAccountField]?: Account[K] | null };
 }
 
-export type NewImportBatch = Pick<ImportBatch, 'accountId' | 'format' | 'fileName' | 'accountChange' | 'statementBalance'>;
+export type NewImportBatch = Pick<ImportBatch, 'accountId' | 'format' | 'fileName' | 'accountChange' | 'statementBalance' | 'statementRows'>;
 
 /** firestore.rules rejects a longer file name. */
 export const MAX_FILE_NAME_LENGTH = 120;
@@ -139,8 +158,11 @@ export interface Business {
   revenueBasisFrom?: string | null;
 }
 
-/** firestore.rules rejects a longer list of businesses: it checks each one by its index, as rules can't loop. */
-export const MAX_BUSINESSES = 20;
+/**
+ * firestore.rules rejects a longer list of businesses: it checks each one by its index, as rules can't loop, and
+ * more would take the check past the 1,000 expressions a rule may evaluate.
+ */
+export const MAX_BUSINESSES = 10;
 
 /** 'cash': revenue is the business's deposits. 'invoices': its synced invoices, by issue date (accrual), with the deposits that pay them left out. */
 export type RevenueBasis = 'cash' | 'invoices';
@@ -205,6 +227,11 @@ export interface HstRegistration {
   period?: 'annual' | 'quarterly';
   /** The day registration took effect, "YYYY-MM-DD": HST is charged on sales from then. Unset or null: all along. */
   registeredFrom?: string | null;
+  /**
+   * Where the ITCs claimed come from: 'estimate', 13/113 of a taxable purchase with no receipt read (unset:
+   * this, as before); 'receipts', only purchases with a receipt read, so every ITC claimed has one behind it.
+   */
+  itcSource?: 'estimate' | 'receipts';
 }
 
 export interface Transaction {
@@ -217,14 +244,23 @@ export interface Transaction {
   description: string;
   categoryId: string | null;
   notes: string;
-  /** 'transfer': created as the other side of a transfer, in an account with no statement for it. */
-  source: 'manual' | 'demo' | 'transfer' | ImportFormat;
+  /**
+   * 'transfer': created as the other side of a transfer, in an account with no statement for it. 'mirror': a
+   * business's read-only copy of a member's personal-card business expense (see mirrorOf).
+   */
+  source: 'manual' | 'demo' | 'transfer' | 'mirror' | ImportFormat;
   /** User confirmed this is not a duplicate charge. */
   notDuplicate?: boolean;
   /** The ImportBatch that added it. Unset for rows added by hand, or imported before batches existed. */
   importId?: string;
   /** The other side of this transfer between the user's own accounts. */
   transferId?: string | null;
+  /**
+   * Whose money the other side of this linked transfer is: a business's ID, or null for personal. Written by every
+   * link (and the shared-business migration, for pairs whose sides it put in different spaces), so someone who can
+   * see only one side still tells a draw from a move between the business's own accounts. Unset: look the other side up.
+   */
+  transferOwner?: string | null;
   /**
    * Its category before linking filed it as a transfer (null: uncategorized), put back on unlinking.
    * Written by every link; unset on links made before it existed.
@@ -242,6 +278,12 @@ export interface Transaction {
   notTransferWith?: string[];
   /** User marked this a transfer whose other side isn't tracked here, so it isn't listed for review again. */
   noOtherSide?: boolean;
+  /**
+   * On a 'transfer' row: the ID of the statement row an import found it to be, and so skipped. It then pairs
+   * with no other statement row (findCrossFormatRows). Unset until a statement pairs it, on rows paired
+   * before it existed, and again once that import is undone (ImportBatch.statementRows).
+   */
+  statementRowId?: string;
   /** For a deposit: the invoice payments (InvoicePayment IDs, of the deposit's business) the user confirmed it's the money for. */
   invoicePaymentIds?: string[];
   /** For a deposit: invoices the user said it pays, before the invoicing platform recorded the payment. */
@@ -250,6 +292,15 @@ export interface Transaction {
   notInvoicePayment?: boolean;
   /** Payments ("payment:<id>") and invoices ("invoice:<id>") the user said this deposit isn't for. */
   notInvoiceMatch?: string[];
+  /**
+   * Mirrors only (source 'mirror', businesses/{b}/transactions/m-{uid}-{transactionId}): the business's portion of
+   * member `uid`'s own row `transactionId`, which only they can see and change. Written by the Cloud Functions
+   * (functions/src/mirror.ts) on the made-up account paidByAccountId(b, uid, currency); the app leaves out the
+   * viewer's own, as it counts their row itself.
+   */
+  mirrorOf?: { uid: string; transactionId: string };
+  /** Mirrors only: the currency of the account the member paid from. */
+  currency?: Currency;
   createdAt: number;
 }
 
@@ -264,6 +315,15 @@ export type NewTransaction = Omit<Transaction, 'createdAt'>;
 
 /** firestore.rules rejects a longer transaction description. */
 export const MAX_DESCRIPTION_LENGTH = 500;
+
+/** firestore.rules rejects longer notes on a transaction. */
+export const MAX_NOTES_LENGTH = 2000;
+
+/** firestore.rules rejects a longer list of transactions said not to be a transaction's other side; the oldest are dropped first. */
+export const MAX_NOT_TRANSFER_WITH = 100;
+
+/** firestore.rules rejects a longer name: the user's own, an account's or its institution's, a category's or a business's. */
+export const MAX_NAME_LENGTH = 100;
 
 /** A learned "merchant text → category" rule. */
 export interface Rule {
@@ -302,6 +362,21 @@ export interface Profile {
   dismissedRecurring?: string[];
   /** Invoice payments the user said need no deposit found (paid into an account not tracked here), as `<businessId>:<id>` (paymentCheckKey): the Invoices screen stops flagging them. */
   dismissedPaymentChecks?: string[];
+  /** Business expenses the user said are expenses, not capital (the Business tab's "Capital or expense?"), by stored row ID. */
+  dismissedCapitalChecks?: string[];
+  /** The receipt log's categories (receipt-log.ts), in order. Unset: DEFAULT_RECEIPT_CATEGORIES. */
+  receiptCategories?: ReceiptLogCategory[];
+  /**
+   * Where the user's businesses live. 2: each in its own space, businesses/{id} (shared businesses; `businesses`
+   * above is then the old copy, until cleanupLegacyBusinessData removes it). Unset or 1: in the profile and under
+   * users/{uid}, as before shared businesses (legacy), when `businesses` has any; with none, the same as 2.
+   */
+  layout?: 1 | 2;
+  /**
+   * When links to deleted transactions were last freed (freeDanglingTransferLinks): once per account, as deletes
+   * have freed the other side since. Unset: not yet.
+   */
+  transferLinksCheckedAt?: number;
   createdAt: number;
 }
 
@@ -311,10 +386,101 @@ export const MAX_DISMISSED_RECURRING = 200;
 /** firestore.rules rejects a longer list of dismissed payment checks; the oldest are dropped first. */
 export const MAX_DISMISSED_PAYMENT_CHECKS = 500;
 
+/** firestore.rules rejects a longer list of rows the user said are expenses, not capital; the oldest are dropped first. */
+export const MAX_DISMISSED_CAPITAL_CHECKS = 500;
+
+/** firestore.rules rejects more of the user's other names (Profile.ownNames), each at most MAX_NAME_LENGTH. */
+export const MAX_OWN_NAMES = 10;
+
+/** Why firestore.rules would refuse these as the user's other names (Profile.ownNames), or null when it takes them. */
+export function ownNamesProblem(names: string[]): string | null {
+  if (names.length > MAX_OWN_NAMES) return `Give at most ${MAX_OWN_NAMES} names.`;
+  if (names.some((n) => n.length > MAX_NAME_LENGTH)) return `Keep each name to ${MAX_NAME_LENGTH} characters.`;
+  return null;
+}
+
 /** The names an e-Transfer to or from the user can show: the display name and any others they gave. */
 export function ownNamesOf(profile: Pick<Profile, 'displayName' | 'ownNames'> | null): string[] {
   return profile ? [profile.displayName, ...(profile.ownNames ?? [])].filter((n) => n.trim()) : [];
 }
+
+/**
+ * Shared businesses. A business is a space of its own, businesses/{id}, with the same collections as a user's
+ * (accounts, transactions, imports, categories, rules, receipts, invoices, invoicePayments). Its owner, and the
+ * people they let in, reach it from their own accounts. Only the Cloud Functions change who's a member.
+ */
+export type Role = 'owner' | 'editor' | 'viewer';
+
+/** Someone who can open a business, and how far (businesses/{id}.members[uid]). */
+export interface Member {
+  role: Role;
+  email: string | null;
+  name: string;
+  /** When they got access (ms). */
+  since: number;
+  /** The uid who let them in (the owner's own, for the owner). */
+  addedBy: string;
+}
+
+/** An invitation to a business (businesses/{id}/invites/{inviteId}), for the person with that email to accept. */
+export interface Invite {
+  id: string;
+  businessId: string;
+  /** Lowercase. Only someone signed in with this verified address can accept it. */
+  email: string;
+  role: Exclude<Role, 'owner'>;
+  businessName: string;
+  invitedBy: string;
+  invitedByName: string;
+  createdAt: number;
+  expiresAt: number;
+  status: 'pending' | 'accepted' | 'revoked';
+  acceptedBy?: string;
+}
+
+/**
+ * A business's document, businesses/{id}: its settings (as Business), whose it is and who else can open it.
+ * `members`, `memberUids`, `ownerUid`, `status` and the rest below `hst` are written by the functions only.
+ */
+export interface BusinessDoc extends Business {
+  ownerUid: string;
+  ownerName: string;
+  /** The owner's display name and other names, so anyone's import of an e-Transfer to or from them sees a transfer. */
+  ownerNames: string[];
+  members: Record<string, Member>;
+  /** The members' uids, for the "my businesses" query (Firestore can't query a map's keys). */
+  memberUids: string[];
+  /** The owner's GST/HST registration, copied from their profile (it's the person's, not the business's). Null: not registered. */
+  hst: HstRegistration | null;
+  /** How many businesses the owner's registration covers, so a member who sees fewer knows the return covers more. */
+  registrationCovers: number;
+  /** As Profile.dismissedPaymentChecks, for this business's payments (moved here from the profile). */
+  dismissedPaymentChecks?: string[];
+  /** When the owner's personal-card expenses filed to it were last all mirrored into it (syncMirrors, or the migration's end). */
+  mirrorsSyncedAt?: number;
+  /** 'migrating' while migrateToSharedBusinesses copies it, then 'active'; 'rolledBack' once copied back to the profile. */
+  status: 'migrating' | 'active' | 'rolledBack';
+  createdAt: number;
+  /** The uid whose profile it was copied from, when the migration made it. */
+  migratedFrom?: string;
+  schema: 1;
+}
+
+/**
+ * A business as the signed-in user sees it: its settings, their role in it, and whose it is. In legacy mode
+ * (Profile.layout unset, businesses in the profile) every business is the user's own: role 'owner', not shared.
+ */
+export type BusinessAccess = Business & {
+  role: Role;
+  ownerUid: string;
+  ownerName: string;
+  /** The owner's GST/HST registration. Null: not registered. */
+  hst: HstRegistration | null;
+  /** Someone else's business, shared with this user. */
+  shared: boolean;
+  /** Payment checks dismissed on the Invoices screen: the business's own on layout 2, the profile's in legacy mode. */
+  dismissedPaymentChecks?: string[];
+};
 
 export interface DateRange {
   /** inclusive, "YYYY-MM-DD" */

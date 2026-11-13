@@ -1,6 +1,7 @@
 import { missingBusinessCategories } from '../business';
 import { summarizeBusiness } from '../business-summary';
 import { defaultCategories } from '../defaults';
+import { expandSplits } from '../splits';
 import type { Transaction } from '../types';
 
 const personal = defaultCategories();
@@ -155,5 +156,63 @@ describe('summarizeBusiness', () => {
     ]);
     expect(s.onPersonalCategories).toEqual([]);
     expect([s.drawsCents, s.contributionsCents, s.revenueCents]).toEqual([100000, 300000, 0]);
+  });
+
+  it('takes a side at its word on whose the other is, without the other side (a member of a shared business)', () => {
+    // The owner's personal sides aren't loaded: only the business's rows, each saying whose its other side is.
+    const s = year([
+      tx('draw', 'biz-chq', '2026-05-01', -400000, 'transfer', { transferId: 'personal-side', transferOwner: null }),
+      tx('put-in', 'biz-chq', '2026-05-02', 50000, 'transfer', { transferId: 'personal-in', transferOwner: null }),
+      tx('to-sav', 'biz-chq', '2026-05-03', -70000, 'transfer', { transferId: 'sav-side', transferOwner: 'acme' }),
+    ]);
+    expect([s.drawsCents, s.contributionsCents]).toEqual([400000, 50000]);
+    // Unset, the other side is looked up as before: missing, it's counted as inside the business.
+    expect(year([tx('draw', 'biz-chq', '2026-05-01', -400000, 'transfer', { transferId: 'personal-side' })]).drawsCents).toBe(0);
+    // The other side, when here, beats its word: it may be stale.
+    expect(
+      year([
+        tx('draw', 'biz-chq', '2026-05-01', -400000, 'transfer', { transferId: 'other', transferOwner: null }),
+        tx('other', 'biz-sav', '2026-05-01', 400000, 'transfer', { transferId: 'draw' }),
+      ]).drawsCents
+    ).toBe(0);
+  });
+
+  it('follows the other side when its "Belongs to" changes after linking, not the stale word on this side', () => {
+    // A personal row linked to a deposit in the business (so it says its other side is personal), then filed to the business.
+    const s = year([
+      tx('deposit', 'biz-chq', '2026-05-01', 50000, 'transfer', { transferId: 'personal', transferOwner: null }),
+      tx('personal', 'chq', '2026-05-01', -50000, 'transfer', { transferId: 'deposit', businessId: 'acme' }),
+    ]);
+    expect([s.contributionsCents, s.drawsCents]).toEqual([0, 0]);
+  });
+});
+
+describe('summarizeBusiness: capital or expense?', () => {
+  const rows = [
+    tx('laptop', 'biz-visa', '2026-03-01', -200000, 'biz-office', { description: 'BEST BUY' }),
+    tx('desk', 'chq', '2026-03-02', -50000, 'biz-supplies', { businessId: 'acme' }),
+    tx('misc', 'biz-chq', '2026-03-03', -80000, 'biz-other'),
+    tx('pens', 'biz-chq', '2026-03-04', -49999, 'biz-office'),
+    tx('ads', 'biz-chq', '2026-03-05', -90000, 'biz-advertising'),
+    tx('return', 'biz-visa', '2026-03-06', 200000, 'biz-office'),
+    tx('server', 'biz-chq', '2026-03-07', -300000, 'biz-equipment'),
+    tx('costco', 'biz-chq', '2026-03-08', -70000, null, {
+      splits: [
+        { amountCents: -60000, categoryId: 'biz-supplies' },
+        { amountCents: -10000, categoryId: 'biz-office' },
+      ],
+    }),
+  ];
+  const checks = (dismissed?: string[]) =>
+    summarizeBusiness(expandSplits(rows), categories, accountsById, businesses, 'acme', '2026', { dismissedCapitalChecks: dismissed }).capitalChecks.map((t) => t.id);
+
+  it('asks about office, supplies and other expenses from $500, its own or on the personal card', () => {
+    expect(checks()).toEqual(['laptop', 'desk', 'misc', 'costco#0']);
+  });
+
+  it('stops asking about a row the user said is an expense, all its parts too, and still counts it', () => {
+    expect(checks(['laptop', 'costco'])).toEqual(['desk', 'misc']);
+    const s = summarizeBusiness(expandSplits(rows), categories, accountsById, businesses, 'acme', '2026', { dismissedCapitalChecks: ['laptop'] });
+    expect(s.lines.find((l) => l.line === '8810')?.amountCents).toBe(200000 + 49999 - 200000 + 10000);
   });
 });

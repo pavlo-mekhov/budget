@@ -1,4 +1,5 @@
 import { categorize } from './categorize';
+import { daysBetween } from './dates';
 import { stableHash } from './hash';
 import { parseAmountToCents } from './money';
 import { MAX_DESCRIPTION_LENGTH, type Account, type NewTransaction, type Rule } from './types';
@@ -228,6 +229,10 @@ export interface OfxRowError {
  * Transactions with IDs from the bank's own FITID, so re-downloading an overlapping range adds only the
  * new ones. A FITID repeated in one file (some banks reuse them) adds the date and amount to all its
  * rows, so an ID doesn't depend on where the download starts; a counter tells exact repeats apart.
+ *
+ * `reuseIds` has, for each row keyed by its FITID alone, the ID it gets with the date and amount added,
+ * as a FITID repeated in the file would: rekeyReusedFitIds gives it that one when an earlier file used
+ * its FITID for another transaction.
  */
 export function buildOfxTransactions(
   statement: OfxStatement,
@@ -236,12 +241,13 @@ export function buildOfxTransactions(
   validCategoryIds: Set<string>,
   invertAmounts: boolean,
   ownNames: string[] = []
-): { transactions: NewTransaction[]; errors: OfxRowError[] } {
+): { transactions: NewTransaction[]; errors: OfxRowError[]; reuseIds: Map<string, string> } {
   const seen = new Map<string, number>();
   const fitIdCount = new Map<string, number>();
   for (const t of statement.transactions) if (t.fitId) fitIdCount.set(t.fitId, (fitIdCount.get(t.fitId) ?? 0) + 1);
   const transactions: NewTransaction[] = [];
   const errors: OfxRowError[] = [];
+  const reuseIds = new Map<string, string>();
   statement.transactions.forEach((t, index) => {
     const description = describe(t);
     if (!t.date) return errors.push({ index, error: 'Can’t read the date' });
@@ -256,8 +262,10 @@ export function buildOfxTransactions(
         : `${accountId}|${t.fitId}`;
     const occurrence = seen.get(key) ?? 0;
     seen.set(key, occurrence + 1);
+    const id = `ofx-${stableHash(occurrence ? `${key}|${occurrence}` : key)}`;
+    if (t.fitId && fitIdCount.get(t.fitId) === 1) reuseIds.set(id, `ofx-${stableHash(`${accountId}|${t.fitId}|${t.date}|${t.amountCents}`)}`);
     transactions.push({
-      id: `ofx-${stableHash(occurrence ? `${key}|${occurrence}` : key)}`,
+      id,
       accountId,
       date: t.date,
       amountCents,
@@ -267,5 +275,42 @@ export function buildOfxTransactions(
       source: 'ofx',
     });
   });
-  return { transactions, errors };
+  return { transactions, errors, reuseIds };
+}
+
+/** How far a user may have moved an imported row's date for it to still be the same bank row. */
+const EDITED_DATE_DAYS = 7;
+
+/**
+ * The file's rows with a new ID for each whose FITID an earlier file used for another transaction: some
+ * banks reuse FITIDs across downloads, and the row would otherwise look already imported and be dropped.
+ * `stored` are the rows already stored under the file's IDs and their reuseIds; a row is re-keyed when the
+ * one stored under its ID is on another day or for another amount. The new ID is stable, so importing the
+ * file again skips it (and `rekeyed`, the new IDs not stored yet, leaves it out), and existing IDs never change.
+ *
+ * Not when the stored row looks like this one edited since: the same day and amount with signs flipped
+ * (a file imported again with "Flip signs" changed), or with the bank's description kept, only its date
+ * moved up to EDITED_DATE_DAYS or only its amount changed. Adding that row again would be a duplicate.
+ */
+export function rekeyReusedFitIds(
+  transactions: NewTransaction[],
+  reuseIds: Map<string, string>,
+  stored: Pick<NewTransaction, 'id' | 'date' | 'amountCents' | 'description'>[]
+): { transactions: NewTransaction[]; rekeyed: Set<string> } {
+  const byId = new Map(stored.map((s) => [s.id, s]));
+  const rekeyed = new Set<string>();
+  const result = transactions.map((t) => {
+    const s = byId.get(t.id);
+    const newId = reuseIds.get(t.id);
+    if (!s || !newId) return t;
+    const sameDay = s.date === t.date;
+    const sameAmount = Math.abs(s.amountCents) === Math.abs(t.amountCents);
+    const sameDescription = s.description.trim().toUpperCase() === t.description.trim().toUpperCase();
+    const edited = sameDescription && ((sameAmount && Math.abs(daysBetween(s.date, t.date)) <= EDITED_DATE_DAYS) || sameDay);
+    if ((sameDay && sameAmount) || edited) return t;
+    // Already stored under the new ID too: this file was imported before, and the ID check skips it.
+    if (!byId.has(newId)) rekeyed.add(newId);
+    return { ...t, id: newId };
+  });
+  return { transactions: result, rekeyed };
 }

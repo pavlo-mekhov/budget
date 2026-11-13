@@ -1,16 +1,19 @@
 import { TabList, TabSlot, TabTrigger, Tabs, type TabListProps, type TabTriggerSlotProps } from 'expo-router/ui';
 import { forwardRef, useState, type ReactNode } from 'react';
-import { Pressable, ScrollView, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { APP_NAME } from '@/constants/app';
 import { Radius, Spacing } from '@/constants/theme';
 import { useAuth } from '@/data/auth';
+import { useMigrationRunning } from '@/data/business-actions';
 import { useFinance } from '@/data/finance';
 import { useOpenSharedFiles } from '@/data/pwa';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
+import { isMac, keyLabel } from '@/hooks/use-shortcuts';
 import { useTheme } from '@/hooks/use-theme';
 
+import { CommandPalette, openCommandPalette } from './command-palette';
 import { Icon, type IconName } from './icon';
 import { ThemedText } from './themed-text';
 import { Badge, Button } from './ui';
@@ -23,7 +26,9 @@ import { Badge, Button } from './ui';
 export function AppShell() {
   const { hasSidebar } = useBreakpoint();
   const variant = hasSidebar ? 'sidebar' : 'bar';
-  const hasBusiness = !!useFinance().profile?.businesses?.length;
+  const { businesses, migration } = useFinance();
+  const hasBusiness = businesses.length > 0;
+  const migrating = useMigrationRunning(migration);
   // Web: files shared to the app while signed out wait until now.
   useOpenSharedFiles();
 
@@ -44,6 +49,10 @@ export function AppShell() {
             {/* On phones, Plan is reached from the Overview, to keep the bar to six items. */}
             <NavItem variant={variant} icon="plan" label="Plan" shortLabel="Plan" hiddenInBar />
           </TabTrigger>
+          <TabTrigger name="receipts" href="/receipts" asChild>
+            {/* In the phone's bar: logging a receipt is done standing at the till. */}
+            <NavItem variant={variant} icon="receipt" label="Receipts" shortLabel="Receipts" />
+          </TabTrigger>
           <TabTrigger name="business" href="/business" asChild>
             {/* Only for someone who runs a business: six items still fit a phone's bar. */}
             <NavItem variant={variant} icon="business" label="Business" shortLabel="Business" hidden={!hasBusiness} />
@@ -60,7 +69,8 @@ export function AppShell() {
             <NavItem variant={variant} icon="import" label="Import" shortLabel="Import" hiddenInBar />
           </TabTrigger>
           <TabTrigger name="settings" href="/settings" asChild>
-            <NavItem variant={variant} icon="settings" label="Settings" shortLabel="Settings" />
+            {/* On phones, Settings is the gear on the Overview, to keep the bar to six items with Receipts in it. */}
+            <NavItem variant={variant} icon="settings" label="Settings" shortLabel="Settings" hiddenInBar />
           </TabTrigger>
           <TabTrigger name="open-questions" href="/open-questions" asChild>
             {/* Reached from Settings. */}
@@ -69,7 +79,30 @@ export function AppShell() {
         </NavContainer>
       </TabList>
       <TabSlot style={styles.flex} />
+      {migration && migrating ? <MigrationScreen step={migration.step} /> : null}
+      <CommandPalette />
     </Tabs>
+  );
+}
+
+/**
+ * Over every screen while the businesses are moved into spaces of their own (migrateToSharedBusinesses): a change
+ * made meanwhile might land in the old copy after it's been copied, and be left behind. On every device signed in,
+ * as it follows the migration's progress document.
+ */
+function MigrationScreen({ step }: { step: string }) {
+  const theme = useTheme();
+  return (
+    <View style={[StyleSheet.absoluteFill, styles.migrating, { backgroundColor: theme.background }]} accessibilityRole="alert" accessibilityLiveRegion="polite">
+      <ActivityIndicator color={theme.text} />
+      <ThemedText type="subtitle">Moving your businesses</ThemedText>
+      <ThemedText type="small" themeColor="textSecondary" style={{ textAlign: 'center' }}>
+        {step || 'Starting…'}
+      </ThemedText>
+      <ThemedText type="small" themeColor="textSecondary" style={{ textAlign: 'center', maxWidth: 420 }}>
+        Each business is getting a space of its own. Nothing is deleted, and the app picks up where you were once it’s done.
+      </ThemedText>
+    </View>
   );
 }
 
@@ -85,7 +118,13 @@ function NavContainer({ variant, children, style: _ignored, ...rest }: TabListPr
         accessibilityRole="tablist"
         style={[
           styles.bar,
-          { backgroundColor: theme.surface, borderTopColor: theme.border, paddingBottom: Math.max(insets.bottom, 6) },
+          {
+            backgroundColor: theme.surface,
+            borderTopColor: theme.border,
+            paddingBottom: Math.max(insets.bottom, 6),
+            paddingLeft: insets.left,
+            paddingRight: insets.right,
+          },
         ]}>
         {children}
       </View>
@@ -93,7 +132,8 @@ function NavContainer({ variant, children, style: _ignored, ...rest }: TabListPr
   }
 
   return (
-    <View {...rest} style={[styles.sidebar, { backgroundColor: theme.surface, borderRightColor: theme.border }]}>
+    // A phone held sideways has its notch on the left.
+    <View {...rest} style={[styles.sidebar, { backgroundColor: theme.surface, borderRightColor: theme.border, paddingLeft: insets.left, width: SIDEBAR_WIDTH + insets.left }]}>
       <ScrollView contentContainerStyle={styles.sidebarScroll}>
         <View style={styles.brand}>
           <View style={[styles.logo, { backgroundColor: theme.primary }]}>
@@ -101,6 +141,20 @@ function NavContainer({ variant, children, style: _ignored, ...rest }: TabListPr
           </View>
           <ThemedText type="subtitle">{APP_NAME}</ThemedText>
         </View>
+        <Pressable
+          onPress={openCommandPalette}
+          accessibilityRole="button"
+          accessibilityLabel="Go to or do something"
+          {...({ 'aria-keyshortcuts': isMac ? 'Meta+K' : 'Control+K' } as object)}
+          style={({ pressed }) => [styles.jump, { borderColor: theme.borderStrong, backgroundColor: theme.surfaceRaised }, pressed && { opacity: 0.8 }]}>
+          <Icon name="search" size={16} color={theme.textSecondary} />
+          <ThemedText type="small" themeColor="textSecondary" style={{ flex: 1 }}>
+            Go to or do…
+          </ThemedText>
+          <ThemedText type="caption" themeColor="textMuted">
+            {keyLabel('Mod+k')}
+          </ThemedText>
+        </Pressable>
         <View accessibilityRole="tablist" style={styles.sidebarItems}>
           {children}
         </View>
@@ -181,8 +235,11 @@ const NavItem = forwardRef<View, NavItemProps>(function NavItem(
   );
 });
 
+const SIDEBAR_WIDTH = 232;
+
 const styles = StyleSheet.create({
   flex: { flex: 1 },
+  migrating: { alignItems: 'center', justifyContent: 'center', gap: Spacing.three, padding: Spacing.four, zIndex: 10 },
   bar: {
     flexDirection: 'row',
     borderTopWidth: StyleSheet.hairlineWidth,
@@ -190,10 +247,11 @@ const styles = StyleSheet.create({
   },
   barItem: { flex: 1, alignItems: 'center', gap: 2, minHeight: 52, justifyContent: 'center' },
   barIcon: { width: 56, height: 30, borderRadius: Radius.pill, alignItems: 'center', justifyContent: 'center' },
-  sidebar: { width: 232, borderRightWidth: StyleSheet.hairlineWidth },
+  sidebar: { width: SIDEBAR_WIDTH, borderRightWidth: StyleSheet.hairlineWidth },
   sidebarScroll: { flexGrow: 1, paddingVertical: Spacing.four, paddingHorizontal: Spacing.three, gap: Spacing.four },
   brand: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: Spacing.two },
   logo: { width: 32, height: 32, borderRadius: 9, alignItems: 'center', justifyContent: 'center' },
+  jump: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, minHeight: 40, paddingHorizontal: 12, borderRadius: Radius.md, borderWidth: 1 },
   sidebarItems: { gap: 2, flexGrow: 1 },
   sideItem: {
     flexDirection: 'row',

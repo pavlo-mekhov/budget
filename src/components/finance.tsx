@@ -1,25 +1,31 @@
-import { useMemo, useState } from 'react';
+import { useIsFocused } from 'expo-router';
+import { useMemo, useRef, useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
 import { Spacing, type Theme } from '@/constants/theme';
-import { useFinance } from '@/data/finance';
-import { isCreatedSide, unlink } from '@/data/transfer-actions';
+import { useFinance, useRules } from '@/data/finance';
+import { undoRule } from '@/data/rule-actions';
+import { deleteTransaction, isCreatedSide, unlink } from '@/data/transfer-actions';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
+import { useShortcuts } from '@/hooks/use-shortcuts';
 import { useTheme } from '@/hooks/use-theme';
 import { editedBalanceCents, editedBalanceToSave, editedBalanceUpdatedAt } from '@/lib/balances';
 import { normalizePattern, rulePatternFor } from '@/lib/categorize';
-import { addMonths, formatDay, formatMonth, monthKey, parseDate, todayISO } from '@/lib/dates';
+import { addDays, addMonths, formatDay, formatMonth, monthKey, parseDate, todayISO } from '@/lib/dates';
 import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
+import { rowCurrency } from '@/lib/mirrors';
 import { centsToInput, formatMoney, parseUserMoney } from '@/lib/money';
-import { businessOf, categoryFitsOwner, categoryGroupsFor, ownerPatch, rowsToRefile, ruleSide } from '@/lib/business';
-import { isSplit, remainder, rowNeedsCategory, splitProblem } from '@/lib/splits';
-import { MAX_DESCRIPTION_LENGTH, type Account, type Category, type CategoryGroup, type Split, type Transaction } from '@/lib/types';
+import { businessOf, categoryFitsOwner, categoryGroupsFor, ownerPatch, ruleId, rowsToRefile, ruleSide } from '@/lib/business';
+import { isSplit, MAX_SPLITS, remainder, rowNeedsCategory, splitProblem } from '@/lib/splits';
+import { MAX_DESCRIPTION_LENGTH, MAX_NAME_LENGTH, MAX_NOTES_LENGTH, type Account, type Category, type CategoryGroup, type Split, type Transaction } from '@/lib/types';
 
 import { useSheetConfirm } from './confirm';
 import { ReceiptSection } from './receipt';
 import { Icon } from './icon';
+import { MirrorSheet } from './mirror';
 import { ThemedText } from './themed-text';
-import { Button, ChipGroup, InlineError, Sheet, TextField } from './ui';
+import { Button, ChipGroup, DateField, InlineError, Sheet, TextField } from './ui';
+import { useUndo } from './undo-toast';
 
 export function groupColor(theme: Theme, group: CategoryGroup | null | undefined): string {
   switch (group) {
@@ -53,11 +59,20 @@ export const isLiability = (a: Pick<Account, 'type'>) => a.type === 'credit' || 
 
 /* ------------------------------------------------------------ MonthSwitcher */
 
+/** The month shown, and ← / → on a keyboard to step through them while its screen is in front. */
 export function MonthSwitcher({ month, onChange }: { month: string; onChange: (month: string) => void }) {
   const current = monthKey(todayISO());
+  const focused = useIsFocused();
+  useShortcuts(
+    {
+      ArrowLeft: () => onChange(addMonths(month, -1)),
+      ArrowRight: () => (month < current ? onChange(addMonths(month, 1)) : undefined),
+    },
+    focused
+  );
   return (
     <View style={styles.monthSwitcher}>
-      <Button icon="chevronLeft" size="sm" onPress={() => onChange(addMonths(month, -1))} accessibilityLabel="Previous month" />
+      <Button icon="chevronLeft" size="sm" onPress={() => onChange(addMonths(month, -1))} accessibilityLabel="Previous month" shortcut="ArrowLeft" />
       <ThemedText type="heading" style={styles.monthLabel} accessibilityLiveRegion="polite">
         {formatMonth(month)}
       </ThemedText>
@@ -67,6 +82,7 @@ export function MonthSwitcher({ month, onChange }: { month: string; onChange: (m
         onPress={() => onChange(addMonths(month, 1))}
         disabled={month >= current}
         accessibilityLabel="Next month"
+        shortcut="ArrowRight"
       />
       {month !== current ? <Button label="This month" size="sm" variant="ghost" onPress={() => onChange(current)} /> : null}
     </View>
@@ -107,12 +123,12 @@ export function CategoryPicker({
 export function TransactionRow({ transaction, onPress, showDate }: { transaction: Transaction; onPress: () => void; showDate?: boolean }) {
   const theme = useTheme();
   const { isWide } = useBreakpoint();
-  const { accountsById, categoriesById, profile } = useFinance();
+  const { accountsById, categoriesById, businesses } = useFinance();
   const [hovered, setHovered] = useState(false);
   const account = accountsById.get(transaction.accountId);
   // Personal money on a business's category needs one, as the budget counts it; a split, if any part does.
   const split = isSplit(transaction);
-  const needs = rowNeedsCategory(transaction, categoriesById, accountsById, profile?.businesses ?? []);
+  const needs = rowNeedsCategory(transaction, categoriesById, accountsById, businesses);
   const category = needs || split ? undefined : categoriesById.get(transaction.categoryId!);
   const isIncome = transaction.amountCents > 0;
 
@@ -131,7 +147,7 @@ export function TransactionRow({ transaction, onPress, showDate }: { transaction
       onHoverIn={() => setHovered(true)}
       onHoverOut={() => setHovered(false)}
       accessibilityRole="button"
-      accessibilityLabel={`${transaction.description}, ${formatMoney(transaction.amountCents, { currency: account?.currency })}, ${formatDay(transaction.date)}. Edit`}
+      accessibilityLabel={`${transaction.description}, ${formatMoney(transaction.amountCents, { currency: rowCurrency(transaction, accountsById) })}, ${formatDay(transaction.date)}. Edit`}
       style={[styles.row, hovered && { backgroundColor: theme.backgroundElement }]}>
       {isWide ? (
         <>
@@ -161,13 +177,16 @@ export function TransactionRow({ transaction, onPress, showDate }: { transaction
         </View>
       )}
       <ThemedText tabular style={[styles.colAmount, isIncome && { color: theme.positive }, { fontWeight: 600 }]}>
-        {formatMoney(transaction.amountCents, { currency: account?.currency, signed: isIncome })}
+        {formatMoney(transaction.amountCents, { currency: rowCurrency(transaction, accountsById), signed: isIncome })}
       </ThemedText>
     </Pressable>
   );
 }
 
 /* ------------------------------------------------------ TransactionEditor */
+
+/** The ID of a transaction added by hand: random, so adding one needs no server lookup (addTransactions). */
+const manualId = () => `manual-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
 interface TransactionEditorProps {
   visible: boolean;
@@ -187,12 +206,15 @@ interface TransactionEditorProps {
  */
 export function TransactionEditor(props: TransactionEditorProps) {
   if (!props.visible) return null;
+  // A business's copy of someone's own row: read-only, theirs to change.
+  if (props.transaction?.source === 'mirror') return <MirrorSheet transaction={props.transaction} onClose={props.onClose} />;
   return <TransactionForm key={props.transaction?.id ?? 'new'} {...props} />;
 }
 
 function TransactionForm({ visible, transaction, onClose, defaultAccountId, siblings = [] }: TransactionEditorProps) {
-  const { store, accounts, accountsById, categories, categoriesById, profile } = useFinance();
-  const businesses = profile?.businesses ?? [];
+  const { store, accounts, accountsById, categories, categoriesById, businesses } = useFinance();
+  const rules = useRules();
+  const undo = useUndo();
   const [confirmFooter, confirm] = useSheetConfirm();
   const [description, setDescription] = useState(transaction?.description ?? '');
   const [amount, setAmount] = useState(transaction ? centsToInput(transaction.amountCents) : '');
@@ -213,6 +235,19 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   const [pattern, setPattern] = useState(transaction ? rulePatternFor(transaction.description) : '');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  // A ref as well as state: a second click can land before the re-render that disables Delete.
+  const removing = useRef(false);
+  const [deleting, setDeleting] = useState(false);
+  // What the form opened with, so closing it by accident (the backdrop, Esc, Back) can ask before losing edits.
+  const draft = JSON.stringify([description, amount, direction, date, accountId, categoryId, notes, pickedOwner, parts]);
+  const [opened] = useState(draft);
+  const dirty = draft !== opened;
+
+  // A new transaction's ID, made once per form: a double tap, or Save again after a failed one, writes the same
+  // document rather than adding a second row. A press while saving, or after, does nothing, as `saving` can't
+  // ensure: state set in a press shows only after the next render. As CategoryForm in Settings.
+  const [newId] = useState(manualId);
+  const savingNow = useRef(false);
 
   // A split row's categories are its parts': no rule is learned from it.
   const categoryChanged = !!transaction && !parts && categoryId !== transaction.categoryId && categoryId !== null;
@@ -237,16 +272,17 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   };
   const matching = useMemo(() => {
     if (!transaction || !categoryChanged || !remember || cleanPattern.length < 3) return [];
-    return rowsToRefile(siblings, transaction, cleanPattern, owner || null, accountsById, profile?.businesses ?? []);
-  }, [categoryChanged, remember, cleanPattern, siblings, transaction, accountsById, profile?.businesses, owner]);
+    return rowsToRefile(siblings, transaction, cleanPattern, owner || null, accountsById, businesses);
+  }, [categoryChanged, remember, cleanPattern, siblings, transaction, accountsById, businesses, owner]);
 
   async function save() {
+    if (savingNow.current) return;
     const cents = parseUserMoney(amount);
     const isoDate = parseDate(date, 'YMD');
     if (!description.trim()) return setError('Add a description.');
     // $0.00 only on an edit: a CSV can import one, and it still needs a category.
     if (cents == null || (cents === 0 && !transaction)) return setError('Enter an amount, like 24.99.');
-    if (!isoDate) return setError('Use the date format YYYY-MM-DD.');
+    if (!isoDate) return setError('Pick a date (YYYY-MM-DD).');
     if (!accountId) return setError('Pick an account (add one on the Accounts tab first).');
 
     // `|| 0`: -0 would be stored as a double, which the rules reject.
@@ -258,6 +294,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
     }
     // Parts replace the row's own category; an empty list ends a split (a field can't be removed in a patch).
     const splitPatch = split ? { splits: split, categoryId: null } : transaction?.splits?.length ? { splits: [] } : {};
+    savingNow.current = true;
     setSaving(true);
     setError(null);
     try {
@@ -273,14 +310,26 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
           ...splitPatch,
         });
         if (categoryChanged && remember && cleanPattern.length >= 3) {
-          // Saved for the side its category is on, next to the other side's rule for this merchant.
-          await store.saveRule(cleanPattern, categoryId!, ruleSide(categoryId!, categoriesById));
-          if (matching.length) await store.recategorize(matching.map((t) => t.id), categoryId);
+          // Saved for the side its category is on, next to the other side's rule for this merchant; with a business's
+          // money, in its space (shared businesses).
+          const side = ruleSide(categoryId!, categoriesById);
+          const replaced = rules.find((r) => r.id === ruleId(cleanPattern, side));
+          const refiled = matching.map((t) => ({ id: t.id, categoryId: t.categoryId }));
+          await store.saveRule(cleanPattern, categoryId!, side, owner || null);
+          if (refiled.length) await store.recategorize(refiled.map((t) => t.id), categoryId);
+          const name = categoriesById.get(categoryId!)?.name ?? 'that category';
+          // The edit itself stays; Undo takes back the rule and what it re-filed.
+          undo({
+            message: refiled.length
+              ? `Remembered ${cleanPattern} as ${name}, and filed ${refiled.length} more like it`
+              : `Remembered ${cleanPattern} as ${name}`,
+            undo: () => undoRule(store, cleanPattern, side, replaced, refiled, owner || null),
+          });
         }
       } else {
         await store.addTransactions([
           {
-            id: `manual-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+            id: newId,
             accountId,
             date: isoDate,
             amountCents,
@@ -294,29 +343,44 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
       }
       onClose();
     } catch (e) {
+      savingNow.current = false;
       setError(e instanceof Error ? e.message : 'Could not save.');
     } finally {
       setSaving(false);
     }
   }
 
+  /**
+   * Deleted now, so it's gone everywhere at once and stays gone; Undo adds it back (deleteTransaction). A row with
+   * a receipt asks first instead: its receipt is deleted with it, which Undo couldn't bring back. deleteTransaction
+   * asks, once it has read the row: `transaction` is the copy the editor opened with, so it lacks a receipt read
+   * here since.
+   *
+   * One at a time: a second delete would read the other side of a transfer after the first freed it, and its
+   * Undo, which replaces the first's, would link that side back with the category it was freed to.
+   */
   async function remove() {
-    if (!transaction) return;
-    const ok = await confirm({
-      title: 'Delete transaction?',
-      message: `“${transaction.description}” will be removed. If it came from a CSV, re-importing that file will bring it back.`,
-      confirmLabel: 'Delete',
-      destructive: true,
-    });
-    if (!ok) return;
+    if (!transaction || removing.current) return;
+    removing.current = true;
+    setDeleting(true);
     try {
-      // Free the other side of a transfer, then delete only this one: an added other side stays, as it may
-      // stand in for a row its account's statement skipped.
-      await unlink(store, transaction, categories);
-      await store.deleteTransaction(transaction.id);
+      const putBack = await deleteTransaction(store, transaction, categories, () =>
+        confirm({
+          title: 'Delete transaction?',
+          message: `“${transaction.description}” will be removed, with its receipt. If it came from a CSV, re-importing that file will bring it back (without the receipt).`,
+          confirmLabel: 'Delete',
+          destructive: true,
+        })
+      );
+      if (putBack === 'cancelled') return;
       onClose();
+      // A row with a receipt (putBack null) took it with it: nothing to undo.
+      undo({ message: `Deleted “${transaction.description}”${putBack ? '' : ' and its receipt'}`, undo: putBack ?? undefined });
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not delete.');
+    } finally {
+      removing.current = false;
+      setDeleting(false);
     }
   }
 
@@ -340,17 +404,26 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
     <Sheet
       visible={visible}
       onClose={onClose}
+      dirty={dirty}
+      onSubmit={save}
       title={transaction ? 'Edit transaction' : 'Add transaction'}
       footer={
         confirmFooter ?? (
           <>
-            {transaction ? <Button label="Delete" icon="delete" variant="ghost" onPress={remove} style={{ marginRight: 'auto' }} /> : null}
+            {transaction ? <Button label="Delete" icon="delete" variant="ghost" onPress={remove} loading={deleting} style={{ marginRight: 'auto' }} /> : null}
             <Button label="Cancel" onPress={onClose} />
-            <Button label="Save" variant="primary" onPress={save} loading={saving} />
+            <Button label="Save" variant="primary" onPress={save} loading={saving} shortcut="Mod+Enter" />
           </>
         )
       }>
-      <TextField label="Description" value={description} onChangeText={setDescription} placeholder="e.g. Loblaws" maxLength={MAX_DESCRIPTION_LENGTH} />
+      <TextField
+        label="Description"
+        value={description}
+        onChangeText={setDescription}
+        onSubmitEditing={save}
+        placeholder="e.g. Loblaws"
+        maxLength={MAX_DESCRIPTION_LENGTH}
+      />
       <ChipGroup
         options={[
           { value: 'out', label: 'Money out' },
@@ -360,8 +433,27 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
         onChange={setDirection}
       />
       <View style={styles.twoCol}>
-        <TextField label="Amount" prefix="$" value={amount} onChangeText={setAmount} inputMode="decimal" placeholder="0.00" style={styles.twoColItem} />
-        <TextField label="Date" value={date} onChangeText={setDate} placeholder="YYYY-MM-DD" style={styles.twoColItem} />
+        <TextField
+          label="Amount"
+          prefix="$"
+          value={amount}
+          onChangeText={setAmount}
+          onSubmitEditing={save}
+          inputMode="decimal"
+          placeholder="0.00"
+          style={styles.twoColItem}
+        />
+        <View style={[styles.twoColItem, { gap: Spacing.two }]}>
+          <DateField label="Date" value={date} onChange={setDate} onSubmit={save} />
+          <ChipGroup
+            options={[
+              { value: 'today', label: 'Today' },
+              { value: 'yesterday', label: 'Yesterday' },
+            ]}
+            value={date === todayISO() ? 'today' : date === addDays(todayISO(), -1) ? 'yesterday' : null}
+            onChange={(day) => setDate(day === 'today' ? todayISO() : addDays(todayISO(), -1))}
+          />
+        </View>
       </View>
       {accounts.length > 1 || !transaction ? (
         <ChipGroup label="Account" options={accounts.map((a) => ({ value: a.id, label: a.name }))} value={accountId} onChange={pickAccount} />
@@ -405,7 +497,9 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
               label="When the description contains"
               value={pattern}
               onChangeText={setPattern}
+              onSubmitEditing={save}
               autoCapitalize="characters"
+              maxLength={MAX_DESCRIPTION_LENGTH}
               hint={
                 matching.length
                   ? `Also updates ${matching.length} matching transaction${matching.length === 1 ? '' : 's'} on screen.`
@@ -425,7 +519,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
           onSplit={(split) => setParts(split.map((p) => ({ amount: centsToInput(Math.abs(p.amountCents)), categoryId: p.categoryId, owner: null })))}
         />
       ) : null}
-      <TextField label="Notes" value={notes} onChangeText={setNotes} multiline placeholder="Optional" />
+      <TextField label="Notes" value={notes} onChangeText={setNotes} multiline placeholder="Optional" maxLength={MAX_NOTES_LENGTH} />
       {transaction?.transferId ? (
         <View style={styles.rememberBox}>
           <ThemedText type="small" themeColor="textSecondary">
@@ -474,8 +568,7 @@ function toSplits(parts: PartDraft[], direction: 'out' | 'in'): Split[] {
 
 /** A row's parts, each with an amount, a category and (with a business) whose money it is. */
 function SplitParts({ parts, onChange, rowOwner, totalCents, onUnsplit }: { parts: PartDraft[]; onChange: (parts: PartDraft[]) => void; rowOwner: string; totalCents: number; onUnsplit: () => void }) {
-  const { profile, categoriesById } = useFinance();
-  const businesses = profile?.businesses ?? [];
+  const { categoriesById, businesses } = useFinance();
   const left = remainder(parts.map((p) => ({ amountCents: parseUserMoney(p.amount) ?? 0 })), totalCents);
   const update = (i: number, patch: Partial<PartDraft>) => onChange(parts.map((p, j) => (j === i ? { ...p, ...patch } : p)));
   return (
@@ -516,7 +609,7 @@ function SplitParts({ parts, onChange, rowOwner, totalCents, onUnsplit }: { part
           icon="add"
           label="Add a part"
           onPress={() => onChange([...parts, { amount: left > 0 ? centsToInput(left) : '', categoryId: null, owner: null }])}
-          disabled={parts.length >= 20}
+          disabled={parts.length >= MAX_SPLITS}
         />
         <Button size="sm" variant="ghost" label="Don’t split" onPress={onUnsplit} />
       </View>
@@ -542,8 +635,8 @@ export function AccountEditor(props: AccountEditorProps) {
 }
 
 function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: AccountEditorProps) {
-  const { store, profile } = useFinance();
-  const businesses = profile?.businesses ?? [];
+  const { store, businesses, shared } = useFinance();
+  const [confirmFooter, confirm] = useSheetConfirm();
   const [name, setName] = useState(account?.name ?? '');
   const [institution, setInstitution] = useState(account?.institution ?? '');
   // '' = personal. A business deleted since shows as personal.
@@ -558,6 +651,8 @@ function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: Ac
   const [balanceTouched, setBalanceTouched] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const draft = JSON.stringify([name, institution, businessId, type, currency, balance, balanceNegative]);
+  const [opened] = useState(draft);
 
   const liability = isLiability({ type });
 
@@ -566,6 +661,17 @@ function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: Ac
     const cents = balance.trim() ? parseUserMoney(balance) : 0;
     if (cents == null) return setError('Balance should be a number, like 1250.00.');
     const balanceCents = editedBalanceToSave(account, editedBalanceCents(cents, balanceNegative), balanceTouched);
+    // Shared businesses: another owner means another space, and the account moves there with all its money.
+    const before = account?.businessId && businesses.some((b) => b.id === account.businessId) ? account.businessId : '';
+    if (account && shared && businessId !== before) {
+      const to = businesses.find((b) => b.id === businessId);
+      const ok = await confirm({
+        title: `Move ${account.name} to ${to ? to.name : 'your personal accounts'}?`,
+        message: `Its transactions, imports and receipts move with it${to ? `, and anyone ${to.name} is shared with will see them` : ''}. It takes a moment.`,
+        confirmLabel: 'Move it',
+      });
+      if (!ok) return;
+    }
     setSaving(true);
     try {
       const id = await store.saveAccount({
@@ -591,15 +697,18 @@ function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: Ac
     <Sheet
       visible={visible}
       onClose={onClose}
+      dirty={draft !== opened}
       title={account ? 'Edit account' : 'Add account'}
       footer={
-        <>
-          <Button label="Cancel" onPress={onClose} />
-          <Button label="Save" variant="primary" onPress={save} loading={saving} />
-        </>
+        confirmFooter ?? (
+          <>
+            <Button label="Cancel" onPress={onClose} />
+            <Button label="Save" variant="primary" onPress={save} loading={saving} />
+          </>
+        )
       }>
-      <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Everyday Chequing" />
-      <TextField label="Bank or institution" value={institution} onChangeText={setInstitution} placeholder="e.g. TD, RBC, Wealthsimple" />
+      <TextField label="Name" value={name} onChangeText={setName} placeholder="e.g. Everyday Chequing" maxLength={MAX_NAME_LENGTH} />
+      <TextField label="Bank or institution" value={institution} onChangeText={setInstitution} placeholder="e.g. TD, RBC, Wealthsimple" maxLength={MAX_NAME_LENGTH} />
       <ChipGroup
         label="Type"
         options={(Object.keys(ACCOUNT_TYPE_LABELS) as Account['type'][]).map((t) => ({ value: t, label: ACCOUNT_TYPE_LABELS[t] }))}
@@ -662,7 +771,12 @@ export function CategorySpendRow({ category, spentCents, onPress }: { category: 
   const over = limit != null && spentCents > limit;
   const ratio = limit ? Math.min(spentCents / limit, 1) : 0;
   return (
-    <Pressable onPress={onPress} disabled={!onPress} accessibilityRole={onPress ? 'button' : undefined} style={({ pressed }) => [styles.spendRow, pressed && { opacity: 0.7 }]}>
+    <Pressable
+      onPress={onPress}
+      disabled={!onPress}
+      accessibilityRole={onPress ? 'button' : undefined}
+      // A row to tap is a full touch target tall; a row only to read stays compact.
+      style={({ pressed }) => [styles.spendRow, onPress && styles.spendRowTappable, pressed && { opacity: 0.7 }]}>
       <View style={styles.spendTop}>
         <View style={[styles.dot, { backgroundColor: groupColor(theme, category.group) }]} />
         <ThemedText style={styles.flex} numberOfLines={1}>
@@ -720,6 +834,7 @@ const styles = StyleSheet.create({
   twoColItem: { flex: 1, minWidth: 140 },
   rememberBox: { gap: Spacing.two },
   spendRow: { gap: 6, paddingVertical: 6 },
+  spendRowTappable: { minHeight: 44, justifyContent: 'center' },
   spendTop: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two },
   spendMeter: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, paddingLeft: 16 },
   spendTrack: { flex: 1, height: 6, borderRadius: 3, overflow: 'hidden' },

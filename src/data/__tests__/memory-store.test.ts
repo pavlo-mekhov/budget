@@ -1,3 +1,4 @@
+import { findCrossFormatRows } from '@/lib/imports';
 import type { Account, ImportBatch, NewTransaction, Rule, Transaction } from '@/lib/types';
 
 import { createMemoryStore } from '../memory-store';
@@ -59,6 +60,16 @@ describe('memory store imports', () => {
     expect(stamps).toEqual([['a', undefined], ['b', res.importId], ['c', res.importId]]);
   });
 
+  it('reads rows by ID whatever their date, as the import does to find a FITID used before', async () => {
+    const { store } = await setup();
+    await store.addTransactions([tx('a'), tx('b', '2026-03-01')]);
+    await store.updateTransaction('a', { date: '2026-11-30' });
+    expect((await store.getTransactionsById(['a', 'b', 'missing'])).map((t) => [t.id, t.date]).sort()).toEqual([
+      ['a', '2026-11-30'],
+      ['b', '2026-03-01'],
+    ]);
+  });
+
   it('records nothing when every row was already there', async () => {
     const { store, imports } = await setup();
     await store.addTransactions([tx('a')], batch('one.csv'));
@@ -95,6 +106,44 @@ describe('memory store imports', () => {
     expect(visa).toEqual({ ...account, id: 'visa', createdAt: 1, balanceCents: 1, balanceUpdatedAt: 8 });
   });
 
+  it('clears the marks an import saved on added transfer sides when it is undone, so the right file pairs with them', async () => {
+    const { store, transactions } = await setup();
+    // An account with no statement yet: $500 a month arrived from chequing, added from there.
+    const side = (id: string, date: string): NewTransaction => ({ ...tx(id, date, 'visa'), amountCents: 50000, source: 'transfer' });
+    await store.addTransactions([side('xfer-sep', '2026-09-01'), side('xfer-oct', '2026-10-01')]);
+    // As the import screen does: skip the rows the sides already are, then mark the sides as those rows.
+    const importFile = async (rows: NewTransaction[], fileName: string) => {
+      const { twins, statementRows } = findCrossFormatRows(rows, await transactions());
+      const res = await store.addTransactions(
+        rows.filter((t) => !twins.has(t.id)),
+        { ...batch(fileName, 'visa'), format: 'pdf', statementRows: Object.fromEntries(statementRows) }
+      );
+      await Promise.all([...statementRows].map(([id, rowId]) => store.updateTransaction(id, { statementRowId: rowId })));
+      return res;
+    };
+    const row = (id: string, date: string, amountCents = 50000): NewTransaction => ({ ...tx(id, date, 'visa'), amountCents, source: 'pdf' });
+    // The wrong statement, picked by mistake: its $500s pair with the sides, then it's undone.
+    const wrong = await importFile([row('wrong-sep', '2026-09-02'), row('wrong-oct', '2026-10-02'), row('wrong-fee', '2026-10-03', -500)], 'tfsa.pdf');
+    expect((await transactions()).filter((t) => t.statementRowId).map((t) => [t.id, t.statementRowId]).sort()).toEqual([
+      ['xfer-oct', 'wrong-oct'],
+      ['xfer-sep', 'wrong-sep'],
+    ]);
+    // Marked again since by another import: that mark stays.
+    await store.updateTransaction('xfer-oct', { statementRowId: 'other' });
+    await store.undoImport(wrong.importId!);
+    expect((await transactions()).map((t) => [t.id, t.statementRowId]).sort()).toEqual([
+      ['xfer-oct', 'other'],
+      ['xfer-sep', undefined],
+    ]);
+    expect(Object.keys((await transactions()).find((t) => t.id === 'xfer-sep')!)).not.toContain('statementRowId');
+    // The right statement pairs with the side again rather than adding its $500 a second time.
+    await importFile([row('neo-sep', '2026-09-01')], 'neo.pdf');
+    expect((await transactions()).map((t) => [t.id, t.statementRowId]).sort()).toEqual([
+      ['xfer-oct', 'other'],
+      ['xfer-sep', 'neo-sep'],
+    ]);
+  });
+
   it('deletes an account’s import history with it', async () => {
     const { store, imports } = await setup();
     await store.addTransactions([tx('a')], batch('chq.csv'));
@@ -114,11 +163,120 @@ describe('memory store imports', () => {
   });
 });
 
+describe('memory store bulk writes', () => {
+  it('updates many rows at once, a later patch to a row winning, and tells the screens once', async () => {
+    const { store, transactions } = await setup();
+    await store.addTransactions([tx('a'), tx('b'), tx('c')]);
+    const seen: Transaction[][] = [];
+    const unsubscribe = store.watchTransactions({ from: '2026-01-01', to: '2026-12-31' }, (rows) => seen.push(rows));
+    await transactions();
+    seen.length = 0;
+    await store.updateTransactions([
+      { id: 'a', patch: { notDuplicate: true, notes: 'first' } },
+      { id: 'b', patch: { notDuplicate: true } },
+      { id: 'a', patch: { notes: 'second' } },
+    ]);
+    const rows = new Map((await transactions()).map((t) => [t.id, t]));
+    unsubscribe();
+    expect([rows.get('a'), rows.get('b'), rows.get('c')].map((t) => [t?.notDuplicate, t?.notes])).toEqual([
+      [true, 'second'],
+      [true, ''],
+      [undefined, ''],
+    ]);
+    expect(seen).toHaveLength(1);
+  });
+
+  it('frees the other side of a transfer when its row goes with an undone import', async () => {
+    const { store, transactions } = await setup();
+    await store.addTransactions([{ ...tx('v', '2026-09-03', 'visa'), amountCents: 100, transferId: 'a', categoryId: 'cc-payment', categoryBeforeTransfer: 'dining' }]);
+    const first = await store.addTransactions([{ ...tx('a'), transferId: 'v' }], batch('sep.csv'));
+    await store.undoImport(first.importId!);
+    expect(await transactions()).toEqual([expect.objectContaining({ id: 'v', transferId: null, categoryId: 'dining' })]);
+  });
+
+  it('frees the other side of a transfer when its row goes with a deleted account', async () => {
+    const { store, transactions } = await setup();
+    await store.addTransactions([{ ...tx('v', '2026-09-03', 'visa'), amountCents: 100, transferId: 'a', categoryId: 'gifts', categoryBeforeTransfer: 'dining' }, { ...tx('a'), transferId: 'v' }]);
+    await store.deleteAccount('chq');
+    // A category chosen since linking stays.
+    expect(await transactions()).toEqual([expect.objectContaining({ id: 'v', transferId: null, categoryId: 'gifts' })]);
+  });
+});
+
 describe('memory store writes to split parts', () => {
   it('refuses a part’s ID (from expandSplits): it names no stored row', async () => {
     const { store } = await setup();
     await expect(store.updateTransaction('costco#0', { notDuplicate: true })).rejects.toThrow(/part of a split/);
+    await expect(store.updateTransactions([{ id: 'a', patch: {} }, { id: 'costco#0', patch: { notDuplicate: true } }])).rejects.toThrow(/part of a split/);
     await expect(store.recategorize(['a', 'costco#1'], 'groceries')).rejects.toThrow(/part of a split/);
     await expect(store.deleteTransaction('costco#0')).rejects.toThrow(/part of a split/);
+  });
+});
+
+describe('receipt log', () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  it('adds, edits and deletes entries, oldest first, and puts back a deleted one by its ID', async () => {
+    const { store } = await setup();
+    const a = await store.addReceiptLogEntry({ year: 2026, categoryId: 'gas', cents: 4000 });
+    await store.addReceiptLogEntry({ year: 2026, categoryId: 'food', cents: 1250 });
+    await store.updateReceiptLogEntry(a, { cents: 4100 });
+    let log = await latest(store.watchReceiptLog);
+    expect(log.map((e) => [e.categoryId, e.cents])).toEqual([
+      ['gas', 4100],
+      ['food', 1250],
+    ]);
+
+    const removed = log[0];
+    await store.deleteReceiptLogEntry(a);
+    expect(await latest(store.watchReceiptLog)).toHaveLength(1);
+    await store.putReceiptLogEntries([removed]);
+    log = await latest(store.watchReceiptLog);
+    expect(log[0]).toEqual(removed);
+  });
+
+  it('keeps entries added in the same millisecond in the order they were added', async () => {
+    const { store } = await setup();
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1000);
+    try {
+      for (const categoryId of ['a', 'b', 'c', 'd', 'e']) await store.addReceiptLogEntry({ year: 2026, categoryId, cents: 100 });
+    } finally {
+      now.mockRestore();
+    }
+    const log = await latest(store.watchReceiptLog);
+    expect(log.map((e) => e.categoryId)).toEqual(['a', 'b', 'c', 'd', 'e']);
+    expect(new Set(log.map((e) => e.createdAt)).size).toBe(5);
+  });
+
+  it('overwrites by ID, so the same import twice adds nothing', async () => {
+    const { store } = await setup();
+    const rows = [
+      { id: 'tt-1', year: 2025, categoryId: 'gas', cents: 100, createdAt: 1 },
+      { id: 'tt-2', year: 2025, categoryId: 'gas', cents: 100, createdAt: 2 },
+    ];
+    await store.putReceiptLogEntries(rows);
+    await store.putReceiptLogEntries(rows);
+    expect(await latest(store.watchReceiptLog)).toHaveLength(2);
+  });
+});
+
+describe('memory store: your data', () => {
+  it('exports the demo’s data as JSON', async () => {
+    const { store } = await setup();
+    await store.addTransactions([tx('a')]);
+    const exported = JSON.parse(await store.exportMyData());
+    expect(exported).toMatchObject({ demo: true, profile: { displayName: 'Test' } });
+    // The user's own space's (shared businesses: each space's data is kept apart).
+    expect(exported.spaces.personal.transactions.map((t: Transaction) => t.id)).toEqual(['a']);
+    expect(exported.spaces.personal.accounts.map((a: Account) => a.id)).toEqual(['chq', 'visa']);
+  });
+
+  it('deletes it all, from this browser too', async () => {
+    const { store, transactions } = await setup();
+    await store.addTransactions([tx('a')]);
+    await store.deleteMyData();
+    expect(await transactions()).toEqual([]);
+    expect(await latest(store.watchProfile)).toBeNull();
+    expect(globalThis.localStorage?.getItem('budget-demo-v1') ?? null).toBeNull();
   });
 });

@@ -7,6 +7,7 @@ import { ThemedText } from '@/components/themed-text';
 import { Badge, Button, Card, ChipGroup, Divider, InlineError, type Status } from '@/components/ui';
 import { Radius, Spacing } from '@/constants/theme';
 import { useAuth } from '@/data/auth';
+import { updateBusiness } from '@/data/business-actions';
 import { useFinance, useInvoiceData } from '@/data/finance';
 import { useTheme } from '@/hooks/use-theme';
 import { formatDay, todayISO } from '@/lib/dates';
@@ -29,6 +30,9 @@ export const STATUS_LABELS: Record<InvoiceStatus, { label: string; status: Statu
   void: { label: 'Void', status: 'info' },
 };
 
+/** When a secret was made, for the business's webhookSecretAt. */
+const secretMade = () => ({ webhookSecretAt: Date.now() });
+
 /** Web only: copy to the clipboard where the browser allows it. */
 const clipboard = Platform.OS === 'web' && typeof navigator !== 'undefined' && navigator.clipboard ? navigator.clipboard : null;
 
@@ -38,9 +42,11 @@ const clipboard = Platform.OS === 'web' && typeof navigator !== 'undefined' && n
  */
 export function InvoiceSyncCard() {
   const { mode } = useAuth();
-  const { profile, store } = useFinance();
+  const finance = useFinance();
+  const { store } = finance;
   const data = useInvoiceData();
-  const businesses = profile?.businesses ?? [];
+  // Invoice sync and the revenue basis are the owner's to set up.
+  const businesses = finance.businesses.filter((b) => b.role === 'owner');
   const [shown, setShown] = useState<{ businessId: string; secret: string; url: string } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -64,7 +70,7 @@ export function InvoiceSyncCard() {
     try {
       const secret = newWebhookSecret();
       await store.setWebhookSecret(b.id, secret);
-      await store.updateProfile({ businesses: businesses.map((x) => (x.id === b.id ? { ...x, webhookSecretAt: Date.now() } : x)) });
+      await updateBusiness(finance, b.id, secretMade());
       setShown({ businessId: b.id, secret, url });
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Couldn’t save the secret.');
@@ -126,7 +132,7 @@ const BASIS_OPTIONS: { value: RevenueBasis; label: string }[] = [
  * Saved as it's picked. In the demo too, where invoices can only be put in by hand.
  */
 function RevenueBasisChoice({ businesses, counted }: { businesses: Business[]; counted: (businessId: string) => number }) {
-  const { store } = useFinance();
+  const finance = useFinance();
   const [error, setError] = useState<string | null>(null);
   const thisYear = todayISO().slice(0, 4);
   const shown = businesses.filter((b) => revenueBasisOf(b) === 'invoices' || counted(b.id) > 0);
@@ -134,9 +140,7 @@ function RevenueBasisChoice({ businesses, counted }: { businesses: Business[]; c
 
   function save(b: Business, patch: Pick<Business, 'revenueBasis' | 'revenueBasisFrom'>) {
     setError(null);
-    store
-      .updateProfile({ businesses: businesses.map((x) => (x.id === b.id ? { ...x, ...patch } : x)) })
-      .catch((e) => setError(e instanceof Error ? e.message : 'Could not save.'));
+    updateBusiness(finance, b.id, patch).catch((e) => setError(e instanceof Error ? e.message : 'Could not save.'));
   }
   function choose(b: Business, basis: RevenueBasis) {
     if (basis === revenueBasisOf(b)) return;
