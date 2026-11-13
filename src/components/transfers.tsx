@@ -19,6 +19,7 @@ import {
   undoNotTransfer,
   undoOneSided,
 } from '@/data/transfer-actions';
+import { canAutoTransferTo } from '@/lib/auto-transfers';
 import { formatDay } from '@/lib/dates';
 import { accountEditable, moneyHolder, namesFor, rowEditable } from '@/lib/members';
 import { isMirror } from '@/lib/mirrors';
@@ -189,6 +190,10 @@ export function TransfersReview({ range }: { range: DateRange }) {
                     t={item.t}
                     sourceName={accountsById.get(item.t.accountId)?.name ?? 'this account'}
                     targets={otherSides(item.t)}
+                    remembers={(a) => {
+                      const source = accountsById.get(item.t.accountId);
+                      return !!source && canAutoTransferTo(source, a, roleOf);
+                    }}
                     busy={rowBusy}
                     onAdd={(target, pattern) => void addSide(item.t, target, pattern)}
                     onCancel={() => setSideFor(null)}

@@ -2,6 +2,7 @@ import {
   autoTransferFor,
   autoTransfersInto,
   awaitsOtherSide,
+  canAutoTransferTo,
   canTargetAccount,
   directionOf,
   planAutoTransfers,
@@ -105,6 +106,23 @@ describe('which rows and targets', () => {
     expect(canTargetAccount(account('kept-chq', { businessId: 'kept' }), account('kept-sav', { businessId: 'kept' }), roleOf)).toBe(true);
     expect(canTargetAccount(account('read-chq', { businessId: 'read' }), account('read-sav', { businessId: 'read' }), roleOf)).toBe(false);
   });
+
+  it('fills from a business’s account only that business’s, which its bookkeepers can open; from a personal one, the owner’s', () => {
+    const roles: Record<string, Role> = { mine: 'owner', other: 'owner', kept: 'editor' };
+    const roleOf = (b: string) => roles[b] ?? null;
+    const bizChq = account('biz-chq', { businessId: 'mine' });
+    expect(canAutoTransferTo(bizChq, account('biz-sav', { businessId: 'mine' }), roleOf)).toBe(true);
+    // The owner's personal TFSA, or their other business: a bookkeeper of this one can't open either.
+    expect(canAutoTransferTo(bizChq, account('tfsa'), roleOf)).toBe(false);
+    expect(canAutoTransferTo(bizChq, account('other-sav', { businessId: 'other' }), roleOf)).toBe(false);
+    // Only the owner imports into their personal accounts, and their undo reaches their businesses.
+    expect(canAutoTransferTo(account('chq'), account('tfsa'), roleOf)).toBe(true);
+    expect(canAutoTransferTo(account('chq'), account('biz-sav', { businessId: 'mine' }), roleOf)).toBe(true);
+    expect(canAutoTransferTo(account('kept-chq', { businessId: 'kept' }), account('kept-sav', { businessId: 'kept' }), roleOf)).toBe(true);
+    // Still everything canTargetAccount refuses.
+    expect(canAutoTransferTo(bizChq, undefined, roleOf)).toBe(false);
+    expect(canAutoTransferTo(account('chq'), account('kept-sav', { businessId: 'kept' }), roleOf)).toBe(false);
+  });
 });
 
 describe('planAutoTransfers', () => {
@@ -153,6 +171,17 @@ describe('planAutoTransfers', () => {
     // The TFSA moved into a business the user only keeps the books for: not their money any more.
     const moved = new Map(byId).set('tfsa', account('tfsa', { businessId: 'kept' }));
     expect(planAutoTransfers([deposit], [], moved, () => 'editor')).toEqual({ pairs: [], add: [] });
+  });
+
+  it('skips a setting on a business’s account whose target is outside that business, as a bookkeeper’s import would', () => {
+    // Saved before the pickers kept it to the business, or the business's chequing moved in since: the owner's
+    // personal TFSA, which none of its bookkeepers can open.
+    const bizChq = account('chq', { businessId: 'acme', autoTransfers: [setting('TFSA CONTRIBUTION')] });
+    const withBiz = new Map(byId).set('chq', bizChq);
+    expect(planAutoTransfers([deposit], [], withBiz, () => 'owner')).toEqual({ pairs: [], add: [] });
+    // To another account of the business, it goes on.
+    const bizTfsa = new Map(withBiz).set('tfsa', account('tfsa', { type: 'tfsa', businessId: 'acme' }));
+    expect(planAutoTransfers([deposit], [], bizTfsa, () => 'owner').add.map((a) => a.target.id)).toEqual(['tfsa']);
   });
 
   it('pairs a deposit into the account with the other side going out', () => {

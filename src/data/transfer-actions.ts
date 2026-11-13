@@ -1,4 +1,4 @@
-import { autoTransferFor, awaitsOtherSide, directionOf, planAutoTransfers, withAutoTransfer, withoutAutoTransfer } from '@/lib/auto-transfers';
+import { autoTransferFor, awaitsOtherSide, canAutoTransferTo, directionOf, planAutoTransfers, withAutoTransfer, withoutAutoTransfer } from '@/lib/auto-transfers';
 import { businessOf } from '@/lib/business';
 import { crossFormatLookupDates } from '@/lib/imports';
 import { accountEditable } from '@/lib/members';
@@ -218,14 +218,23 @@ export async function autoTransfersAfterImport(
   return applyAutoTransfers(store, added, ctx, importId ?? undefined);
 }
 
+/** Throws unless an auto-transfer on `source` may fill `target` (canAutoTransferTo). */
+function assertAutoTarget(source: Account, target: Account | undefined, roleOf: (businessId: string) => Role | null) {
+  const name = target?.name ?? 'That account';
+  if (canAutoTransferTo(source, target, roleOf)) return;
+  throw new Error(source.businessId ? `${source.name} can only fill another account of its business by itself.` : `${name} can’t be filled from ${source.name} by itself.`);
+}
+
 /**
  * Turn on an auto-transfer for `source` ("Do this every time"), then link the transfers already on it that fall
  * under it, however old: a side dated on or before the target's balance day doesn't change its balance (that
  * balance includes them: computedBalance counts only the rows after it), so the older ones only fill in its history,
  * and the later ones are money it has now. Refused past MAX_AUTO_TRANSFERS (withAutoTransfer). The setting is saved
- * before the catch-up, which needs the server: offline, the catch-up fails and the setting stays.
+ * before the catch-up, which needs the server: offline, the catch-up fails and the setting stays. Refused too for a
+ * target outside a business's account's business (canAutoTransferTo), which the pickers don't offer.
  */
 export async function saveAutoTransfer(store: FinanceStore, source: Account, setting: AutoTransfer, ctx: AutoTransferContext): Promise<AutoTransferResult> {
+  assertAutoTarget(source, ctx.accountsById.get(setting.toAccountId), ctx.roleOf);
   const list = withAutoTransfer(source.autoTransfers, setting);
   if (!list) throw new Error(`${source.name} already fills ${MAX_AUTO_TRANSFERS} accounts by itself. Remove one in its Edit sheet first.`);
   await store.updateAccount(source.id, { autoTransfers: list });
@@ -246,8 +255,10 @@ export async function addOtherSideEveryTime(
   pattern: string | null,
   ctx: AutoTransferContext
 ): Promise<AutoTransferResult | null> {
-  await addOtherSide(store, t, target, ctx.accountsById, ctx.categories, ctx.businesses, { shared: ctx.shared });
   const source = ctx.accountsById.get(t.accountId);
+  // Before the side is added, so a refused setting leaves nothing half done.
+  if (pattern && source) assertAutoTarget(source, target, ctx.roleOf);
+  await addOtherSide(store, t, target, ctx.accountsById, ctx.categories, ctx.businesses, { shared: ctx.shared });
   if (!pattern || !source) return null;
   return saveAutoTransfer(store, source, { pattern, toAccountId: target.id, direction: directionOf(t), createdAt: Date.now() }, ctx);
 }
@@ -264,7 +275,7 @@ export async function removeAutoTransfer(store: FinanceStore, source: Account, s
 
 /**
  * After an account is deleted: the auto-transfers into it, on the user's other accounts, go too. Applying skips one
- * whose target is gone anyway (canTargetAccount); this keeps it from showing, and from counting toward the cap.
+ * whose target is gone anyway (canAutoTransferTo); this keeps it from showing, and from counting toward the cap.
  * Only on accounts the user may change.
  */
 export async function pruneAutoTransfers(store: FinanceStore, accounts: Account[], deletedId: string, roleOf: (businessId: string) => Role | null) {

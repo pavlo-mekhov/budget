@@ -727,4 +727,19 @@ describe('auto-transfers ("Do this every time")', () => {
     const full = Array.from({ length: MAX_AUTO_TRANSFERS }, (_, i) => ({ ...setting, pattern: `PATTERN ${i}` }));
     await expect(saveAutoTransfer(store, { ...(await live()).get('chq')!, autoTransfers: full }, setting, await ctx())).rejects.toThrow('Remove one');
   });
+
+  it('refuses one from a business’s account to an account outside the business, before adding the side', async () => {
+    const { store, byId, ctx, inTfsa } = await setupAuto([deposit('oct', '2026-10-15')]);
+    const context = await ctx();
+    // The business's chequing paying the owner's personal TFSA: a bookkeeper importing it couldn't open the TFSA.
+    const accountsById = new Map(context.accountsById).set('chq', { ...context.accountsById.get('chq')!, businessId: 'acme' });
+    const bizCtx = { ...context, accountsById, roleOf: () => 'owner' as const };
+    const row = (await byId()).get('oct')!;
+    await expect(addOtherSideEveryTime(store, row, accountsById.get('tfsa')!, 'TFSA CONTRIBUTION', bizCtx)).rejects.toThrow('another account of its business');
+    await expect(saveAutoTransfer(store, accountsById.get('chq')!, setting, bizCtx)).rejects.toThrow('another account of its business');
+    expect(await inTfsa()).toEqual([]);
+    // Once, without "Do this every time", it still goes there.
+    expect(await addOtherSideEveryTime(store, row, accountsById.get('tfsa')!, null, bizCtx)).toBeNull();
+    expect(await inTfsa()).toHaveLength(1);
+  });
 });

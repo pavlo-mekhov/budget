@@ -163,6 +163,24 @@ describe('"Moved to another of my accounts…"', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it('offers "Do this every time" from a business’s account only for that business’s, but adds the side once anywhere', async () => {
+    // The business's chequing paying the owner's personal TFSA: a bookkeeper importing it couldn't open the TFSA.
+    const bizChq: Account = { ...account, businessId: 'acme' };
+    Object.assign(mockFinance, { accounts: [bizChq, tfsa], accountsById: new Map([bizChq, tfsa].map((a) => [a.id, a])), roleOf: () => 'owner' });
+    const onClose = jest.fn();
+    let r!: ReactTestRenderer;
+    await act(async () => {
+      r = create(<TransactionEditor visible transaction={pad} onClose={onClose} />);
+    });
+    await act(async () => pressLabel(r, 'Moved to another of my accounts…'));
+    expect(r.root.findAll((n) => n.props.options?.[0]?.value === 'every')).toHaveLength(0);
+    expect(JSON.stringify(r.toJSON())).toContain('only fills another account of the same business');
+    await act(async () => pressLabel(r, 'Add to iA TFSA'));
+    expect(store.addTransferSide).toHaveBeenCalledWith(expect.objectContaining({ accountId: 'tfsa', transferId: 'pad' }), expect.anything());
+    expect(store.updateAccount).not.toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it('isn’t offered for a linked row', async () => {
     let r!: ReactTestRenderer;
     await act(async () => {

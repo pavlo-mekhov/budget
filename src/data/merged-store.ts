@@ -557,9 +557,10 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
     },
     async undoImport(id) {
       const key = await importSpaceOf(id);
-      // The other sides its auto-transfers added in the user's other spaces (a business's chequing filling a personal
-      // TFSA) go too, as in its own (goesWithImport): there they're the only rows with its ID, and there's no record
-      // to undo. Those first, so a failure leaves the record, and the undo can be tried again.
+      // The other sides its auto-transfers added in the user's other spaces (their personal chequing filling an account
+      // of a business they own; a business's account fills only its own, canAutoTransferTo) go too, as in its own
+      // (goesWithImport): there they're the only rows with its ID, and there's no record to undo. Those first, so a
+      // failure leaves the record, and the undo can be tried again.
       for (const other of keys) if (other !== key && ownSpace(other)) await storeOf(other).undoImport(id);
       await storeOf(key).undoImport(id);
       await freeAcrossSpaces();

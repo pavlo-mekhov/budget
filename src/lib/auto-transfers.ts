@@ -75,6 +75,19 @@ export function canTargetAccount(source: Account, target: Account | undefined, r
   return !!target && target.id !== source.id && accountEditable(target, roleOf) && moneyHolder(target, roleOf) === moneyHolder(source, roleOf);
 }
 
+/**
+ * Whether an auto-transfer on `source` may fill `target`: as canTargetAccount, and from a business's account only
+ * another account of that business. Its bookkeepers import into the source and undo its imports, but can't read
+ * the owner's personal accounts or their other businesses: a side there would be skipped on the bookkeeper's
+ * imports, and left behind, linked to a deleted row, when they undo the owner's. A personal account may fill one of
+ * a business the user owns: only they import into it or undo those imports, and their undo reaches all their spaces
+ * (merged-store's undoImport). A one-off "Add the other side" may still go across: whoever adds it can see both
+ * accounts, and the side isn't an import's to undo.
+ */
+export function canAutoTransferTo(source: Account, target: Account | undefined, roleOf: (businessId: string) => Role | null): target is Account {
+  return canTargetAccount(source, target, roleOf) && (!source.businessId || target.businessId === source.businessId);
+}
+
 /** What applying the settings does: link to a side that's there already, or add one. */
 export interface AutoTransferPlan {
   /** Rows whose other side is in the target account already (its statement was imported first): linked to it. */
@@ -124,7 +137,8 @@ export function planAutoTransfers(
     seen.add(t.id);
     const source = accountsById.get(t.accountId);
     if (!source?.autoTransfers?.length || !awaitsOtherSide(t)) continue;
-    const usable = source.autoTransfers.filter((s) => canTargetAccount(source, accountsById.get(s.toAccountId), roleOf));
+    // Also one whose target is no longer in the source's business (either account moved since): firestore.rules can't check it.
+    const usable = source.autoTransfers.filter((s) => canAutoTransferTo(source, accountsById.get(s.toAccountId), roleOf));
     const setting = autoTransferFor(t, usable);
     const target = setting ? accountsById.get(setting.toAccountId) : undefined;
     if (!target) continue;

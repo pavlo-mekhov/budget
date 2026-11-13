@@ -4,9 +4,9 @@ import { StyleSheet, View } from 'react-native';
 import { Spacing } from '@/constants/theme';
 import { useFinance } from '@/data/finance';
 import { removeAutoTransfer, type AutoTransferResult } from '@/data/transfer-actions';
-import { autoTransfersInto, MIN_AUTO_PATTERN_LENGTH } from '@/lib/auto-transfers';
+import { autoTransfersInto, canAutoTransferTo, MIN_AUTO_PATTERN_LENGTH } from '@/lib/auto-transfers';
 import { matchesPattern, normalizePattern, rulePatternFor } from '@/lib/categorize';
-import { accountEditable } from '@/lib/members';
+import { accountEditable, moneyHolder } from '@/lib/members';
 import { MAX_DESCRIPTION_LENGTH, type Account, type AutoTransfer, type Transaction } from '@/lib/types';
 
 import { ThemedText } from './themed-text';
@@ -17,7 +17,9 @@ import { useUndo, type UndoOptions } from './undo-toast';
  * An account's auto-transfers ("Do this every time" in the Transfers review), in its Edit sheet: the ones that fill
  * it from another account, and the ones on it that fill others, each with Remove. Removing one stops imports adding
  * those sides; the transfers it linked stay linked (each can be unlinked as any other), and Undo puts it back. Read
- * from the live accounts, not the sheet's copy, so a removal shows at once.
+ * from the live accounts, not the sheet's copy, so a removal shows at once. One that imports skip (canAutoTransferTo:
+ * its target deleted, or no longer in the source's business) says so, and Remove is only for whoever may change
+ * the account it's on.
  */
 export function AutoTransfersSection({ accountId }: { accountId: string }) {
   const { accounts, accountsById, store, roleOf } = useFinance();
@@ -32,15 +34,23 @@ export function AutoTransfersSection({ accountId }: { accountId: string }) {
   if (!rows.length) return null;
 
   const keyOf = (source: Account, s: AutoTransfer) => `${source.id}|${s.direction}|${s.pattern}|${s.toAccountId}`;
-  const targetName = (s: AutoTransfer) => accountsById.get(s.toAccountId)?.name ?? 'a deleted account';
+  // Where the user keeps the books, an account they can't find may be one of the owner's they can't open.
+  const targetName = (source: Account, s: AutoTransfer) =>
+    accountsById.get(s.toAccountId)?.name ?? (moneyHolder(source, roleOf) ? 'an account you can’t open' : 'a deleted account');
   const way = (s: AutoTransfer, from: string) => (s.direction === 'out' ? `money out of ${from}` : `money into ${from}`);
+  // Why one isn't in use, unless its target's name says it ("a deleted account"): it's outside the source's business.
+  const stopped = (source: Account, s: AutoTransfer) => {
+    const target = accountsById.get(s.toAccountId);
+    const outside = target ? target.businessId !== source.businessId : !!moneyHolder(source, roleOf);
+    return source.businessId && outside ? '. A business’s account fills only that business’s accounts automatically.' : '';
+  };
 
   async function remove(source: Account, setting: AutoTransfer) {
     setBusy(keyOf(source, setting));
     setError(null);
     try {
       const putBack = await removeAutoTransfer(store, source, setting);
-      undo({ message: `Stopped adding ${setting.pattern} to ${targetName(setting)} by itself`, undo: putBack });
+      undo({ message: `Stopped adding ${setting.pattern} to ${targetName(source, setting)} by itself`, undo: putBack });
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Couldn’t remove it.');
     } finally {
@@ -57,19 +67,21 @@ export function AutoTransfersSection({ accountId }: { accountId: string }) {
       </ThemedText>
       {rows.map(({ source, setting, into }) => {
         const key = keyOf(source, setting);
+        const inUse = canAutoTransferTo(source, accountsById.get(setting.toAccountId), roleOf);
         return (
           <View key={key} style={styles.row}>
             <ThemedText type="small" style={styles.text}>
               {into
-                ? `Filled automatically from ${source.name}: ${setting.pattern} (${way(setting, 'it')})`
-                : `Fills ${targetName(setting)} automatically: ${setting.pattern} (${way(setting, 'this account')})`}
+                ? `${inUse ? 'Filled' : 'No longer filled'} automatically from ${source.name}: ${setting.pattern} (${way(setting, 'it')})`
+                : `${inUse ? 'Fills' : 'No longer fills'} ${targetName(source, setting)} automatically: ${setting.pattern} (${way(setting, 'this account')})`}
+              {inUse ? '' : stopped(source, setting)}
             </ThemedText>
             {accountEditable(source, roleOf) ? (
               <Button
                 size="sm"
                 variant="ghost"
                 label="Remove"
-                accessibilityLabel={`Stop adding ${setting.pattern} to ${targetName(setting)}`}
+                accessibilityLabel={`Stop adding ${setting.pattern} to ${targetName(source, setting)}`}
                 loading={busy === key}
                 disabled={busy !== null}
                 onPress={() => void remove(source, setting)}
@@ -87,12 +99,15 @@ export function AutoTransfersSection({ accountId }: { accountId: string }) {
  * Where to add a one-sided transfer's other side, and whether to do the same for every transfer like it from now on:
  * "Do this every time", off unless ticked, for the text a learned rule would look for (rulePatternFor), which the user
  * can change as in Remember. The text must be in this row's description, so the setting covers the row it's made on.
- * In the Transfers review and the transaction editor ("Moved to another of my accounts").
+ * Offered only for the targets `remembers` allows (canAutoTransferTo: from a business's account, only that business's);
+ * the side itself may go to any of `targets`. In the Transfers review and the transaction editor ("Moved to another of
+ * my accounts").
  */
 export function OtherSidePicker({
   t,
   sourceName,
   targets,
+  remembers,
   busy,
   onAdd,
   onCancel,
@@ -100,15 +115,19 @@ export function OtherSidePicker({
   t: Transaction;
   sourceName: string;
   targets: Account[];
+  remembers: (target: Account) => boolean;
   busy: boolean;
   onAdd: (target: Account, pattern: string | null) => void;
   onCancel: () => void;
 }) {
   // One place it can go is picked already: a tap fewer for the usual chequing-to-TFSA.
   const [targetId, setTargetId] = useState<string | null>(targets.length === 1 ? targets[0].id : null);
-  const [every, setEvery] = useState(false);
+  const [ticked, setTicked] = useState(false);
   const [pattern, setPattern] = useState(() => rulePatternFor(t.description));
   const target = targets.find((a) => a.id === targetId);
+  const canRemember = !!target && remembers(target);
+  // Ticked for one account and another picked since that can't have it: not kept.
+  const every = ticked && canRemember;
   const clean = normalizePattern(pattern);
   const problem = !every
     ? null
@@ -120,14 +139,19 @@ export function OtherSidePicker({
   return (
     <View style={{ gap: Spacing.two }}>
       <ChipGroup label="Other side in" options={targets.map((a) => ({ value: a.id, label: a.name }))} value={targetId} disabled={busy} onChange={setTargetId} />
-      {target ? (
+      {canRemember ? (
         <ChipGroup
           multiple
           options={[{ value: 'every', label: 'Do this every time' }]}
           value={every ? ['every'] : []}
           disabled={busy}
-          onChange={() => setEvery((v) => !v)}
+          onChange={() => setTicked((v) => !v)}
         />
+      ) : target ? (
+        <ThemedText type="small" themeColor="textSecondary">
+          “Do this every time” only fills another account of the same business: a bookkeeper importing into {sourceName} couldn’t open{' '}
+          {target.name}.
+        </ThemedText>
       ) : null}
       {target && every ? (
         <TextField

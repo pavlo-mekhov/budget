@@ -9,7 +9,7 @@ import { addOtherSideEveryTime, deleteTransaction, isCreatedSide, unlink } from 
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useShortcuts } from '@/hooks/use-shortcuts';
 import { useTheme } from '@/hooks/use-theme';
-import { canTargetAccount } from '@/lib/auto-transfers';
+import { canAutoTransferTo, canTargetAccount } from '@/lib/auto-transfers';
 import { editedBalanceCents, editedBalanceToSave, editedBalanceUpdatedAt } from '@/lib/balances';
 import { normalizePattern, rulePatternFor } from '@/lib/categorize';
 import { addDays, addMonths, formatDay, formatMonth, monthKey, parseDate, todayISO } from '@/lib/dates';
@@ -489,7 +489,8 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   /**
    * "Moved to another of my accounts": the other side added there and linked, as the Transfers review's "Add the other
    * side" does, for any row, not only those the review lists (looksLikeOwnTransfer): a TFSA deposit paid as a
-   * pre-authorized debit to the institution reads like a bill. Where it may go is as there (canTargetAccount).
+   * pre-authorized debit to the institution reads like a bill. Where it may go is as there (canTargetAccount), and
+   * "Do this every time" only where an auto-transfer may fill (canAutoTransferTo).
    */
   const sideTargets = useMemo(() => (from ? allAccounts.filter((a) => canTargetAccount(from, a, roleOf)) : []), [allAccounts, from, roleOf]);
   const offersSide =
@@ -658,6 +659,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
               t={transaction}
               sourceName={from.name}
               targets={sideTargets}
+              remembers={(a) => canAutoTransferTo(from, a, roleOf)}
               busy={addingSide}
               onAdd={(target, pattern) => void addSide(target, pattern)}
               onCancel={() => setSidePicking(false)}
