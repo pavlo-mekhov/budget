@@ -87,7 +87,9 @@ function personalFlow(
   if (t.amountCents === 0) return null;
   const owner = businessOf(t, accountsById, businesses);
   if (owner === businessId) return onOwnersMoney(t, accountsById, who) ? (t.amountCents < 0 ? 'in' : 'out') : null;
-  if (owner == null && !isMirror(t) && accountsById.get(t.accountId)?.businessId === businessId) return t.amountCents < 0 ? 'out' : 'in';
+  // Filed as personal explicitly (businessId null): businessOf is null too for a row filed to a business the viewer
+  // can't open, which is between two businesses, not the owner's.
+  if (t.businessId === null && !isMirror(t) && accountsById.get(t.accountId)?.businessId === businessId) return t.amountCents < 0 ? 'out' : 'in';
   return null;
 }
 

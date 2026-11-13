@@ -153,6 +153,8 @@ describe('paidPersonally', () => {
     const parts = rows.flatMap((t) => (t.splits ? t.splits.map((p, i) => ({ ...t, id: `${t.id}:${i}`, amountCents: p.amountCents, categoryId: p.categoryId, businessId: p.businessId, splits: undefined })) : [t]));
     const all = paidPersonally(parts, categories, accountsById, businesses, 'acme', owner);
     expect([all.paidCents, all.receivedCents]).toEqual([2000, 35000]);
+    // Filed to a business the viewer can't open (a bookkeeper of acme only): between two businesses, still not counted.
+    expect(paidPersonally(parts, categories, accountsById, [{ id: 'acme' }], 'acme', owner).receivedCents).toBe(35000);
     // A member sees the business's rows too, and counts them the same.
     expect(paidPersonally(parts, categories, accountsById, businesses, 'acme', { ownerUid: 'pat', viewerIsOwner: false }).receivedCents).toBe(35000);
   });
