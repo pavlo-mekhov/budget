@@ -1,11 +1,11 @@
 import { businessOf } from './business';
 import { ownerTransfer } from './business-summary';
 import { CASH_TYPES, forecastAccounts, startingBalance } from './forecast';
-import { rowCurrency } from './mirrors';
+import { isMirror, rowCurrency } from './mirrors';
 import { formatMoney } from './money';
 import { invoiceBasis, isInvoicePayment } from './revenue-basis';
 import type { TaxReserve } from './tax-reserve';
-import type { Account, Business, Category, Currency, Invoice, InvoicePayment, Transaction } from './types';
+import type { Account, Business, BusinessAccess, Category, Currency, Invoice, InvoicePayment, Transaction } from './types';
 
 /**
  * The owner's money in a business, all time, and what they can take out of it now. A sole proprietor and their
@@ -20,8 +20,96 @@ export interface OwnerMoneyRows {
   contributionsCents: number;
   /** Money taken out by the owner (draws), all time, in CAD accounts. */
   drawsCents: number;
+  /** The business's costs the owner paid with their own money, in CAD (PaidPersonally.paidCents). */
+  paidPersonallyCents: number;
+  /** The business's money that landed in the owner's own accounts, in CAD (PaidPersonally.receivedCents). */
+  receivedPersonallyCents: number;
   /** The same in accounts in other currencies, by currency: not counted above, as there's no FX conversion yet. */
   otherCurrencies: { currency: Currency; inCents: number; outCents: number }[];
+}
+
+/** Whose money a business is: its owner, and whether the person looking is them. */
+export interface OwnerOf {
+  ownerUid: string;
+  viewerIsOwner: boolean;
+}
+
+/** OwnerOf for a business as the user sees it. */
+export const ownerOf = (business: Pick<BusinessAccess, 'ownerUid' | 'role'>): OwnerOf => ({ ownerUid: business.ownerUid, viewerIsOwner: business.role === 'owner' });
+
+export interface PaidPersonally {
+  /** The business's costs paid with the owner's own money, in CAD: put in, as if they'd moved the money over first. */
+  paidCents: number;
+  /** The business's money (a refund, a client's payment) that landed in the owner's own accounts, in CAD: taken out. */
+  receivedCents: number;
+  /** The same in other currencies, by currency, not counted above. */
+  otherCurrencies: { currency: Currency; inCents: number; outCents: number }[];
+}
+
+/**
+ * Whether a row filed to the business moved the owner's own money rather than the business's: a row on one of the
+ * owner's personal accounts filed to the business (only the owner sees those: a member sees their copies, the
+ * mirrors), or a mirror of one of the owner's rows. A mirror of another member's row is that member's money, owed
+ * back to them, not the owner's; a member's own personal row filed to the business is theirs too.
+ */
+function onOwnersMoney(t: Transaction, accountsById: Map<string, Pick<Account, 'businessId'>>, who: OwnerOf): boolean {
+  if (isMirror(t)) return t.mirrorOf?.uid === who.ownerUid;
+  const account = accountsById.get(t.accountId);
+  return who.viewerIsOwner && !!account && account.businessId == null;
+}
+
+/**
+ * A row that moved the owner's own money for the business (onOwnersMoney), and isn't a transfer: a cost paid out
+ * of it is money put in, money for the business paid into it is money taken out. Null for any other row. A transfer
+ * isn't: one between the owner and the business is counted on the business's side (ownerTransfer).
+ */
+function personalFlow(
+  t: Transaction,
+  categoriesById: Map<string, Category>,
+  accountsById: Map<string, Pick<Account, 'businessId'>>,
+  who: OwnerOf
+): 'in' | 'out' | null {
+  // "Pay from your business" is the owner's side of a draw, counted on the business's side, whoever it's filed to.
+  if (t.transferId || t.categoryId === 'owner-draw' || (t.categoryId && categoriesById.get(t.categoryId)?.group === 'transfer')) return null;
+  if (!onOwnersMoney(t, accountsById, who) || t.amountCents === 0) return null;
+  return t.amountCents < 0 ? 'in' : 'out';
+}
+
+/**
+ * The business's costs the owner paid with their own money (a personal card, their chequing), and the business's
+ * money that landed in their own accounts, filed to `businessId`: dated in `year` when given, else all time. A sole
+ * proprietor paying a business cost from their own pocket has put that money in, just as if they'd moved it to the
+ * business first and paid from there; a client paying them personally is money they've taken out.
+ */
+export function paidPersonally(
+  parts: Transaction[],
+  categories: Category[],
+  accountsById: Map<string, Pick<Account, 'businessId' | 'currency'>>,
+  businesses: Pick<Business, 'id'>[],
+  businessId: string,
+  who: OwnerOf,
+  year?: string
+): PaidPersonally {
+  const categoriesById = new Map(categories.map((c) => [c.id, c]));
+  const result: PaidPersonally = { paidCents: 0, receivedCents: 0, otherCurrencies: [] };
+  const other = new Map<Currency, PaidPersonally['otherCurrencies'][number]>();
+  for (const t of parts) {
+    if ((year && t.date.slice(0, 4) !== year) || businessOf(t, accountsById, businesses) !== businessId) continue;
+    const flow = personalFlow(t, categoriesById, accountsById, who);
+    if (!flow) continue;
+    const currency = rowCurrency(t, accountsById);
+    if (currency === 'CAD') {
+      if (flow === 'in') result.paidCents -= t.amountCents;
+      else result.receivedCents += t.amountCents;
+      continue;
+    }
+    const total = other.get(currency) ?? { currency, inCents: 0, outCents: 0 };
+    if (flow === 'in') total.inCents -= t.amountCents;
+    else total.outCents += t.amountCents;
+    other.set(currency, total);
+  }
+  result.otherCurrencies = [...other.values()].sort((a, b) => a.currency.localeCompare(b.currency));
+  return result;
 }
 
 /**
@@ -41,14 +129,22 @@ export function ownerMoneyAllTime(
   accountsById: Map<string, Pick<Account, 'businessId' | 'currency'>>,
   businesses: Pick<Business, 'id' | 'revenueBasis' | 'revenueBasisFrom'>[],
   businessId: string,
+  who: OwnerOf,
   options: { invoices?: Invoice[]; payments?: InvoicePayment[] } = {}
 ): OwnerMoneyRows {
   const basis = invoiceBasis(businesses, options.invoices, options.payments);
   const categoriesById = new Map(categories.map((c) => [c.id, c]));
   const byId = new Map(parts.map((t) => [t.id, t]));
   const owner = (t: Transaction) => businessOf(t, accountsById, businesses);
-  const result: OwnerMoneyRows = { contributionsCents: 0, drawsCents: 0, otherCurrencies: [] };
-  const other = new Map<Currency, OwnerMoneyRows['otherCurrencies'][number]>();
+  const personal = paidPersonally(parts, categories, accountsById, businesses, businessId, who);
+  const result: OwnerMoneyRows = {
+    contributionsCents: 0,
+    drawsCents: 0,
+    paidPersonallyCents: personal.paidCents,
+    receivedPersonallyCents: personal.receivedCents,
+    otherCurrencies: [],
+  };
+  const other = new Map<Currency, OwnerMoneyRows['otherCurrencies'][number]>(personal.otherCurrencies.map((c) => [c.currency, { ...c }]));
   for (const t of parts) {
     if (owner(t) !== businessId || isInvoicePayment(basis, t, businessId)) continue;
     const transfer = ownerTransfer(t, t.categoryId ? categoriesById.get(t.categoryId) : undefined, byId, owner, businessId);
@@ -81,11 +177,14 @@ export interface OwnerMoney {
   rows: OwnerMoneyRows;
 }
 
-/** The all-time totals: the rows' contributions and draws, with the amounts from before the app added. */
+/**
+ * The all-time totals: the rows' contributions and draws, and the business's costs paid with the owner's own money
+ * (and its money paid to them), with the amounts from before the app added.
+ */
 export function ownerMoney(rows: OwnerMoneyRows, business: Pick<Business, 'putInBeforeCents' | 'takenOutBeforeCents'>): OwnerMoney {
   const before = { putInCents: business.putInBeforeCents ?? 0, takenOutCents: business.takenOutBeforeCents ?? 0 };
-  const putInCents = before.putInCents + rows.contributionsCents;
-  const takenOutCents = before.takenOutCents + rows.drawsCents;
+  const putInCents = before.putInCents + rows.contributionsCents + rows.paidPersonallyCents;
+  const takenOutCents = before.takenOutCents + rows.drawsCents + rows.receivedPersonallyCents;
   return { putInCents, takenOutCents, netCents: putInCents - takenOutCents, before, rows };
 }
 

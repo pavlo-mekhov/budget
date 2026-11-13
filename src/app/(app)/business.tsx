@@ -32,7 +32,7 @@ import { categoryWrites, expandSplits, rowIdOf } from '@/lib/splits';
 import { formatDay, formatMonth, todayISO } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
 import { canEditAs, partialRegistration, READ_ONLY_NOTE, registrantBusinesses, rowEditable } from '@/lib/members';
-import { ownerMoney, ownerMoneyAllTime, safeToTakeOut } from '@/lib/owner-money';
+import { ownerMoney, ownerMoneyAllTime, ownerOf, paidPersonally, safeToTakeOut } from '@/lib/owner-money';
 import { invoiceBasisFrom, revenueBasisIn, revenueBasisOf } from '@/lib/revenue-basis';
 import { taxReserve, taxReserveYears, taxYears } from '@/lib/tax-reserve';
 import { MAX_DISMISSED_CAPITAL_CHECKS, type Transaction } from '@/lib/types';
@@ -173,9 +173,14 @@ export default function BusinessScreen() {
   const allTime = useMemo(
     () =>
       business && allParts && invoices
-        ? ownerMoney(ownerMoneyAllTime(allParts, businessCategories, accountsById, businesses, business.id, { invoices, payments }), business)
+        ? ownerMoney(ownerMoneyAllTime(allParts, businessCategories, accountsById, businesses, business.id, ownerOf(business), { invoices, payments }), business)
         : null,
     [business, allParts, invoices, payments, businessCategories, accountsById, businesses]
+  );
+  // The year's business costs paid with the owner's own money, and its money paid to them: put in and taken out.
+  const yearPersonal = useMemo(
+    () => (business && parts ? paidPersonally(parts, businessCategories, accountsById, businesses, business.id, ownerOf(business), year) : null),
+    [business, parts, businessCategories, accountsById, businesses, year]
   );
   const buildPack =
     parts && receipts && invoices
@@ -512,7 +517,11 @@ export default function BusinessScreen() {
           <OwnerMoneyCard
             business={business}
             year={year}
-            yearTotals={summary}
+            yearTotals={{
+              contributionsCents: summary.contributionsCents + (yearPersonal?.paidCents ?? 0),
+              drawsCents: summary.drawsCents + (yearPersonal?.receivedCents ?? 0),
+              paidPersonallyCents: yearPersonal?.paidCents ?? 0,
+            }}
             allTime={allTime}
             safe={own ? safe : undefined}
             several={owned.length > 1}

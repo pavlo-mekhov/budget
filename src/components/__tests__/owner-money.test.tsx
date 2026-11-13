@@ -14,7 +14,7 @@ const allTime: OwnerMoney = {
   takenOutCents: 3000000,
   netCents: -400000,
   before: { putInCents: 2000000, takenOutCents: 0 },
-  rows: { contributionsCents: 600000, drawsCents: 3000000, otherCurrencies: [] },
+  rows: { contributionsCents: 600000, drawsCents: 3000000, paidPersonallyCents: 0, receivedPersonallyCents: 0, otherCurrencies: [] },
 };
 const safe: SafeToTakeOut = {
   cashCents: 300000,
@@ -41,7 +41,7 @@ function render(props: Partial<Parameters<typeof OwnerMoneyCard>[0]> = {}) {
       <OwnerMoneyCard
         business={business}
         year="2026"
-        yearTotals={{ contributionsCents: 100000, drawsCents: 750000 }}
+        yearTotals={{ contributionsCents: 100000, drawsCents: 750000, paidPersonallyCents: 0 }}
         allTime={allTime}
         safe={safe}
         several={false}

@@ -1,7 +1,7 @@
 import { missingBusinessCategories } from '../business';
 import { summarizeBusiness } from '../business-summary';
 import { defaultCategories } from '../defaults';
-import { netNote, ownerMoney, ownerMoneyAllTime, safeToTakeOut } from '../owner-money';
+import { netNote, ownerMoney, ownerMoneyAllTime, paidPersonally, safeToTakeOut } from '../owner-money';
 import type { TaxReserve, TaxReserveItem } from '../tax-reserve';
 import type { Account, Invoice, Transaction } from '../types';
 
@@ -15,6 +15,8 @@ const accountsById = new Map<string, { businessId: string | null; currency: 'CAD
   ['chq', { businessId: null, currency: 'CAD' }],
 ]);
 const businesses = [{ id: 'acme' }, { id: 'beta' }];
+/** The owner, looking at their own business. */
+const owner = { ownerUid: 'pat', viewerIsOwner: true };
 
 const tx = (id: string, accountId: string, date: string, amountCents: number, categoryId: string | null, patch: Partial<Transaction> = {}): Transaction => ({
   id,
@@ -52,19 +54,19 @@ const rows = [
 
 describe('ownerMoneyAllTime', () => {
   it('counts every contribution and draw, whatever the year, and only the owner’s', () => {
-    const all = ownerMoneyAllTime(rows, categories, accountsById, businesses, 'acme');
+    const all = ownerMoneyAllTime(rows, categories, accountsById, businesses, 'acme', owner);
     // Draws: 2,000 + 7,500, and the 400 to beta (another business, linked: not the business's own) as summarizeBusiness counts it.
     expect([all.contributionsCents, all.drawsCents]).toEqual([600000, 990000]);
     expect(all.otherCurrencies).toEqual([{ currency: 'USD', inCents: 30000, outCents: 10000 }]);
   });
 
   it('adds up to the years summarizeBusiness shows, so the two never disagree', () => {
-    const all = ownerMoneyAllTime(rows, categories, accountsById, businesses, 'acme');
+    const all = ownerMoneyAllTime(rows, categories, accountsById, businesses, 'acme', owner);
     const years = ['2024', '2025', '2026'].map((y) => summarizeBusiness(rows, categories, accountsById, businesses, 'acme', y));
     expect(years.reduce((s, y) => s + y.contributionsCents, 0)).toBe(all.contributionsCents);
     expect(years.reduce((s, y) => s + y.drawsCents, 0)).toBe(all.drawsCents);
     // And beta's own: the money from acme is a contribution as beta's year sees it too.
-    const beta = ownerMoneyAllTime(rows, categories, accountsById, businesses, 'beta');
+    const beta = ownerMoneyAllTime(rows, categories, accountsById, businesses, 'beta', owner);
     expect(beta.contributionsCents).toBe(summarizeBusiness(rows, categories, accountsById, businesses, 'beta', '2026').contributionsCents);
   });
 
@@ -87,16 +89,67 @@ describe('ownerMoneyAllTime', () => {
       receivedAt: 1,
     };
     const paid = [tx('paid', 'biz-chq', '2026-04-10', 113000, 'transfer', { invoiceIds: ['inv1'] })];
-    const all = ownerMoneyAllTime(paid, categories, accountsById, onInvoices, 'acme', { invoices: [invoice], payments: [] });
+    const all = ownerMoneyAllTime(paid, categories, accountsById, onInvoices, 'acme', owner, { invoices: [invoice], payments: [] });
     const y = summarizeBusiness(paid, categories, accountsById, onInvoices, 'acme', '2026', { invoices: [invoice], payments: [] });
     expect([all.contributionsCents, y.contributionsCents]).toEqual([0, 0]);
     // On the cash basis it's the owner's money, in both.
-    expect(ownerMoneyAllTime(paid, categories, accountsById, businesses, 'acme').contributionsCents).toBe(113000);
+    expect(ownerMoneyAllTime(paid, categories, accountsById, businesses, 'acme', owner).contributionsCents).toBe(113000);
+  });
+});
+
+describe('paidPersonally', () => {
+  const withMirrors = new Map<string, { businessId: string | null; currency: 'CAD' | 'USD' }>([
+    ...accountsById,
+    ['visa', { businessId: null, currency: 'CAD' }],
+    ['usd-visa', { businessId: null, currency: 'USD' }],
+    ['paid-by:acme:pat:CAD', { businessId: 'acme', currency: 'CAD' }],
+    ['paid-by:acme:sam:CAD', { businessId: 'acme', currency: 'CAD' }],
+  ]);
+  const personalRows = [
+    // The owner's personal card paying acme's costs: $200 software, less a $50 refund, and a US$30 bill.
+    tx('soft', 'visa', '2026-02-01', -20000, 'biz-software', { businessId: 'acme' }),
+    tx('refund', 'visa', '2026-02-10', 5000, 'biz-software', { businessId: 'acme' }),
+    tx('usdBill', 'usd-visa', '2025-11-01', -3000, 'biz-software', { businessId: 'acme' }),
+    // A client paying the owner into personal chequing: acme's money, taken out.
+    tx('client', 'chq', '2026-03-01', 80000, 'biz-sales', { businessId: 'acme' }),
+    // The owner's side of a contribution and of a draw, filed to acme: counted on acme's side, never here.
+    tx('side', 'chq', '2026-04-01', -10000, 'owner-contribution', { businessId: 'acme' }),
+    tx('pay', 'chq', '2026-04-02', 10000, 'owner-draw', { businessId: 'acme' }),
+    // A personal cost, and one filed to beta: not acme's.
+    tx('lunch', 'visa', '2026-02-02', -1500, 'dining'),
+    tx('betaCost', 'visa', '2026-02-03', -7000, 'biz-software', { businessId: 'beta' }),
+  ];
+
+  it('counts the business’s costs paid personally as put in, and its money paid to the owner as taken out', () => {
+    const all = paidPersonally(personalRows, categories, withMirrors, businesses, 'acme', owner);
+    expect([all.paidCents, all.receivedCents]).toEqual([20000, 85000]);
+    expect(all.otherCurrencies).toEqual([{ currency: 'USD', inCents: 3000, outCents: 0 }]);
+    // The year's only.
+    expect(paidPersonally(personalRows, categories, withMirrors, businesses, 'acme', owner, '2025').paidCents).toBe(0);
+  });
+
+  it('counts the owner’s mirrors for a member, not the member’s own rows nor another member’s mirrors', () => {
+    const member = { ownerUid: 'pat', viewerIsOwner: false };
+    const rows = [
+      tx('m1', 'paid-by:acme:pat:CAD', '2026-02-01', -20000, 'biz-software', { source: 'mirror', mirrorOf: { uid: 'pat', transactionId: 'soft' } }),
+      tx('m2', 'paid-by:acme:sam:CAD', '2026-02-01', -9000, 'biz-software', { source: 'mirror', mirrorOf: { uid: 'sam', transactionId: 'x' } }),
+      // The member's own personal card, filed to acme: theirs, not the owner's.
+      tx('mine', 'visa', '2026-02-05', -4000, 'biz-software', { businessId: 'acme' }),
+    ];
+    expect(paidPersonally(rows, categories, withMirrors, businesses, 'acme', member).paidCents).toBe(20000);
+  });
+
+  it('is added to the all-time put in and taken out', () => {
+    const rows = ownerMoneyAllTime(personalRows, categories, withMirrors, businesses, 'acme', owner);
+    expect([rows.paidPersonallyCents, rows.receivedPersonallyCents]).toEqual([20000, 85000]);
+    expect(rows.otherCurrencies).toEqual([{ currency: 'USD', inCents: 3000, outCents: 0 }]);
+    const m = ownerMoney(rows, {});
+    expect([m.putInCents, m.takenOutCents]).toEqual([rows.contributionsCents + 20000, rows.drawsCents + 85000]);
   });
 });
 
 describe('ownerMoney', () => {
-  const fromRows = { contributionsCents: 600000, drawsCents: 990000, otherCurrencies: [] };
+  const fromRows = { contributionsCents: 600000, drawsCents: 990000, paidPersonallyCents: 0, receivedPersonallyCents: 0, otherCurrencies: [] };
 
   it('adds what was put in and taken out before the app to the rows’ totals', () => {
     const m = ownerMoney(fromRows, { putInBeforeCents: 2000000, takenOutBeforeCents: 150000 });
