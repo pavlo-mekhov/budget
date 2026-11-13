@@ -469,6 +469,13 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
     // Only the linked rows whose other side the user can read (otherSideReadable): freeDanglingTransferLinks takes a
     // partner it can't find for one that's gone, and frees the row.
     getLinkedTransactions: () => readRows(async (s, key) => (await s.getLinkedTransactions()).filter((t) => otherSideReadable(key, t))),
+    async getAccountTransactions(accountId) {
+      // From the account's space only: the user's own space may still hold a migration's old copies under its ID.
+      const key = await accountSpaceOf(accountId);
+      const rows = await storeOf(key).getAccountTransactions(accountId);
+      indexTransactions(new Map(rows.map((t) => [t.id, key])), rows);
+      return rows;
+    },
 
     async saveAccount({ id, ...data }) {
       if (!id) {

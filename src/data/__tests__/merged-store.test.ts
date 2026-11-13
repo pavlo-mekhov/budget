@@ -426,6 +426,24 @@ describe('createMergedStore: writes go to the thing’s space', () => {
 });
 
 describe('createMergedStore: writes across spaces', () => {
+  it('reads an account’s rows from its own space, not the old copies, and keeps an auto-transfer on a business’s account there', async () => {
+    const { root, store } = await setup({
+      accounts: [account('chq'), account('acme-chq', { businessId: 'acme', name: 'old copy' })],
+      transactions: [row('coffee', 'chq'), row('old-sale', 'acme-chq', 1)],
+    });
+    expect((await store.getAccountTransactions('acme-chq')).map((t) => t.id)).toEqual(['sale']);
+    expect((await store.getAccountTransactions('chq')).map((t) => t.id)).toEqual(['coffee']);
+    // Read this way, a row's space is known: a write to it goes there.
+    await store.updateTransaction('sale', { notes: 'seen' });
+    expect((await root.spaceFor('acme').getTransaction('sale'))?.notes).toBe('seen');
+
+    const autoTransfers = [{ pattern: 'TRANSFER TO SAVINGS', toAccountId: 'acme-sav', direction: 'out' as const, createdAt: 1 }];
+    await store.updateAccount('acme-chq', { autoTransfers });
+    const [inSpace] = await latest<Account[]>(root.spaceFor('acme').watchAccounts);
+    expect(inSpace).toMatchObject({ id: 'acme-chq', autoTransfers });
+    expect(inSpace).not.toHaveProperty('businessId');
+  });
+
   it('reads rows by ID and every linked row from every space, without the old copies', async () => {
     const { store } = await setup({
       accounts: [account('chq'), account('acme-chq', { businessId: 'acme', name: 'old copy' })],

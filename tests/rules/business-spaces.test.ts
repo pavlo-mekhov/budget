@@ -127,6 +127,7 @@ describe('a business’s space', () => {
     await assertFails(updateDoc(space(VIEWER, 'transactions/t1'), { categoryId: 'biz-sales' }));
     await assertFails(deleteDoc(space(VIEWER, 'transactions/t1')));
     await assertFails(updateDoc(space(VIEWER, 'accounts/acme-chq'), { name: 'x' }));
+    await assertFails(updateDoc(space(VIEWER, 'accounts/acme-chq'), { autoTransfers: [] }));
     await assertFails(setDoc(space(VIEWER, 'rules/r1'), { pattern: 'X', categoryId: 'biz-sales', createdAt: 1 }));
   });
 
@@ -136,6 +137,8 @@ describe('a business’s space', () => {
     await assertSucceeds(setDoc(space(EDITOR, 'transactions/t3'), tx({ businessId: null })));
     await assertSucceeds(setDoc(space(EDITOR, 'rules/r1'), { pattern: 'X', categoryId: 'biz-sales', createdAt: 1 }));
     await assertSucceeds(updateDoc(space(EDITOR, 'accounts/acme-chq'), { name: 'Main' }));
+    // "Do this every time" on a business's transfer: kept on its account, in its space.
+    await assertSucceeds(updateDoc(space(EDITOR, 'accounts/acme-chq'), { autoTransfers: [{ pattern: 'TRANSFER TO SAVINGS', toAccountId: 'acme-sav', direction: 'out', createdAt: 1 }] }));
     await assertSucceeds(setDoc(space(EDITOR, 'imports/i1'), { accountId: 'acme-chq', format: 'csv', fileName: 'oct.csv', count: 1, from: '2026-10-01', to: '2026-10-01', createdAt: 1 }));
     await assertSucceeds(deleteDoc(space(EDITOR, 'transactions/t1')));
     // Mirrors are the functions'.

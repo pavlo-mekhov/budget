@@ -9,6 +9,7 @@ import { ThemedText } from '@/components/themed-text';
 import { Button, Card, Divider, EmptyState, Grid, InlineError, Screen } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
 import { runningAccountJob, startAccountJob, useAccountBalances, useFinance } from '@/data/finance';
+import { pruneAutoTransfers } from '@/data/transfer-actions';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 import { formatDay } from '@/lib/dates';
@@ -63,6 +64,8 @@ export default function AccountsScreen() {
     const done = startAccountJob(account.id, 'delete');
     try {
       await store.deleteAccount(account.id);
+      // "Do this every time" settings that filled it, on the other accounts, go with it.
+      await pruneAutoTransfers(store, accounts, account.id, roleOf);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not delete.');
     } finally {

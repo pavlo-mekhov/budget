@@ -40,6 +40,11 @@ export interface FinanceStore {
   getTransactionsById(ids: string[]): Promise<Transaction[]>;
   /** One-off read of every transaction linked as a side of a transfer, from the server (it fails offline). */
   getLinkedTransactions(): Promise<Transaction[]>;
+  /**
+   * One-off read of every transaction in this account, from the server (it fails offline): turning on an
+   * auto-transfer links the transfers already there (applyAutoTransfers).
+   */
+  getAccountTransactions(accountId: string): Promise<Transaction[]>;
 
   updateProfile(patch: Partial<Profile>): Promise<void>;
 

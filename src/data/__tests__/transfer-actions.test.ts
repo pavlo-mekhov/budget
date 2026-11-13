@@ -4,11 +4,13 @@ import { categorize } from '@/lib/categorize';
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { findCrossFormatRows } from '@/lib/imports';
 import { findOneSidedTransfers, findTransferPairs, SIDE_TAKEN } from '@/lib/transfers';
-import { MAX_NOT_TRANSFER_WITH, type Account, type NewTransaction, type Transaction } from '@/lib/types';
+import { MAX_AUTO_TRANSFERS, MAX_NOT_TRANSFER_WITH, type Account, type AutoTransfer, type NewTransaction, type Transaction } from '@/lib/types';
 
 import { createMemoryStore } from '../memory-store';
 import {
   addOtherSide,
+  applyAutoTransfers,
+  autoTransfersAfterImport,
   deleteTransaction,
   freeDanglingTransferLinks,
   linkPair,
@@ -17,6 +19,9 @@ import {
   markNotTransfer,
   markOneSided,
   notPairedWith,
+  pruneAutoTransfers,
+  removeAutoTransfer,
+  saveAutoTransfer,
   undoLinkPairs,
   undoNotPair,
   undoNotTransfer,
@@ -560,5 +565,101 @@ describe('notPairedWith', () => {
     expect(next).toHaveLength(MAX_NOT_TRANSFER_WITH);
     expect(next[0]).toBe('t1');
     expect(next.at(-1)).toBe('new');
+  });
+});
+
+describe('auto-transfers ("Do this every time")', () => {
+  const setting: AutoTransfer = { pattern: 'TFSA CONTRIBUTION', toAccountId: 'tfsa', direction: 'out', createdAt: 1 };
+  const deposit = (id: string, date: string): NewTransaction => ({ ...tx(id, 'chq', -50000, 'Internet Banking TFSA CONTRIBUTION 000123'), date });
+
+  async function setupAuto(rows: NewTransaction[], chqSettings?: AutoTransfer[]) {
+    const seeded = accounts.map((a) => (a.id === 'chq' && chqSettings ? { ...a, autoTransfers: chqSettings } : a));
+    const store = createMemoryStore(() => ({ accounts: seeded, categories, rules: [], transactions: [] }));
+    await store.ensureSetup('Test');
+    await store.addTransactions(rows);
+    const byId = async () => new Map((await latest(store)).map((t) => [t.id, t]));
+    const live = () =>
+      new Promise<Map<string, Account>>((resolve) => {
+        const unsubscribe = store.watchAccounts((value) => {
+          unsubscribe();
+          resolve(new Map(value.map((a) => [a.id, a])));
+        });
+      });
+    const ctx = async () => ({ accountsById: await live(), categories, businesses: [], roleOf: () => null });
+    const inTfsa = async () => [...(await byId()).values()].filter((t) => t.accountId === 'tfsa');
+    return { store, byId, live, ctx, inTfsa };
+  }
+
+  it('turning one on keeps it on the account and links the transfers like it already there, to the target’s own row where it has one', async () => {
+    const { store, byId, live, ctx, inTfsa } = await setupAuto([
+      deposit('aug', '2026-08-15'),
+      deposit('sep', '2026-09-15'),
+      deposit('oct', '2026-10-15'),
+      // The TFSA's own statement row for September, imported before.
+      { ...tx('tfsa-sep', 'tfsa', 50000, 'CONTRIBUTION'), date: '2026-09-16' },
+      { ...tx('back', 'chq', 50000, 'TFSA CONTRIBUTION REVERSAL'), date: '2026-10-20' },
+      tx('coffee', 'chq', -450, 'TIM HORTONS'),
+    ]);
+    const chq = (await live()).get('chq')!;
+    expect(await saveAutoTransfer(store, chq, setting, await ctx())).toEqual({ linked: 3, failed: 0, error: null });
+    expect((await live()).get('chq')?.autoTransfers).toEqual([setting]);
+    const rows = await byId();
+    expect(rows.get('sep')?.transferId).toBe('tfsa-sep');
+    for (const id of ['aug', 'oct']) expect(rows.get(rows.get(id)!.transferId!)).toMatchObject({ accountId: 'tfsa', amountCents: 50000, source: 'transfer', transferId: id });
+    // Money coming back isn't the setting's way; a coffee isn't its text.
+    expect([rows.get('back')?.transferId, rows.get('coffee')?.transferId]).toEqual([undefined, undefined]);
+    expect(await inTfsa()).toHaveLength(3);
+
+    // Again, as a retry or another tab would: nothing more.
+    expect(await applyAutoTransfers(store, [...(await byId()).values()], await ctx())).toEqual({ linked: 0, failed: 0, error: null });
+    expect(await inTfsa()).toHaveLength(3);
+  });
+
+  it('after an import, adds the other side for the rows it added only, once however often it runs', async () => {
+    const { store, byId, ctx, inTfsa } = await setupAuto([deposit('sep', '2026-09-15')], [setting]);
+    const file = [deposit('sep', '2026-09-15'), deposit('oct', '2026-10-15'), tx('coffee', 'chq', -450, 'TIM HORTONS')];
+    const { importId } = await store.addTransactions(file, { accountId: 'chq', format: 'csv', fileName: 'oct.csv' });
+    const context = await ctx();
+    // Two at once, as two tabs would: the added side's ID comes from its row's, so there's one.
+    await Promise.all([1, 2].map(() => autoTransfersAfterImport(store, 'chq', importId, file, context)));
+    const rows = await byId();
+    expect(rows.get(rows.get('oct')!.transferId!)).toMatchObject({ accountId: 'tfsa', transferId: 'oct' });
+    // Already there before this import (and maybe unlinked by the user since): left alone.
+    expect(rows.get('sep')?.transferId).toBeUndefined();
+    expect(await inTfsa()).toHaveLength(1);
+    expect(await autoTransfersAfterImport(store, 'chq', importId, file, context)).toEqual({ linked: 0, failed: 0, error: null });
+    // An import that added nothing has nothing to do.
+    expect(await autoTransfersAfterImport(store, 'chq', null, file, context)).toEqual({ linked: 0, failed: 0, error: null });
+  });
+
+  it('counts a row it couldn’t link, and links the rest', async () => {
+    const { store, byId, ctx } = await setupAuto([deposit('sep', '2026-09-15'), deposit('oct', '2026-10-15')], [setting]);
+    // September's side was added before, unlinked, and linked to another row since.
+    await addOtherSide(store, (await byId()).get('sep')!, accountsById.get('tfsa')!, accountsById, categories, []);
+    const side = (await byId()).get('sep')!.transferId!;
+    await unlink(store, (await byId()).get('sep')!, categories);
+    await store.addTransactions([{ ...tx('other', 'sav', -50000), date: '2026-09-25' }]);
+    await store.updateTransactions([
+      { id: 'other', patch: { transferId: side } },
+      { id: side, patch: { transferId: 'other' } },
+    ]);
+    expect(await applyAutoTransfers(store, [...(await byId()).values()], await ctx())).toEqual({ linked: 1, failed: 1, error: SIDE_TAKEN });
+    expect((await byId()).get('oct')?.transferId).toBeTruthy();
+  });
+
+  it('stops when removed, keeping the links, with an undo; goes with its target; refuses one past the cap', async () => {
+    const { store, live, byId, ctx } = await setupAuto([deposit('oct', '2026-10-15')], [setting]);
+    await applyAutoTransfers(store, [...(await byId()).values()], await ctx());
+    const putBack = await removeAutoTransfer(store, (await live()).get('chq')!, setting);
+    expect((await live()).get('chq')?.autoTransfers).toEqual([]);
+    expect((await byId()).get('oct')?.transferId).toBeTruthy();
+    await putBack();
+    expect((await live()).get('chq')?.autoTransfers).toEqual([setting]);
+
+    await pruneAutoTransfers(store, [...(await live()).values()], 'tfsa', () => null);
+    expect((await live()).get('chq')?.autoTransfers).toEqual([]);
+
+    const full = Array.from({ length: MAX_AUTO_TRANSFERS }, (_, i) => ({ ...setting, pattern: `PATTERN ${i}` }));
+    await expect(saveAutoTransfer(store, { ...(await live()).get('chq')!, autoTransfers: full }, setting, await ctx())).rejects.toThrow('Remove one');
   });
 });

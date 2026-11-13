@@ -140,10 +140,35 @@ service cloud.firestore {
         && isTextList(m.mapping.get('descriptionColumns', []), 50, 6);
     }
 
+    // One auto-transfer (AutoTransfer, from the auto-transfer-sides PR): a transfer on the account whose description
+    // contains `pattern` (normalized from a description, so at most MAX_DESCRIPTION_LENGTH) gets its other side added
+    // to the account `toAccountId` (an ID, at most 128 characters); `direction` is the way the money goes. Always
+    // written whole: reading a field that's missing fails the check, so each is required without a hasAll. Kept this
+    // short on purpose, as is the cap: a new account with every field at its largest (tests/rules has one) and 8 of
+    // these went past the 1,000 expressions a rule may evaluate (10 did with isId and a minimum pattern length too).
+    function isValidAutoTransfer(m) {
+      return m.keys().hasOnly(['pattern', 'toAccountId', 'direction', 'createdAt'])
+        && m.pattern is string && m.pattern.size() <= 500
+        && m.toAccountId is string && m.toAccountId.size() <= 128
+        && m.direction in ['out', 'in']
+        && m.createdAt is int;
+    }
+
+    function isValidAutoTransferAt(list, i) {
+      return list.size() <= i || isValidAutoTransfer(list[i]);
+    }
+
+    // At most 5 (MAX_AUTO_TRANSFERS), each checked by its index, as for businesses: rules can't loop.
+    function isValidAutoTransfers(v) {
+      return v is list && v.size() <= 5
+        && isValidAutoTransferAt(v, 0) && isValidAutoTransferAt(v, 1) && isValidAutoTransferAt(v, 2)
+        && isValidAutoTransferAt(v, 3) && isValidAutoTransferAt(v, 4);
+    }
+
     // An account (Account).
     function isValidAccount(data, changed) {
       return changed.hasOnly(['name', 'institution', 'type', 'currency', 'balanceCents', 'balanceUpdatedAt',
-          'importProfile', 'accountNumberLast4', 'businessId', 'balanceAnchor', 'createdAt'])
+          'importProfile', 'accountNumberLast4', 'businessId', 'balanceAnchor', 'autoTransfers', 'createdAt'])
         && (!('name' in changed) || isName(data.name))
         && (!('institution' in changed) || isName(data.institution))
         && (!('type' in changed)
@@ -156,6 +181,7 @@ service cloud.firestore {
           || (data.accountNumberLast4 is string && data.accountNumberLast4.size() <= 4))
         && (!('businessId' in changed) || isIdOrNull(data.get('businessId', null)))
         && (!('balanceAnchor' in changed) || data.get('balanceAnchor', null) == null || isValidBalanceAnchor(data.balanceAnchor))
+        && (!('autoTransfers' in changed) || data.get('autoTransfers', null) == null || isValidAutoTransfers(data.autoTransfers))
         && (!('createdAt' in changed) || data.createdAt is number);
     }
 

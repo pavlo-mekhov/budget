@@ -45,8 +45,32 @@ export interface Account {
   businessId?: string | null;
   /** The latest balance a statement file stated, stored like balanceCents. */
   balanceAnchor?: BalanceAnchor;
+  /**
+   * Transfers from this account whose other side is added to another account by itself (auto-transfers.ts): a
+   * monthly TFSA deposit from chequing, so the TFSA needs no statement of its own. Kept on the account the money
+   * leaves or lands in, so it's in that account's space and moves with it. At most MAX_AUTO_TRANSFERS.
+   */
+  autoTransfers?: AutoTransfer[];
   createdAt: number;
 }
+
+/**
+ * "Every time": a transfer on its account whose description contains `pattern` (normalized, as a rule's), going
+ * the same way, gets its other side added to `toAccountId` and linked, as "Add the other side" does by hand.
+ */
+export interface AutoTransfer {
+  pattern: string;
+  toAccountId: string;
+  /** 'out': money leaving this account (a negative row); 'in': money coming in. */
+  direction: 'out' | 'in';
+  createdAt: number;
+}
+
+/**
+ * firestore.rules rejects more auto-transfers on one account: it checks each by its index, as rules can't loop, and
+ * more would take an account's check past the 1,000 expressions a rule may evaluate.
+ */
+export const MAX_AUTO_TRANSFERS = 5;
 
 /**
  * firestore.rules rejects a longer CSV layout signature or more description columns in an import profile. A file

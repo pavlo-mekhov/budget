@@ -1,6 +1,19 @@
+import { autoTransferFor, awaitsOtherSide, planAutoTransfers, withAutoTransfer, withoutAutoTransfer } from '@/lib/auto-transfers';
 import { businessOf } from '@/lib/business';
+import { crossFormatLookupDates } from '@/lib/imports';
+import { accountEditable } from '@/lib/members';
 import { freeDanglingLinks, freedSide, linkCategory, otherSide, partnerIdsOutside, type TransferPair } from '@/lib/transfers';
-import { MAX_NOT_TRANSFER_WITH, type Account, type Business, type Category, type Transaction } from '@/lib/types';
+import {
+  MAX_AUTO_TRANSFERS,
+  MAX_NOT_TRANSFER_WITH,
+  type Account,
+  type AutoTransfer,
+  type Business,
+  type Category,
+  type NewTransaction,
+  type Role,
+  type Transaction,
+} from '@/lib/types';
 
 import type { FinanceStore, TransactionPatch } from './store';
 
@@ -127,6 +140,112 @@ export async function addOtherSide(
     { ...side, ...owners(shared, sides.own) },
     { id: t.id, patch: { transferId: side.id, categoryId: linkCategory(t, own, target, categories, sides), categoryBeforeTransfer: t.categoryId, ...owners(shared, sides.other) } }
   );
+}
+
+/** What applying auto-transfers needs besides the store: what addOtherSide and linkPairs take, and the user's roles. */
+export interface AutoTransferContext extends LinkOptions {
+  accountsById: Map<string, Account>;
+  categories: Category[];
+  businesses: Pick<Business, 'id'>[];
+  roleOf: (businessId: string) => Role | null;
+}
+
+/** How many transfers applying auto-transfers linked, and how many it couldn't, with the first reason. */
+export interface AutoTransferResult {
+  linked: number;
+  failed: number;
+  error: string | null;
+}
+
+/** How many sides are added at once: each reads the server first, so one at a time would make a long catch-up slow. */
+const ADD_AT_ONCE = 8;
+
+/**
+ * Link the rows that fall under their account's auto-transfers (planAutoTransfers), as read from the server: to the
+ * other side where the target has it already (linkPairs, one write), else to one added there (addOtherSide, one write
+ * each). Rows on the days around them are read first, in every account, so a side that's there isn't added again.
+ * Safe to run twice, from a retry or another tab: a linked row is skipped, and an added side's ID comes from its
+ * row's (otherSide), so a second add finds the first and links it rather than making another. A row that fails (its
+ * side linked elsewhere meanwhile, SIDE_TAKEN) is counted, and the rest still go.
+ */
+export async function applyAutoTransfers(store: FinanceStore, rows: Transaction[], ctx: AutoTransferContext): Promise<AutoTransferResult> {
+  const { accountsById, categories, businesses, roleOf, shared } = ctx;
+  const candidates = rows.filter((t) => awaitsOtherSide(t) && autoTransferFor(t, accountsById.get(t.accountId)?.autoTransfers));
+  const result: AutoTransferResult = { linked: 0, failed: 0, error: null };
+  if (!candidates.length) return result;
+  const nearby = await store.getTransactionsOn(crossFormatLookupDates(candidates));
+  const plan = planAutoTransfers(candidates, nearby, accountsById, roleOf);
+  if (plan.pairs.length) {
+    await linkPairs(store, plan.pairs, accountsById, categories, businesses, { shared });
+    result.linked += plan.pairs.length;
+  }
+  for (let i = 0; i < plan.add.length; i += ADD_AT_ONCE) {
+    const settled = await Promise.allSettled(
+      plan.add.slice(i, i + ADD_AT_ONCE).map(({ t, target }) => addOtherSide(store, t, target, accountsById, categories, businesses, { shared }))
+    );
+    for (const s of settled) {
+      if (s.status === 'fulfilled') result.linked++;
+      else {
+        result.failed++;
+        result.error ??= s.reason instanceof Error ? s.reason.message : 'Couldn’t add the other side.';
+      }
+    }
+  }
+  return result;
+}
+
+/**
+ * After an import into `accountId`: auto-transfers for the rows it added (`importId`, null when it added none). Only
+ * those: a row of the file that was there already may have been unlinked by the user since, and stays so. Read back
+ * by ID first, for their state on the server; only the rows that fall under a setting are read.
+ */
+export async function autoTransfersAfterImport(
+  store: FinanceStore,
+  accountId: string,
+  importId: string | null,
+  imported: Pick<NewTransaction, 'id' | 'description' | 'amountCents'>[],
+  ctx: AutoTransferContext
+): Promise<AutoTransferResult> {
+  const settings = ctx.accountsById.get(accountId)?.autoTransfers;
+  const ids = importId && settings?.length ? imported.filter((t) => autoTransferFor(t, settings)).map((t) => t.id) : [];
+  if (!ids.length) return { linked: 0, failed: 0, error: null };
+  const added = (await store.getTransactionsById(ids)).filter((t) => t.importId === importId && t.accountId === accountId);
+  return applyAutoTransfers(store, added, ctx);
+}
+
+/**
+ * Turn on an auto-transfer for `source` ("Do this every time"), then link the transfers already on it that fall
+ * under it, however old: a side dated on or before the target's balance day doesn't change its balance (that
+ * balance includes them: computedBalance counts only the rows after it), so the older ones only fill in its history,
+ * and the later ones are money it has now. Refused past MAX_AUTO_TRANSFERS (withAutoTransfer). The setting is saved
+ * before the catch-up, which needs the server: offline, the catch-up fails and the setting stays.
+ */
+export async function saveAutoTransfer(store: FinanceStore, source: Account, setting: AutoTransfer, ctx: AutoTransferContext): Promise<AutoTransferResult> {
+  const list = withAutoTransfer(source.autoTransfers, setting);
+  if (!list) throw new Error(`${source.name} already fills ${MAX_AUTO_TRANSFERS} accounts by itself. Remove one in its Edit sheet first.`);
+  await store.updateAccount(source.id, { autoTransfers: list });
+  const accountsById = new Map(ctx.accountsById).set(source.id, { ...source, autoTransfers: list });
+  return applyAutoTransfers(store, await store.getAccountTransactions(source.id), { ...ctx, accountsById });
+}
+
+/**
+ * Stop an auto-transfer. The transfers it linked stay linked (each can be unlinked as any other). Resolves to its
+ * undo: the account's settings written back as they were.
+ */
+export async function removeAutoTransfer(store: FinanceStore, source: Account, setting: AutoTransfer): Promise<() => Promise<void>> {
+  const before = source.autoTransfers ?? [];
+  await store.updateAccount(source.id, { autoTransfers: withoutAutoTransfer(before, setting) });
+  return () => store.updateAccount(source.id, { autoTransfers: before });
+}
+
+/**
+ * After an account is deleted: the auto-transfers into it, on the user's other accounts, go too. Applying skips one
+ * whose target is gone anyway (canTargetAccount); this keeps it from showing, and from counting toward the cap.
+ * Only on accounts the user may change.
+ */
+export async function pruneAutoTransfers(store: FinanceStore, accounts: Account[], deletedId: string, roleOf: (businessId: string) => Role | null) {
+  const stale = accounts.filter((a) => a.id !== deletedId && accountEditable(a, roleOf) && a.autoTransfers?.some((s) => s.toAccountId === deletedId));
+  await Promise.all(stale.map((a) => store.updateAccount(a.id, { autoTransfers: (a.autoTransfers ?? []).filter((s) => s.toAccountId !== deletedId) })));
 }
 
 /**

@@ -203,6 +203,9 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
       async getLinkedTransactions() {
         return s().transactions.filter((t) => t.transferId);
       },
+      async getAccountTransactions(accountId) {
+        return s().transactions.filter((t) => t.accountId === accountId);
+      },
       async getTransaction(id) {
         return s().transactions.find((t) => t.id === id) ?? null;
       },

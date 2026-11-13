@@ -430,6 +430,11 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       const snap = await getDocsOnline(query(col('transactions'), where('transferId', '!=', null)));
       return snap.docs.map((d) => fromDoc<Transaction>(d));
     },
+    async getAccountTransactions(accountId) {
+      // One field filtered, as deleteAccount reads them: the automatic single-field index serves it.
+      const snap = await getDocsOnline(query(col('transactions'), where('accountId', '==', accountId)));
+      return snap.docs.map((d) => fromDoc<Transaction>(d));
+    },
 
     async updateProfile(patch) {
       inBackground(setDoc(userRef, clean(patch), { merge: true }), 'save your settings');

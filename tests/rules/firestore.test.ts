@@ -14,6 +14,7 @@ import { MAX_INVOICE_PAYMENT_IDS, MAX_NOT_INVOICE_MATCH } from '@/lib/invoice-ma
 import { DEFAULT_RECEIPT_CATEGORIES, MAX_RECEIPT_CATEGORIES } from '@/lib/receipt-log';
 import { MAX_SPLITS } from '@/lib/splits';
 import {
+  MAX_AUTO_TRANSFERS,
   MAX_BUSINESSES,
   MAX_DESCRIPTION_COLUMNS,
   MAX_DESCRIPTION_LENGTH,
@@ -324,6 +325,15 @@ describe('accounts', () => {
     businessId: null,
     createdAt: Date.now(),
   };
+  /** An auto-transfer (AutoTransfer) as "Do this every time" saves it. */
+  const autoTransfer = (i = 0) => ({ pattern: `TFSA CONTRIBUTION ${i}`, toAccountId: `tfsa${i}`, direction: 'out', createdAt: Date.now() });
+  /** MAX_AUTO_TRANSFERS of them, each at its largest. */
+  const largestAutoTransfers = Array.from({ length: MAX_AUTO_TRANSFERS }, (_, i) => ({
+    ...autoTransfer(i),
+    pattern: 'P'.repeat(MAX_DESCRIPTION_LENGTH),
+    toAccountId: ID_128,
+    direction: i % 2 ? 'in' : 'out',
+  }));
 
   test('a new account is accepted, and one with every field at its largest', async () => {
     await assertSucceeds(setDoc(doc(db, path('accounts', 'a')), account));
@@ -336,6 +346,7 @@ describe('accounts', () => {
         balanceUpdatedAt: Date.now(),
         accountNumberLast4: '1234',
         balanceAnchor: { cents: 100, date: '2026-10-31', source: 'pdf' },
+        autoTransfers: largestAutoTransfers,
         importProfile: {
           signature: 'S'.repeat(MAX_IMPORT_SIGNATURE_LENGTH),
           mapping: {
@@ -360,6 +371,35 @@ describe('accounts', () => {
       updateDoc(doc(db, path('accounts', 'a')), { accountNumberLast4: '9876', balanceAnchor: { cents: 5000, date: '2026-10-31', source: 'ofx' } })
     );
     await assertSucceeds(updateDoc(doc(db, path('accounts', 'a')), { accountNumberLast4: deleteField(), balanceAnchor: deleteField(), balanceCents: 1 }));
+  });
+
+  test('auto-transfers are accepted up to MAX_AUTO_TRANSFERS, at their largest, and can be removed', async () => {
+    await seed(path('accounts', 'a'), account);
+    await assertSucceeds(updateDoc(doc(db, path('accounts', 'a')), { autoTransfers: [autoTransfer()] }));
+    await assertSucceeds(
+      updateDoc(doc(db, path('accounts', 'a')), { autoTransfers: largestAutoTransfers, name: 'N'.repeat(MAX_NAME_LENGTH), businessId: ID_128 })
+    );
+    await assertSucceeds(updateDoc(doc(db, path('accounts', 'a')), { autoTransfers: [] }));
+    await assertSucceeds(setDoc(doc(db, path('accounts', 'b')), { ...account, autoTransfers: [autoTransfer()] }));
+  });
+
+  test.each([
+    ['too many auto-transfers', Array.from({ length: MAX_AUTO_TRANSFERS + 1 }, (_, i) => autoTransfer(i))],
+    ['an auto-transfer that isn’t a list', autoTransfer()],
+    ['an auto-transfer with an unknown field', [{ ...autoTransfer(), amountCents: 50000 }]],
+    ['an auto-transfer missing its target', [{ pattern: 'TFSA', direction: 'out', createdAt: 1 }]],
+    ['an auto-transfer with a pattern that isn’t text', [{ ...autoTransfer(), pattern: ['TFSA'] }]],
+    ['an auto-transfer with a target that isn’t text', [{ ...autoTransfer(), toAccountId: 7 }]],
+    ['an auto-transfer with a long pattern', [{ ...autoTransfer(), pattern: 'P'.repeat(MAX_DESCRIPTION_LENGTH + 1) }]],
+    ['an auto-transfer with a long target ID', [{ ...autoTransfer(), toAccountId: `${ID_128}x` }]],
+    ['an auto-transfer with an unknown direction', [{ ...autoTransfer(), direction: 'both' }]],
+    ['an auto-transfer with a fractional time', [{ ...autoTransfer(), createdAt: 1.5 }]],
+    ['a bad auto-transfer past the first', [autoTransfer(0), autoTransfer(1), { ...autoTransfer(2), direction: 'sideways' }]],
+    ['a bad auto-transfer in the last place', [...Array.from({ length: MAX_AUTO_TRANSFERS - 1 }, (_, i) => autoTransfer(i)), { ...autoTransfer(MAX_AUTO_TRANSFERS), note: 'x' }]],
+  ])('%s is refused', async (_, autoTransfers) => {
+    await seed(path('accounts', 'a'), account);
+    await assertFails(setDoc(doc(db, path('accounts', 'b')), { ...account, autoTransfers }));
+    await assertFails(updateDoc(doc(db, path('accounts', 'a')), { autoTransfers }));
   });
 
   test('an older account, missing fields added since, stays updatable', async () => {

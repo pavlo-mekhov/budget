@@ -375,6 +375,12 @@ describe('createFirestoreStore: transactions written together', () => {
     expect(mockBatches).toEqual([]);
   });
 
+  it('reads one account’s transactions from the server', async () => {
+    const store = createFirestoreStore({} as Firestore, 'u1', {});
+    mockServer.transactions = [row('a', { accountId: 'chq' }), row('b', { accountId: 'tfsa' }), row('c', { accountId: 'chq' })];
+    expect((await store.getAccountTransactions('chq')).map((t) => t.id)).toEqual(['a', 'c']);
+  });
+
   it('reads the linked transactions and others by ID from the server', async () => {
     const store = createFirestoreStore({} as Firestore, 'u1', {});
     mockServer.transactions = [row('a', { transferId: 'b' }), row('b', { transferId: null }), row('c')];

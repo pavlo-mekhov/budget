@@ -20,6 +20,7 @@ import { accountEditable, filingBusiness, learnsRules, moveTargets, ownerChoices
 import { isSplit, MAX_SPLITS, remainder, rowNeedsCategory, splitProblem } from '@/lib/splits';
 import { MAX_DESCRIPTION_LENGTH, MAX_NAME_LENGTH, MAX_NOTES_LENGTH, type Account, type Category, type CategoryGroup, type Split, type Transaction } from '@/lib/types';
 
+import { AutoTransfersSection } from './auto-transfers';
 import { useSheetConfirm } from './confirm';
 import { ReceiptSection } from './receipt';
 import { Icon } from './icon';
@@ -867,6 +868,7 @@ function AccountForm({ visible, account, balanceNowCents, onClose, onSaved }: Ac
           USD accounts are tracked separately and don’t count toward your CAD budget (no currency conversion yet).
         </ThemedText>
       ) : null}
+      {account ? <AutoTransfersSection accountId={account.id} /> : null}
       <InlineError message={error} />
     </Sheet>
   );
