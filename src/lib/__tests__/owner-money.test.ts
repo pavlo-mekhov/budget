@@ -139,6 +139,24 @@ describe('paidPersonally', () => {
     expect(paidPersonally(rows, categories, withMirrors, businesses, 'acme', member).paidCents).toBe(20000);
   });
 
+  it('counts a personal purchase on the business’s card, filed as personal, as taken out, and the owner’s money landing there as put in', () => {
+    const rows = [
+      tx('groceries', 'biz-visa', '2026-02-01', -30000, 'groceries', { businessId: null }),
+      tx('mine', 'biz-chq', '2026-02-02', 2000, 'other-income', { businessId: null }),
+      // A split row's personal part, on acme's chequing.
+      tx('split', 'biz-chq', '2026-02-03', -5000, null, { splits: [{ amountCents: -5000, categoryId: 'dining', businessId: null }] }),
+      // A transfer filed as personal isn't one of these.
+      tx('xfer', 'biz-chq', '2026-02-04', -9000, 'transfer', { businessId: null }),
+      // Filed to beta, from acme's card: between two businesses, not the owner's.
+      tx('toBeta', 'biz-visa', '2026-02-05', -7000, 'biz-software', { businessId: 'beta' }),
+    ];
+    const parts = rows.flatMap((t) => (t.splits ? t.splits.map((p, i) => ({ ...t, id: `${t.id}:${i}`, amountCents: p.amountCents, categoryId: p.categoryId, businessId: p.businessId, splits: undefined })) : [t]));
+    const all = paidPersonally(parts, categories, accountsById, businesses, 'acme', owner);
+    expect([all.paidCents, all.receivedCents]).toEqual([2000, 35000]);
+    // A member sees the business's rows too, and counts them the same.
+    expect(paidPersonally(parts, categories, accountsById, businesses, 'acme', { ownerUid: 'pat', viewerIsOwner: false }).receivedCents).toBe(35000);
+  });
+
   it('is added to the all-time put in and taken out', () => {
     const rows = ownerMoneyAllTime(personalRows, categories, withMirrors, businesses, 'acme', owner);
     expect([rows.paidPersonallyCents, rows.receivedPersonallyCents]).toEqual([20000, 85000]);

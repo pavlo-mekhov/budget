@@ -41,7 +41,7 @@ function render(props: Partial<Parameters<typeof OwnerMoneyCard>[0]> = {}) {
       <OwnerMoneyCard
         business={business}
         year="2026"
-        yearTotals={{ contributionsCents: 100000, drawsCents: 750000, paidPersonallyCents: 0 }}
+        yearTotals={{ contributionsCents: 100000, drawsCents: 750000, paidPersonallyCents: 0, receivedPersonallyCents: 0 }}
         allTime={allTime}
         safe={safe}
         several={false}

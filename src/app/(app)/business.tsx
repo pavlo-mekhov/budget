@@ -201,6 +201,7 @@ export default function BusinessScreen() {
             payments,
             receiptLog: own && receiptLog.entries ? { entries: receiptLog.entries, categories: receiptLog.categories } : undefined,
             dismissedCapitalChecks: dismissedCapital,
+            owners: new Map(registrant.map((b) => [b.id, ownerOf(b)])),
           })
       : null;
 
@@ -521,6 +522,7 @@ export default function BusinessScreen() {
               contributionsCents: summary.contributionsCents + (yearPersonal?.paidCents ?? 0),
               drawsCents: summary.drawsCents + (yearPersonal?.receivedCents ?? 0),
               paidPersonallyCents: yearPersonal?.paidCents ?? 0,
+              receivedPersonallyCents: yearPersonal?.receivedCents ?? 0,
             }}
             allTime={allTime}
             safe={own ? safe : undefined}

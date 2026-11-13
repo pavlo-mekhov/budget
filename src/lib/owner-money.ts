@@ -38,9 +38,15 @@ export interface OwnerOf {
 export const ownerOf = (business: Pick<BusinessAccess, 'ownerUid' | 'role'>): OwnerOf => ({ ownerUid: business.ownerUid, viewerIsOwner: business.role === 'owner' });
 
 export interface PaidPersonally {
-  /** The business's costs paid with the owner's own money, in CAD: put in, as if they'd moved the money over first. */
+  /**
+   * The owner's money that went into the business without a transfer, in CAD: put in, as if they'd moved it over
+   * first. The business's costs paid from the owner's own accounts, and the owner's money landing in the business's.
+   */
   paidCents: number;
-  /** The business's money (a refund, a client's payment) that landed in the owner's own accounts, in CAD: taken out. */
+  /**
+   * The business's money that went to the owner without a transfer, in CAD: taken out. A refund or a client's payment
+   * landing in the owner's own accounts, and a personal purchase on the business's card or account, filed as personal.
+   */
   receivedCents: number;
   /** The same in other currencies, by currency, not counted above. */
   otherCurrencies: { currency: Currency; inCents: number; outCents: number }[];
@@ -59,27 +65,37 @@ function onOwnersMoney(t: Transaction, accountsById: Map<string, Pick<Account, '
 }
 
 /**
- * A row that moved the owner's own money for the business (onOwnersMoney), and isn't a transfer: a cost paid out
- * of it is money put in, money for the business paid into it is money taken out. Null for any other row. A transfer
- * isn't: one between the owner and the business is counted on the business's side (ownerTransfer).
+ * Whether a row moved money between the owner and the business without a transfer: 'in' for the owner's money going
+ * into the business, 'out' for the business's going to the owner. Two kinds, each the other's mirror image:
+ * - filed to the business, on the owner's own money (onOwnersMoney): a cost paid from it is 'in', the business's
+ *   money paid into it (a refund, a client paying them) is 'out';
+ * - on one of the business's own accounts, filed as personal: a personal purchase on its card is 'out', the owner's
+ *   money landing in it is 'in'.
+ * Null for any other row. A transfer isn't one: a transfer between the owner and the business is counted on the
+ * business's side (ownerTransfer).
  */
 function personalFlow(
   t: Transaction,
   categoriesById: Map<string, Category>,
   accountsById: Map<string, Pick<Account, 'businessId'>>,
+  businesses: Pick<Business, 'id'>[],
+  businessId: string,
   who: OwnerOf
 ): 'in' | 'out' | null {
   // "Pay from your business" is the owner's side of a draw, counted on the business's side, whoever it's filed to.
   if (t.transferId || t.categoryId === 'owner-draw' || (t.categoryId && categoriesById.get(t.categoryId)?.group === 'transfer')) return null;
-  if (!onOwnersMoney(t, accountsById, who) || t.amountCents === 0) return null;
-  return t.amountCents < 0 ? 'in' : 'out';
+  if (t.amountCents === 0) return null;
+  const owner = businessOf(t, accountsById, businesses);
+  if (owner === businessId) return onOwnersMoney(t, accountsById, who) ? (t.amountCents < 0 ? 'in' : 'out') : null;
+  if (owner == null && !isMirror(t) && accountsById.get(t.accountId)?.businessId === businessId) return t.amountCents < 0 ? 'out' : 'in';
+  return null;
 }
 
 /**
- * The business's costs the owner paid with their own money (a personal card, their chequing), and the business's
- * money that landed in their own accounts, filed to `businessId`: dated in `year` when given, else all time. A sole
- * proprietor paying a business cost from their own pocket has put that money in, just as if they'd moved it to the
- * business first and paid from there; a client paying them personally is money they've taken out.
+ * Money that moved between the owner and `businessId` without a transfer (personalFlow): dated in `year` when given,
+ * else all time. A sole proprietor paying a business cost from their own pocket has put that money in, just as if
+ * they'd moved it to the business first and paid from there; a client paying them personally, or a personal purchase
+ * on the business's card, is money they've taken out.
  */
 export function paidPersonally(
   parts: Transaction[],
@@ -94,18 +110,19 @@ export function paidPersonally(
   const result: PaidPersonally = { paidCents: 0, receivedCents: 0, otherCurrencies: [] };
   const other = new Map<Currency, PaidPersonally['otherCurrencies'][number]>();
   for (const t of parts) {
-    if ((year && t.date.slice(0, 4) !== year) || businessOf(t, accountsById, businesses) !== businessId) continue;
-    const flow = personalFlow(t, categoriesById, accountsById, who);
+    if (year && t.date.slice(0, 4) !== year) continue;
+    const flow = personalFlow(t, categoriesById, accountsById, businesses, businessId, who);
     if (!flow) continue;
+    const cents = Math.abs(t.amountCents);
     const currency = rowCurrency(t, accountsById);
     if (currency === 'CAD') {
-      if (flow === 'in') result.paidCents -= t.amountCents;
-      else result.receivedCents += t.amountCents;
+      if (flow === 'in') result.paidCents += cents;
+      else result.receivedCents += cents;
       continue;
     }
     const total = other.get(currency) ?? { currency, inCents: 0, outCents: 0 };
-    if (flow === 'in') total.inCents -= t.amountCents;
-    else total.outCents += t.amountCents;
+    if (flow === 'in') total.inCents += cents;
+    else total.outCents += cents;
     other.set(currency, total);
   }
   result.otherCurrencies = [...other.values()].sort((a, b) => a.currency.localeCompare(b.currency));

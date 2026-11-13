@@ -33,9 +33,10 @@ export function OwnerMoneyCard({
   year: string;
   /**
    * The year shown's money put in and taken out: its contributions and draws (BusinessSummary), with the business's
-   * costs paid with the owner's own money and its money paid to them (paidPersonally); `paidPersonallyCents` is the first.
+   * money that moved between them without a transfer (paidPersonally), which `paidPersonallyCents` and
+   * `receivedPersonallyCents` give apart.
    */
-  yearTotals: { contributionsCents: number; drawsCents: number; paidPersonallyCents: number };
+  yearTotals: { contributionsCents: number; drawsCents: number; paidPersonallyCents: number; receivedPersonallyCents: number };
   /** All time; null while the whole history loads. */
   allTime: OwnerMoney | null;
   /** The owner's: null while loading; undefined for a member, who isn't shown it. */
@@ -54,8 +55,9 @@ export function OwnerMoneyCard({
   const yearNet = yearTotals.contributionsCents - yearTotals.drawsCents;
   const before = allTime?.before;
   const hasBefore = !!before && (before.putInCents > 0 || before.takenOutCents > 0);
-  const paidAll = allTime?.rows.paidPersonallyCents ?? 0;
   const yours = own ? 'your' : 'their';
+  const paidYear = yearTotals.paidPersonallyCents;
+  const receivedYear = yearTotals.receivedPersonallyCents;
 
   return (
     <Card title={own ? 'Your money in the business' : `${business.ownerName}’s money in the business`}>
@@ -83,10 +85,10 @@ export function OwnerMoneyCard({
           <Skeleton width="85%" height={12} />
         </Loading>
       )}
-      {yearTotals.paidPersonallyCents > 0 || paidAll > 0 ? (
+      {paidYear > 0 || receivedYear > 0 ? (
         <ThemedText type="small" tabular>
-          Put in includes business costs paid with {yours} own cards and accounts: {money(yearTotals.paidPersonallyCents)} in {year}
-          {allTime ? `, ${money(paidAll)} all time` : ''}.
+          {year} includes money moved without a transfer: {money(paidYear)} put in (business costs paid from {yours} own cards and accounts) and{' '}
+          {money(receivedYear)} taken out (business money spent on {own ? 'you' : 'them'} or paid to {own ? 'you' : 'them'}).
         </ThemedText>
       ) : null}
       {allTime?.rows.otherCurrencies.map((c) => (
@@ -112,7 +114,7 @@ export function OwnerMoneyCard({
       )}
       <ThemedText type="caption">
         Put in: money moved from {own ? 'your' : 'the owner’s'} own accounts to the business’s, and business costs paid from them. Taken out: draws, and
-        business money paid into {own ? 'your' : 'the owner’s'} own accounts. Neither is income or an expense, and a draw is never taxed: a sole proprietor
+        business money paid into {own ? 'your' : 'the owner’s'} own accounts or spent on {own ? 'you' : 'them'}. Neither is income or an expense, and a draw is never taxed: a sole proprietor
         pays tax on the business’s net income, whether it’s taken out or left in.
       </ThemedText>
 
