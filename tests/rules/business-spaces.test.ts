@@ -86,6 +86,13 @@ describe('the business document', () => {
     // Their names, copied from their profile when they change them (FinanceProvider), for the members' imports.
     await assertSucceeds(updateDoc(owner, { ownerName: 'Pat Lee', ownerNames: ['Pat Lee', 'Patricia Lee'] }));
     await assertFails(updateDoc(owner, { ownerNames: Array.from({ length: 12 }, (_, i) => `Pat ${i}`) }));
+    // The money put in and taken out before the app: whole cents, 0 to $100,000,000.00, or cleared.
+    await assertSucceeds(updateDoc(owner, { putInBeforeCents: 1250000, takenOutBeforeCents: 0 }));
+    await assertSucceeds(updateDoc(owner, { putInBeforeCents: 10_000_000_000, takenOutBeforeCents: null }));
+    await assertFails(updateDoc(owner, { putInBeforeCents: 10_000_000_001 }));
+    await assertFails(updateDoc(owner, { putInBeforeCents: 12.5 }));
+    await assertFails(updateDoc(owner, { takenOutBeforeCents: -1 }));
+    await assertFails(updateDoc(owner, { takenOutBeforeCents: '500' }));
     await assertFails(updateDoc(owner, { revenueBasis: 'accrual' }));
     await assertFails(updateDoc(owner, { revenueBasisFrom: '2026-03-01' }));
     await assertFails(updateDoc(owner, { hst: { registered: 'yes' } }));
@@ -100,6 +107,9 @@ describe('the business document', () => {
     await assertSucceeds(updateDoc(doc(db(EDITOR), `businesses/${B}`), { dismissedPaymentChecks: [`${B}:p1`] }));
     await assertFails(updateDoc(doc(db(EDITOR), `businesses/${B}`), { name: 'Mine now' }));
     await assertFails(updateDoc(doc(db(EDITOR), `businesses/${B}`), { ownerNames: ['Pat', 'Kim Ho'] }));
+    // The owner's money put in before the app is theirs to say: a bookkeeper or accountant sees it, never changes it.
+    await assertFails(updateDoc(doc(db(EDITOR), `businesses/${B}`), { putInBeforeCents: 100 }));
+    await assertFails(updateDoc(doc(db(VIEWER), `businesses/${B}`), { takenOutBeforeCents: 100 }));
     await assertFails(updateDoc(doc(db(VIEWER), `businesses/${B}`), { dismissedPaymentChecks: [`${B}:p1`] }));
     await assertFails(updateDoc(doc(db(STRANGER), `businesses/${B}`), { dismissedPaymentChecks: [] }));
   });

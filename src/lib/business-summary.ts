@@ -109,6 +109,41 @@ export interface BusinessSummary {
 }
 
 /**
+ * What a business's row is, if it's a transfer (linked, or on a transfer category): money between the business and
+ * its owner, put in ('contribution', money in) or taken out ('draw', money out), or 'internal', between the
+ * business's own accounts (paying its card). Null when it isn't a transfer. Neither kind is income or an expense.
+ * summarizeBusiness and ownerMoneyAllTime (owner-money.ts) both ask this, so a year's figures and the all-time
+ * ones agree. `byId` holds the rows loaded, where the other side of a linked transfer is looked up (all time has
+ * every row, so it also finds a side dated further away than a year's margin, which the year counts as inside the
+ * business, below); `owner` says whose a row is (businessOf).
+ *
+ * Linked: the other side says whose it is. Unlinked: a card payment stays inside the business; other transfers are
+ * the owner's, as the business's money only moves between its own accounts or to them. Linked with the other side
+ * not here (its date edited beyond MAX_TRANSFER_DAYS): counted as inside the business. Draws and contributions
+ * aren't income or expenses, so leaving one out changes no tax line, while guessing "the owner's" would show a
+ * transfer between its own accounts as a draw. With the other side not here, a side that says whose it is
+ * (transferOwner: shared businesses, where a member may not see the owner's side) is taken at its word. The other
+ * side itself, when here, wins: changing whose a row is ("Belongs to") doesn't update its partner's transferOwner.
+ */
+export function ownerTransfer(
+  t: Transaction,
+  category: Pick<Category, 'id' | 'group'> | undefined,
+  byId: Map<string, Transaction>,
+  owner: (t: Transaction) => string | null,
+  businessId: string
+): 'contribution' | 'draw' | 'internal' | null {
+  if (!t.transferId && category?.group !== 'transfer') return null;
+  const other = t.transferId ? byId.get(t.transferId) : undefined;
+  const internal = t.transferId
+    ? other
+      ? owner(other) === businessId
+      : t.transferOwner === undefined || t.transferOwner === businessId
+    : category?.id === 'cc-payment';
+  if (internal) return 'internal';
+  return t.amountCents > 0 ? 'contribution' : 'draw';
+}
+
+/**
  * Sum the business's transactions dated in `year`, in CAD accounts (the rest are listed in otherCurrencies).
  * A transfer between the business and the owner is a contribution or a draw; one between two of the
  * business's own accounts (paying its card) is neither. A linked row is a transfer whatever its category (a
@@ -227,24 +262,10 @@ export function summarizeBusiness(
       continue;
     }
     const category = t.categoryId ? categoriesById.get(t.categoryId) : undefined;
-    if (t.transferId || category?.group === 'transfer') {
-      // Linked: the other side says whose it is. Unlinked: a card payment stays inside the business; other
-      // transfers are the owner's, as the business's money only moves between its own accounts or to them.
-      // Linked with the other side not here (its date edited beyond MAX_TRANSFER_DAYS): counted as inside
-      // the business. Draws and contributions aren't income or expenses, so leaving one out changes no tax
-      // line, while guessing "the owner's" would show a transfer between its own accounts as a draw. With the
-      // other side not here, a side that says whose it is (transferOwner: shared businesses, where a member may not
-      // see the owner's side) is taken at its word. The other side itself, when here, wins: changing whose a row is
-      // ("Belongs to") doesn't update its partner's transferOwner.
-      const other = t.transferId ? byId.get(t.transferId) : undefined;
-      const internal = t.transferId
-        ? other
-          ? owner(other) === businessId
-          : t.transferOwner === undefined || t.transferOwner === businessId
-        : category?.id === 'cc-payment';
-      if (internal) continue;
-      if (t.amountCents > 0) s.contributionsCents += t.amountCents;
-      else s.drawsCents -= t.amountCents;
+    const transfer = ownerTransfer(t, category, byId, owner, businessId);
+    if (transfer) {
+      if (transfer === 'contribution') s.contributionsCents += t.amountCents;
+      else if (transfer === 'draw') s.drawsCents -= t.amountCents;
       continue;
     }
     if (!category) {

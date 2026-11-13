@@ -523,6 +523,19 @@ export function useTransactions(range: DateRange, space: SpaceId = OWN_SPACE): T
   return useSyncExternalStore(subscribe, read, read);
 }
 
+/** Every row there is, whatever its date: from before any date a row can have to LAST_DAY. */
+const ALL_TIME: DateRange = { from: '0000-01-01', to: LAST_DAY };
+
+/**
+ * Every transaction, all time, for the figures that have no period (the Business tab's money put in and taken out);
+ * null while loading. While not `needed` it watches an empty range instead (no rows, nothing read). It reads the whole history, so a screen asks for it only where it shows
+ * such a figure, and after its own ranges: those then load from listeners of their own and show first. Once it's
+ * loaded, any other range asked for meanwhile (another year on the Business tab) is served from it (TransactionCache).
+ */
+export function useAllTransactions(needed: boolean): Transaction[] | null {
+  return useTransactions(needed ? ALL_TIME : NO_RANGE);
+}
+
 const NO_RECEIPTS: ReceiptTaxes = new Map();
 const NO_INVOICES: InvoiceData = { invoices: [], payments: [], failed: false };
 

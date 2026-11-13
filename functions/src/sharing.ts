@@ -324,6 +324,7 @@ export const migrateToSharedBusinesses = onCall({ region: REGION, timeoutSeconds
         businesses,
         hst: profile.hst,
         dismissedPaymentChecks: Array.isArray(profile.dismissedPaymentChecks) ? profile.dismissedPaymentChecks : [],
+        moneyBeforeApp: profile.moneyBeforeApp,
       },
       accounts: accounts.map(asDoc),
       transactions: transactions.map(asDoc),
@@ -515,10 +516,16 @@ export const rollbackSharedBusinesses = onCall({ region: REGION, timeoutSeconds:
     const data = d.data();
     return Object.fromEntries(Object.entries({ id: d.id, name: data.name, revenueBasis: data.revenueBasis, revenueBasisFrom: data.revenueBasisFrom, webhookSecretAt: data.webhookSecretAt }).filter(([, v]) => v !== undefined));
   };
+  // The money put in and taken out before the app goes back to the profile's own list (moneyBeforeApp), as the
+  // profile's businesses' entries don't hold it.
+  const moneyBeforeApp = owned.slice(0, MAX_BUSINESSES).flatMap((d) => {
+    const amounts = Object.fromEntries((['putInBeforeCents', 'takenOutBeforeCents'] as const).filter((k) => typeof d.get(k) === 'number').map((k) => [k, d.get(k)]));
+    return Object.keys(amounts).length ? [{ id: d.id, ...amounts }] : [];
+  });
   const profile = (await profileRef.get()).data() ?? {};
   const dismissed = [...new Set([...(Array.isArray(profile.dismissedPaymentChecks) ? profile.dismissedPaymentChecks : []), ...owned.flatMap((d) => (Array.isArray(d.get('dismissedPaymentChecks')) ? d.get('dismissedPaymentChecks') : []))])].slice(-500);
   await commitAll(db, [
-    (batch) => batch.set(profileRef, { businesses: owned.slice(0, MAX_BUSINESSES).map(settings), dismissedPaymentChecks: dismissed, layout: 1 }, { merge: true }),
+    (batch) => batch.set(profileRef, { businesses: owned.slice(0, MAX_BUSINESSES).map(settings), moneyBeforeApp, dismissedPaymentChecks: dismissed, layout: 1 }, { merge: true }),
     ...owned.map((d) => (batch: WriteBatch) => batch.update(d.ref, { status: 'rolledBack' })),
     (batch) => batch.set(metaRef, { state: 'rolledBack', step: 'Rolled back', counts, businesses: owned.length, updatedAt: Date.now() }),
   ]);
@@ -596,7 +603,7 @@ export const cleanupLegacyBusinessData = onCall({ region: REGION, timeoutSeconds
     }
     businessCategories.docs.forEach((d) => del('categories', d.ref));
   }
-  ops.push((batch) => batch.update(profileRef, { businesses: FieldValue.delete(), dismissedPaymentChecks: FieldValue.delete() }));
+  ops.push((batch) => batch.update(profileRef, { businesses: FieldValue.delete(), moneyBeforeApp: FieldValue.delete(), dismissedPaymentChecks: FieldValue.delete() }));
   await commitAll(db, ops);
   for (const path of filePaths) if (path.startsWith(`${base}/receipts/`)) await deleteFile(bucket, path);
   return { businesses: migrated.length, counts };
@@ -801,8 +808,9 @@ export const setMemberRole = onCall(MEMBER_OPTIONS, async (request) => {
  * e-Transfers); the old owner stays, as a bookkeeper. GST/HST registration is a person's, so the business's copy is
  * cleared: the new owner's comes with their next save of it in Settings. So is its invoice sync secret, with
  * webhookSecretAt: only the old owner has it, in their invoicing platform, which would keep posting invoices into the
- * business after they leave it; the new owner sets up one of their own (Invoices, "Set up"). Both owners'
- * businesses are counted again for the partial-return note (registrationCovers).
+ * business after they leave it; the new owner sets up one of their own (Invoices, "Set up"). And the money the old
+ * owner put in and took out before the app (putInBeforeCents, takenOutBeforeCents): it was theirs, not the new
+ * owner's. Both owners' businesses are counted again for the partial-return note (registrationCovers).
  */
 export const transferOwnership = onCall(MEMBER_OPTIONS, async (request) => {
   const uid = signedIn(request);
@@ -915,6 +923,8 @@ export const transferOwnership = onCall(MEMBER_OPTIONS, async (request) => {
       [`members.${uid}.role`]: 'editor',
       hst: null,
       webhookSecretAt: FieldValue.delete(),
+      putInBeforeCents: FieldValue.delete(),
+      takenOutBeforeCents: FieldValue.delete(),
     });
     tx.delete(db.doc(`businesses/${businessId}/secrets/webhook`));
   });

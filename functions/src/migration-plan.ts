@@ -35,6 +35,11 @@ export interface MigrationSnapshot {
     businesses: ProfileBusiness[];
     hst?: unknown;
     dismissedPaymentChecks?: string[];
+    /**
+     * The money put into and taken out of each business before the app (the app's Profile.moneyBeforeApp: a list of
+     * `{id, putInBeforeCents, takenOutBeforeCents}`), which goes onto the business's document.
+     */
+    moneyBeforeApp?: unknown;
   };
   /** users/{uid}/… */
   accounts: Doc[];
@@ -129,6 +134,7 @@ export function planMigration(s: MigrationSnapshot): MigrationPlan {
 
   const categoryIds = new Set(s.categories.filter((c) => BUSINESS_GROUPS.includes(String(c.data.group))).map((c) => c.id));
   const ownerNames = ownerNamesOf(s.profile.displayName, s.profile.ownNames);
+  const moneyBefore = (Array.isArray(s.profile.moneyBeforeApp) ? s.profile.moneyBeforeApp : []) as { id?: unknown; putInBeforeCents?: unknown; takenOutBeforeCents?: unknown }[];
   const businesses: MigrationPlan['businesses'] = [];
 
   for (const business of s.profile.businesses) {
@@ -137,11 +143,16 @@ export function planMigration(s: MigrationSnapshot): MigrationPlan {
     const settings = Object.fromEntries(
       (['revenueBasis', 'revenueBasisFrom', 'webhookSecretAt'] as const).filter((k) => business[k] !== undefined).map((k) => [k, business[k]])
     );
+    const before = moneyBefore.find((m) => m.id === b);
+    const money = Object.fromEntries(
+      (['putInBeforeCents', 'takenOutBeforeCents'] as const).filter((k) => typeof before?.[k] === 'number').map((k) => [k, before![k]])
+    );
     businesses.push({
       id: b,
       doc: {
         name: business.name,
         ...settings,
+        ...money,
         ownerUid: uid,
         ownerName: s.profile.displayName,
         ownerNames,
