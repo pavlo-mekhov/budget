@@ -655,6 +655,32 @@ describe('auto-transfers ("Do this every time")', () => {
     expect(await inTfsa()).toHaveLength(2);
   });
 
+  it('takes back a side a statement stood in for once both imports are undone, in either order', async () => {
+    for (const order of ['source first', 'statement first'] as const) {
+      const { store, byId, ctx, inTfsa } = await setupAuto([], [setting]);
+      const file = [deposit('oct', '2026-10-15')];
+      const source = (await store.addTransactions(file, { accountId: 'chq', format: 'csv', fileName: 'chq.csv' })).importId!;
+      expect(await autoTransfersAfterImport(store, 'chq', source, file, await ctx())).toMatchObject({ linked: 1 });
+      // The TFSA's October statement, as the import screen brings it in: its $500 is the side, so it's skipped.
+      const statement = [{ ...tx('tfsa-oct', 'tfsa', 50000, 'CONTRIBUTION'), date: '2026-10-16', source: 'pdf' as const }, { ...tx('tfsa-int', 'tfsa', 12, 'INTEREST'), source: 'pdf' as const }];
+      const { twins, statementRows } = findCrossFormatRows(statement, [...(await byId()).values()]);
+      const target = (
+        await store.addTransactions(
+          statement.filter((t) => !twins.has(t.id)),
+          { accountId: 'tfsa', format: 'pdf', fileName: 'tfsa.pdf', statementRows: Object.fromEntries(statementRows) }
+        )
+      ).importId!;
+      await Promise.all([...statementRows].map(([id, rowId]) => store.updateTransaction(id, { statementRowId: rowId })));
+      expect(await inTfsa()).toHaveLength(2);
+
+      await store.undoImport(order === 'source first' ? source : target);
+      // Either way the TFSA still has its October $500: its statement's, or the chequing row's other side.
+      expect((await inTfsa()).map((t) => t.amountCents).sort((a, b) => a - b)).toEqual(order === 'source first' ? [12, 50000] : [50000]);
+      await store.undoImport(order === 'source first' ? target : source);
+      expect([order, await inTfsa()]).toEqual([order, []]);
+    }
+  });
+
   it('counts a row it couldn’t link, and links the rest', async () => {
     const { store, byId, ctx } = await setupAuto([deposit('sep', '2026-09-15'), deposit('oct', '2026-10-15')], [setting]);
     // The side September's row would get (its ID comes from the row's) is there, linked to another row.

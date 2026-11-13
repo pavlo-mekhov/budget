@@ -1,5 +1,5 @@
 import { anchorPatch } from '../balances';
-import { accountChange, accountRestore, goesWithImport, importRecord, statementRowsToClear } from '../imports';
+import { accountChange, accountRestore, goesWithImport, importRecord, sidesTakenOver, statementRowsToClear } from '../imports';
 import { sideIdFor } from '../transfers';
 
 describe('importRecord', () => {
@@ -70,6 +70,36 @@ describe('goesWithImport', () => {
     expect(goesWithImport(side({ statementRowId: 'tfsa-stmt-1' }))).toBe(false);
     expect(goesWithImport(side({ transferId: 'chq-2' }))).toBe(false);
     expect(goesWithImport(side({ accountId: 'rrsp' }))).toBe(false);
+  });
+
+  it('is a side whose mark the import being undone made itself: it took the side over', () => {
+    const marked = side({ transferId: null, statementRowId: 'tfsa-stmt-1' });
+    expect(goesWithImport(marked, { statementRows: { [marked.id]: 'tfsa-stmt-1' } })).toBe(true);
+    expect(goesWithImport(marked, { statementRows: { [marked.id]: 'tfsa-stmt-2' } })).toBe(false);
+    expect(goesWithImport(marked, {})).toBe(false);
+    // Linked to another row since, it stays all the same.
+    expect(goesWithImport({ ...marked, transferId: 'chq-2' }, { statementRows: { [marked.id]: 'tfsa-stmt-1' } })).toBe(false);
+  });
+});
+
+describe('sidesTakenOver', () => {
+  it('hands each kept side to the import whose statement was found to have it, when there is a record of one', () => {
+    const records: { id: string; statementRows?: Record<string, string> }[] = [
+      { id: 'tfsa-oct', statementRows: { a: 'stmt-a', b: 'stmt-old' } },
+      { id: 'tfsa-sep', statementRows: { c: 'stmt-c' } },
+      { id: 'sav-oct' },
+    ];
+    const kept = [
+      { id: 'a', statementRowId: 'stmt-a' },
+      // Marked since by an import that added no rows: no record, so nothing takes it over.
+      { id: 'b', statementRowId: 'stmt-b' },
+      { id: 'c', statementRowId: 'stmt-c' },
+      { id: 'd' },
+    ];
+    expect(sidesTakenOver(kept, records)).toEqual([
+      { id: 'a', importId: 'tfsa-oct' },
+      { id: 'c', importId: 'tfsa-sep' },
+    ]);
   });
 });
 

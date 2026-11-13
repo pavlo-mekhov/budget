@@ -3,7 +3,7 @@ import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
 import { sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
-import { accountRestore, goesWithImport, importRecord, statementRowsToClear } from '@/lib/imports';
+import { accountRestore, goesWithImport, importRecord, sidesTakenOver, statementRowsToClear } from '@/lib/imports';
 import { isMirror } from '@/lib/mirrors';
 import { assertRowId } from '@/lib/splits';
 import { freePartners, SIDE_TAKEN } from '@/lib/transfers';
@@ -282,10 +282,14 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
         });
         // The added transfer sides it found to be its rows aren't those rows any more.
         const clear = new Set(record ? statementRowsToClear(record, s().transactions) : []);
-        const transactions = withoutRows((t) => t.importId === id && goesWithImport(t)).map((t) => {
-          if (!clear.has(t.id)) return t;
-          const cleared = { ...t };
-          delete cleared.statementRowId;
+        // A side it keeps because a statement was found to have it is that statement's import's row from now on.
+        const kept = s().transactions.filter((t) => t.importId === id && !goesWithImport(t, record));
+        const takenOver = new Map(sidesTakenOver(kept, s().imports.filter((b) => b.id !== id)).map((o) => [o.id, o.importId]));
+        const transactions = withoutRows((t) => t.importId === id && goesWithImport(t, record)).map((t) => {
+          const importId = takenOver.get(t.id);
+          if (!clear.has(t.id) && !importId) return t;
+          const cleared = { ...t, ...(importId && { importId }) };
+          if (clear.has(t.id)) delete cleared.statementRowId;
           return cleared;
         });
         update(key, { accounts, transactions, imports: s().imports.filter((b) => b.id !== id) });

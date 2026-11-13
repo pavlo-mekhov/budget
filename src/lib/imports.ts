@@ -53,9 +53,34 @@ export function statementRowsToClear(record: Pick<ImportBatch, 'statementRows'>,
  * there, and nothing would list it once its row is gone. Not a side that has since become more than that: one a
  * statement of its account was found to have (statementRowId, so that import skipped the row), or one linked to
  * another row than the one it was added for. Those stay, and are freed as any other side of a deleted row.
+ *
+ * `record`: the import being undone. A mark it made itself doesn't keep a side: the side is its row (sidesTakenOver),
+ * and the undo clears the mark anyway.
  */
-export function goesWithImport(t: Pick<Transaction, 'id' | 'accountId' | 'source' | 'transferId' | 'statementRowId'>): boolean {
-  return t.source !== 'transfer' || (!t.statementRowId && (!t.transferId || t.id === sideIdFor(t.transferId, t.accountId)));
+export function goesWithImport(
+  t: Pick<Transaction, 'id' | 'accountId' | 'source' | 'transferId' | 'statementRowId'>,
+  record?: Pick<ImportBatch, 'statementRows'> | null
+): boolean {
+  const marked = !!t.statementRowId && record?.statementRows?.[t.id] !== t.statementRowId;
+  return t.source !== 'transfer' || (!marked && (!t.transferId || t.id === sideIdFor(t.transferId, t.accountId)));
+}
+
+/**
+ * The sides undoing an import keeps because a statement of their account was found to have them (goesWithImport),
+ * each with the import of that statement, to save as its importId. The side is that import's row from then on: the
+ * row it skipped for it. So undoing that import too deletes it, once nothing else holds it, whichever is undone
+ * first; else undoing the side's own import first would leave it behind, with neither import there. `records`: the
+ * imports of their accounts, not the one being undone. A side marked by an import without a record (it added no
+ * rows, so it can't be undone) keeps its importId: nothing takes that statement back.
+ */
+export function sidesTakenOver(
+  kept: Pick<Transaction, 'id' | 'statementRowId'>[],
+  records: Pick<ImportBatch, 'id' | 'statementRows'>[]
+): { id: string; importId: string }[] {
+  return kept.flatMap((t) => {
+    const by = t.statementRowId ? records.find((r) => r.statementRows?.[t.id] === t.statementRowId) : undefined;
+    return by ? [{ id: t.id, importId: by.id }] : [];
+  });
 }
 
 type AccountFields = Pick<Account, ImportedAccountField>;

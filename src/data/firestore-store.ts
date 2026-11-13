@@ -25,7 +25,7 @@ import { ruleId } from '@/lib/business';
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
-import { accountRestore, goesWithImport, importRecord, statementRowsToClear } from '@/lib/imports';
+import { accountRestore, goesWithImport, importRecord, sidesTakenOver, statementRowsToClear } from '@/lib/imports';
 import { webhookUrl } from '@/lib/invoice-sync';
 import { isMirror } from '@/lib/mirrors';
 import { isValidEntry, sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
@@ -522,7 +522,17 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       ]);
       const record = records.docs[0] ? fromDoc<ImportBatch>(records.docs[0]) : null;
       // An added side that has become more than the import's (goesWithImport) stays, freed if its row goes.
-      await deleteRowsFreeingPartners(txs.docs.filter((d) => goesWithImport(fromDoc<Transaction>(d))));
+      const gone = new Set(txs.docs.filter((d) => goesWithImport(fromDoc<Transaction>(d), record)).map((d) => d.id));
+      await deleteRowsFreeingPartners(txs.docs.filter((d) => gone.has(d.id)));
+      const kept = txs.docs.filter((d) => !gone.has(d.id)).map((d) => fromDoc<Transaction>(d)).filter((t) => t.statementRowId);
+      if (kept.length) {
+        // One kept because a statement was found to have it is that statement's import's row from now on
+        // (sidesTakenOver). Before the record goes, so a failed write leaves the undo to try again.
+        const accountIds = [...new Set(kept.map((t) => t.accountId))];
+        const snaps = await Promise.all(chunked(accountIds, IN_LIMIT).map((chunk) => getDocsOnline(query(col('imports'), where('accountId', 'in', chunk)))));
+        const others = snaps.flatMap((s) => s.docs.map((d) => fromDoc<ImportBatch>(d))).filter((b) => b.id !== id);
+        await commitInChunks(sidesTakenOver(kept, others).map((o) => (b) => b.update(doc(col('transactions'), o.id), { importId: o.importId })));
+      }
       if (record?.accountChange) {
         // Before the record goes, so a failed write leaves the undo to try again.
         const accounts = await getDocsOnline(query(col('accounts'), where(documentId(), '==', record.accountId)));
@@ -537,7 +547,8 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
         // The added transfer sides it found to be its rows aren't those rows any more. Also before the record goes.
         const ids = Object.keys(record.statementRows);
         const snaps = await Promise.all(chunked(ids, IN_LIMIT).map((chunk) => getDocsOnline(query(col('transactions'), where(documentId(), 'in', chunk)))));
-        const clear = statementRowsToClear(record, snaps.flatMap((s) => s.docs.map((d) => fromDoc<Transaction>(d))));
+        // Not one just deleted with it: there's no document left to update.
+        const clear = statementRowsToClear(record, snaps.flatMap((s) => s.docs.map((d) => fromDoc<Transaction>(d)))).filter((txId) => !gone.has(txId));
         await commitInChunks(clear.map((txId) => (b) => b.update(doc(col('transactions'), txId), { statementRowId: deleteField() })));
       }
       await deleteDoc(doc(col('imports'), id));

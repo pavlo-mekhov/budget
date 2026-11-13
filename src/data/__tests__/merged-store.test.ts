@@ -1,6 +1,7 @@
 import { businessSpaceCategories, missingOwnerCategories } from '@/lib/business';
 import { summarizeBusiness } from '@/lib/business-summary';
 import { defaultCategories } from '@/lib/defaults';
+import { crossFormatLookupDates, findCrossFormatRows } from '@/lib/imports';
 import { findTransferPairs } from '@/lib/transfers';
 import type { Account, BusinessDoc, Category, ImportBatch, Invoice, Rule, Transaction } from '@/lib/types';
 
@@ -512,6 +513,38 @@ describe('createMergedStore: writes across spaces', () => {
     await merged(root).undoImport(importId!);
     expect([await root.personal.getTransaction('loan'), await root.spaceFor('acme').getTransaction(sideId)]).toEqual([null, null]);
     expect(await latest<ImportBatch[]>(root.personal.watchImports)).toEqual([]);
+  });
+
+  it('takes back a side in another space that its statement stood in for once both imports are undone, in either order', async () => {
+    for (const order of ['source first', 'statement first'] as const) {
+      clearDemoData();
+      const { root, store } = await setup();
+      const accountsById = new Map((await latest<Account[]>(store.watchAccounts)).map((a) => [a.id, a]));
+      accountsById.set('chq', { ...accountsById.get('chq')!, autoTransfers: [{ pattern: 'ACME', toAccountId: 'acme-chq', direction: 'out', createdAt: 1 }] });
+      const categories = mergeCategories(await latest<Map<string, Category[]>>(store.watchCategoriesBySpace));
+      const file = [{ ...row('loan', 'chq', -50000), description: 'TRANSFER TO ACME' }];
+      const source = (await store.addTransactions(file, { accountId: 'chq', format: 'csv', fileName: 'oct.csv' })).importId!;
+      const ctx = { accountsById, categories, businesses: [{ id: 'acme' }, { id: 'beta' }], roleOf: () => 'owner' as const, shared: true };
+      expect(await autoTransfersAfterImport(store, 'chq', source, file, ctx)).toMatchObject({ linked: 1 });
+      const sideId = (await root.personal.getTransaction('loan'))!.transferId!;
+      // The business chequing's statement, as the import screen brings it in: its $500 is the side, so it's skipped.
+      const statement = [row('acme-loan', 'acme-chq', 50000, { source: 'pdf', date: '2026-10-02' }), row('acme-fee', 'acme-chq', -500, { source: 'pdf' })];
+      const { twins, statementRows } = findCrossFormatRows(statement, await store.getTransactionsOn(crossFormatLookupDates(statement)));
+      expect(statementRows).toEqual(new Map([[sideId, 'acme-loan']]));
+      const target = (
+        await store.addTransactions(
+          statement.filter((t) => !twins.has(t.id)),
+          { accountId: 'acme-chq', format: 'pdf', fileName: 'acme.pdf', statementRows: Object.fromEntries(statementRows) }
+        )
+      ).importId!;
+      await store.updateTransaction(sideId, { statementRowId: 'acme-loan' });
+
+      // A new store (a reload) for each, as the undo button may be pressed any time later.
+      await merged(root).undoImport(order === 'source first' ? source : target);
+      expect(await root.spaceFor('acme').getTransaction(sideId)).toMatchObject({ amountCents: 50000 });
+      await merged(root).undoImport(order === 'source first' ? target : source);
+      expect([order, await root.spaceFor('acme').getTransaction(sideId), await root.personal.getTransaction('loan')]).toEqual([order, null, null]);
+    }
   });
 
   it('a bookkeeper’s import fills an account of the business, and their undo of the owner’s import takes its side back', async () => {

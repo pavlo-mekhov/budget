@@ -229,9 +229,11 @@ describe('transactions', () => {
     await assertSucceeds(batch.commit());
   });
 
-  test('an added transfer side can be marked as a statement’s row, and the mark cleared on undo', async () => {
+  test('an added transfer side can be marked as a statement’s row, handed to its import, and the mark cleared on undo', async () => {
     await assertSucceeds(setDoc(doc(db, path('transactions', 'xfer-2')), { ...imported, source: 'transfer', transferId: 'csv-1', categoryId: 'transfer' }));
     await assertSucceeds(updateDoc(doc(db, path('transactions', 'xfer-2')), { statementRowId: 'pdf-0123456789abcdef' }));
+    // Its own import undone first (sidesTakenOver).
+    await assertSucceeds(updateDoc(doc(db, path('transactions', 'xfer-2')), { importId: 'imp2' }));
     await assertSucceeds(updateDoc(doc(db, path('transactions', 'xfer-2')), { statementRowId: deleteField() }));
     await assertFails(updateDoc(doc(db, path('transactions', 'xfer-2')), { statementRowId: 'x'.repeat(129) }));
   });
