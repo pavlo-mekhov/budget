@@ -35,7 +35,7 @@ import type { Account, AccountType, Category, Transaction } from './types';
 export const FORECAST_HORIZONS = [30, 60, 90] as const;
 
 /** Accounts whose money the forecast counts: assets in it as they are, cards as what's owed. */
-const CASH_TYPES = new Set<AccountType>(['chequing', 'savings', 'cash']);
+export const CASH_TYPES: ReadonlySet<AccountType> = new Set<AccountType>(['chequing', 'savings', 'cash']);
 
 /** The accounts the forecast adds up: CAD chequing, savings, cash and credit cards, but not the tax savings account. */
 export function forecastAccounts<A extends Pick<Account, 'id' | 'type' | 'currency'>>(accounts: A[], taxSavingsAccountId?: string | null): A[] {

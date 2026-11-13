@@ -156,7 +156,20 @@ export interface Business {
    * on the cash basis, as they were filed. Unset (or null) on 'invoices': this year (see invoiceBasisFrom).
    */
   revenueBasisFrom?: string | null;
+  /**
+   * The owner's money put into the business, and taken out of it, before the app's records start (whole cents, 0
+   * to MAX_BEFORE_APP_CENTS), as the owner typed them: added to the all-time totals the transfers in the app make
+   * (ownerMoney in owner-money.ts). Unset: none. Only the owner changes them.
+   */
+  putInBeforeCents?: number;
+  takenOutBeforeCents?: number;
 }
+
+/** The most putInBeforeCents or takenOutBeforeCents may be: $100,000,000.00 (firestore.rules checks the same). */
+export const MAX_BEFORE_APP_CENTS = 10_000_000_000;
+
+/** A business's money before the app, in the profile (legacy mode: Profile.moneyBeforeApp). */
+export type MoneyBeforeApp = { id: string } & Pick<Business, 'putInBeforeCents' | 'takenOutBeforeCents'>;
 
 /**
  * firestore.rules rejects a longer list of businesses: it checks each one by its index, as rules can't loop, and
@@ -352,6 +365,12 @@ export interface Profile {
   ownNames?: string[];
   /** The businesses the user runs. */
   businesses?: Business[];
+  /**
+   * Legacy mode: the money put into and taken out of each of `businesses` before the app (Business.putInBeforeCents
+   * and takenOutBeforeCents), by business ID, at most one entry each. Kept apart from `businesses`, whose checks in
+   * firestore.rules are at the cap of what a rule may evaluate. On layout 2 they're on the business's document.
+   */
+  moneyBeforeApp?: MoneyBeforeApp[];
   /** The user's GST/HST registration, which covers all of their businesses. Unset: not registered. */
   hst?: HstRegistration;
   /** The share of net business income to keep aside for income tax and CPP, 0 to 100. Unset: DEFAULT_TAX_SET_ASIDE_PERCENT. */

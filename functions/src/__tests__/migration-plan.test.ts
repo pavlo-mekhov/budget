@@ -18,6 +18,11 @@ function snapshot(patch: Partial<MigrationSnapshot> = {}): MigrationSnapshot {
       ],
       hst: { registered: true, method: 'regular' },
       dismissedPaymentChecks: ['acme:p1', 'beta:p2', 'gone:p3'],
+      // A deleted business's entry is left behind, as nothing has written the list since.
+      moneyBeforeApp: [
+        { id: 'acme', putInBeforeCents: 250000, takenOutBeforeCents: 0 },
+        { id: 'gone', putInBeforeCents: 100 },
+      ],
     },
     accounts: [doc('chq', { name: 'Chequing', businessId: null }), doc('acme-chq', { name: 'Acme chq', businessId: 'acme' }), doc('acme-visa', { name: 'Acme visa', businessId: 'acme' }), doc('beta-chq', { name: 'Beta chq', businessId: 'beta' }), doc('old', { name: 'Deleted biz', businessId: 'gone' })],
     transactions: [
@@ -66,6 +71,8 @@ describe('planMigration', () => {
       revenueBasis: 'invoices',
       revenueBasisFrom: '2026-01-01',
       webhookSecretAt: 5,
+      putInBeforeCents: 250000,
+      takenOutBeforeCents: 0,
       ownerUid: 'u1',
       ownerName: 'Pat',
       ownerNames: ['Pat', 'Pavlo P'],
@@ -79,6 +86,7 @@ describe('planMigration', () => {
       schema: 1,
     });
     expect(plan.businesses[1].doc).not.toHaveProperty('revenueBasis');
+    expect(plan.businesses[1].doc).not.toHaveProperty('putInBeforeCents');
   });
 
   it('moves each business’s accounts with their rows and imports, and leaves personal money where it is', () => {
