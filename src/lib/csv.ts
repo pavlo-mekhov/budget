@@ -1,5 +1,3 @@
-import Papa from 'papaparse';
-
 import { categorize } from './categorize';
 import { detectDateFormat, parseDate, type DateFormat } from './dates';
 import { stableHash } from './hash';
@@ -26,18 +24,10 @@ export interface CsvMapping {
   invertAmounts: boolean;
 }
 
+/** A CSV file's rows (parseCsvText, in csv-text.ts). */
 export interface ParsedCsv {
   rows: string[][];
   columnCount: number;
-}
-
-export function parseCsvText(text: string): ParsedCsv {
-  const result = Papa.parse<string[]>(text.replace(/^﻿/, ''), { skipEmptyLines: 'greedy' });
-  const rows = result.data
-    .map((r) => r.map((c) => (c ?? '').toString().trim()))
-    .filter((r) => r.some((c) => c !== ''));
-  const columnCount = rows.reduce((max, r) => Math.max(max, r.length), 0);
-  return { rows, columnCount };
 }
 
 const looksLikeDate = (s: string) => parseDate(s, 'MDY') !== null || parseDate(s, 'DMY') !== null;

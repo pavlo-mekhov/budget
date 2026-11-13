@@ -1,5 +1,8 @@
 import { todayISO } from './dates';
-import type { Business, Currency, Invoice, InvoicePayment, RevenueBasis, Transaction } from './types';
+import { possibleInvoicePayments, type InvoiceMatchInput } from './invoice-match';
+import { rowCurrency } from './mirrors';
+import { partOf } from './splits';
+import type { Business, Category, Currency, Invoice, InvoicePayment, RevenueBasis, Transaction } from './types';
 
 /**
  * How a business's revenue is counted (Business.revenueBasis). 'cash', the default: its deposits, on the day
@@ -13,6 +16,9 @@ import type { Business, Currency, Invoice, InvoicePayment, RevenueBasis, Transac
  * As we understand the CRA's T4002 guide, a sole proprietor generally reports business income on the
  * accrual basis (income when earned, so on the invoice date), and the cash method is generally limited to
  * farmers and fishers: check with an accountant. The settings screen says so too.
+ *
+ * A sales deposit that may pay one of its invoices but isn't confirmed yet is held out of revenue until it is
+ * (withUnconfirmedPayments), so a payment the user hasn't matched isn't counted on top of its invoice.
  *
  * GST/HST has its own timing rules, separate from income tax. As we understand them (ETA s. 152 and 168),
  * tax becomes collectible on the earlier of the day the customer pays and the day the payment is due, which
@@ -60,6 +66,11 @@ export interface InvoiceBasis {
   issued: Map<string, string>;
   /** The invoice each payment is on, by "<businessId>:<payment ID>". */
   paymentInvoice: Map<string, string>;
+  /**
+   * Sales deposits that may be payments on invoices, not confirmed yet (withUnconfirmedPayments): the
+   * business each is the money of, by transaction ID. Empty from invoiceBasis alone.
+   */
+  unconfirmed: Map<string, string>;
 }
 
 export function invoiceBasis(
@@ -77,8 +88,51 @@ export function invoiceBasis(
     from,
     issued: new Map(invoices.map((i) => [`${i.businessId}:${i.id}`, i.issueDate])),
     paymentInvoice: new Map(payments.map((p) => [`${p.businessId}:${p.id}`, p.invoiceId])),
+    unconfirmed: new Map(),
   };
 }
+
+/**
+ * The basis with its unconfirmed invoice payments: the deposits on Sales (INVOICE_SALES_LINE) of a business
+ * on the 'invoices' basis that the Invoices screen offers as payments on its invoices (possibleInvoicePayments)
+ * and the user hasn't confirmed or turned down yet. While one is, it's held out of revenue and GST/HST
+ * collected (isUnconfirmedPayment), as the invoice it likely pays already counts: counting it as well would
+ * count that sale twice. It's listed instead, to confirm on the Invoices screen. Confirmed, it's a payment
+ * (isInvoicePayment) and stays out; turned down ("not this one", or not an invoice payment at all), it counts
+ * as a sale when it lands. A deposit that fits no open invoice or recorded payment counts as a sale not
+ * invoiced, as before.
+ *
+ * Only what would be left out once confirmed is held: a deposit in CAD, landing once the business's 'invoices'
+ * basis has started, for invoices none of which was issued before then (a deposit paying one from before the
+ * switch is revenue when it lands, as isInvoicePayment has it). A deposit in a year still on the cash basis
+ * is never held. `transactions` may have split rows as their parts: a split deposit is never offered, so
+ * parts are skipped.
+ */
+export function withUnconfirmedPayments(
+  basis: InvoiceBasis,
+  rows: Omit<InvoiceMatchInput, 'businessId' | 'categories'> & { categories: Pick<Category, 'id' | 'group' | 't2125'>[] }
+): InvoiceBasis {
+  if (!basis.from.size) return basis;
+  const whole = rows.transactions.filter((t) => !partOf(t.id));
+  const byId = new Map(whole.map((t) => [t.id, t]));
+  const categoriesById = new Map(rows.categories.map((c) => [c.id, c]));
+  const unconfirmed = new Map<string, string>();
+  for (const [businessId, from] of basis.from) {
+    const possible = possibleInvoicePayments({ ...rows, transactions: whole, businessId });
+    for (const [id, invoiceIds] of possible) {
+      const t = byId.get(id);
+      const category = t?.categoryId ? categoriesById.get(t.categoryId) : undefined;
+      if (!t || t.date < from || rowCurrency(t, rows.accountsById) !== 'CAD') continue;
+      if (category?.group !== 'business' || category.t2125?.line !== INVOICE_SALES_LINE) continue;
+      if (invoiceIds.some((invoiceId) => (basis.issued.get(`${businessId}:${invoiceId}`) ?? from) < from)) continue;
+      unconfirmed.set(id, businessId);
+    }
+  }
+  return { ...basis, unconfirmed };
+}
+
+/** Is this the business's deposit held out as a likely invoice payment not confirmed yet (withUnconfirmedPayments)? */
+export const isUnconfirmedPayment = (basis: InvoiceBasis, t: Pick<Transaction, 'id'>, businessId: string) => basis.unconfirmed.get(t.id) === businessId;
 
 /** The IDs of the businesses on the 'invoices' basis in `year`. */
 export function invoiceBasisIds(basis: InvoiceBasis, year: string): Set<string> {

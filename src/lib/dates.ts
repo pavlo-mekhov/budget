@@ -122,23 +122,25 @@ export function monthsRange(month: string, count: number): DateRange {
   return { from: monthRange(addMonths(month, -(count - 1))).from, to: monthRange(month).to };
 }
 
+/**
+ * Built once each and reused: toLocaleDateString with options builds a new Intl.DateTimeFormat on every call,
+ * and lists format a day per row.
+ */
+const MONTH_FORMATS = {
+  long: new Intl.DateTimeFormat('en-CA', { month: 'long', year: 'numeric', timeZone: 'UTC' }),
+  short: new Intl.DateTimeFormat('en-CA', { month: 'short', year: 'numeric', timeZone: 'UTC' }),
+};
+const DAY_FORMAT = new Intl.DateTimeFormat('en-CA', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+const WEEKDAY_FORMAT = new Intl.DateTimeFormat('en-CA', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' });
+
 export function formatMonth(month: string, style: 'long' | 'short' = 'long'): string {
   const [y, m] = month.split('-').map(Number);
-  return new Date(Date.UTC(y, m - 1, 1)).toLocaleDateString('en-CA', {
-    month: style,
-    year: 'numeric',
-    timeZone: 'UTC',
-  });
+  return MONTH_FORMATS[style].format(new Date(Date.UTC(y, m - 1, 1)));
 }
 
 export function formatDay(date: string, withWeekday = false): string {
   const [y, m, d] = date.split('-').map(Number);
-  return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString('en-CA', {
-    weekday: withWeekday ? 'short' : undefined,
-    month: 'short',
-    day: 'numeric',
-    timeZone: 'UTC',
-  });
+  return (withWeekday ? WEEKDAY_FORMAT : DAY_FORMAT).format(new Date(Date.UTC(y, m - 1, d)));
 }
 
 /** Whole days from a to b (b - a). */

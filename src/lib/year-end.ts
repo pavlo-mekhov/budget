@@ -1,15 +1,25 @@
 import { businessOf } from './business';
 import { summarizeBusiness, type BusinessSummary } from './business-summary';
 import { hstPeriods, hstReturn, hstRows, type HstLines, type HstRows, type ReceiptTaxes } from './hst';
+import { rowCurrency } from './mirrors';
 import { categoryColumns, categoryLabeler, summarize, type ReceiptLogCategory, type ReceiptLogEntry } from './receipt-log';
-import { invoiceBasis, invoiceBasisIds, invoiceRowId, invoicesIn, isInvoicePayment, type InvoiceBasis } from './revenue-basis';
+import {
+  invoiceBasis,
+  invoiceBasisIds,
+  invoiceRowId,
+  invoicesIn,
+  isInvoicePayment,
+  isUnconfirmedPayment,
+  withUnconfirmedPayments,
+  type InvoiceBasis,
+} from './revenue-basis';
 import { partOf, rowIdOf } from './splits';
 import type { Account, Business, Category, HstRegistration, Invoice, InvoicePayment, Transaction } from './types';
 
 /**
  * The year-end pack: one CSV for the accountant with the year's T2125 summary for each business, the
  * GST/HST return (and its quarters for a quarterly filer), the expenses with no receipt read, the rows
- * still to file, the invoices of any business counting revenue from them, and every business transaction.
+ * still to file or check, the invoices of any business counting revenue from them, and every business transaction.
  * One file with sections rather than several: a browser
  * may block a page downloading several files in a row, and one file is one thing to send. Each section
  * starts with its title on a row of its own and its column names on the next, with a blank row between.
@@ -81,6 +91,8 @@ export interface YearEndInput {
   payments?: InvoicePayment[];
   /** The receipt log (Receipts screen): paper receipts tallied by year and category, with no bank row behind them. */
   receiptLog?: { entries: ReceiptLogEntry[]; categories: ReceiptLogCategory[] };
+  /** Rows the user said are expenses, not capital (Profile.dismissedCapitalChecks): not asked about again. */
+  dismissedCapitalChecks?: string[];
 }
 
 interface Built {
@@ -95,18 +107,26 @@ interface Built {
   /** The businesses on the 'invoices' basis in the year, and what tells their invoice payments apart. */
   onInvoices: Set<string>;
   basis: InvoiceBasis;
+  /** The rows (and parts) asked about as "Capital or expense?" (BusinessSummary.capitalChecks), by ID. */
+  capitalChecks: Set<string>;
 }
 
 function build(input: YearEndInput): Built {
   const { year, businesses, parts, categories, accountsById, registration, receipts } = input;
   const invoices = input.invoices ?? [];
   const payments = input.payments ?? [];
-  const basis = invoiceBasis(businesses, invoices, payments);
+  const basis = withUnconfirmedPayments(invoiceBasis(businesses, invoices, payments), { transactions: parts, categories, accountsById, businesses, invoices, payments });
   const hst = registration?.registered ? hstRows(parts, categories, accountsById, businesses, registration, year, receipts, invoices, payments) : null;
   const summaries = businesses.map((business) => ({
     business,
-    summary: summarizeBusiness(parts, categories, accountsById, businesses, business.id, year, { hst: hst ?? undefined, invoices, payments }),
+    summary: summarizeBusiness(parts, categories, accountsById, businesses, business.id, year, {
+      hst: hst ?? undefined,
+      invoices,
+      payments,
+      dismissedCapitalChecks: input.dismissedCapitalChecks,
+    }),
   }));
+  const capitalChecks = new Set(summaries.flatMap((s) => s.summary.capitalChecks.map((t) => t.id)));
   const order = new Map(businesses.map((b, i) => [b.id, i]));
   const rows = parts
     .flatMap((t) => {
@@ -119,15 +139,27 @@ function build(input: YearEndInput): Built {
     const part = partOf(p.id);
     if (part) partCounts.set(part.rowId, (partCounts.get(part.rowId) ?? 0) + 1);
   }
-  return { input, hst, summaries, categoriesById: new Map(categories.map((c) => [c.id, c])), rows, partCounts, onInvoices: invoiceBasisIds(basis, year), basis };
+  return { input, hst, summaries, categoriesById: new Map(categories.map((c) => [c.id, c])), rows, partCounts, onInvoices: invoiceBasisIds(basis, year), basis, capitalChecks };
 }
+
+/** All the businesses' sales deposits held out as maybe paying invoices, not confirmed yet (BusinessSummary.unconfirmed). */
+function unconfirmedTotal(b: Built): { count: number; cents: number } {
+  return b.summaries.reduce((u, { summary }) => ({ count: u.count + summary.unconfirmed.count, cents: u.cents + summary.unconfirmed.cents }), { count: 0, cents: 0 });
+}
+
+/** "Deposits not matched to an invoice: 2, $2,260.00 …", for the header and the GST/HST notes. */
+const unconfirmedNote = (u: { count: number; cents: number }) =>
+  `${u.count} deposit${u.count === 1 ? '' : 's'}, $${csvMoney(u.cents)} in all: ${u.count === 1 ? 'it may pay' : 'they may pay'} an invoice, so ${u.count === 1 ? 'it is' : 'they are'} not counted as revenue or GST/HST collected (the invoice is). Confirm ${u.count === 1 ? 'it' : 'them'} on the Invoices screen: one that is not an invoice payment then counts as a sale.`;
 
 /** Is this row money for invoices of a business on the 'invoices' basis, so not counted as revenue (isInvoicePayment)? */
 const paysInvoices = (b: Built, t: Transaction, businessId: string) => isInvoicePayment(b.basis, t, businessId);
 
+/** Is this a sales deposit held out as maybe paying an invoice, not confirmed yet (isUnconfirmedPayment)? */
+const maybePaysInvoice = (b: Built, t: Transaction, businessId: string) => isUnconfirmedPayment(b.basis, t, businessId);
+
 const nameOf = (b: Built, businessId: string) => b.input.businesses.find((x) => x.id === businessId)?.name ?? '';
 const accountName = (b: Built, t: Transaction) => b.input.accountsById.get(t.accountId)?.name ?? '(deleted account)';
-const currencyOf = (b: Built, t: Transaction) => b.input.accountsById.get(t.accountId)?.currency ?? 'CAD';
+const currencyOf = (b: Built, t: Transaction) => rowCurrency(t, b.input.accountsById);
 const categoryName = (b: Built, t: Transaction) => (t.categoryId ? (b.categoriesById.get(t.categoryId)?.name ?? '(deleted category)') : '');
 
 /** "1 of 3" for a split row's part (from expandSplits), else blank. */
@@ -144,6 +176,7 @@ function receiptStatus(b: Built, t: Transaction): 'read' | 'not read' | 'none' {
 
 function headerSection(b: Built): Field[][] {
   const { year, today, name, registration } = b.input;
+  const unconfirmed = unconfirmedTotal(b);
   const hst = registration?.registered
     ? `Registered: ${registration.method === 'quick' ? `Quick Method (${registration.quickRate === 'goods' ? 'goods for resale' : 'services'})` : 'regular method'}, files ${registration.period === 'quarterly' ? 'quarterly' : 'yearly'}${registration.registeredFrom ? `, from ${registration.registeredFrom}` : ''}`
     : 'Not registered';
@@ -161,11 +194,16 @@ function headerSection(b: Built): Field[][] {
           : `cash basis, money counted on the day it moved${b.basis.from.has(x.id) ? ` (revenue from invoices from ${b.basis.from.get(x.id)!.slice(0, 4)})` : ''}`
       }`,
     ]),
+    ...(unconfirmed.count ? [['Deposits not matched to an invoice', unconfirmedNote(unconfirmed)]] : []),
     ['Note', 'Amounts in CAD; rows and invoices in other currencies are listed but not counted.'],
     [
       'Note',
       registration?.registered
-        ? 'T2125 amounts leave out the GST/HST collected and the ITCs claimed (Quick Method: sales count with their HST, less what is remitted). HST on purchases is a read receipt’s, else estimated at 13/113.'
+        ? `T2125 amounts leave out the GST/HST collected and the ITCs claimed (Quick Method: sales count with their HST, less what is remitted). ${
+            registration.itcSource === 'receipts'
+              ? 'ITCs are claimed only from receipts read: a purchase with none counts with its HST, as a cost.'
+              : 'HST on purchases is a read receipt’s, else estimated at 13/113 (software billed from abroad: none).'
+          }`
         : 'T2125 amounts include any GST/HST paid.',
     ],
     ['Note', 'Worked out from bank rows by a budgeting app: an estimate to check with an accountant, not a filed return.'],
@@ -195,6 +233,9 @@ function t2125Section(b: Built): Field[][] {
     if (s.capitalCents) rows.push(total(business.name, 'Total', 'Capital purchases (claimed as CCA)', s.capitalCents));
     rows.push(total(business.name, 'Not counted', 'Money you put in (not income)', s.contributionsCents));
     rows.push(total(business.name, 'Not counted', 'Money you took out (draws: not an expense)', s.drawsCents));
+    if (s.unconfirmed.count) {
+      rows.push(total(business.name, 'Not counted', `Deposits not matched to an invoice (${s.unconfirmed.count}): may pay invoices; confirm them on the Invoices screen`, s.unconfirmed.cents));
+    }
   }
   if (b.summaries.length > 1) {
     const net = b.summaries.reduce((sum, x) => sum + x.summary.netIncomeCents, 0);
@@ -204,24 +245,50 @@ function t2125Section(b: Built): Field[][] {
 }
 
 const hstLineCells = (l: HstLines): Field[] => [money(l.line101Cents), money(l.line103Cents), money(l.line106Cents), money(l.line109Cents)];
+const itcCells = (l: HstLines): Field[] => [l.fromReceipts, l.estimated, money(l.itcFromReceiptsCents), money(l.itcEstimatedCents)];
 
 /** (b) The year's GST/HST return, and each quarter's for a quarterly filer, with each business's share. */
 function hstSection(b: Built): Field[][] {
   const { registration, year, businesses } = b.input;
   const rows: Field[][] = [['GST/HST return']];
   if (!b.hst || !registration) return [...rows, [`Not registered for GST/HST: no return worked out for ${year}.`]];
-  rows.push(['Period', 'From', 'To', 'Method', 'Business', 'Line 101', 'Line 103', 'Line 106', 'Line 109', 'Purchases: tax from receipt', 'Purchases: tax estimated']);
+  rows.push([
+    'Period',
+    'From',
+    'To',
+    'Method',
+    'Business',
+    'Line 101',
+    'Line 103',
+    'Line 106',
+    'Line 109',
+    'Purchases: tax from receipt',
+    'Purchases: tax estimated',
+    'Line 106: from receipts',
+    'Line 106: estimated',
+  ]);
   const year1 = hstPeriods(undefined, year)[0];
   const periods = registration.period === 'quarterly' ? [year1, ...hstPeriods(registration, year)] : [year1];
   const notes: string[] = [];
   for (const period of periods) {
     const r = hstReturn(b.hst, registration, period, businesses);
     const head = [period.label, period.from, period.to, r.method === 'quick' ? 'Quick Method' : 'Regular'];
-    rows.push([...head, 'All businesses', ...hstLineCells(r), r.fromReceipts, r.estimated]);
-    if (businesses.length > 1) for (const share of r.byBusiness) rows.push([...head, nameOf(b, share.businessId), ...hstLineCells(share), share.fromReceipts, share.estimated]);
+    rows.push([...head, 'All businesses', ...hstLineCells(r), ...itcCells(r)]);
+    if (businesses.length > 1) for (const share of r.byBusiness) rows.push([...head, nameOf(b, share.businessId), ...hstLineCells(share), ...itcCells(share)]);
     if (period === year1) {
       if (r.registeredFrom) notes.push(`Registered from ${r.registeredFrom}: rows before then are not counted.`);
       if (r.unfiledCount) notes.push(`${r.unfiledCount} business rows not filed on a T2125 line are not counted (see Needs attention).`);
+      if (r.unconfirmed.count) notes.push(`Deposits not matched to an invoice: ${unconfirmedNote(r.unconfirmed)}`);
+      if (r.itcNotClaimedCents) {
+        notes.push(
+          `ITCs are claimed only from receipts read: $${csvMoney(r.itcNotClaimedCents)} estimated on ${r.estimated} purchase${r.estimated === 1 ? '' : 's'} with no receipt is not claimed. Read their receipts to claim it.`
+        );
+      }
+      if (r.foreignSoftware) {
+        notes.push(
+          `${r.foreignSoftware} purchase${r.foreignSoftware === 1 ? '' : 's'} of software billed from abroad (Adobe, Microsoft, OpenAI and the like) with no receipt read ${r.foreignSoftware === 1 ? 'has' : 'have'} no ITC: such vendors often charge no GST/HST, or HST that can’t be claimed. Check with an accountant.`
+        );
+      }
       for (const c of r.otherCurrencies) notes.push(`${c.count} rows in ${c.currency} accounts are not counted: no currency conversion yet.`);
       for (const c of r.otherCurrencyInvoices) {
         notes.push(`${c.count} invoice${c.count === 1 ? '' : 's'} in ${c.currency} ${c.count === 1 ? 'is' : 'are'} not counted: no currency conversion yet.`);
@@ -237,7 +304,13 @@ function hstSection(b: Built): Field[][] {
         ? ` (Quick Method: the remittance at the flat rate on HST-included sales, less the 1% credit), sales from ${sales}`
         : `, ${sales === 'deposits' ? '13/113 of taxable deposits' : sales === 'invoices' ? 'the tax on each invoice' : 'the tax on each invoice for a business counting revenue from them, else 13/113 of taxable deposits'}`),
   ]);
-  rows.push(['Line 106: input tax credits (meals at 50%)' + (registration.method === 'quick' ? '; Quick Method: capital purchases only' : '')]);
+  rows.push([
+    'Line 106: input tax credits (meals at 50%)' +
+      (registration.method === 'quick' ? '; Quick Method: capital purchases only' : '') +
+      (registration.itcSource === 'receipts'
+        ? '. Claimed only from receipts read.'
+        : '. "From receipts" is backed by a receipt read; "estimated" is 13/113 of purchases with none: check with an accountant before claiming it.'),
+  ]);
   rows.push(['Line 109: net tax (positive owing, negative a refund)']);
   for (const n of notes) rows.push([n]);
   return rows;
@@ -269,9 +342,15 @@ function missingReceiptsSection(b: Built): Field[][] {
   return rows;
 }
 
-/** (d) The business rows the T2125 summary leaves out until they're filed: as summarizeBusiness sorts them. */
+/**
+ * (d) The business rows the T2125 summary leaves out until they're filed (as summarizeBusiness sorts them),
+ * the deposits it holds out as maybe paying invoices, and the expenses it counts that may be capital.
+ */
 function attentionSection(b: Built): Field[][] {
-  const rows: Field[][] = [['Needs attention: not counted in the T2125 summary'], ['Business', 'Date', 'Account', 'Description', 'Amount', 'Currency', 'Reason']];
+  const rows: Field[][] = [
+    ['Needs attention: not counted in the T2125 summary, or to check'],
+    ['Business', 'Date', 'Account', 'Description', 'Amount', 'Currency', 'Reason'],
+  ];
   for (const { t, businessId } of b.rows) {
     const category = t.categoryId ? b.categoriesById.get(t.categoryId) : undefined;
     const currency = currencyOf(b, t);
@@ -281,6 +360,10 @@ function attentionSection(b: Built): Field[][] {
     else if (!category) reason = t.categoryId ? 'Category deleted' : 'No category';
     else if (category.group !== 'business') reason = `On a personal category (${category.name}): re-file it on a business one`;
     else if (!category.t2125) reason = `Business category with no T2125 line (${category.name})`;
+    else if (maybePaysInvoice(b, t, businessId)) reason = 'Deposit not matched to an invoice: may pay one, so not counted; confirm it on the Invoices screen';
+    else if (b.capitalChecks.has(t.id)) {
+      reason = `Capital or expense? Counted as an expense on ${category.name}; something that lasts more than a year (a computer, furniture) is capital, claimed as CCA. Mark it on the Business tab`;
+    }
     if (reason) rows.push([nameOf(b, businessId), t.date, accountName(b, t), t.description, money(t.amountCents), currency, reason]);
   }
   if (rows.length === 2) rows.push(['None']);
@@ -360,13 +443,17 @@ function transactionsSection(b: Built): Field[][] {
       hst?.treatment ?? '',
       hst ? money(hst.taxCents) : null,
       hst && hst.kind !== 'sale' ? money(hst.itcCents) : null,
-      hst?.taxFrom ?? '',
+      hst?.taxFrom === 'foreign' ? 'none: software billed from abroad' : (hst?.taxFrom ?? ''),
       partLabel(b, t),
       receipt === 'none' ? '' : receipt,
-      paysInvoices(b, t, businessId) ? 'Yes: not revenue, its invoices are' : '',
+      paysInvoices(b, t, businessId) ? 'Yes: not revenue, its invoices are' : maybePaysInvoice(b, t, businessId) ? 'Maybe: not matched yet, so not counted (see Needs attention)' : '',
     ]);
   }
-  rows.push(['HST amount: collected on a sale, or paid on a purchase (a refund negative). HST source: a read receipt, or estimated at 13/113.']);
+  rows.push([
+    'HST amount: collected on a sale, or paid on a purchase (a refund negative). HST source: a read receipt, or estimated at 13/113' +
+      (b.input.registration?.itcSource === 'receipts' ? ' (an estimate is not claimed: ITC claimed 0)' : '') +
+      '; software billed from abroad with no receipt: none.',
+  ]);
   if (b.onInvoices.size) rows.push(['Invoice payment: a deposit paying invoices of a business counting revenue from them, so not counted again (see Invoices).']);
   return rows;
 }

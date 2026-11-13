@@ -12,12 +12,34 @@ const NOISE_PREFIXES = [
   'CONTACTLESS', 'RECURRING', 'IDP PURCHASE', 'OPOS', 'APOS', 'FPOS', 'SQ', 'TST', 'SP', 'PAYPAL', 'PP',
 ];
 
+/** How many descriptions each cache below keeps: well past one screen's rows, and a few hundred KB at most. */
+const CACHE_LIMIT = 5000;
+
+/**
+ * Remembers a pure function's answers per description. Every screen runs these on every row each time its
+ * data changes, and the same few thousand descriptions come back each time. Bounded: past the limit the
+ * oldest answer goes first (a Map keeps insertion order).
+ */
+function cached(fn: (description: string) => string): (description: string) => string {
+  const cache = new Map<string, string>();
+  return (description) => {
+    const hit = cache.get(description);
+    if (hit !== undefined) return hit;
+    const value = fn(description);
+    if (cache.size >= CACHE_LIMIT) cache.delete(cache.keys().next().value as string);
+    cache.set(description, value);
+    return value;
+  };
+}
+
 /**
  * Normalize a bank description for matching: uppercase, strip accents,
  * punctuation, store numbers and trailing province codes.
  * "TST* Tim Hortons #1234 Toronto ON" → "TIM HORTONS TORONTO"
  */
-export function normalizeDescription(description: string): string {
+export const normalizeDescription = cached(normalize);
+
+function normalize(description: string): string {
   let s = description
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
@@ -48,9 +70,7 @@ export function normalizeDescription(description: string): string {
  * A short key that groups transactions from the same merchant
  * (first three words of the normalized description).
  */
-export function merchantKey(description: string): string {
-  return normalizeDescription(description).split(' ').slice(0, 3).join(' ');
-}
+export const merchantKey = cached((description) => normalizeDescription(description).split(' ').slice(0, 3).join(' '));
 
 function containsPhrase(haystack: string, phrase: string): boolean {
   if (!phrase) return false;

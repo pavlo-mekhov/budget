@@ -4,11 +4,28 @@ rules_version = '2';
 // a user with a receiptReaders/{uid} document in Firestore (the readReceipt function's list) can upload:
 // sign-up is open, so anyone else could otherwise store files here. The function reads them with admin
 // rights. Everything else is denied.
+//
+// A business in a space of its own (shared businesses) keeps its receipts under businesses/{b}/receipts/{receiptId}:
+// its members read them, its owner and bookkeepers ('editor') add and delete them, and uploading still needs the
+// uploader's own receiptReaders document. The role is the one on the business's Firestore document, as firestore.rules
+// reads it. The migration and moving an account copy files here with admin rights.
 service firebase.storage {
   match /b/{bucket}/o {
     match /users/{uid}/receipts/{receiptId} {
       allow read, delete: if request.auth != null && request.auth.uid == uid;
       allow create: if request.auth != null && request.auth.uid == uid
+        && firestore.exists(/databases/(default)/documents/receiptReaders/$(request.auth.uid))
+        && request.resource.size < 10 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp)|application/pdf');
+    }
+
+    match /businesses/{b}/receipts/{receiptId} {
+      function role() {
+        return firestore.get(/databases/(default)/documents/businesses/$(b)).data.members.get(request.auth.uid, {}).get('role', '');
+      }
+      allow read: if request.auth != null && role() in ['owner', 'editor', 'viewer'];
+      allow delete: if request.auth != null && role() in ['owner', 'editor'];
+      allow create: if request.auth != null && role() in ['owner', 'editor']
         && firestore.exists(/databases/(default)/documents/receiptReaders/$(request.auth.uid))
         && request.resource.size < 10 * 1024 * 1024
         && request.resource.contentType.matches('image/(jpeg|png|webp)|application/pdf');

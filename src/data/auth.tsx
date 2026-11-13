@@ -1,7 +1,10 @@
 import {
   createUserWithEmailAndPassword,
+  EmailAuthProvider,
   GoogleAuthProvider,
   onAuthStateChanged,
+  reauthenticateWithCredential,
+  reauthenticateWithPopup,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
@@ -18,9 +21,9 @@ import { SaveErrorBanner } from '@/components/save-error';
 
 import { buildDemoData } from './demo-data';
 import { clearCacheAndReload, clearCacheAtStart, getFirebase, isFirebaseConfigured } from './firebase';
-import { createFirestoreStore } from './firestore-store';
-import { clearDemoData, createMemoryStore } from './memory-store';
-import type { FinanceStore } from './store';
+import { createFirestoreRoot } from './firestore-store';
+import { clearDemoData, createMemoryRoot } from './memory-store';
+import type { FinanceRoot } from './store';
 
 export interface AppUser {
   uid: string;
@@ -36,7 +39,8 @@ interface AuthContextValue {
   status: AuthStatus;
   user: AppUser | null;
   mode: 'firebase' | 'demo' | null;
-  store: FinanceStore | null;
+  /** The signed-in user's spaces and the shared-business calls; FinanceProvider merges them into one store. */
+  root: FinanceRoot | null;
   firebaseReady: boolean;
   signInWithEmail(email: string, password: string): Promise<void>;
   signUpWithEmail(name: string, email: string, password: string): Promise<void>;
@@ -44,6 +48,16 @@ interface AuthContextValue {
   resetPassword(email: string): Promise<void>;
   enterDemo(): void;
   signOut(): Promise<void>;
+  /**
+   * How deleteMyData has the user sign in again: with their password, or Google's popup. Null in the demo, which
+   * needs neither.
+   */
+  reauthWith: 'password' | 'google' | null;
+  /**
+   * Delete the account and everything stored for it, then sign out; in the demo, clear its data and exit. Signs in
+   * again first (with `password`, or Google's popup), as the function asks for a recent sign-in. Can't be undone.
+   */
+  deleteMyData(password: string): Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -89,6 +103,8 @@ export function authErrorMessage(error: unknown): string {
     case 'auth/popup-closed-by-user':
     case 'auth/cancelled-popup-request':
       return 'Google sign-in was closed before it finished.';
+    case 'auth/user-mismatch':
+      return 'That’s another Google account, not the one you’re signed in with.';
     case 'auth/operation-not-allowed':
       return 'This sign-in method isn’t enabled in your Firebase project yet (Authentication → Sign-in method).';
     case 'auth/too-many-requests':
@@ -132,9 +148,9 @@ export function AuthProvider({ children }: PropsWithChildren) {
   const status: AuthStatus = demo ? 'signedIn' : firebaseLoading ? 'loading' : firebaseUser ? 'signedIn' : 'signedOut';
 
   const uid = user?.uid;
-  const store = useMemo<FinanceStore | null>(() => {
+  const root = useMemo<FinanceRoot | null>(() => {
     if (!uid) return null;
-    if (demo) return createMemoryStore(() => buildDemoData());
+    if (demo) return createMemoryRoot(() => buildDemoData(), uid);
     // Not once signed out: the writes then wait for this user to sign in again.
     const stillSignedIn = () => getFirebase().auth.currentUser?.uid === uid;
     // On iOS and Android, Firestore queues writes in memory only (the web keeps them in IndexedDB), so closing
@@ -155,7 +171,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
       if (Platform.OS === 'web') setRejected(message);
       else Alert.alert('Not saved', message);
     };
-    return createFirestoreStore(getFirebase().db, uid, { onUnsynced, onRejected }, getFirebase().app);
+    return createFirestoreRoot(getFirebase().db, uid, { onUnsynced, onRejected }, getFirebase().app);
   }, [uid, demo]);
 
   const signInWithEmail = useCallback(async (email: string, password: string) => {
@@ -217,12 +233,42 @@ export function AuthProvider({ children }: PropsWithChildren) {
     await firebaseSignOut(auth);
   }, [demo, confirm]);
 
+  // Email and password where the account has one (it may have Google too); otherwise Google's popup.
+  const reauthWith: AuthContextValue['reauthWith'] = useMemo(() => {
+    if (demo || !firebaseUser) return null;
+    const providers = getFirebase().auth.currentUser?.providerData.map((p) => p.providerId) ?? [];
+    return providers.includes('password') || !providers.includes('google.com') ? 'password' : 'google';
+  }, [demo, firebaseUser]);
+
+  const deleteMyData = useCallback(
+    async (password: string) => {
+      if (!root) return;
+      if (demo) {
+        await root.personal.deleteMyData();
+        writeDemoFlag(false);
+        setDemo(false);
+        return;
+      }
+      const { auth, db } = getFirebase();
+      const current = auth.currentUser;
+      if (!current) throw new Error('Sign in again, then try again.');
+      if (reauthWith === 'google') await reauthenticateWithPopup(current, new GoogleAuthProvider());
+      else await reauthenticateWithCredential(current, EmailAuthProvider.credential(current.email ?? '', password));
+      // A write still on its way could land after the deletion and leave that much behind: give it a moment first.
+      await Promise.race([waitForPendingWrites(db), new Promise((resolve) => setTimeout(resolve, 5000))]).catch(() => undefined);
+      await root.personal.deleteMyData();
+      // Straight out, without signOut's question about unsynced changes: there's nothing left to sync them to.
+      await firebaseSignOut(auth);
+    },
+    [root, demo, reauthWith]
+  );
+
   const value = useMemo<AuthContextValue>(
     () => ({
       status,
       user,
       mode,
-      store,
+      root,
       firebaseReady: isFirebaseConfigured,
       signInWithEmail,
       signUpWithEmail,
@@ -230,8 +276,10 @@ export function AuthProvider({ children }: PropsWithChildren) {
       resetPassword,
       enterDemo,
       signOut,
+      reauthWith,
+      deleteMyData,
     }),
-    [status, user, mode, store, signInWithEmail, signUpWithEmail, signInWithGoogle, resetPassword, enterDemo, signOut]
+    [status, user, mode, root, signInWithEmail, signUpWithEmail, signInWithGoogle, resetPassword, enterDemo, signOut, reauthWith, deleteMyData]
   );
 
   return (

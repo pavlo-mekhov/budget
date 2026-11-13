@@ -6,7 +6,7 @@ import { readFileSync } from 'fs';
 import { resolve } from 'path';
 
 import { assertFails, assertSucceeds, initializeTestEnvironment, type RulesTestContext, type RulesTestEnvironment } from '@firebase/rules-unit-testing';
-import { deleteDoc, deleteField, doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
+import { deleteDoc, deleteField, doc, getDoc, setDoc, updateDoc, writeBatch } from 'firebase/firestore';
 
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
@@ -17,6 +17,7 @@ import {
   MAX_BUSINESSES,
   MAX_DESCRIPTION_COLUMNS,
   MAX_DESCRIPTION_LENGTH,
+  MAX_DISMISSED_CAPITAL_CHECKS,
   MAX_DISMISSED_PAYMENT_CHECKS,
   MAX_DISMISSED_RECURRING,
   MAX_FILE_NAME_LENGTH,
@@ -106,8 +107,14 @@ describe('profile', () => {
   });
 
   test('ensureSetup’s new profile is accepted', async () => {
-    const profile: Profile = { displayName: 'Alice', monthlyIncomeCents: null, targets: DEFAULT_TARGETS, createdAt: Date.now() };
+    const profile: Profile = { displayName: 'Alice', monthlyIncomeCents: null, targets: DEFAULT_TARGETS, layout: 2, createdAt: Date.now() };
     await assertSucceeds(setDoc(doc(db, path()), profile));
+  });
+
+  test('says where the businesses live: 1 or 2, nothing else', async () => {
+    await assertSucceeds(setDoc(doc(db, path()), { layout: 1 }, { merge: true }));
+    await assertFails(setDoc(doc(db, path()), { layout: 3 }, { merge: true }));
+    await assertFails(setDoc(doc(db, path()), { layout: '2' }, { merge: true }));
   });
 
   /** Every field at its largest, as the app writes them: Settings saves one at a time, with a merging write. */
@@ -117,12 +124,15 @@ describe('profile', () => {
     targets: DEFAULT_TARGETS,
     ownNames: Array.from({ length: MAX_OWN_NAMES }, () => 'N'.repeat(MAX_NAME_LENGTH)),
     businesses: Array.from({ length: MAX_BUSINESSES }, (_, i) => business(i)),
-    hst: { registered: true, method: 'quick', quickRate: 'services', period: 'quarterly', registeredFrom: '2025-07-01' },
+    hst: { registered: true, method: 'quick', quickRate: 'services', period: 'quarterly', registeredFrom: '2025-07-01', itcSource: 'receipts' },
     taxSetAsidePercent: 25,
     taxSavingsAccountId: randomId(),
     dismissedRecurring: Array.from({ length: MAX_DISMISSED_RECURRING }, (_, i) => `${'M'.repeat(MAX_DESCRIPTION_LENGTH - 4)}${i}`),
     dismissedPaymentChecks: Array.from({ length: MAX_DISMISSED_PAYMENT_CHECKS }, (_, i) => `${ID_128}:${ID_128.slice(0, 120)}${i}`),
+    dismissedCapitalChecks: Array.from({ length: MAX_DISMISSED_CAPITAL_CHECKS }, (_, i) => `${ID_128.slice(0, 120)}${i}`),
     receiptCategories: Array.from({ length: MAX_RECEIPT_CATEGORIES }, (_, i) => ({ ...DEFAULT_RECEIPT_CATEGORIES[0], id: `c-${i}`, label: 'L'.repeat(30) })),
+    transferLinksCheckedAt: Date.now(),
+    layout: 2,
     createdAt: Date.now(),
   };
 
@@ -204,6 +214,25 @@ describe('transactions', () => {
     const { importId: _, ...manual } = imported;
     await assertSucceeds(setDoc(doc(db, path('transactions', 'manual-1')), { ...manual, source: 'manual', businessId: null, notes: 'Lunch' }));
     await assertSucceeds(setDoc(doc(db, path('transactions', 'xfer-1')), { ...imported, source: 'transfer', transferId: 'csv-1', categoryId: 'transfer' }));
+  });
+
+  test('a deleted row is put back whole, its other side linked back in the same write (restoreTransaction)', async () => {
+    const row = { ...imported, notes: 'Lunch', transferId: 'other', categoryId: 'cc-payment', categoryBeforeTransfer: 'groceries', notTransferWith: ['x1'], statementRowId: 'pdf-1' };
+    await seed(path('transactions', 'csv-2'), row);
+    await seed(path('transactions', 'other'), { ...imported, transferId: 'csv-2', categoryId: 'cc-payment' });
+    await assertSucceeds(deleteDoc(doc(db, path('transactions', 'csv-2'))));
+    await assertSucceeds(updateDoc(doc(db, path('transactions', 'other')), { transferId: null, categoryId: null }));
+    const batch = writeBatch(db);
+    batch.set(doc(db, path('transactions', 'csv-2')), row);
+    batch.update(doc(db, path('transactions', 'other')), { transferId: 'csv-2', categoryId: 'cc-payment' });
+    await assertSucceeds(batch.commit());
+  });
+
+  test('an added transfer side can be marked as a statement’s row, and the mark cleared on undo', async () => {
+    await assertSucceeds(setDoc(doc(db, path('transactions', 'xfer-2')), { ...imported, source: 'transfer', transferId: 'csv-1', categoryId: 'transfer' }));
+    await assertSucceeds(updateDoc(doc(db, path('transactions', 'xfer-2')), { statementRowId: 'pdf-0123456789abcdef' }));
+    await assertSucceeds(updateDoc(doc(db, path('transactions', 'xfer-2')), { statementRowId: deleteField() }));
+    await assertFails(updateDoc(doc(db, path('transactions', 'xfer-2')), { statementRowId: 'x'.repeat(129) }));
   });
 
   test('a row with every field at its largest is accepted, and then split into MAX_SPLITS parts', async () => {
@@ -427,6 +456,13 @@ describe('imports', () => {
     await assertSucceeds(setDoc(doc(db, path('imports', 'i')), record));
     await assertFails(updateDoc(doc(db, path('imports', 'i')), { count: 13 }));
     await assertSucceeds(deleteDoc(doc(db, path('imports', 'i'))));
+  });
+
+  test('an import that paired added transfer sides keeps their marks, for undo to clear', async () => {
+    const statementRows = Object.fromEntries(Array.from({ length: 5000 }, (_, i) => [`xfer-${i}`, `pdf-${i}`]));
+    await assertSucceeds(setDoc(doc(db, path('imports', 'i')), { ...record, statementRows }));
+    await assertFails(setDoc(doc(db, path('imports', 'j')), { ...record, statementRows: { ...statementRows, 'xfer-extra': 'pdf-extra' } }));
+    await assertFails(setDoc(doc(db, path('imports', 'k')), { ...record, statementRows: ['xfer-1'] }));
   });
 
   test.each([
