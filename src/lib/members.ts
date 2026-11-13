@@ -115,6 +115,32 @@ export function accountEditable(account: Pick<Account, 'businessId'> | undefined
 }
 
 /**
+ * Is this a row its owner filed to another of their businesses, on the account of a business shared with the user?
+ * Before shared businesses the owner could say money on one business's account was another's ("Belongs to"), and
+ * the migration copied such rows with their tag. firestore.rules lets only the owner save a row whose businessId
+ * names a business other than its space's (rowOwnerAllowed), and checks the whole row after the write, so any change
+ * a bookkeeper made to it (a category, a note, a receipt) would be refused. A business the user can't open reads as
+ * none (businessOf), so the app would show it as the owner's own and save it with its tag kept.
+ */
+export function filedElsewhere(t: Pick<Transaction, 'businessId'>, account: Pick<Account, 'businessId'> | undefined, roleOf: (businessId: string) => Role | null): boolean {
+  const business = account?.businessId;
+  return !!business && !!t.businessId && t.businessId !== business && (roleOf(business) ?? 'owner') !== 'owner';
+}
+
+/**
+ * May the user change this row? One on an account they may change (accountEditable), unless its owner filed it to
+ * another of their businesses (filedElsewhere): that's the owner's to change, and the user's app only shows it.
+ */
+export function rowEditable(
+  t: Pick<Transaction, 'accountId' | 'businessId'>,
+  accountsById: Map<string, Pick<Account, 'businessId'>>,
+  roleOf: (businessId: string) => Role | null
+): boolean {
+  const account = accountsById.get(t.accountId);
+  return accountEditable(account, roleOf) && !filedElsewhere(t, account, roleOf);
+}
+
+/**
  * Whose money an account holds, as a key: '' for the user's own (personal, a business they own, or one they can't
  * open, as ownAccounts treats it), a business's ID for one shared with them, whose money is its owner's. A transfer
  * is money moving between one person's accounts, so only accounts with the same key are paired or linked: a
@@ -149,13 +175,13 @@ export function learnsRules(owner: string | null | undefined, account: Pick<Acco
 
 /**
  * The rows a rule just learned from a row on `account` may re-file along with it (rowsToRefile takes these): ones the
- * user may change (accountEditable; not a mirror, which only its payer changes) that hold the same person's money
+ * user may change (rowEditable; not a mirror, which only its payer changes) that hold the same person's money
  * (moneyHolder). businessOf can't tell them apart: on a shared business's account, a row filed as no business's is
  * its owner's own money, and reads as "personal" like the user's own personal rows. Without this a bookkeeper's rule
  * for their own purchase would re-file the owner's money, and the reverse, and a row on an accountant's business
  * would be refused after an Undo that said it was filed.
  */
-export function sameMoneyRows<T extends Pick<Transaction, 'accountId' | 'source'>>(
+export function sameMoneyRows<T extends Pick<Transaction, 'accountId' | 'source' | 'businessId'>>(
   rows: T[],
   account: Pick<Account, 'businessId'> | undefined,
   accountsById: Map<string, Pick<Account, 'businessId'>>,
@@ -164,7 +190,7 @@ export function sameMoneyRows<T extends Pick<Transaction, 'accountId' | 'source'
   const holder = moneyHolder(account, roleOf);
   return rows.filter((t) => {
     const on = accountsById.get(t.accountId);
-    return !isMirror(t) && accountEditable(on, roleOf) && moneyHolder(on, roleOf) === holder;
+    return !isMirror(t) && rowEditable(t, accountsById, roleOf) && moneyHolder(on, roleOf) === holder;
   });
 }
 

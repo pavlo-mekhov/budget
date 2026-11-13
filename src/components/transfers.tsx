@@ -19,7 +19,7 @@ import {
   undoOneSided,
 } from '@/data/transfer-actions';
 import { formatDay } from '@/lib/dates';
-import { accountEditable, moneyHolder, namesFor } from '@/lib/members';
+import { accountEditable, moneyHolder, namesFor, rowEditable } from '@/lib/members';
 import { isMirror } from '@/lib/mirrors';
 import { formatMoney } from '@/lib/money';
 import { findOneSidedTransfers, findTransferPairs, MAX_TRANSFER_DAYS, type TransferPair } from '@/lib/transfers';
@@ -56,7 +56,9 @@ export function TransfersReview({ range }: { range: DateRange }) {
     // A mirror is the business's copy of a purchase someone paid personally, not a movement between accounts; and read-only.
     const all = (transactions ?? []).filter((t) => !isMirror(t));
     const inMonth = (t: Transaction) => t.date >= range.from && t.date <= range.to;
-    const editable = (t: Transaction) => accountEditable(accountsById.get(t.accountId), roleOf);
+    // Rows the user may change: not on an accountant's business, nor one its owner filed to another of their
+    // businesses, which only they change (rowEditable).
+    const editable = (t: Transaction) => rowEditable(t, accountsById, roleOf);
     // Pairs only within one person's money (moneyHolder): a bookkeeper's own rows sit next to the business's, and
     // a pair across them would file the owner's income as a transfer from the bookkeeper. Paired holder by holder,
     // so such a row is still free to pair with one of its own.
