@@ -19,7 +19,7 @@ import { anchorPatch, storedBalanceCents } from '@/lib/balances';
 import { businessOf, rulesFor, toBusinessCategories, toPersonalCategories } from '@/lib/business';
 import { detectDateFormat, formatDay, type DateFormat } from '@/lib/dates';
 import { accountChange, crossFormatLookupDates, findCrossFormatRows } from '@/lib/imports';
-import { accountEditable, filingBusiness, namesFor } from '@/lib/members';
+import { accountEditable, filingBusiness, namesFor, rowEditable } from '@/lib/members';
 import { formatMoney } from '@/lib/money';
 import { buildPdfTransactions, looksLikePdf, NeoStatementError, parseNeoStatement, statementBalanceDate, type NeoStatement } from '@/lib/neo-pdf';
 import { accountFor, accountLast4, buildOfxTransactions, decodeBankFile, looksLikeOfx, lossyUtf8Text, parseOfx, rekeyReusedFitIds, type OfxStatement } from '@/lib/ofx';
@@ -427,7 +427,10 @@ export default function ImportScreen() {
       const rows = reused?.transactions ?? ready;
       // Only CSV rows move with column settings; OFX IDs come from the bank, PDF ones from the printed rows.
       const remapped = fromOfx || fromPdf ? new Set<string>() : findRemappedRows(rows, stored);
-      const { twins: crossFormat, statementRows } = findCrossFormatRows(rows.filter((t) => !remapped.has(t.id)), stored);
+      const { twins: crossFormat, statementRows: found } = findCrossFormatRows(rows.filter((t) => !remapped.has(t.id)), stored);
+      // Marked only on sides the user may change (rowEditable): the store refuses a mark on one its owner filed to
+      // another of their businesses, and the import with it. Still that statement row's twin, just left unmarked.
+      const statementRows = new Map([...found].filter(([id]) => stored.some((s) => s.id === id && rowEditable(s, accountsById, roleOf))));
       // The number picks this account for the next file; the balance is the statement's.
       const patch = fromOfx
         ? { ...(last4 && { accountNumberLast4: last4 }), ...(anchor && anchorPatch(account, anchor)) }
