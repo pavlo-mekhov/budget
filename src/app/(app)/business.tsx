@@ -31,7 +31,7 @@ import { isMirror } from '@/lib/mirrors';
 import { categoryWrites, expandSplits, rowIdOf } from '@/lib/splits';
 import { formatDay, formatMonth, todayISO } from '@/lib/dates';
 import { formatMoney } from '@/lib/money';
-import { canEditAs, partialRegistration, READ_ONLY_NOTE, registrantBusinesses } from '@/lib/members';
+import { canEditAs, partialRegistration, READ_ONLY_NOTE, registrantBusinesses, rowEditable } from '@/lib/members';
 import { ownerMoney, ownerMoneyAllTime, safeToTakeOut } from '@/lib/owner-money';
 import { invoiceBasisFrom, revenueBasisIn, revenueBasisOf } from '@/lib/revenue-basis';
 import { taxReserve, taxReserveYears, taxYears } from '@/lib/tax-reserve';
@@ -48,7 +48,7 @@ const NO_INVOICES: InvoiceData = { invoices: [], payments: [], failed: false };
 export default function BusinessScreen() {
   const theme = useTheme();
   const finance = useFinance();
-  const { accountsById, ownAccounts, categories, categoriesOf, profile, store, businesses } = finance;
+  const { accountsById, ownAccounts, categories, categoriesOf, profile, store, businesses, roleOf } = finance;
   const [selected, setSelected] = useState<string | null>(null);
   const business = businesses.find((b) => b.id === selected) ?? businesses[0];
   // GST/HST registration is a person's, covering every business they own: for the user's own businesses theirs, for
@@ -77,6 +77,12 @@ export default function BusinessScreen() {
   const range = useMemo(() => businessYearRange(year), [year]);
   const transactions = useTransactions(range);
   const parts = useMemo(() => (transactions ? expandSplits(transactions) : null), [transactions]);
+  // The stored rows the user may change (rowEditable): not one in another business's space that its owner filed to
+  // this one, which a member of both sees here but only the owner may change. A part's by its row's (rowIdOf).
+  const editableIds = useMemo(
+    () => new Set((transactions ?? []).filter((t) => rowEditable(t, accountsById, roleOf)).map((t) => t.id)),
+    [transactions, accountsById, roleOf]
+  );
   const receipts = useReceiptTaxes(transactions);
   // The set-aside's years, apart: the same range whatever year is shown, and the Plan tab's, so the two share it.
   // It reaches a margin past the first of them (all of last year until its tax is due April 30) and this year.
@@ -208,15 +214,17 @@ export default function BusinessScreen() {
     );
   }
 
+  // A split row's parts are re-filed inside its splits. Not a mirror: the business's copy of someone's own row, which
+  // only they re-file. Nor one only its owner may change (editableIds).
+  const refilable = summary ? summary.onPersonalCategories.filter((t) => !isMirror(t) && editableIds.has(rowIdOf(t.id))) : [];
+
   async function refile() {
     if (!summary || !transactions) return;
     setRefiling(true);
     setError(null);
     try {
-      // A split row's parts are re-filed inside its splits.
-      // Not a mirror: the business's copy of someone's own row, which only they re-file.
       // On the business's own categories (its owner's), not another person's with the same purpose.
-      const mapped = toBusinessCategories(summary.onPersonalCategories.filter((t) => !isMirror(t)), businessCategories);
+      const mapped = toBusinessCategories(refilable, businessCategories);
       await store.updateTransactions(categoryWrites(mapped, transactions));
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Couldn’t re-file them.');
@@ -374,7 +382,7 @@ export default function BusinessScreen() {
                         </ThemedText>
                       </View>
                       {/* Moving it is the owner's or a bookkeeper's; "It's an expense" is the user's own note, in their profile. */}
-                      {capitalCategory && canEdit ? (
+                      {capitalCategory && canEdit && editableIds.has(rowIdOf(t.id)) ? (
                         <Button size="sm" label="It’s capital" accessibilityLabel={`${t.description}: it’s capital`} onPress={() => answerCapital(t, 'capital')} />
                       ) : null}
                       <Button size="sm" variant="ghost" label="It’s an expense" accessibilityLabel={`${t.description}: it’s an expense`} onPress={() => answerCapital(t, 'expense')} />
@@ -435,7 +443,7 @@ export default function BusinessScreen() {
                     categories, from before its account was the business’s. Re-filing moves them to the matching T2125 line, or leaves them to
                     categorize.
                   </ThemedText>
-                  {canEdit ? <Button size="sm" variant="primary" label="Re-file" loading={refiling} onPress={refile} /> : null}
+                  {canEdit && refilable.length ? <Button size="sm" variant="primary" label="Re-file" loading={refiling} onPress={refile} /> : null}
                 </View>
               ) : null}
               {!canEdit ? (

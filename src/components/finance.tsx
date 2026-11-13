@@ -16,7 +16,7 @@ import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { rowCurrency } from '@/lib/mirrors';
 import { centsToInput, formatMoney, parseUserMoney } from '@/lib/money';
 import { businessOf, categoryFitsOwner, categoryGroupsFor, ownerPatch, ruleId, rowsToRefile, ruleSide } from '@/lib/business';
-import { accountEditable, filingBusiness, learnsRules, moveTargets, ownerChoices, READ_ONLY_NOTE, sameMoneyRows } from '@/lib/members';
+import { filedElsewhere, filingBusiness, learnsRules, moveTargets, ownerChoices, READ_ONLY_NOTE, rowEditable, sameMoneyRows } from '@/lib/members';
 import { isSplit, MAX_SPLITS, remainder, rowNeedsCategory, splitProblem } from '@/lib/splits';
 import { MAX_DESCRIPTION_LENGTH, MAX_NAME_LENGTH, MAX_NOTES_LENGTH, type Account, type Category, type CategoryGroup, type Split, type Transaction } from '@/lib/types';
 
@@ -217,26 +217,33 @@ export function TransactionEditor(props: TransactionEditorProps) {
   if (!props.visible) return null;
   // A business's copy of someone's own row: read-only, theirs to change.
   if (props.transaction?.source === 'mirror') return <MirrorSheet transaction={props.transaction} onClose={props.onClose} />;
-  // An accountant reads a business's money; only its owner or a bookkeeper changes it (firestore.rules).
-  if (props.transaction && !accountEditable(accountsById.get(props.transaction.accountId), roleOf)) {
+  // An accountant reads a business's money; only its owner or a bookkeeper changes it (firestore.rules). A row its
+  // owner filed to another of their businesses only they change (rowEditable).
+  if (props.transaction && !rowEditable(props.transaction, accountsById, roleOf)) {
     return <TransactionDetails transaction={props.transaction} visible={props.visible} onClose={props.onClose} />;
   }
   return <TransactionForm key={props.transaction?.id ?? 'new'} {...props} />;
 }
 
-/** A transaction shown, not edited: on a business's account shared with the user as its accountant. */
+/**
+ * A transaction shown, not edited: on a business's account shared with the user as its accountant, or one its owner
+ * filed to another of their businesses (filedElsewhere), which reads as that business, not the owner's own, even
+ * where the user can't open it.
+ */
 function TransactionDetails({ transaction: t, visible, onClose }: { transaction: Transaction; visible: boolean; onClose: () => void }) {
-  const { store, accountsById, categoriesById, businesses } = useFinance();
+  const { store, accountsById, categoriesById, businesses, roleOf } = useFinance();
   const [error, setError] = useState<string | null>(null);
   const account = accountsById.get(t.accountId);
   const owner = businessOf(t, accountsById, businesses);
+  const elsewhere = filedElsewhere(t, account, roleOf);
+  const ownerName = businesses.find((b) => b.id === account?.businessId)?.ownerName || 'the owner';
   const money = (cents: number) => formatMoney(cents, { currency: account?.currency });
   const category = (id: string | null) => (id ? (categoriesById.get(id)?.name ?? 'Deleted category') : 'Uncategorized');
   const lines: [string, string][] = [
     ['Date', formatDay(t.date)],
     ['Amount', money(t.amountCents)],
     ['Account', account?.name ?? 'Unknown account'],
-    ['Belongs to', owner ? (businesses.find((b) => b.id === owner)?.name ?? 'A business') : 'Personal'],
+    ['Belongs to', owner ? (businesses.find((b) => b.id === owner)?.name ?? 'A business') : elsewhere ? `Another of ${ownerName}’s businesses` : 'Personal'],
     ...(isSplit(t) ? t.splits!.map((p, i): [string, string] => ['Part ' + (i + 1), money(p.amountCents) + ' · ' + category(p.categoryId)]) : [['Category', category(t.categoryId)] as [string, string]]),
     ...(t.notes ? [['Notes', t.notes] as [string, string]] : []),
   ];
@@ -268,7 +275,7 @@ function TransactionDetails({ transaction: t, visible, onClose }: { transaction:
       ))}
       {t.receiptId ? <Button size="sm" variant="ghost" label="View receipt" onPress={viewReceipt} style={{ alignSelf: 'flex-start', paddingHorizontal: 8 }} /> : null}
       <InlineError message={error} />
-      <ThemedText type="caption">{READ_ONLY_NOTE}</ThemedText>
+      <ThemedText type="caption">{elsewhere ? `Filed to another of ${ownerName}’s businesses: only they can change it.` : READ_ONLY_NOTE}</ThemedText>
     </Sheet>
   );
 }

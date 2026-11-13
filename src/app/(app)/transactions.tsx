@@ -17,7 +17,7 @@ import { useShortcuts } from '@/hooks/use-shortcuts';
 import { useTheme } from '@/hooks/use-theme';
 import { isSplit, rowNeedsCategory } from '@/lib/splits';
 import { formatDay, formatMonth, monthKey, monthRange, todayISO } from '@/lib/dates';
-import { accountEditable } from '@/lib/members';
+import { rowEditable } from '@/lib/members';
 import { isMirror, rowCurrency } from '@/lib/mirrors';
 import { formatMoney } from '@/lib/money';
 import type { Transaction } from '@/lib/types';
@@ -95,12 +95,13 @@ export default function TransactionsScreen() {
   const deferredSearch = useDeferredValue(search);
   // A row that needs a category opens quick categorize there; any other, or a split one (its parts are filed in
   // the full editor), the editor. So does one the user can't change (a business's shared with them as its
-  // accountant), which the editor only shows, and a mirror (another member's purchase copied into a business),
-  // which only its payer files: the editor shows it read-only, where quick categorize would offer a save the store
-  // refuses. Stable while the categories and accounts are, so the memoized rows stay drawn.
+  // accountant, or one its owner filed to another of their businesses: rowEditable), which the editor only shows,
+  // and a mirror (another member's purchase copied into a business), which only its payer files: the editor shows
+  // it read-only, where quick categorize would offer a save the store refuses. Stable while the categories and
+  // accounts are, so the memoized rows stay drawn.
   const edit = useCallback(
     (t: Transaction) => {
-      if (!isSplit(t) && !isMirror(t) && accountEditable(accountsById.get(t.accountId), roleOf) && rowNeedsCategory(t, categoriesById, accountsById, businesses ?? []))
+      if (!isSplit(t) && !isMirror(t) && rowEditable(t, accountsById, roleOf) && rowNeedsCategory(t, categoriesById, accountsById, businesses ?? []))
         setQuick((q) => ({ startId: t.id, key: (q?.key ?? 0) + 1 }));
       else setEditing(t);
     },
@@ -164,7 +165,7 @@ export default function TransactionsScreen() {
   const queue = useMemo(
     () =>
       visible.filter(
-        (t) => !isSplit(t) && !isMirror(t) && accountEditable(accountsById.get(t.accountId), roleOf) && rowNeedsCategory(t, categoriesById, accountsById, businesses ?? [])
+        (t) => !isSplit(t) && !isMirror(t) && rowEditable(t, accountsById, roleOf) && rowNeedsCategory(t, categoriesById, accountsById, businesses ?? [])
       ),
     [visible, categoriesById, accountsById, businesses, roleOf]
   );

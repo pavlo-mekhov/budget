@@ -23,7 +23,7 @@ import {
 import { eTransferName } from '@/lib/categorize';
 import { formatDay } from '@/lib/dates';
 import { CHEQUE_DAYS_AFTER, ETRANSFER_DAYS, OTHER_DAYS_AFTER, OTHER_DAYS_BEFORE, type InvoiceBalance, type MatchSuggestion } from '@/lib/invoice-match';
-import { canEditAs, READ_ONLY_NOTE } from '@/lib/members';
+import { canEditAs, READ_ONLY_NOTE, rowEditable } from '@/lib/members';
 import { formatMoney, formatTotals } from '@/lib/money';
 import type { Invoice, InvoicePayment, PaymentMethod, Transaction } from '@/lib/types';
 
@@ -39,7 +39,7 @@ const METHOD_LABELS: Record<PaymentMethod, string> = { etransfer: 'e-Transfer', 
  */
 export default function InvoicesScreen() {
   const { mode } = useAuth();
-  const { profile, store, sharing, shared, businesses } = useFinance();
+  const { profile, store, sharing, shared, businesses, accountsById, roleOf } = useFinance();
   const params = useLocalSearchParams<{ b?: string }>();
   const navigation = useNavigation<NavigationProp<{ invoices: { b?: string } }>>();
   const [selected, setSelected] = useState<string | null>(typeof params.b === 'string' ? params.b : null);
@@ -57,6 +57,9 @@ export default function InvoicesScreen() {
   const business = businesses.find((b) => b.id === selected) ?? businesses[0];
   // An accountant reads the matches; confirming or dismissing them changes the business's money.
   const readOnly = !!business && !canEditAs(business.role);
+  // And a deposit in another business's space that its owner filed to this one, which a member of both sees here but
+  // only the owner may change (rowEditable).
+  const locked = (t: Transaction) => readOnly || !rowEditable(t, accountsById, roleOf);
   const result = useInvoiceReview(business?.id);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -145,10 +148,10 @@ export default function InvoicesScreen() {
                         icon="check"
                         label="Confirm match"
                         loading={busy === `s|${s.deposit.id}`}
-                        disabled={!!busy || readOnly}
+                        disabled={!!busy || locked(s.deposit)}
                         onPress={() => run(`s|${s.deposit.id}`, () => confirmMatch(store, s.deposit, s.payments))}
                       />
-                      <Button size="sm" variant="ghost" label="Not this one" disabled={!!busy || readOnly} onPress={() => run(`s|${s.deposit.id}`, () => notThesePayments(store, s.deposit, s.payments))} />
+                      <Button size="sm" variant="ghost" label="Not this one" disabled={!!busy || locked(s.deposit)} onPress={() => run(`s|${s.deposit.id}`, () => notThesePayments(store, s.deposit, s.payments))} />
                     </View>
                   </>
                 )}
@@ -181,7 +184,7 @@ export default function InvoicesScreen() {
                           icon="check"
                           label="This is it"
                           loading={busy === `c|${x.payment.id}|${t.id}`}
-                          disabled={!!busy || readOnly}
+                          disabled={!!busy || locked(t)}
                           onPress={() => run(`c|${x.payment.id}|${t.id}`, () => confirmMatch(store, t, [x.payment]))}
                         />
                       </View>
@@ -227,7 +230,7 @@ export default function InvoicesScreen() {
                           icon="check"
                           label={`It’s for #${b.invoice.number}`}
                           loading={busy === `u|${x.deposit.id}|${b.invoice.id}`}
-                          disabled={!!busy || readOnly}
+                          disabled={!!busy || locked(x.deposit)}
                           onPress={() => run(`u|${x.deposit.id}|${b.invoice.id}`, () => paysInvoice(store, x.deposit, b.invoice.id))}
                         />
                       </View>
@@ -237,10 +240,10 @@ export default function InvoicesScreen() {
                         size="sm"
                         variant="ghost"
                         label={x.invoices.length === 1 ? 'Not this invoice' : 'None of these'}
-                        disabled={!!busy || readOnly}
+                        disabled={!!busy || locked(x.deposit)}
                         onPress={() => run(`u|${x.deposit.id}`, () => notTheseInvoices(store, x.deposit, x.invoices.map((b) => b.invoice.id)))}
                       />
-                      <Button size="sm" variant="ghost" label="Not an invoice payment" disabled={!!busy || readOnly} onPress={() => run(`u|${x.deposit.id}`, () => notAnInvoicePayment(store, x.deposit))} />
+                      <Button size="sm" variant="ghost" label="Not an invoice payment" disabled={!!busy || locked(x.deposit)} onPress={() => run(`u|${x.deposit.id}`, () => notAnInvoicePayment(store, x.deposit))} />
                     </View>
                   </>
                 )}
@@ -255,7 +258,7 @@ export default function InvoicesScreen() {
                         <DepositRow t={x.deposit} />
                         <ThemedText type="caption">For {x.invoices.map((i) => `#${i.number} (${i.client.name})`).join(', ') || 'an invoice no longer synced'}</ThemedText>
                       </View>
-                      <Button size="sm" variant="ghost" icon="undo" label="Undo" disabled={!!busy || readOnly} onPress={() => run(`a|${x.deposit.id}`, () => forgetInvoices(store, x.deposit))} />
+                      <Button size="sm" variant="ghost" icon="undo" label="Undo" disabled={!!busy || locked(x.deposit)} onPress={() => run(`a|${x.deposit.id}`, () => forgetInvoices(store, x.deposit))} />
                     </View>
                   ))}
                 </>
@@ -275,7 +278,7 @@ export default function InvoicesScreen() {
                     <View style={{ flex: 1, minWidth: 200 }}>
                       <DepositRow t={t} />
                     </View>
-                    <Button size="sm" variant="ghost" label="Not an invoice payment" disabled={!!busy || readOnly} onPress={() => run(`o|${t.id}`, () => notAnInvoicePayment(store, t))} />
+                    <Button size="sm" variant="ghost" label="Not an invoice payment" disabled={!!busy || locked(t)} onPress={() => run(`o|${t.id}`, () => notAnInvoicePayment(store, t))} />
                   </View>
                 )}
               </ShowMore>
@@ -304,7 +307,7 @@ export default function InvoicesScreen() {
                         variant="ghost"
                         icon="undo"
                         label="Unmatch"
-                        disabled={!!busy || readOnly}
+                        disabled={!!busy || locked(m.deposit)}
                         onPress={() => run(`m|${m.deposit.id}`, () => unmatch(store, m.deposit))}
                       />
                     </View>

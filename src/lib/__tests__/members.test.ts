@@ -2,6 +2,7 @@ import {
   accessLabel,
   accountEditable,
   editableBusinesses,
+  filedElsewhere,
   filingBusiness,
   inviteEmail,
   joinParams,
@@ -18,6 +19,7 @@ import {
   partialRegistration,
   pendingInvites,
   registrantBusinesses,
+  rowEditable,
   sameMoneyRows,
   withFormerMembers,
 } from '../members';
@@ -169,6 +171,36 @@ describe('who may change what', () => {
     expect(ids('chq')).toEqual(['own', 'own-biz']);
     expect(ids('mine-chq')).toEqual(['own', 'own-biz']);
     expect(ids('books-visa')).toEqual(['owners', 'business']);
+  });
+
+  it('leaves a row its owner filed to another of their businesses to the owner (firestore.rules rowOwnerAllowed)', () => {
+    const accountsById = new Map([
+      ['chq', { businessId: null }],
+      ['mine-chq', { businessId: 'mine' }],
+      ['books-chq', { businessId: 'books' }],
+      ['reads-chq', { businessId: 'reads' }],
+    ]);
+    const editable = (accountId: string, businessId?: string | null) => rowEditable({ accountId, businessId }, accountsById, roleOf);
+    // On a business the user keeps the books for: its own rows and its owner's own, not one filed to another of the
+    // owner's businesses, whether the user can open that one or not.
+    expect(editable('books-chq')).toBe(true);
+    expect(editable('books-chq', null)).toBe(true);
+    expect(editable('books-chq', 'books')).toBe(true);
+    expect(editable('books-chq', 'pats-other')).toBe(false);
+    expect(editable('books-chq', 'reads')).toBe(false);
+    expect(filedElsewhere({ businessId: 'pats-other' }, { businessId: 'books' }, roleOf)).toBe(true);
+    // The owner may file their money anywhere; the user's personal rows are theirs.
+    expect(editable('mine-chq', 'books')).toBe(true);
+    expect(editable('chq', 'books')).toBe(true);
+    expect(filedElsewhere({ businessId: 'books' }, { businessId: 'mine' }, roleOf)).toBe(false);
+    // An accountant changes none.
+    expect(editable('reads-chq', null)).toBe(false);
+    // Nor does a rule re-file it.
+    const rows = [
+      { id: 'business', accountId: 'books-chq', source: 'manual' as const },
+      { id: 'elsewhere', accountId: 'books-chq', source: 'manual' as const, businessId: 'pats-other' },
+    ];
+    expect(sameMoneyRows(rows, accountsById.get('books-chq'), accountsById, roleOf).map((t) => t.id)).toEqual(['business']);
   });
 
   it('recognises the owner’s e-Transfers on a shared business’s account, the user’s own elsewhere', () => {
