@@ -1,4 +1,5 @@
-import { acceptProblem, joinUrl, memberName, normalizeEmail, ownerNamesOf } from '../members';
+import { acceptProblem, joinUrl, memberName, normalizeEmail, ownerNamesOf, removedMembers } from '../members';
+import { revokeReceiptLinks } from '../spaces';
 
 const NOW = 1_800_000_000_000;
 const invite = (patch: Record<string, unknown> = {}) => ({ email: 'sam@example.com', role: 'viewer', status: 'pending', expiresAt: NOW + 1000, ...patch });
@@ -53,5 +54,45 @@ describe('the rest', () => {
     expect(memberName(' Sam ', 'Samuel', 'sam@example.com')).toBe('Sam');
     expect(memberName('', 'Samuel', 'sam@example.com')).toBe('Samuel');
     expect(memberName(undefined, undefined, 'sam@example.com')).toBe('sam');
+  });
+});
+
+describe('removedMembers', () => {
+  const business = (...uids: string[]) => ({ members: Object.fromEntries(uids.map((u) => [u, { role: u === 'owen' ? 'owner' : 'viewer' }])) });
+
+  it('names whoever was in the members map before and isn’t after', () => {
+    expect(removedMembers(business('owen', 'sam', 'kim'), business('owen', 'kim'))).toEqual(['sam']);
+    expect(removedMembers(business('owen', 'sam'), business('owen'))).toEqual(['sam']);
+  });
+
+  it('names nobody for a join, a role change, or any other edit', () => {
+    expect(removedMembers(business('owen'), business('owen', 'sam'))).toEqual([]);
+    expect(removedMembers(business('owen', 'sam'), { members: { owen: { role: 'owner' }, sam: { role: 'editor' } } })).toEqual([]);
+    expect(removedMembers(business('owen', 'sam'), { ...business('owen', 'sam'), name: 'Renamed' })).toEqual([]);
+  });
+
+  it('copes with a document with no members map on either side', () => {
+    expect(removedMembers(undefined, business('owen'))).toEqual([]);
+    expect(removedMembers(business('owen', 'sam'), undefined)).toEqual(['owen', 'sam']);
+    expect(removedMembers({ members: 'x' }, {})).toEqual([]);
+  });
+});
+
+describe('revokeReceiptLinks', () => {
+  it('gives every receipt file of the business, and only those, a new download token', async () => {
+    const tokens = new Map<string, string>();
+    const files = Array.from({ length: 45 }, (_, i) => ({
+      name: `businesses/b1/receipts/r${i}`,
+      setMetadata: jest.fn(async ({ metadata }: { metadata: { firebaseStorageDownloadTokens: string } }) => {
+        tokens.set(`r${i}`, metadata.firebaseStorageDownloadTokens);
+      }),
+    }));
+    const getFiles = jest.fn(async () => [files]);
+    const count = await revokeReceiptLinks({ getFiles } as never, 'b1');
+    expect(getFiles).toHaveBeenCalledWith({ prefix: 'businesses/b1/receipts/' });
+    expect(count).toBe(45);
+    expect(files.every((f) => f.setMetadata.mock.calls.length === 1)).toBe(true);
+    // A fresh, distinct token each: the old one (the link) no longer matches.
+    expect(new Set(tokens.values()).size).toBe(45);
   });
 });

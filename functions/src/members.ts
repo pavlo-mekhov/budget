@@ -72,3 +72,17 @@ export function memberName(profileName: unknown, tokenName: unknown, email: stri
   for (const n of [profileName, tokenName]) if (typeof n === 'string' && n.trim()) return n.trim().slice(0, 100);
   return email ? email.split('@')[0] : 'Member';
 }
+
+/**
+ * Who a change to a business's document took out: uids in its `members` map before and not after (removed, left,
+ * deleted their data, or the business rolled back). The map, not `memberUids`, since it's what storage.rules and
+ * firestore.rules read.
+ */
+export function removedMembers(before: unknown, after: unknown): string[] {
+  const uids = (data: unknown) => {
+    const members = data && typeof data === 'object' ? (data as { members?: unknown }).members : null;
+    return members && typeof members === 'object' ? Object.keys(members) : [];
+  };
+  const kept = new Set(uids(after));
+  return uids(before).filter((uid) => !kept.has(uid));
+}

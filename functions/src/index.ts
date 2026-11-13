@@ -3,7 +3,7 @@ import { initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { FieldValue, getFirestore, type DocumentReference } from 'firebase-admin/firestore';
 import { getStorage } from 'firebase-admin/storage';
-import { onDocumentDeleted } from 'firebase-functions/firestore';
+import { onDocumentDeleted, onDocumentUpdated } from 'firebase-functions/firestore';
 import { HttpsError, onCall, onRequest } from 'firebase-functions/https';
 import { logger } from 'firebase-functions/logger';
 import { defineSecret } from 'firebase-functions/params';
@@ -12,9 +12,10 @@ import { onSchedule } from 'firebase-functions/scheduler';
 import { isReportContentType, MAX_REPORT_BYTES, parseCspReports } from './csp-report';
 import { authenticateWebhook, invoiceWrite, MAX_BODY_BYTES, parseWebhookEvent, storedId, timestampFresh } from './invoice-webhook';
 import { syncRow } from './mirror-sync';
+import { removedMembers } from './members';
 import { mediaTypeOf, RECEIPT_PROMPT, RECEIPT_SCHEMA } from './receipt';
 import { enforceAppCheck } from './params';
-import { roleIn, spaceReceiptFileOf, webhookTarget } from './spaces';
+import { revokeReceiptLinks, roleIn, spaceReceiptFileOf, webhookTarget } from './spaces';
 import { exportFields, oldEnough, receiptLeftBehind, signedInRecently } from './user-data';
 
 initializeApp();
@@ -368,6 +369,19 @@ export const cleanUpReceipts = onDocumentDeleted({ document: 'users/{uid}/transa
 /** The same for a business's space (shared businesses): its rows' receipts are kept there. */
 export const cleanUpBusinessReceipts = onDocumentDeleted({ document: 'businesses/{businessId}/transactions/{transactionId}', region: REGION, maxInstances: 5 }, async (event) => {
   await cleanUpReceiptsOf(`businesses/${event.params.businessId}`, event.params.transactionId);
+});
+
+/**
+ * When someone is taken out of a business (removed, left, deleted their data, or a rollback), the receipt links they
+ * already had stop working: storage.rules stop them asking for new ones at once, but a link handed out earlier carries
+ * its own access. A trigger, not a step in each of those callables, so every way out is covered, and retried, since
+ * a failure here would leave the links working with nobody told.
+ */
+export const revokeLeaversReceiptLinks = onDocumentUpdated({ document: 'businesses/{businessId}', region: REGION, retry: true, timeoutSeconds: 540, maxInstances: 3 }, async (event) => {
+  const gone = removedMembers(event.data?.before.data(), event.data?.after.data());
+  if (!gone.length) return;
+  const files = await revokeReceiptLinks(getStorage().bucket(), event.params.businessId);
+  logger.info('Receipt links revoked after a member left', { businessId: event.params.businessId, members: gone.length, files });
 });
 
 /**
