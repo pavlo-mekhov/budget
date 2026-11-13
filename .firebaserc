@@ -1,5 +1,12 @@
 {
   "projects": {
     "default": "mekhov-budget"
+  },
+  "targets": {
+    "mekhov-budget": {
+      "storage": {
+        "receipts": ["mekhov-budget.firebasestorage.app"]
+      }
+    }
   }
 }

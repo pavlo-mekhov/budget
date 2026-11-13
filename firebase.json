@@ -3,9 +3,7 @@
     "rules": "firestore.rules",
     "indexes": "firestore.indexes.json"
   },
-  "storage": {
-    "rules": "storage.rules"
-  },
+  "storage": [{ "target": "receipts", "rules": "storage.rules" }],
   "emulators": {
     "firestore": { "port": 8187, "websocketPort": 9157 },
     "storage": { "port": 9197 },

@@ -104,6 +104,13 @@ done
 gcloud iam service-accounts add-iam-policy-binding "$RUNTIME_SA" --project "$PROJECT" \
   --member="serviceAccount:$SA" --role=roles/iam.serviceAccountUser --quiet >/dev/null
 echo "granted roles/iam.serviceAccountUser on $RUNTIME_SA"
+# The Firebase CLI also checks actAs on the App Engine default account before any functions deploy (a check left over
+# from 1st gen functions), and stops with "Missing permissions required for functions deploy" without it.
+APPSPOT_SA=$PROJECT@appspot.gserviceaccount.com
+if gcloud iam service-accounts describe "$APPSPOT_SA" --project "$PROJECT" >/dev/null 2>&1; then
+  gcloud iam service-accounts add-iam-policy-binding "$APPSPOT_SA" --project "$PROJECT"     --member="serviceAccount:$SA" --role=roles/iam.serviceAccountUser --quiet >/dev/null
+  echo "granted roles/iam.serviceAccountUser on $APPSPOT_SA"
+fi
 
 # Granted here so CI never needs to change a secret's policy (it has no setIamPolicy on secrets). Usually there
 # already, from the first deploy by hand.
