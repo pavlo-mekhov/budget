@@ -2,31 +2,29 @@ import { useMemo, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
 import { ThemedText } from '@/components/themed-text';
-import { Button, Card, ChipGroup, Divider, InlineError, TextField } from '@/components/ui';
+import { OtherSidePicker, reportEveryTime } from '@/components/auto-transfers';
+import { Button, Card, Divider, InlineError } from '@/components/ui';
 import { useUndo } from '@/components/undo-toast';
 import { Spacing } from '@/constants/theme';
 import { useFinance, useOwnNames, useTransactions } from '@/data/finance';
 import {
-  addOtherSide,
+  addOtherSideEveryTime,
   linkPair,
   linkPairs,
   markNotPair,
   markNotTransfer,
   markOneSided,
-  saveAutoTransfer,
   undoLinkPairs,
   undoNotPair,
   undoNotTransfer,
   undoOneSided,
 } from '@/data/transfer-actions';
-import { directionOf, MIN_AUTO_PATTERN_LENGTH } from '@/lib/auto-transfers';
-import { matchesPattern, normalizePattern, rulePatternFor } from '@/lib/categorize';
 import { formatDay } from '@/lib/dates';
 import { accountEditable, moneyHolder, namesFor } from '@/lib/members';
 import { isMirror } from '@/lib/mirrors';
 import { formatMoney } from '@/lib/money';
 import { findOneSidedTransfers, findTransferPairs, MAX_TRANSFER_DAYS, type TransferPair } from '@/lib/transfers';
-import { MAX_DESCRIPTION_LENGTH, type Account, type DateRange, type Transaction } from '@/lib/types';
+import type { Account, DateRange, Transaction } from '@/lib/types';
 
 const shown = 5;
 
@@ -124,26 +122,11 @@ export function TransfersReview({ range }: { range: DateRange }) {
     return accounts.filter((a) => a.id !== t.accountId && moneyHolder(a, roleOf) === holder);
   };
 
-  /**
-   * Adds the other side to `target`, as picked. With `pattern` ("Do this every time"), the row's account also keeps
-   * an auto-transfer for it (saveAutoTransfer), which links the transfers like it already there too, and says how many.
-   */
+  /** Adds the other side to `target`, as picked, and with `pattern` keeps doing so ("Do this every time"). */
   const addSide = (t: Transaction, target: Account, pattern: string | null) =>
     run([t.id], async () => {
-      await addOtherSide(store, t, target, accountsById, categories, businesses, { shared });
-      const source = accountsById.get(t.accountId);
-      if (!pattern || !source) return;
-      const done = await saveAutoTransfer(store, source, { pattern, toAccountId: target.id, direction: directionOf(t), createdAt: Date.now() }, {
-        accountsById,
-        categories,
-        businesses,
-        roleOf,
-        shared,
-      });
-      undo({
-        message: `From now on, ${pattern} ${t.amountCents < 0 ? 'from' : 'into'} ${source.name} goes to ${target.name}${done.linked ? `. Linked ${done.linked} earlier` : ''}`,
-      });
-      if (done.failed) throw new Error(`${done.failed} earlier transfer${done.failed === 1 ? '' : 's'} like it couldn’t be linked: ${done.error}`);
+      const done = await addOtherSideEveryTime(store, t, target, pattern, { accountsById, categories, businesses, roleOf, shared });
+      if (pattern && done) reportEveryTime(undo, t, accountsById.get(t.accountId)?.name ?? 'this account', target.name, pattern, done);
     }).then(() => setSideFor(null));
 
   const items: ({ kind: 'pair'; pair: TransferPair } | { kind: 'one'; t: Transaction })[] = [
@@ -250,79 +233,6 @@ export function TransfersReview({ range }: { range: DateRange }) {
         <Button size="sm" variant="ghost" label={showAll ? 'Show fewer' : `Show all ${items.length}`} onPress={() => setShowAll((v) => !v)} style={{ alignSelf: 'flex-start', paddingHorizontal: 8 }} />
       ) : null}
     </Card>
-  );
-}
-
-/**
- * Where to add a one-sided transfer's other side, and whether to do the same for every transfer like it from now on:
- * "Do this every time", off unless ticked, for the text a learned rule would look for (rulePatternFor), which the user
- * can change as in Remember. The text must be in this row's description, so the setting covers the row it's made on.
- */
-function OtherSidePicker({
-  t,
-  sourceName,
-  targets,
-  busy,
-  onAdd,
-  onCancel,
-}: {
-  t: Transaction;
-  sourceName: string;
-  targets: Account[];
-  busy: boolean;
-  onAdd: (target: Account, pattern: string | null) => void;
-  onCancel: () => void;
-}) {
-  // One place it can go is picked already: a tap fewer for the usual chequing-to-TFSA.
-  const [targetId, setTargetId] = useState<string | null>(targets.length === 1 ? targets[0].id : null);
-  const [every, setEvery] = useState(false);
-  const [pattern, setPattern] = useState(() => rulePatternFor(t.description));
-  const target = targets.find((a) => a.id === targetId);
-  const clean = normalizePattern(pattern);
-  const problem = !every
-    ? null
-    : clean.length < MIN_AUTO_PATTERN_LENGTH
-      ? `Use at least ${MIN_AUTO_PATTERN_LENGTH} letters or numbers.`
-      : !matchesPattern(t.description, clean)
-        ? 'This transaction’s description doesn’t contain that.'
-        : null;
-  return (
-    <View style={{ gap: Spacing.two }}>
-      <ChipGroup label="Other side in" options={targets.map((a) => ({ value: a.id, label: a.name }))} value={targetId} disabled={busy} onChange={setTargetId} />
-      {target ? (
-        <ChipGroup
-          multiple
-          options={[{ value: 'every', label: 'Do this every time' }]}
-          value={every ? ['every'] : []}
-          disabled={busy}
-          onChange={() => setEvery((v) => !v)}
-        />
-      ) : null}
-      {target && every ? (
-        <TextField
-          label="For transfers whose description contains"
-          value={pattern}
-          onChangeText={setPattern}
-          autoCapitalize="characters"
-          maxLength={MAX_DESCRIPTION_LENGTH}
-          editable={!busy}
-          error={problem}
-          hint={`Money ${t.amountCents < 0 ? 'out of' : 'into'} ${sourceName} with this in its description gets its other side in ${target.name} when you import, and the ones already here are linked now.`}
-        />
-      ) : null}
-      <View style={styles.actions}>
-        <Button
-          size="sm"
-          variant="primary"
-          icon="check"
-          label={target ? `Add to ${target.name}` : 'Pick an account'}
-          loading={busy}
-          disabled={!target || busy || !!problem}
-          onPress={() => target && onAdd(target, every ? clean : null)}
-        />
-        <Button size="sm" variant="ghost" label="Cancel" disabled={busy} onPress={onCancel} />
-      </View>
-    </View>
   );
 }
 

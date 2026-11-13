@@ -5,22 +5,23 @@ import { Linking, Pressable, StyleSheet, View } from 'react-native';
 import { Spacing, type Theme } from '@/constants/theme';
 import { useFinance, useRulesOf } from '@/data/finance';
 import { undoRule } from '@/data/rule-actions';
-import { deleteTransaction, isCreatedSide, unlink } from '@/data/transfer-actions';
+import { addOtherSideEveryTime, deleteTransaction, isCreatedSide, unlink } from '@/data/transfer-actions';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useShortcuts } from '@/hooks/use-shortcuts';
 import { useTheme } from '@/hooks/use-theme';
+import { canTargetAccount } from '@/lib/auto-transfers';
 import { editedBalanceCents, editedBalanceToSave, editedBalanceUpdatedAt } from '@/lib/balances';
 import { normalizePattern, rulePatternFor } from '@/lib/categorize';
 import { addDays, addMonths, formatDay, formatMonth, monthKey, parseDate, todayISO } from '@/lib/dates';
 import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
-import { rowCurrency } from '@/lib/mirrors';
+import { isMirror, rowCurrency } from '@/lib/mirrors';
 import { centsToInput, formatMoney, parseUserMoney } from '@/lib/money';
 import { businessOf, categoryFitsOwner, categoryGroupsFor, ownerPatch, ruleId, rowsToRefile, ruleSide } from '@/lib/business';
 import { accountEditable, filingBusiness, learnsRules, moveTargets, ownerChoices, READ_ONLY_NOTE, sameMoneyRows } from '@/lib/members';
 import { isSplit, MAX_SPLITS, remainder, rowNeedsCategory, splitProblem } from '@/lib/splits';
 import { MAX_DESCRIPTION_LENGTH, MAX_NAME_LENGTH, MAX_NOTES_LENGTH, type Account, type Category, type CategoryGroup, type Split, type Transaction } from '@/lib/types';
 
-import { AutoTransfersSection } from './auto-transfers';
+import { AutoTransfersSection, OtherSidePicker, reportEveryTime } from './auto-transfers';
 import { useSheetConfirm } from './confirm';
 import { ReceiptSection } from './receipt';
 import { Icon } from './icon';
@@ -275,7 +276,7 @@ function TransactionDetails({ transaction: t, visible, onClose }: { transaction:
 }
 
 function TransactionForm({ visible, transaction, onClose, defaultAccountId, siblings = [] }: TransactionEditorProps) {
-  const { store, accounts: allAccounts, accountsById, categories, categoriesById, categoriesOf, businesses, roleOf } = useFinance();
+  const { store, accounts: allAccounts, accountsById, categories, categoriesById, categoriesOf, businesses, roleOf, shared } = useFinance();
   // The accounts the user may add a row to (not a business's shared with them as its accountant), or move this one
   // to: within the business, for a bookkeeper; among the user's own, for their own money (moveTargets).
   const from = transaction ? accountsById.get(transaction.accountId) : undefined;
@@ -478,6 +479,40 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
     }
   }
 
+  /**
+   * "Moved to another of my accounts": the other side added there and linked, as the Transfers review's "Add the other
+   * side" does, for any row, not only those the review lists (looksLikeOwnTransfer): a TFSA deposit paid as a
+   * pre-authorized debit to the institution reads like a bill. Where it may go is as there (canTargetAccount).
+   */
+  const sideTargets = useMemo(() => (from ? allAccounts.filter((a) => canTargetAccount(from, a, roleOf)) : []), [allAccounts, from, roleOf]);
+  const offersSide =
+    !!transaction &&
+    !transaction.transferId &&
+    !transaction.notTransfer &&
+    !isSplit(transaction) &&
+    !parts &&
+    transaction.amountCents !== 0 &&
+    transaction.source !== 'transfer' &&
+    !isMirror(transaction) &&
+    sideTargets.length > 0;
+  const [sidePicking, setSidePicking] = useState(false);
+  const [addingSide, setAddingSide] = useState(false);
+
+  async function addSide(target: Account, pattern: string | null) {
+    if (!transaction || !from) return;
+    setAddingSide(true);
+    setError(null);
+    try {
+      const done = await addOtherSideEveryTime(store, transaction, target, pattern, { accountsById, categories, businesses, roleOf, shared });
+      onClose();
+      if (pattern && done) reportEveryTime(undo, transaction, from.name, target.name, pattern, done);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Couldn’t add the other side.');
+    } finally {
+      setAddingSide(false);
+    }
+  }
+
   async function suggestTransferAgain() {
     if (!transaction) return;
     await store.updateTransaction(transaction.id, { notTransfer: false });
@@ -607,6 +642,35 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
                 : 'A transfer between two of your accounts, linked to its other side.'}
           </ThemedText>
           <Button size="sm" label="Unlink" onPress={unlinkTransfer} style={{ alignSelf: 'flex-start' }} />
+        </View>
+      ) : null}
+      {offersSide && from ? (
+        <View style={styles.rememberBox}>
+          {sidePicking ? (
+            <OtherSidePicker
+              t={transaction}
+              sourceName={from.name}
+              targets={sideTargets}
+              busy={addingSide}
+              onAdd={(target, pattern) => void addSide(target, pattern)}
+              onCancel={() => setSidePicking(false)}
+            />
+          ) : (
+            <>
+              {/* The stored row's side is added, and the sheet closes: edits made here first would be lost. */}
+              <ThemedText type="small" themeColor="textSecondary">
+                Money {transaction.amountCents < 0 ? 'to' : 'from'} another account you track here, like a TFSA deposit? Add its other side
+                there and link the two{dirty ? ', once you’ve saved or cancelled your changes.' : '.'}
+              </ThemedText>
+              <Button
+                size="sm"
+                label={transaction.amountCents < 0 ? 'Moved to another of my accounts…' : 'Moved from another of my accounts…'}
+                disabled={dirty}
+                onPress={() => setSidePicking(true)}
+                style={{ alignSelf: 'flex-start' }}
+              />
+            </>
+          )}
         </View>
       ) : null}
       {transaction?.notTransfer ? (

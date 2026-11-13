@@ -1,4 +1,4 @@
-import { autoTransferFor, awaitsOtherSide, planAutoTransfers, withAutoTransfer, withoutAutoTransfer } from '@/lib/auto-transfers';
+import { autoTransferFor, awaitsOtherSide, directionOf, planAutoTransfers, withAutoTransfer, withoutAutoTransfer } from '@/lib/auto-transfers';
 import { businessOf } from '@/lib/business';
 import { crossFormatLookupDates } from '@/lib/imports';
 import { accountEditable } from '@/lib/members';
@@ -226,6 +226,25 @@ export async function saveAutoTransfer(store: FinanceStore, source: Account, set
   await store.updateAccount(source.id, { autoTransfers: list });
   const accountsById = new Map(ctx.accountsById).set(source.id, { ...source, autoTransfers: list });
   return applyAutoTransfers(store, await store.getAccountTransactions(source.id), { ...ctx, accountsById });
+}
+
+/**
+ * "Add the other side", from the Transfers review or the transaction editor: the side added to `target` and linked
+ * (addOtherSide), and with `pattern` ("Do this every time") an auto-transfer kept on the row's account for it
+ * (saveAutoTransfer), which links the transfers like it there already. Resolves to what that catch-up did; null
+ * without a pattern.
+ */
+export async function addOtherSideEveryTime(
+  store: FinanceStore,
+  t: Transaction,
+  target: Account,
+  pattern: string | null,
+  ctx: AutoTransferContext
+): Promise<AutoTransferResult | null> {
+  await addOtherSide(store, t, target, ctx.accountsById, ctx.categories, ctx.businesses, { shared: ctx.shared });
+  const source = ctx.accountsById.get(t.accountId);
+  if (!pattern || !source) return null;
+  return saveAutoTransfer(store, source, { pattern, toAccountId: target.id, direction: directionOf(t), createdAt: Date.now() }, ctx);
 }
 
 /**

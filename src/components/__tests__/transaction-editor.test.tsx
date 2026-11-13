@@ -2,7 +2,7 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { TextInput } from 'react-native';
 
 import { BUSINESS_CATEGORIES, defaultCategories } from '@/lib/defaults';
-import type { Account, BusinessAccess, Category } from '@/lib/types';
+import type { Account, BusinessAccess, Category, Transaction } from '@/lib/types';
 
 import { CategoryPicker, TransactionEditor } from '../finance';
 
@@ -112,5 +112,62 @@ describe('changing whose money a row is', () => {
 
   it('keeps one they have', async () => {
     expect(await fileAs('biz-advertising', 'b1', 's')).toBe('biz-advertising');
+  });
+});
+
+describe('"Moved to another of my accounts…"', () => {
+  // A TFSA deposit paid as a pre-authorized debit to the institution: the Transfers review doesn't list it.
+  const tfsa: Account = { ...account, id: 'tfsa', name: 'iA TFSA', type: 'tfsa', createdAt: 1 };
+  const pad: Transaction = {
+    id: 'pad',
+    accountId: 'chq',
+    date: '2026-10-01',
+    amountCents: -25000,
+    description: 'PREAUTHORIZED DEBIT INDUSTRIAL ALLIANCE',
+    categoryId: 'tfsa',
+    notes: '',
+    source: 'csv',
+    createdAt: 0,
+  };
+  const store = {
+    addTransactions: mockAddTransactions,
+    addTransferSide: jest.fn(async () => undefined),
+    updateAccount: jest.fn(async () => undefined),
+    getAccountTransactions: jest.fn(async () => [pad]),
+    getTransactionsOn: jest.fn(async () => []),
+  };
+  const saved = { ...mockFinance };
+  beforeEach(() => {
+    Object.values(store).forEach((f) => f.mockClear());
+    Object.assign(mockFinance, { store, accounts: [account, tfsa], accountsById: new Map([account, tfsa].map((a) => [a.id, a])), roleOf: () => null });
+  });
+  afterAll(() => Object.assign(mockFinance, saved));
+
+  const pressLabel = (r: ReactTestRenderer, label: string) => r.root.findAll((n) => n.props.label === label && typeof n.props.onPress === 'function')[0].props.onPress();
+
+  it('adds the other side to the account picked, links it, and with "Do this every time" keeps doing so', async () => {
+    const onClose = jest.fn();
+    let r!: ReactTestRenderer;
+    await act(async () => {
+      r = create(<TransactionEditor visible transaction={pad} onClose={onClose} />);
+    });
+    await act(async () => pressLabel(r, 'Moved to another of my accounts…'));
+    // The only account it can go to is picked already.
+    await act(async () => r.root.findAll((n) => n.props.options?.[0]?.value === 'every' && typeof n.props.onChange === 'function')[0].props.onChange('every'));
+    await act(async () => pressLabel(r, 'Add to iA TFSA'));
+    expect(store.addTransferSide).toHaveBeenCalledWith(
+      expect.objectContaining({ accountId: 'tfsa', amountCents: 25000, transferId: 'pad' }),
+      expect.objectContaining({ id: 'pad', patch: expect.objectContaining({ categoryId: 'tfsa' }) })
+    );
+    expect(store.updateAccount).toHaveBeenCalledWith('chq', { autoTransfers: [expect.objectContaining({ pattern: 'DEBIT INDUSTRIAL', toAccountId: 'tfsa', direction: 'out' })] });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('isn’t offered for a linked row', async () => {
+    let r!: ReactTestRenderer;
+    await act(async () => {
+      r = create(<TransactionEditor visible transaction={{ ...pad, transferId: 'x' }} onClose={jest.fn()} />);
+    });
+    expect(r.root.findAll((n) => n.props.label === 'Moved to another of my accounts…')).toHaveLength(0);
   });
 });

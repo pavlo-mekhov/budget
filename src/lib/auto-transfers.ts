@@ -52,11 +52,18 @@ export function autoTransferFor(t: Pick<Transaction, 'description' | 'amountCent
 }
 
 /**
- * Whether a row still needs its other side: a transfer not linked yet, not one the user said isn't a transfer or
+ * Whether a row still needs its other side: a transfer never linked, not one the user said isn't a transfer or
  * has no other side here, not split into spending, and not itself an added side or a business's mirror.
+ *
+ * Never linked: transferId unset. Every unlink writes null there (freedSide, undoLinkPairs), so a row the user
+ * unlinked, now or before auto-transfers existed, isn't linked again behind their back; the user can still link it
+ * by hand. That null is also left when the other side was deleted (its account, or an undone import): such a row
+ * waits for the review too, rather than getting a new side made up for one the user just took away.
  */
 export function awaitsOtherSide(t: Transaction): boolean {
-  return t.amountCents !== 0 && !t.transferId && !t.notTransfer && !t.noOtherSide && !isSplit(t) && t.source !== 'transfer' && !isMirror(t);
+  return (
+    t.amountCents !== 0 && t.transferId === undefined && !t.notTransfer && !t.noOtherSide && !isSplit(t) && t.source !== 'transfer' && !isMirror(t)
+  );
 }
 
 /**

@@ -1,14 +1,15 @@
 import { summarizeMonth } from '@/lib/budget';
 import { businessOf, missingBusinessCategories } from '@/lib/business';
-import { categorize } from '@/lib/categorize';
+import { categorize, rulePatternFor } from '@/lib/categorize';
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { findCrossFormatRows } from '@/lib/imports';
-import { findOneSidedTransfers, findTransferPairs, SIDE_TAKEN } from '@/lib/transfers';
+import { findOneSidedTransfers, findTransferPairs, otherSide, SIDE_TAKEN } from '@/lib/transfers';
 import { MAX_AUTO_TRANSFERS, MAX_NOT_TRANSFER_WITH, type Account, type AutoTransfer, type NewTransaction, type Transaction } from '@/lib/types';
 
 import { createMemoryStore } from '../memory-store';
 import {
   addOtherSide,
+  addOtherSideEveryTime,
   applyAutoTransfers,
   autoTransfersAfterImport,
   deleteTransaction,
@@ -634,17 +635,59 @@ describe('auto-transfers ("Do this every time")', () => {
 
   it('counts a row it couldn’t link, and links the rest', async () => {
     const { store, byId, ctx } = await setupAuto([deposit('sep', '2026-09-15'), deposit('oct', '2026-10-15')], [setting]);
-    // September's side was added before, unlinked, and linked to another row since.
-    await addOtherSide(store, (await byId()).get('sep')!, accountsById.get('tfsa')!, accountsById, categories, []);
-    const side = (await byId()).get('sep')!.transferId!;
-    await unlink(store, (await byId()).get('sep')!, categories);
-    await store.addTransactions([{ ...tx('other', 'sav', -50000), date: '2026-09-25' }]);
-    await store.updateTransactions([
-      { id: 'other', patch: { transferId: side } },
-      { id: side, patch: { transferId: 'other' } },
+    // The side September's row would get (its ID comes from the row's) is there, linked to another row.
+    const side = otherSide((await byId()).get('sep')!, { id: 'tfsa' }, 'chq', 'transfer');
+    await store.addTransactions([
+      { ...side, transferId: 'other' },
+      { ...tx('other', 'sav', -50000), date: '2026-09-25', transferId: side.id },
     ]);
     expect(await applyAutoTransfers(store, [...(await byId()).values()], await ctx())).toEqual({ linked: 1, failed: 1, error: SIDE_TAKEN });
     expect((await byId()).get('oct')?.transferId).toBeTruthy();
+  });
+
+  it('doesn’t link again a transfer the user unlinked, before or after turning it on', async () => {
+    const { store, byId, live, ctx, inTfsa } = await setupAuto([deposit('aug', '2026-08-15'), deposit('sep', '2026-09-15')]);
+    // August was linked by hand once, and unlinked: its added side stays as a row of its own.
+    await addOtherSide(store, (await byId()).get('aug')!, accountsById.get('tfsa')!, accountsById, categories, []);
+    await unlink(store, (await byId()).get('aug')!, categories);
+    expect(await saveAutoTransfer(store, (await live()).get('chq')!, setting, await ctx())).toMatchObject({ linked: 1 });
+    let rows = await byId();
+    expect(rows.get('aug')?.transferId).toBeNull();
+    expect(rows.get('sep')?.transferId).toBeTruthy();
+    // September unlinked after: a later catch-up or import leaves it.
+    await unlink(store, rows.get('sep')!, categories);
+    expect(await applyAutoTransfers(store, [...(await byId()).values()], await ctx())).toEqual({ linked: 0, failed: 0, error: null });
+    rows = await byId();
+    expect([rows.get('aug')?.transferId, rows.get('sep')?.transferId]).toEqual([null, null]);
+    expect(await inTfsa()).toHaveLength(2);
+  });
+
+  it('works for a pre-authorized debit to an outside institution, which the review doesn’t list, keeping it counted as saved', async () => {
+    const pad: NewTransaction = { ...tx('pad', 'chq', -25000, 'PREAUTHORIZED DEBIT INDUSTRIAL ALLIANCE'), date: '2026-09-01', categoryId: 'tfsa' };
+    const { store, byId, live, ctx, inTfsa } = await setupAuto([pad]);
+    const row = (await byId()).get('pad')!;
+    expect(findOneSidedTransfers([row], [], categories, ['Pat Doe'])).toEqual([]);
+    // "Moved to another of my accounts…" in its editor, with "Do this every time".
+    const pattern = rulePatternFor(row.description);
+    expect(pattern).toBe('DEBIT INDUSTRIAL');
+    expect(await addOtherSideEveryTime(store, row, (await live()).get('tfsa')!, pattern, await ctx())).toEqual({ linked: 0, failed: 0, error: null });
+    let rows = await byId();
+    expect(rows.get('pad')).toMatchObject({ categoryId: 'tfsa', transferId: expect.any(String) });
+    expect(rows.get(rows.get('pad')!.transferId!)).toMatchObject({ accountId: 'tfsa', amountCents: 25000, categoryId: 'transfer' });
+    const saved = (month: string) => summarizeMonth([...rows.values()], categories, { monthlyIncomeCents: null, targets: DEFAULT_TARGETS }, month).groups.savings.spentCents;
+    expect(saved('2026-09')).toBe(25000);
+
+    // Next month's statement, filed TFSA by the rule Remember learned: the new debit gets its TFSA side as it's
+    // imported, and still counts as saved.
+    const rules = [{ id: 'r', pattern, categoryId: 'tfsa', createdAt: 1 }];
+    const october = [{ ...pad, id: 'pad-oct', date: '2026-10-01', categoryId: categorize(pad.description, pad.amountCents, rules).categoryId }];
+    const { importId } = await store.addTransactions(october, { accountId: 'chq', format: 'csv', fileName: 'oct.csv' });
+    expect(await autoTransfersAfterImport(store, 'chq', importId, october, await ctx())).toEqual({ linked: 1, failed: 0, error: null });
+    rows = await byId();
+    expect(rows.get(rows.get('pad-oct')!.transferId!)).toMatchObject({ accountId: 'tfsa', amountCents: 25000 });
+    expect(rows.get('pad-oct')?.categoryId).toBe('tfsa');
+    expect(saved('2026-10')).toBe(25000);
+    expect(await inTfsa()).toHaveLength(2);
   });
 
   it('stops when removed, keeping the links, with an undo; goes with its target; refuses one past the cap', async () => {

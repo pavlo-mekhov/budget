@@ -82,6 +82,8 @@ describe('which rows and targets', () => {
     const t = row('t', 'chq', -100, 'TFSA');
     expect(awaitsOtherSide(t)).toBe(true);
     expect(awaitsOtherSide({ ...t, transferId: 'x' })).toBe(false);
+    // Unlinked: by the user (or its other side deleted), so not linked again by itself.
+    expect(awaitsOtherSide({ ...t, transferId: null })).toBe(false);
     expect(awaitsOtherSide({ ...t, notTransfer: true })).toBe(false);
     expect(awaitsOtherSide({ ...t, noOtherSide: true })).toBe(false);
     expect(awaitsOtherSide({ ...t, splits: [{ amountCents: -100, categoryId: null }] })).toBe(false);
