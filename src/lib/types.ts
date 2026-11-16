@@ -260,8 +260,9 @@ export interface InvoicePayment {
 /**
  * A credit note from the platform against one of the business's invoices: its total, tax included, comes off that
  * invoice's revenue. Written only by the invoiceWebhook function, latest update winning as for an Invoice.
- * users/{uid}/creditNotes/{businessId}:{id} (or the business's space). Stored only, for now: the app doesn't read
- * them yet, so revenue and GST/HST don't take them off.
+ * users/{uid}/creditNotes/{businessId}:{id} (or the business's space). On the 'invoices' basis an issued one comes off
+ * revenue and GST/HST collected on its own issue date, not its invoice's (creditNotesIn, revenue-basis.ts). A void one
+ * is left out by the store (firestore-store.ts), so the app never sees it.
  */
 export interface CreditNote {
   /** The platform's ID, as for Invoice. */

@@ -512,4 +512,22 @@ describe('createFirestoreStore: invoice sync', () => {
     });
     expect(latest).toEqual(['pay1-r1', 'pay2']);
   });
+
+  it('leaves out a void credit note, but keeps a void invoice', () => {
+    const store = createFirestoreStore({} as Firestore, 'u1', {});
+    const doc = (id: string, data: object) => ({ id, data: () => data });
+    let notes: string[] = [];
+    store.watchCreditNotes((rows) => (notes = rows.map((c) => c.id)));
+    mockSnapshot!({
+      docs: [
+        doc('acme:cn1', { id: 'cn1', businessId: 'acme', status: 'issued', totalCents: 1130 }),
+        doc('acme:cn2', { id: 'cn2', businessId: 'acme', status: 'void', totalCents: 2260 }),
+      ],
+    });
+    expect(notes).toEqual(['cn1']);
+    let invoices: string[] = [];
+    store.watchInvoices((rows) => (invoices = rows.map((i) => i.id)));
+    mockSnapshot!({ docs: [doc('acme:inv1', { id: 'inv1', businessId: 'acme', status: 'void' })] });
+    expect(invoices).toEqual(['inv1']);
+  });
 });

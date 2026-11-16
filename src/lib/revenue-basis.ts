@@ -2,7 +2,7 @@ import { todayISO } from './dates';
 import { possibleInvoicePayments, type InvoiceMatchInput } from './invoice-match';
 import { rowCurrency } from './mirrors';
 import { partOf } from './splits';
-import type { Business, Category, Currency, Invoice, InvoicePayment, RevenueBasis, Transaction } from './types';
+import type { Business, Category, CreditNote, Currency, Invoice, InvoicePayment, RevenueBasis, Transaction } from './types';
 
 /**
  * How a business's revenue is counted (Business.revenueBasis). 'cash', the default: its deposits, on the day
@@ -23,9 +23,15 @@ import type { Business, Category, Currency, Invoice, InvoicePayment, RevenueBasi
  * GST/HST has its own timing rules, separate from income tax. As we understand them (ETA s. 152 and 168),
  * tax becomes collectible on the earlier of the day the customer pays and the day the payment is due, which
  * is generally the invoice date. So an 'invoices' business's HST collected is each invoice's own tax, in the
- * period of its issue date. Not modelled: a payment received before its invoice (a deposit or retainer),
- * whose tax we believe is collectible when it's paid; an invoice issued late, after "undue delay"; and
- * credit notes. We're not sure of all of this: check with an accountant.
+ * period of its issue date. A credit note (creditNotesIn) takes its subtotal off revenue and its tax off
+ * GST/HST collected in the period of its own issue date, not its invoice's: as we understand ETA s. 232, the
+ * supplier deducts the tax in the reporting period the note is issued. Not modelled: a payment received
+ * before its invoice (a deposit or retainer), whose tax we believe is collectible when it's paid; and an
+ * invoice issued late, after "undue delay". We're not sure of all of this: check with an accountant.
+ *
+ * On the cash basis credit notes change nothing: revenue is the deposits that landed, and a credit note moves
+ * no money. What it means for the money shows in the bank as it happens: a smaller deposit for what's still
+ * owed, or a refund going out.
  */
 
 /** The T2125 line invoiced sales go on: sales, commissions and fees, where Sales, fees & commissions is. */
@@ -196,5 +202,53 @@ export function invoicesIn(invoices: Invoice[], businessId: string, from: string
     }
   }
   result.otherCurrencies = [...other.values()].sort((a, b) => a.currency.localeCompare(b.currency));
+  return result;
+}
+
+/** A credit note's ID among hstRows' rows: never a transaction's, as theirs have no colon. */
+export const creditNoteRowId = (c: Pick<CreditNote, 'businessId' | 'id'>) => `credit:${c.businessId}:${c.id}`;
+
+/**
+ * Why an issued credit note doesn't come off revenue: it or its invoice is in another currency (no FX
+ * conversion yet); its invoice is void, or was issued before the business's 'invoices' basis started (so was
+ * never revenue itself: on the cash basis, what the note changed shows in the deposits); or its invoice isn't
+ * synced (it may be one that was never counted, so taking the note off could take off what was never added).
+ */
+export type CreditNoteSkip = 'other-currency' | 'invoice-void' | 'invoice-before-basis' | 'invoice-missing';
+
+export interface CreditNotesInPeriod {
+  /** Issued, in CAD, against an invoice that counted as revenue: they come off it, by issue date then number. */
+  counted: { note: CreditNote; invoice: Invoice }[];
+  /** Issued, but not counted, and why. Void ones aren't in either list. */
+  notCounted: { note: CreditNote; why: CreditNoteSkip }[];
+}
+
+/**
+ * The business's credit notes issued from `from` to `to` (inclusive), sorted into what comes off revenue and what
+ * doesn't. `basisFrom` is the day the business's 'invoices' basis starts (invoiceBasisFrom): a note dated in the
+ * period counts whenever its invoice was issued from then on, even in an earlier period or year, as the note is
+ * dated on its own day. Its invoice must count as revenue itself: not void, in CAD, and synced.
+ */
+export function creditNotesIn(creditNotes: CreditNote[], invoices: Invoice[], businessId: string, from: string, to: string, basisFrom: string): CreditNotesInPeriod {
+  const result: CreditNotesInPeriod = { counted: [], notCounted: [] };
+  const own = creditNotes
+    .filter((c) => c.businessId === businessId && c.status !== 'void' && c.issueDate >= from && c.issueDate <= to)
+    .sort((a, b) => a.issueDate.localeCompare(b.issueDate) || a.number.localeCompare(b.number, undefined, { numeric: true }) || a.id.localeCompare(b.id));
+  if (!own.length) return result;
+  const invoicesById = new Map(invoices.filter((i) => i.businessId === businessId).map((i) => [i.id, i]));
+  for (const note of own) {
+    const invoice = invoicesById.get(note.invoiceId);
+    const why: CreditNoteSkip | null = !invoice
+      ? 'invoice-missing'
+      : note.currency !== 'CAD' || invoice.currency !== 'CAD'
+        ? 'other-currency'
+        : invoice.status === 'void'
+          ? 'invoice-void'
+          : invoice.issueDate < basisFrom
+            ? 'invoice-before-basis'
+            : null;
+    if (why || !invoice) result.notCounted.push({ note, why: why ?? 'invoice-missing' });
+    else result.counted.push({ note, invoice });
+  }
   return result;
 }

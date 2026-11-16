@@ -175,7 +175,7 @@ async function send(url, secret, event) {
 
 - A credit note against one of the business's invoices: its total, tax included, comes off that invoice's revenue. `status` is `issued` or `void`; `totalCents` is more than 0 and must equal `subtotalCents + taxCents`; `reason` is up to 200 characters, or `null`. The other fields are checked as an invoice's.
 - Stored by its ID within the business, the latest `updatedAt` winning as for an invoice: `stored`, or `stale` for an older update.
-- **Stored only, for now.** The app doesn't read credit notes yet, so revenue and GST/HST on the invoice basis don't take them off: that's a follow-up.
+- **On the invoices basis**, an issued credit note comes off revenue and GST/HST collected **on its own issue date**, not its invoice's: its subtotal off revenue and its tax off line 103 while registered (on its date and its invoice's), else its total off revenue, as its invoice was counted. It counts only when its invoice does (synced, not void, in CAD, issued once the invoices basis started); the year-end pack lists each note and why. A void note is left out. The Invoices screen shows what's credited on each invoice and owes the rest. **On the cash basis** a credit note changes nothing: revenue is the deposits, and a note moves no money (a refund shows in the bank as it goes out).
 - IDs only need to be unique within a business: two businesses can use the same invoice or payment ID.
 
 **Responses and retries:**

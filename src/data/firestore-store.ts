@@ -32,7 +32,7 @@ import { isValidEntry, sortEntries, type ReceiptLogEntry } from '@/lib/receipt-l
 import { parseReceiptResult, parseSavedReceipt, receiptErrorMessage } from '@/lib/receipts';
 import { assertRowId } from '@/lib/splits';
 import { freePartners, partnerIdsOutside, SIDE_TAKEN } from '@/lib/transfers';
-import { MAX_NAME_LENGTH, type Account, type Category, type DateRange, type ImportBatch, type Invoice, type InvoicePayment, type Profile, type Rule, type Transaction } from '@/lib/types';
+import { MAX_NAME_LENGTH, type Account, type Category, type DateRange, type ImportBatch, type Invoice, type InvoicePayment, type CreditNote, type Profile, type Rule, type Transaction } from '@/lib/types';
 import { rejectedWriteMessage } from '@/lib/write-errors';
 
 import { loadFunctions, loadStorage } from './firebase-lazy';
@@ -190,7 +190,18 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
   const base = spaceBase(uid, space);
   const businessSpace = space !== PERSONAL;
   const col = (
-    name: 'accounts' | 'categories' | 'rules' | 'transactions' | 'imports' | 'receipts' | 'invoices' | 'invoicePayments' | 'webhookSecrets' | 'receiptLog'
+    name:
+      | 'accounts'
+      | 'categories'
+      | 'rules'
+      | 'transactions'
+      | 'imports'
+      | 'receipts'
+      | 'invoices'
+      | 'invoicePayments'
+      | 'creditNotes'
+      | 'webhookSecrets'
+      | 'receiptLog'
   ) =>
     collection(db, base, name);
   // A business's space can close to the user (they're removed from it): its watches then show it as empty, rather
@@ -282,14 +293,16 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
 
   /**
    * Watch a collection the app only reads: a failure (the rules not deployed yet, say) shows as none, and onError
-   * runs so a screen counting on them can say so. An invoice's or payment's stored `id` (the platform's) replaces
-   * its document ID (`<businessId>:<id>`) in fromDoc. A payment the platform reversed (`reversedAt`) is left out:
-   * it no longer counts anywhere.
+   * runs so a screen counting on them can say so. An invoice's, payment's or credit note's stored `id` (the
+   * platform's) replaces its document ID (`<businessId>:<id>`) in fromDoc. A payment the platform reversed
+   * (`reversedAt`) and a void credit note are left out: they no longer count anywhere. (A void invoice stays: it's
+   * listed as void.)
    */
-  function watchAll<T>(name: 'invoices' | 'invoicePayments', cb: (rows: T[]) => void, onError?: () => void) {
+  function watchAll<T>(name: 'invoices' | 'invoicePayments' | 'creditNotes', cb: (rows: T[]) => void, onError?: () => void) {
+    const counts = (row: { reversedAt?: unknown; status?: unknown }) => row.reversedAt == null && !(name === 'creditNotes' && row.status === 'void');
     return onSnapshot(
       col(name),
-      (s) => cb(s.docs.map((d) => fromDoc<T & { reversedAt?: unknown }>(d)).filter((row) => row.reversedAt == null)),
+      (s) => cb(s.docs.map((d) => fromDoc<T & { reversedAt?: unknown; status?: unknown }>(d)).filter(counts)),
       (e) => {
         console.error(`Watching ${name} failed`, e);
         cb([]);
@@ -677,6 +690,7 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
 
     watchInvoices: (cb, onError) => watchAll<Invoice>('invoices', cb, onError),
     watchInvoicePayments: (cb, onError) => watchAll<InvoicePayment>('invoicePayments', cb, onError),
+    watchCreditNotes: (cb, onError) => watchAll<CreditNote>('creditNotes', cb, onError),
     invoiceWebhookUrl(businessId) {
       const projectId = db.app.options.projectId;
       // A business in a space of its own is found by its ID alone; one still in the profile, by whose it is too.

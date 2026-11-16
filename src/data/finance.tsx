@@ -24,6 +24,7 @@ import {
   type BusinessAccess,
   type BusinessDoc,
   type Category,
+  type CreditNote,
   type DateRange,
   type ImportBatch,
   type Invoice,
@@ -99,13 +100,14 @@ interface SharedData {
 }
 const SharedDataContext = createContext<SharedData | null>(null);
 
-/** Watches both invoice collections as one value, once both have loaded. */
+/** Watches the invoice collections (invoices, payments, credit notes) as one value, once all have loaded. */
 function watchInvoiceData(store: FinanceStore, cb: (data: InvoiceData) => void) {
   let invoices: Invoice[] | null = null;
   let payments: InvoicePayment[] | null = null;
+  let creditNotes: CreditNote[] | null = null;
   let failed = false;
   const emit = () => {
-    if (invoices && payments) cb({ invoices, payments, failed });
+    if (invoices && payments && creditNotes) cb({ invoices, payments, creditNotes, failed });
   };
   const onError = () => {
     failed = true;
@@ -118,6 +120,10 @@ function watchInvoiceData(store: FinanceStore, cb: (data: InvoiceData) => void) 
     }, onError),
     store.watchInvoicePayments((rows) => {
       payments = rows;
+      emit();
+    }, onError),
+    store.watchCreditNotes((rows) => {
+      creditNotes = rows;
       emit();
     }, onError),
   ];
@@ -537,7 +543,7 @@ export function useAllTransactions(needed: boolean): Transaction[] | null {
 }
 
 const NO_RECEIPTS: ReceiptTaxes = new Map();
-const NO_INVOICES: InvoiceData = { invoices: [], payments: [], failed: false };
+const NO_INVOICES: InvoiceData = { invoices: [], payments: [], creditNotes: [], failed: false };
 
 /**
  * The tax on the read receipts these rows have attached, for the GST/HST return. Watched, so a receipt
@@ -719,6 +725,7 @@ export function usePlan(horizonDays: number, withEveryday: boolean) {
             receipts: receipts ?? new Map(),
             invoices: invoices.invoices,
             payments: invoices.payments,
+            creditNotes: invoices.creditNotes,
           }),
           registration,
           businesses: owned,
@@ -761,14 +768,16 @@ export function usePlan(horizonDays: number, withEveryday: boolean) {
 export interface InvoiceData {
   invoices: Invoice[];
   payments: InvoicePayment[];
-  /** Watching either failed, so they show as none: revenue from invoices may be missing. */
+  /** Issued ones only: the store leaves void ones out. */
+  creditNotes: CreditNote[];
+  /** Watching any of them failed, so they show as none: revenue from invoices may be missing. */
   failed: boolean;
 }
 
 const NOT_WATCHED = () => () => undefined;
 
 /**
- * Every business's synced invoices and their payments; null while loading. Only the user's businesses': in legacy mode a
+ * Every business's synced invoices, their payments and credit notes; null while loading. Only the user's businesses': in legacy mode a
  * deleted business's stay stored (the app can't delete them) but aren't shown. Watched once for every screen
  * (SharedWatch), and only while a business could have any: one set up for sync, or counting revenue from invoices
  * (or anywhere sync isn't available, the demo, where some may have been put by hand). Otherwise there are none,
@@ -787,7 +796,7 @@ export function useInvoiceData(needed = true): InvoiceData | null {
     if (!data) return null;
     const ids = new Set(businesses.map((b) => b.id));
     const own = <T extends { businessId: string }>(rows: T[]) => rows.filter((r) => ids.has(r.businessId));
-    return { invoices: own(data.invoices), payments: own(data.payments), failed: data.failed };
+    return { invoices: own(data.invoices), payments: own(data.payments), creditNotes: own(data.creditNotes), failed: data.failed };
   }, [data, businesses]);
 }
 
@@ -824,6 +833,7 @@ export function useInvoiceReview(businessId: string | undefined) {
       businessId,
       invoices: data.invoices,
       payments: data.payments,
+      creditNotes: data.creditNotes,
       transactions,
       accountsById,
       businesses,

@@ -525,6 +525,33 @@ describe('reviewInvoices: what’s checked both ways', () => {
     expect(r.cash).toEqual({ count: 1, cents: { CAD: 20000 } });
   });
 
+  it('takes an invoice’s issued credit notes off what a deposit has to be to pay it', () => {
+    const note = (id: string, totalCents: number, status: 'issued' | 'void' = 'issued') => ({
+      id,
+      businessId: 'acme',
+      number: id,
+      invoiceId: 'inv1',
+      client: { id: 'c-ryan', name: 'Ryan Xu' },
+      issueDate: '2026-09-20',
+      currency: 'CAD' as const,
+      subtotalCents: totalCents,
+      taxCents: 0,
+      totalCents,
+      status,
+      reason: null,
+      updatedAt: 1,
+      receivedAt: 1,
+    });
+    const r = review({
+      invoices: [inv('inv1', 113000)],
+      creditNotes: [note('cn1', 11300), note('cn-void', 50000, 'void')],
+      transactions: [tx('net', '2026-10-05', 101700), tx('gross', '2026-10-06', 113000)],
+    });
+    expect(r.invoices.map((b) => [b.creditedCents, b.balanceCents])).toEqual([[11300, 101700]]);
+    expect(r.depositUnpaid.map((d) => [d.deposit.id, d.invoices.map((b) => b.invoice.id)])).toEqual([['net', ['inv1']]]);
+    expect(ids(r.unmatchedDeposits)).toEqual(['gross']);
+  });
+
   it('adds up cash payments by currency', () => {
     const invoices = [inv('inv1', 100000), inv('inv2', 100000, { currency: 'USD' })];
     const payments = [pay('p1', 'inv1', 1000, '2026-10-01', 'cash'), pay('p2', 'inv2', 500, '2026-10-01', 'cash'), pay('p3', 'inv1', 250, '2026-10-02', 'cash')];
