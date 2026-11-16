@@ -7,7 +7,7 @@ import { accountRestore, goesWithImport, importRecord, sidesTakenOver, statement
 import { isMirror } from '@/lib/mirrors';
 import { assertRowId } from '@/lib/splits';
 import { freePartners, SIDE_TAKEN } from '@/lib/transfers';
-import { MAX_NAME_LENGTH, type Account, type BusinessDoc, type Category, type DateRange, type ImportBatch, type Invite, type Invoice, type InvoicePayment, type Profile, type Rule, type Transaction } from '@/lib/types';
+import { MAX_NAME_LENGTH, type Account, type BusinessDoc, type Category, type DateRange, type ImportBatch, type Invite, type Invoice, type InvoicePayment, type CreditNote, type Profile, type Rule, type Transaction } from '@/lib/types';
 
 import { createMergedStore } from './merged-store';
 import { PERSONAL, type CrossSpaceWrites, type PersonalStore, type SpaceKey, type SpaceStore } from './space-store';
@@ -26,6 +26,7 @@ interface SpaceState {
    */
   invoices?: Invoice[];
   invoicePayments?: InvoicePayment[];
+  creditNotes?: CreditNote[];
 }
 
 interface State {
@@ -345,6 +346,7 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
 
       watchInvoices: (cb) => watch(() => s().invoices ?? [], cb),
       watchInvoicePayments: (cb) => watch(() => s().invoicePayments ?? [], cb),
+      watchCreditNotes: (cb) => watch(() => (s().creditNotes ?? []).filter((c) => c.status !== 'void'), cb),
       // There's no function to post to in the demo.
       invoiceWebhookUrl: () => null,
       async setWebhookSecret() {

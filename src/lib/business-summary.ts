@@ -2,6 +2,8 @@ import { businessOf } from './business';
 import type { HstRows } from './hst';
 import { rowCurrency } from './mirrors';
 import {
+  creditNoteRowId,
+  creditNotesIn,
   INVOICE_SALES_LINE,
   invoiceBasis,
   invoiceBasisIds,
@@ -12,7 +14,7 @@ import {
   withUnconfirmedPayments,
 } from './revenue-basis';
 import { rowIdOf } from './splits';
-import type { Account, Business, Category, Currency, Invoice, InvoicePayment, RevenueBasis, T2125Line, Transaction } from './types';
+import type { Account, Business, Category, CreditNote, Currency, Invoice, InvoicePayment, RevenueBasis, T2125Line, Transaction } from './types';
 
 /**
  * A business's year on its revenue basis (revenue-basis.ts). Cash: money counted on the day it moved.
@@ -85,6 +87,12 @@ export interface BusinessSummary {
     totalCents: number;
     voidCount: number;
     otherCurrencies: { currency: Currency; count: number; totalCents: number }[];
+    /**
+     * The year's credit notes that come off revenue (creditNotesIn), on line 8000 as "Credit notes", each on its own
+     * date whatever its invoice's: what they take off revenue (their subtotal when registered on both days, else
+     * their total, as their invoice was counted), their tax and their totals, all positive.
+     */
+    credits: { list: CreditNote[]; revenueCents: number; taxCents: number; totalCents: number };
   } | null;
   /** 'invoices' basis: the deposits in CAD accounts that pay invoices (isInvoicePayment), left out as their invoices are the revenue. */
   invoicePayments: { count: number; cents: number };
@@ -101,6 +109,12 @@ export interface BusinessSummary {
    * them down on the Invoices screen. `list` is the rows, in date order.
    */
   unconfirmed: { count: number; cents: number; list: Transaction[] };
+  /**
+   * 'invoices' basis, once the business has credit notes: money out on the sales line (8000), counted as it goes
+   * out, as before. If one is money back for a credit note, the note has already taken it off revenue, so it's
+   * counted twice: listed to check. `list` is the rows, in date order.
+   */
+  salesRefunds: { count: number; cents: number; list: Transaction[] };
   /**
    * Expenses that may be capital (CAPITAL_CHECK_LINES, from CAPITAL_CHECK_FROM_CENTS), not dismissed: still
    * counted as expenses until the user moves them to a capital category. A split row's parts each on its own.
@@ -163,7 +177,9 @@ export function ownerTransfer(
  * A sales deposit that may pay one and isn't confirmed yet is held out too, and listed in `unconfirmed`
  * (withUnconfirmedPayments). Without `hst`, or issued before
  * registration took effect, an invoice counts at its total, as no HST was charged; with it, at its subtotal
- * (Quick Method: its total less what's remitted on it, as for a deposit).
+ * (Quick Method: its total less what's remitted on it, as for a deposit). `creditNotes` are the synced ones: an
+ * issued one against a counted invoice comes off revenue on its own date, the same way (see
+ * BusinessSummary.invoices.credits). On the cash basis they change nothing: no money moves with one.
  */
 export function summarizeBusiness(
   transactions: Transaction[],
@@ -176,6 +192,7 @@ export function summarizeBusiness(
     hst?: HstRows;
     invoices?: Invoice[];
     payments?: InvoicePayment[];
+    creditNotes?: CreditNote[];
     /** Rows the user said are expenses, not capital (Profile.dismissedCapitalChecks), by stored row ID. */
     dismissedCapitalChecks?: string[];
   } = {}
@@ -187,6 +204,7 @@ export function summarizeBusiness(
     businesses,
     invoices: options.invoices ?? [],
     payments: options.payments ?? [],
+    creditNotes: options.creditNotes,
   });
   const notCapital = new Set(options.dismissedCapitalChecks ?? []);
   const categoriesById = new Map(categories.map((c) => [c.id, c]));
@@ -216,9 +234,11 @@ export function summarizeBusiness(
     invoicePayments: { count: 0, cents: 0 },
     unmatchedSales: { count: 0, cents: 0 },
     unconfirmed: { count: 0, cents: 0, list: [] },
+    salesRefunds: { count: 0, cents: 0, list: [] },
     capitalChecks: [],
   };
   const onInvoices = s.basis === 'invoices';
+  const hasCredits = onInvoices && (options.creditNotes ?? []).some((c) => c.businessId === businessId && c.status !== 'void');
 
   const addLine = (line: T2125Line, name: string, amount: number, deductible: number) => {
     const total = lines.get(line.line) ?? { line: line.line, kind: line.kind, names: [], amountCents: 0, deductibleCents: 0, count: 0 };
@@ -302,6 +322,11 @@ export function summarizeBusiness(
       s.unmatchedSales.count++;
       s.unmatchedSales.cents += t.amountCents;
     }
+    if (onInvoices && hasCredits && line.line === INVOICE_SALES_LINE && t.amountCents < 0) {
+      s.salesRefunds.count++;
+      s.salesRefunds.cents -= t.amountCents;
+      s.salesRefunds.list.push(t);
+    }
 
     const month = monthOf(t.date);
     if (line.kind === 'income') {
@@ -325,6 +350,7 @@ export function summarizeBusiness(
       totalCents: 0,
       voidCount: found.void.length,
       otherCurrencies: found.otherCurrencies,
+      credits: { list: [], revenueCents: 0, taxCents: 0, totalCents: 0 },
     };
     for (const i of found.counted) {
       // hstRows has it while registered on its date: regular method, its total less its own tax (its
@@ -339,6 +365,21 @@ export function summarizeBusiness(
       invoices.taxCents += i.taxCents;
       invoices.totalCents += i.totalCents;
     }
+    // Credit notes, on their own dates: hstRows has one while registered on its date and its invoice's, with its own
+    // tax negative, so it comes off as its invoice was counted (at its subtotal, or its total).
+    const notes = creditNotesIn(options.creditNotes ?? [], options.invoices ?? [], businessId, `${year}-01-01`, `${year}-12-31`, basis.from.get(businessId)!);
+    for (const { note } of notes.counted) {
+      const off = options.hst?.byId.get(creditNoteRowId(note))?.offT2125Cents ?? 0;
+      const amount = -note.totalCents - off;
+      s.hstOffRevenueCents += off;
+      addLine({ line: INVOICE_SALES_LINE, kind: 'income' }, 'Credit notes', amount, amount);
+      s.revenueCents += amount;
+      monthOf(note.issueDate).revenueCents += amount;
+      invoices.credits.list.push(note);
+      invoices.credits.revenueCents -= amount;
+      invoices.credits.taxCents += note.taxCents;
+      invoices.credits.totalCents += note.totalCents;
+    }
     s.invoices = invoices;
   }
 
@@ -347,6 +388,7 @@ export function summarizeBusiness(
   s.months = [...months.values()].sort((a, b) => a.month.localeCompare(b.month));
   s.uncategorized.months.sort();
   s.unconfirmed.list.sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
+  s.salesRefunds.list.sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
   s.capitalChecks.sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
   s.otherCurrencies = [...otherCurrencies.values()].sort((a, b) => a.currency.localeCompare(b.currency));
   return s;

@@ -72,7 +72,7 @@ In demo mode, the download is the demo's data from this browser, and deleting cl
 
 ### Invoice sync (for the invoicing platform)
 
-Your invoicing platform pushes each business's invoices, and the payments you record on them, to an HTTPS Cloud Function, `invoiceWebhook` (`functions/src/index.ts`; the checks are in `functions/src/invoice-webhook.ts`). The app stores them under `users/{uid}/invoices` and `users/{uid}/invoicePayments` (only the function writes those), one document per business and ID (`<businessId>:<id>`, with the platform's ID in the document's `id`), and matches them to bank deposits on the Invoices screen (Business tab → Open invoices). Revenue is still counted from deposits for now.
+Your invoicing platform pushes each business's invoices, the payments you record on them (and takes back the ones you delete or edit), and its credit notes to an HTTPS Cloud Function, `invoiceWebhook` (`functions/src/index.ts`; the checks are in `functions/src/invoice-webhook.ts`). The app stores them under `users/{uid}/invoices`, `users/{uid}/invoicePayments` and `users/{uid}/creditNotes` (only the function writes those), one document per business and ID (`<businessId>:<id>`, with the platform's ID in the document's `id`), and matches them to bank deposits on the Invoices screen (Business tab → Open invoices). Revenue is still counted from deposits for now.
 
 **Set-up, per business:** Settings → Invoice sync → Set up. The browser makes a 32-byte random secret, stores it in `users/{uid}/webhookSecrets/{businessId}` (the rules let the app write it but never read it), and shows it once with the URL. "New secret" replaces it, and the old one stops working at once. Deleting the business deletes its secret, and the function also refuses a business that's no longer in the profile. Its invoices and payments stay stored (the app can't delete them) but aren't shown, and they don't get in the way of a business added again: that one has a new ID, so the platform can send the same invoices and payments for it. In demo mode there's no sync.
 
@@ -145,7 +145,37 @@ async function send(url, secret, event) {
 - `method` is `etransfer`, `cheque`, `cash`, `card` (paid out by a card processor) or `other` (no method recorded), and `amountCents` is more than 0. `reference` is up to 200 characters, or `null`.
 - `date` is the day you recorded it as paid. e-Transfers are matched to deposits up to 7 days either side of it, including one e-Transfer that paid several of a client's invoices (send a payment for each invoice). Cheques are matched from 3 days before to 14 days after, including several cheques in one deposit. Card payments are matched to a payout of the same amount, or of several card payments together, up to 7 days after. A payment with no method may be any of them: it's matched as an e-Transfer by its sender, or to another deposit by amount alone (alone or with cheques or card payments in one deposit, but a payout never takes a cheque), from 7 days before to 14 days after. Cash isn't expected in the bank. An e-Transfer's sender is matched by the client's name, or as a sender you confirmed for that client before (worked out from your confirmed matches, so unmatching one takes it back).
 - Only e-Transfers and cheques are flagged as having no deposit, and only once their days are over and every chequing, savings or cash account of the business that statements are imported into has rows past them (a card's statement or a row added by hand doesn't count). Card payments aren't, as a processor usually pays out less its fees, so no deposit is the amount; nor are payments with no method, which may have been cash. Both are counted on the Invoices screen instead.
-- A payment is stored once, by its ID within the business. Sending it again is acknowledged and changes nothing. There's no way yet to change or delete a payment once it's sent, so get it right on the platform first.
+- A payment is stored once, by its ID within the business. Sending it again is acknowledged and changes nothing. To change or delete one, reverse it (below); a changed payment then goes again under a new ID.
+
+```json
+{
+  "type": "payment.reversed",
+  "payment": { "id": "pay_9", "invoiceId": "inv_1024", "amountCents": 113000, "date": "2026-10-20", "reason": "edited", "reversedAt": "2026-11-15T15:00:00Z" }
+}
+```
+
+- Takes the payment off: **every** version stored of it, under `id` itself or `<id>-r<n>` (the ID an edited payment is sent again under, `n` being 1 to 9 digits; so a platform's own payment IDs mustn't end in `-r` and digits). It names the payment, not a version, so the platform needn't know which version arrived. Answers `{"result":"reversed"}`, or `{"result":"none"}` (still 200) when nothing of it is held: a retry, or money that was never sent.
+- `reason` is `deleted` or `edited` (a new version follows), and `reversedAt` an RFC 3339 timestamp. `invoiceId`, `amountCents` and `date` are the version just before, kept for the record only; each may be `null` (money that was client credit).
+- A reversed payment is kept, marked `reversedAt` (when it was taken off) and `reversalReason`, and the app leaves it out everywhere: the Invoices screen, matching, revenue. It isn't deleted, so a migration's or rollback's copy of the business's payments takes whichever copy changed last and never brings a reversed one back.
+- The same ID sent again as `payment.recorded` after it's been reversed is stored afresh (the platform's backfill reverses a payment, then re-sends its current version, which may be the one just taken off). One catch: a retry of an old version's `payment.recorded` that arrives only after its reversal counts again; the platform sends a version only once the reversal before it was taken, so this needs a retry delayed past a later edit.
+- A deposit the Invoices screen matched to a reversed version stays matched to it (the match is the user's), now to a payment it can't find: that deposit is still left out of revenue, but the new version shows as unmatched. Unmatch the deposit and confirm it with the new version.
+
+```json
+{
+  "type": "credit_note.upserted",
+  "creditNote": {
+    "id": "cn1", "number": "CN-0001", "invoiceId": "inv_1024",
+    "client": { "id": "cli_7", "name": "Acme Ltd." },
+    "issueDate": "2026-11-12", "currency": "CAD",
+    "subtotalCents": 10000, "taxCents": 1300, "totalCents": 11300,
+    "status": "issued", "reason": "Step re-laid", "updatedAt": "2026-11-12T14:00:00Z"
+  }
+}
+```
+
+- A credit note against one of the business's invoices: its total, tax included, comes off that invoice's revenue. `status` is `issued` or `void`; `totalCents` is more than 0 and must equal `subtotalCents + taxCents`; `reason` is up to 200 characters, or `null`. The other fields are checked as an invoice's.
+- Stored by its ID within the business, the latest `updatedAt` winning as for an invoice: `stored`, or `stale` for an older update.
+- **On the invoices basis**, an issued credit note comes off revenue and GST/HST collected **on its own issue date**, not its invoice's: its subtotal off revenue and its tax off line 103 while registered (on its date and its invoice's), else its total off revenue, as its invoice was counted. It counts only when its invoice does (synced, not void, in CAD, issued once the invoices basis started); the year-end pack lists each note and why. A void note is left out. The Invoices screen shows what's credited on each invoice and owes the rest. **On the cash basis** a credit note changes nothing: revenue is the deposits, and a note moves no money (a refund shows in the bank as it goes out).
 - IDs only need to be unique within a business: two businesses can use the same invoice or payment ID.
 
 **Responses and retries:**
@@ -154,6 +184,7 @@ async function send(url, secret, event) {
 |---|---|---|
 | 200 `{"result":"stored"}` | Saved | Stop |
 | 200 `{"result":"stale"}` / `{"result":"duplicate"}` | Already had it, or a newer version | Stop |
+| 200 `{"result":"reversed"}` / `{"result":"none"}` | A payment taken off, or none of it was held | Stop |
 | 400 / 413 | Bad URL, body or field (`error` names it), or too big | Stop and fix. Retrying won't help |
 | 401 | Bad or old signature, unknown secret or business. Deliberately not more specific, and nothing about it is logged beyond the reason | Check the secret and clock, then resend with a fresh timestamp |
 | 405 | Not POST | Use POST |
@@ -163,13 +194,13 @@ At most 2 instances run at once, each taking 10 requests at a time (a limit on w
 
 **One-time backfill:** after setting up the secret, send `invoice.upserted` for every invoice of the current year (and last year's still unpaid), then `payment.recorded` for each of their payments. A payment that arrives before its invoice is still stored. Run it again any time: it's idempotent.
 
-Deploy the function with `firebase deploy --only functions:invoiceWebhook,firestore:rules` (the rules add the new collections). It needs no secret of its own.
+Deploy the function with `firebase deploy --only functions:invoiceWebhook,firestore:rules` (the rules add the new collections). It needs no secret of its own. Reversals and credit notes also change the migration, rollback and clean-up functions (`functions/src/sharing.ts`), which carry `creditNotes` and copy payments by their last change: deploy all the functions together.
 
 ### Shared businesses
 
 A business can be a space of its own, so its owner can let a bookkeeper or an accountant into it from their own account (see Members and roles below). The pieces:
 
-- **Data model.** `businesses/{b}` holds the business's settings (`name`, `revenueBasis`, `revenueBasisFrom`, `webhookSecretAt`, `putInBeforeCents`, `takenOutBeforeCents`), whose it is (`ownerUid`, `ownerName`, `ownerNames`), who can open it (`members: {uid: {role, email, name, since, addedBy}}` and `memberUids`), the owner's GST/HST registration copied on (`hst`, `registrationCovers`), its `dismissedPaymentChecks`, and `status` (`migrating`, `active`, `rolledBack`). Under it are the same collections a user has: `accounts`, `transactions`, `imports`, `categories`, `rules`, `receipts`, `invoices`, `invoicePayments`, and `secrets/webhook` (invoice sync, write-only). Roles: `owner` (everything), `editor` ("Bookkeeper": its money, accounts, imports and rules) and `viewer` ("Accountant": reads only); [firestore.rules](firestore.rules) and [storage.rules](storage.rules) enforce them, and only the Cloud Functions change members, owners, status or which space an account is in. The profile says where the user's businesses live: `layout: 2` (spaces), or unset with businesses in `profile.businesses` (**legacy mode**, exactly as before). New users start on layout 2.
+- **Data model.** `businesses/{b}` holds the business's settings (`name`, `revenueBasis`, `revenueBasisFrom`, `webhookSecretAt`, `putInBeforeCents`, `takenOutBeforeCents`), whose it is (`ownerUid`, `ownerName`, `ownerNames`), who can open it (`members: {uid: {role, email, name, since, addedBy}}` and `memberUids`), the owner's GST/HST registration copied on (`hst`, `registrationCovers`), its `dismissedPaymentChecks`, and `status` (`migrating`, `active`, `rolledBack`). Under it are the same collections a user has: `accounts`, `transactions`, `imports`, `categories`, `rules`, `receipts`, `invoices`, `invoicePayments`, `creditNotes`, and `secrets/webhook` (invoice sync, write-only). Roles: `owner` (everything), `editor` ("Bookkeeper": its money, accounts, imports and rules) and `viewer` ("Accountant": reads only); [firestore.rules](firestore.rules) and [storage.rules](storage.rules) enforce them, and only the Cloud Functions change members, owners, status or which space an account is in. The profile says where the user's businesses live: `layout: 2` (spaces), or unset with businesses in `profile.businesses` (**legacy mode**, exactly as before). New users start on layout 2.
 - **In the app** nothing above the store changes: `src/data/merged-store.ts` merges the user's space (`users/{uid}`) with every business space they can open into one `FinanceStore`, stamping each business account with its business's ID, and sends each write to the space the thing is in. A business's copy of a row wins over a personal one with the same ID (the migration's old copies, until cleanup). A transfer linked between spaces says on each side whose the other side is (`transferOwner`), so a member who sees only one side still tells a draw from a move between the business's own accounts. Changing an account's owner moves it, with its transactions, imports and receipts, through the `moveAccount` function.
 - **Functions** (`functions/src/sharing.ts`, `spaces.ts`, `migration-plan.ts`, `mirror.ts`, `mirror-sync.ts`): `mirrorPersonalTransaction`, `mirrorAccountChange` and `syncMirrors` (Mirrors, below), `createBusiness`, `deleteBusiness` (moves its accounts back to the owner, then deletes the space), `moveAccount`, `migrateToSharedBusinesses`, `rollbackSharedBusinesses`, `cleanupLegacyBusinessData`. `invoiceWebhook` sends a business that's `active` in its own space there (`?b=` alone; an old `?u=&b=` URL keeps working, and `u` is ignored), and any other business to its owner's profile as before. `readReceipt` takes a `businessId` for a receipt in a business's space (owner or bookkeeper; the reader list and daily count are still the caller's own).
 

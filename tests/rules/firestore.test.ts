@@ -66,7 +66,7 @@ afterAll(async () => {
 });
 
 describe('owner-only access', () => {
-  const collections = ['transactions', 'accounts', 'categories', 'rules', 'imports', 'receipts', 'receiptLog', 'invoices', 'invoicePayments'];
+  const collections = ['transactions', 'accounts', 'categories', 'rules', 'imports', 'receipts', 'receiptLog', 'invoices', 'invoicePayments', 'creditNotes'];
 
   test.each(collections)('%s: nobody else reads or deletes', async (name) => {
     await seed(path(name, 'a'), { any: 1 });
@@ -567,6 +567,14 @@ describe('receipts', () => {
 });
 
 describe('invoice sync', () => {
+  test('credit notes are read-only', async () => {
+    await seed(path('creditNotes', 'acme:cn1'), { id: 'cn1', businessId: 'acme' });
+    await assertSucceeds(getDoc(doc(db, path('creditNotes', 'acme:cn1'))));
+    await assertFails(setDoc(doc(db, path('creditNotes', 'acme:cn2')), { id: 'cn2', businessId: 'acme' }));
+    await assertFails(updateDoc(doc(db, path('creditNotes', 'acme:cn1')), { status: 'void' }));
+    await assertFails(deleteDoc(doc(db, path('creditNotes', 'acme:cn1'))));
+  });
+
   test('invoices and payments are read-only', async () => {
     await seed(path('invoices', 'acme:1'), { id: '1', businessId: 'acme' });
     await seed(path('invoicePayments', 'acme:p1'), { id: 'p1', businessId: 'acme' });

@@ -57,6 +57,7 @@ beforeEach(async () => {
     await setDoc(doc(admin, `businesses/${B}/accounts/acme-chq`), { name: 'Chequing', type: 'chequing', currency: 'CAD', balanceCents: 0, createdAt: 1 });
     await setDoc(doc(admin, `businesses/${B}/categories/biz-sales`), { name: 'Sales', group: 'business', order: 1 });
     await setDoc(doc(admin, `businesses/${B}/invoices/${B}:inv1`), { id: 'inv1', businessId: B });
+    await setDoc(doc(admin, `businesses/${B}/creditNotes/${B}:cn1`), { id: 'cn1', businessId: B });
     await setDoc(doc(admin, `users/${OWNER}`), { displayName: 'Pat', layout: 2 });
     await setDoc(doc(admin, `users/${OWNER}/transactions/p1`), tx({ accountId: 'chq' }));
     await setDoc(doc(admin, `users/${OWNER}/meta/migration`), { state: 'done', step: 'Done', counts: {}, updatedAt: 1 });
@@ -123,6 +124,7 @@ describe('the business document', () => {
 describe('a business’s space', () => {
   it('is closed to someone who isn’t a member', async () => {
     await assertFails(getDoc(space(STRANGER, 'transactions/t1')));
+    await assertFails(getDoc(space(STRANGER, `creditNotes/${B}:cn1`)));
     await assertFails(getDocs(collection(db(STRANGER), `businesses/${B}/transactions`)));
     await assertFails(setDoc(space(STRANGER, 'transactions/t2'), tx()));
     await assertFails(getDoc(space(STRANGER, 'accounts/acme-chq')));
@@ -132,6 +134,7 @@ describe('a business’s space', () => {
   it('is read-only to an accountant', async () => {
     await assertSucceeds(getDocs(query(collection(db(VIEWER), `businesses/${B}/transactions`), where('date', '>=', '2026-01-01'))));
     await assertSucceeds(getDoc(space(VIEWER, `invoices/${B}:inv1`)));
+    await assertSucceeds(getDoc(space(VIEWER, `creditNotes/${B}:cn1`)));
     await assertSucceeds(getDoc(space(VIEWER, 'categories/biz-sales')));
     await assertFails(setDoc(space(VIEWER, 'transactions/t2'), tx()));
     await assertFails(updateDoc(space(VIEWER, 'transactions/t1'), { categoryId: 'biz-sales' }));
@@ -165,6 +168,8 @@ describe('a business’s space', () => {
     await assertFails(deleteDoc(space(EDITOR, 'categories/biz-sales')));
     await assertFails(setDoc(space(EDITOR, 'secrets/webhook'), { secret: 'a'.repeat(64), createdAt: 1 }));
     await assertFails(setDoc(space(EDITOR, `invoices/${B}:inv2`), { id: 'inv2', businessId: B }));
+    await assertFails(setDoc(space(EDITOR, `creditNotes/${B}:cn2`), { id: 'cn2', businessId: B }));
+    await assertFails(updateDoc(space(EDITOR, `creditNotes/${B}:cn1`), { status: 'void' }));
     await assertFails(deleteDoc(space(EDITOR, 'accounts/acme-chq')));
   });
 

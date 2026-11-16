@@ -475,14 +475,18 @@ service cloud.firestore {
           && request.resource.data.createdAt is int;
       }
 
-      // Invoice sync (Phase 8a). Invoices and the payments recorded on them come only from the invoiceWebhook
-      // function, with admin access: the app reads them and can't write or delete any. Keyed
+      // Invoice sync (Phase 8a). Invoices, the payments recorded on them and credit notes come only from the
+      // invoiceWebhook function, with admin access: the app reads them and can't write or delete any. Keyed
       // `<businessId>:<platform's ID>`, so a deleted business's left behind never block another's.
       match /invoices/{storedId} {
         allow read: if isOwner(uid);
       }
 
       match /invoicePayments/{storedId} {
+        allow read: if isOwner(uid);
+      }
+
+      match /creditNotes/{storedId} {
         allow read: if isOwner(uid);
       }
 
@@ -641,6 +645,10 @@ service cloud.firestore {
       }
 
       match /invoicePayments/{id} {
+        allow read: if canView(b);
+      }
+
+      match /creditNotes/{id} {
         allow read: if canView(b);
       }
 

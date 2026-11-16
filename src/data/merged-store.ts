@@ -2,7 +2,7 @@ import { defaultCategories, OWNER_CATEGORIES } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
 import { isMirror, withoutOwnMirrors } from '@/lib/mirrors';
-import type { Account, Category, DateRange, ImportBatch, Invoice, InvoicePayment, NewTransaction, Role, Rule, Transaction } from '@/lib/types';
+import type { Account, Category, CreditNote, DateRange, ImportBatch, Invoice, InvoicePayment, NewTransaction, Role, Rule, Transaction } from '@/lib/types';
 
 import { PERSONAL, type CrossSpaceWrites, type PersonalStore, type SpaceKey, type SpaceStore } from './space-store';
 import type { FinanceStore, TransactionPatch, Unsubscribe } from './store';
@@ -635,6 +635,10 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
     watchInvoicePayments(cb, onError) {
       if (!invoiceSpaces.length) return emptyWatch(cb);
       return watchEach<InvoicePayment[]>((s, _k, next) => s.watchInvoicePayments(next, onError), (bySpace) => cb([...bySpace.values()].flat()), invoiceSpaces);
+    },
+    watchCreditNotes(cb, onError) {
+      if (!invoiceSpaces.length) return emptyWatch(cb);
+      return watchEach<CreditNote[]>((s, _k, next) => s.watchCreditNotes(next, onError), (bySpace) => cb([...bySpace.values()].flat()), invoiceSpaces);
     },
     invoiceWebhookUrl: (businessId) => storeOf(spaceForBusiness(businessId)).invoiceWebhookUrl(businessId),
     setWebhookSecret: (businessId, secret) => storeOf(spaceForBusiness(businessId)).setWebhookSecret(businessId, secret),

@@ -1,6 +1,6 @@
 import { summarizeBusiness } from './business-summary';
 import { hstPeriods, hstReturn, hstRows, type HstPeriod, type HstRows, type ReceiptTaxes } from './hst';
-import type { Account, Business, Category, HstRegistration, Invoice, InvoicePayment, Transaction } from './types';
+import type { Account, Business, Category, CreditNote, HstRegistration, Invoice, InvoicePayment, Transaction } from './types';
 
 /**
  * What to keep aside for tax on the businesses' money as of today, the person's across all of them (a sole
@@ -154,7 +154,7 @@ export function taxReserve(input: {
  * business and, while registered, the year's hstRows. `known` is one year's hstRows worked out already (the
  * year the Business tab shows), so they aren't worked out twice. `invoices` are the synced ones, for a
  * business on the 'invoices' basis: its revenue and HST collected come from them, and `payments` say which
- * invoice a deposit pays. Each year also has the deposits held out as unconfirmed invoice payments, all
+ * invoice a deposit pays, and `creditNotes` come off them on their own dates. Each year also has the deposits held out as unconfirmed invoice payments, all
  * businesses together.
  */
 export function taxReserveYears(input: {
@@ -167,18 +167,22 @@ export function taxReserveYears(input: {
   receipts: ReceiptTaxes;
   invoices?: Invoice[];
   payments?: InvoicePayment[];
+  creditNotes?: CreditNote[];
   known?: { year: string; hst: HstRows } | null;
 }): { year: string; netIncomeCents: number[]; hst: HstRows | null; unconfirmed: { count: number; cents: number } }[] {
   const { parts, categories, accountsById, businesses, registration, receipts, known } = input;
   const invoices = input.invoices ?? [];
   const payments = input.payments ?? [];
+  const creditNotes = input.creditNotes ?? [];
   return input.years.map((year) => {
     const hst = !registration?.registered
       ? null
       : known?.year === year
         ? known.hst
-        : hstRows(parts, categories, accountsById, businesses, registration, year, receipts, invoices, payments);
-    const summaries = businesses.map((b) => summarizeBusiness(parts, categories, accountsById, businesses, b.id, year, { hst: hst ?? undefined, invoices, payments }));
+        : hstRows(parts, categories, accountsById, businesses, registration, year, receipts, invoices, payments, creditNotes);
+    const summaries = businesses.map((b) =>
+      summarizeBusiness(parts, categories, accountsById, businesses, b.id, year, { hst: hst ?? undefined, invoices, payments, creditNotes })
+    );
     const unconfirmed = summaries.reduce((u, s) => ({ count: u.count + s.unconfirmed.count, cents: u.cents + s.unconfirmed.cents }), { count: 0, cents: 0 });
     return { year, netIncomeCents: summaries.map((s) => s.netIncomeCents), hst, unconfirmed };
   });
