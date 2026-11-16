@@ -446,7 +446,7 @@ function InvoiceLine({ balance: { invoice, balanceCents } }: { balance: InvoiceB
   );
 }
 
-function InvoiceRow({ balance: { invoice, paidCents, balanceCents } }: { balance: InvoiceBalance }) {
+function InvoiceRow({ balance: { invoice, paidCents, creditedCents, balanceCents } }: { balance: InvoiceBalance }) {
   const status = STATUS_LABELS[invoice.status];
   const money = (cents: number) => formatMoney(cents, { currency: invoice.currency });
   return (
@@ -466,6 +466,7 @@ function InvoiceRow({ balance: { invoice, paidCents, balanceCents } }: { balance
       <View style={styles.amounts}>
         <Amount label="Total" value={money(invoice.totalCents)} />
         <Amount label="Paid" value={money(paidCents)} />
+        {creditedCents ? <Amount label="Credited" value={money(creditedCents)} /> : null}
         <Amount label="Owing" value={money(balanceCents)} strong={balanceCents > 0} />
       </View>
     </View>

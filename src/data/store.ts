@@ -1,7 +1,7 @@
 import type { ReceiptTaxes } from '@/lib/hst';
 import type { NewReceiptLogEntry, ReceiptLogEntry } from '@/lib/receipt-log';
 import type { ReceiptResult, SavedReceipt } from '@/lib/receipts';
-import type { Account, BusinessDoc, Category, DateRange, ImportBatch, Invite, Invoice, InvoicePayment, NewImportBatch, NewTransaction, Profile, Role, Rule, RuleSide, Transaction } from '@/lib/types';
+import type { Account, BusinessDoc, Category, CreditNote, DateRange, ImportBatch, Invite, Invoice, InvoicePayment, NewImportBatch, NewTransaction, Profile, Role, Rule, RuleSide, Transaction } from '@/lib/types';
 
 import type { CrossSpaceWrites, PersonalStore, SpaceStore } from './space-store';
 
@@ -130,11 +130,13 @@ export interface FinanceStore {
   receiptUrl(receiptId: string): Promise<string | null>;
 
   /**
-   * Every business's invoices and the payments recorded on them, as the invoicing platform sent them (only the
-   * invoiceWebhook function writes them; the app reads). Empty if watching fails (onError then runs), and in the demo.
+   * Every business's invoices, the payments recorded on them and the credit notes against them, as the invoicing
+   * platform sent them (only the invoiceWebhook function writes them; the app reads). A payment the platform reversed
+   * and a void credit note are left out. Empty if watching fails (onError then runs), and in the demo.
    */
   watchInvoices(cb: (invoices: Invoice[]) => void, onError?: () => void): Unsubscribe;
   watchInvoicePayments(cb: (payments: InvoicePayment[]) => void, onError?: () => void): Unsubscribe;
+  watchCreditNotes(cb: (creditNotes: CreditNote[]) => void, onError?: () => void): Unsubscribe;
   /** Where the invoicing platform posts a business's invoices and payments; null where sync isn't available (the demo). */
   invoiceWebhookUrl(businessId: string): string | null;
   /**

@@ -39,7 +39,7 @@ import { MAX_DISMISSED_CAPITAL_CHECKS, type Transaction } from '@/lib/types';
 import { yearEndCsv } from '@/lib/year-end';
 
 /** No business counts revenue from invoices: nothing to wait for. */
-const NO_INVOICES: InvoiceData = { invoices: [], payments: [], failed: false };
+const NO_INVOICES: InvoiceData = { invoices: [], payments: [], creditNotes: [], failed: false };
 
 /**
  * A business's year on the lines of the CRA's T2125: revenue, expenses, net income, on the business's
@@ -98,6 +98,7 @@ export default function BusinessScreen() {
   const invoiceSet = anyOnInvoices ? invoiceData : NO_INVOICES;
   const invoices = invoiceSet?.invoices ?? null;
   const payments = invoiceSet?.payments ?? NO_INVOICES.payments;
+  const creditNotes = invoiceSet?.creditNotes ?? NO_INVOICES.creditNotes;
   const [refiling, setRefiling] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const dismissedCapital = profile?.dismissedCapitalChecks;
@@ -107,21 +108,33 @@ export default function BusinessScreen() {
   // While registered, every business's GST/HST from the day registration took effect: one return, and
   // taken out of each business's T2125 amounts.
   const hst = useMemo(
-    () => (registered && parts && receipts && invoices ? hstRows(parts, registrantCategories, accountsById, registrant, registration, year, receipts, invoices, payments) : null),
-    [registered, registration, parts, receipts, invoices, payments, registrantCategories, accountsById, registrant, year]
+    () =>
+      registered && parts && receipts && invoices
+        ? hstRows(parts, registrantCategories, accountsById, registrant, registration, year, receipts, invoices, payments, creditNotes)
+        : null,
+    [registered, registration, parts, receipts, invoices, payments, creditNotes, registrantCategories, accountsById, registrant, year]
   );
   // Its own space's category definitions (shared businesses), then the personal ones.
   const businessCategories = useMemo(() => (business ? categoriesOf(business.id) : categories), [business, categoriesOf, categories]);
   const summary = useMemo(
     () =>
       business && parts && invoices && (!registered || hst)
-        ? summarizeBusiness(parts, businessCategories, accountsById, businesses, business.id, year, { hst: hst ?? undefined, invoices, payments, dismissedCapitalChecks: dismissedCapital })
+        ? summarizeBusiness(parts, businessCategories, accountsById, businesses, business.id, year, {
+            hst: hst ?? undefined,
+            invoices,
+            payments,
+            creditNotes,
+            dismissedCapitalChecks: dismissedCapital,
+          })
         : null,
-    [business, registered, parts, hst, invoices, payments, businessCategories, accountsById, businesses, year, dismissedCapital]
+    [business, registered, parts, hst, invoices, payments, creditNotes, businessCategories, accountsById, businesses, year, dismissedCapital]
   );
   const supplier = useMemo(
-    () => (!registered && parts && invoices ? smallSupplier(parts, registrantCategories, accountsById, registrant, registration, year, todayISO(), invoices, payments) : null),
-    [registered, registration, parts, invoices, payments, registrantCategories, accountsById, registrant, year]
+    () =>
+      !registered && parts && invoices
+        ? smallSupplier(parts, registrantCategories, accountsById, registrant, registration, year, todayISO(), invoices, payments, creditNotes)
+        : null,
+    [registered, registration, parts, invoices, payments, creditNotes, registrantCategories, accountsById, registrant, year]
   );
 
   // The set-aside is the person's, across every business. The tax savings account picked in Settings
@@ -156,10 +169,11 @@ export default function BusinessScreen() {
       receipts: reserveReceipts ?? new Map(),
       invoices,
       payments,
+      creditNotes,
       known: hst ? { year, hst } : null,
     });
     return taxReserve({ years, registration: ownRegistration, businesses: owned, today, percent, savingsCents });
-  }, [own, owned, reserveParts, invoices, payments, reserveReceipts, hst, ownRegistration, registrantCategories, accountsById, year, reserveYears, today, percent, savingsCents]);
+  }, [own, owned, reserveParts, invoices, payments, creditNotes, reserveReceipts, hst, ownRegistration, registrantCategories, accountsById, year, reserveYears, today, percent, savingsCents]);
   // The cash in the owner's businesses less the tax the set-aside keeps for them, once the balances have loaded.
   const safe = useMemo(() => {
     if (!reserve || !balances) return null;
@@ -199,6 +213,7 @@ export default function BusinessScreen() {
             receipts,
             invoices,
             payments,
+            creditNotes,
             receiptLog: own && receiptLog.entries ? { entries: receiptLog.entries, categories: receiptLog.categories } : undefined,
             dismissedCapitalChecks: dismissedCapital,
             owners: new Map(registrant.map((b) => [b.id, ownerOf(b)])),
@@ -324,7 +339,11 @@ export default function BusinessScreen() {
           </Grid>
           <ThemedText type="small" themeColor="textSecondary">
             {onInvoices
-              ? `Revenue from invoices: each counts on its date${summary.invoices ? ` (${summary.invoices.list.length} in ${year})` : ''}, and deposits matched to them aren’t counted again${year === switchYear ? ` (one paying an invoice dated before ${year} still counts, as ${Number(year) - 1} was on the cash basis)` : ''}. Expenses and other income count on the day the money moved.`
+              ? `Revenue from invoices: each counts on its date${summary.invoices ? ` (${summary.invoices.list.length} in ${year})` : ''}${
+                  summary.invoices?.credits.list.length
+                    ? `, and each credit note comes off on its own date (${summary.invoices.credits.list.length} in ${year}, ${money(summary.invoices.credits.revenueCents)} off revenue)`
+                    : ''
+                }, and deposits matched to them aren’t counted again${year === switchYear ? ` (one paying an invoice dated before ${year} still counts, as ${Number(year) - 1} was on the cash basis)` : ''}. Expenses and other income count on the day the money moved.`
               : `Cash basis: money counted on the day it moved${switchYear ? ` (revenue counts from invoices from ${switchYear} on)` : ''}.`}{' '}
             {registered
               ? `Amounts leave out the GST/HST collected and the ITCs claimed${registration?.registeredFrom ? ` from ${formatDay(registration.registeredFrom)}, ${registration.registeredFrom.slice(0, 4)}` : ''}${registration?.method === 'quick' ? ' (Quick Method: sales count with their HST, less what’s remitted)' : ''}.`
@@ -338,6 +357,7 @@ export default function BusinessScreen() {
           summary.otherCurrencies.length ||
           summary.unmatchedSales.count ||
           summary.unconfirmed.count ||
+          summary.salesRefunds.count ||
           summary.capitalChecks.length ||
           capitalAnswer ||
           summary.invoices?.otherCurrencies.length ? (
@@ -369,6 +389,13 @@ export default function BusinessScreen() {
                   </ThemedText>
                   <Button size="sm" label="Open invoices" onPress={() => router.navigate({ pathname: '/invoices', params: { b: business.id } })} />
                 </View>
+              ) : null}
+              {summary.salesRefunds.count ? (
+                <ThemedText type="small" tabular>
+                  Money out on Sales: {summary.salesRefunds.count}, {money(summary.salesRefunds.cents)}. {summary.salesRefunds.count === 1 ? 'It comes' : 'They come'} off
+                  revenue as {summary.salesRefunds.count === 1 ? 'it goes' : 'they go'} out. If one is money back for a credit note, the credit note has already taken it
+                  off, so it’s counted twice: check with your accountant how to file it.
+                </ThemedText>
               ) : null}
               {summary.capitalChecks.length ? (
                 <View style={{ gap: Spacing.two }}>

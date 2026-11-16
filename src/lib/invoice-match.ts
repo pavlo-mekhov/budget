@@ -3,7 +3,7 @@ import { eTransferName, normalizePattern } from './categorize';
 import { addDays } from './dates';
 import { totalsByCurrency, type CurrencyTotals } from './money';
 import { isSplit } from './splits';
-import type { Account, AccountType, Business, Category, Currency, Invoice, InvoicePayment, PaymentMethod, Transaction } from './types';
+import type { Account, AccountType, Business, Category, CreditNote, Currency, Invoice, InvoicePayment, PaymentMethod, Transaction } from './types';
 
 /**
  * Invoices and the payments recorded on them in the user's invoicing platform, checked against the bank's
@@ -59,7 +59,9 @@ export interface InvoiceBalance {
   payments: InvoicePayment[];
   /** What the payments recorded on it add up to. */
   paidCents: number;
-  /** What's still owed: none on a paid or void invoice. */
+  /** What its issued credit notes take off it, tax included. */
+  creditedCents: number;
+  /** What's still owed, its total less what's paid and credited: none on a paid or void invoice. */
   balanceCents: number;
 }
 
@@ -124,6 +126,8 @@ export interface InvoiceMatchInput {
   businessId: string;
   invoices: Invoice[];
   payments: InvoicePayment[];
+  /** The credit notes on them: what they take off an invoice isn't owed, so no deposit pays it. */
+  creditNotes?: CreditNote[];
   /** Whole rows (not split parts), covering the payments' days. */
   transactions: Transaction[];
   /** An account's type says which statements cover a payment's days (reviewInvoices): unset, none it holds do. */
@@ -138,8 +142,11 @@ export interface InvoiceReviewInput extends InvoiceMatchInput {
   today: string;
 }
 
-/** Each invoice with what's been paid on it and what's owed, newest first. A payment is on its own business's invoice. */
-export function invoiceBalances(invoices: Invoice[], payments: InvoicePayment[]): InvoiceBalance[] {
+/**
+ * Each invoice with what's been paid on it, what's been credited (its issued credit notes) and what's owed, newest
+ * first. A payment or credit note is on its own business's invoice.
+ */
+export function invoiceBalances(invoices: Invoice[], payments: InvoicePayment[], creditNotes: CreditNote[] = []): InvoiceBalance[] {
   // IDs are the platform's, so two businesses can share one: joined on both (neither has a newline).
   const key = (businessId: string, id: string) => `${businessId}\n${id}`;
   const byInvoice = new Map<string, InvoicePayment[]>();
@@ -149,12 +156,19 @@ export function invoiceBalances(invoices: Invoice[], payments: InvoicePayment[])
     if (list) list.push(p);
     else byInvoice.set(k, [p]);
   }
+  const credited = new Map<string, number>();
+  for (const c of creditNotes) {
+    if (c.status === 'void') continue;
+    const k = key(c.businessId, c.invoiceId);
+    credited.set(k, (credited.get(k) ?? 0) + c.totalCents);
+  }
   return invoices
     .map((invoice) => {
       const paid = byInvoice.get(key(invoice.businessId, invoice.id)) ?? [];
       const paidCents = paid.reduce((s, p) => s + p.amountCents, 0);
+      const creditedCents = credited.get(key(invoice.businessId, invoice.id)) ?? 0;
       const closed = invoice.status === 'paid' || invoice.status === 'void';
-      return { invoice, payments: paid, paidCents, balanceCents: closed ? 0 : Math.max(0, invoice.totalCents - paidCents) };
+      return { invoice, payments: paid, paidCents, creditedCents, balanceCents: closed ? 0 : Math.max(0, invoice.totalCents - paidCents - creditedCents) };
     })
     .sort((a, b) => b.invoice.issueDate.localeCompare(a.invoice.issueDate) || b.invoice.number.localeCompare(a.invoice.number, undefined, { numeric: true }));
 }
@@ -284,7 +298,7 @@ function matchDeposits(input: InvoiceMatchInput) {
   const invoicesById = new Map(invoices.map((i) => [i.id, i]));
   const payments = input.payments.filter((p) => p.businessId === businessId);
   const paymentsById = new Map(payments.map((p) => [p.id, p]));
-  const balances = invoiceBalances(invoices, payments);
+  const balances = invoiceBalances(invoices, payments, input.creditNotes);
   const owned = input.transactions.filter((t) => businessOf(t, accountsById, businesses) === businessId);
   const currencyOf = (t: Transaction): Currency | undefined => accountsById.get(t.accountId)?.currency;
   // A payment is in its invoice's currency; one whose invoice hasn't arrived yet is taken to be in CAD.

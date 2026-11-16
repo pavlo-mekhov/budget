@@ -5,6 +5,8 @@ import { rowCurrency } from './mirrors';
 import { paidPersonally, type OwnerOf, type PaidPersonally } from './owner-money';
 import { categoryColumns, categoryLabeler, summarize, type ReceiptLogCategory, type ReceiptLogEntry } from './receipt-log';
 import {
+  creditNoteRowId,
+  creditNotesIn,
   invoiceBasis,
   invoiceBasisIds,
   invoiceRowId,
@@ -12,15 +14,17 @@ import {
   isInvoicePayment,
   isUnconfirmedPayment,
   withUnconfirmedPayments,
+  type CreditNoteSkip,
   type InvoiceBasis,
 } from './revenue-basis';
 import { partOf, rowIdOf } from './splits';
-import type { Account, Business, Category, HstRegistration, Invoice, InvoicePayment, Transaction } from './types';
+import type { Account, Business, Category, CreditNote, HstRegistration, Invoice, InvoicePayment, Transaction } from './types';
 
 /**
  * The year-end pack: one CSV for the accountant with the year's T2125 summary for each business, the
  * GST/HST return (and its quarters for a quarterly filer), the expenses with no receipt read, the rows
- * still to file or check, the invoices of any business counting revenue from them, and every business transaction.
+ * still to file or check, the invoices of any business counting revenue from them (and their credit notes), and every
+ * business transaction.
  * One file with sections rather than several: a browser
  * may block a page downloading several files in a row, and one file is one thing to send. Each section
  * starts with its title on a row of its own and its column names on the next, with a blank row between.
@@ -90,6 +94,8 @@ export interface YearEndInput {
   invoices?: Invoice[];
   /** The payments recorded on them: which invoice a matched deposit pays. */
   payments?: InvoicePayment[];
+  /** The credit notes on them: off revenue and GST/HST collected on their own dates. */
+  creditNotes?: CreditNote[];
   /** The receipt log (Receipts screen): paper receipts tallied by year and category, with no bank row behind them. */
   receiptLog?: { entries: ReceiptLogEntry[]; categories: ReceiptLogCategory[] };
   /** Rows the user said are expenses, not capital (Profile.dismissedCapitalChecks): not asked about again. */
@@ -115,25 +121,30 @@ interface Built {
   basis: InvoiceBasis;
   /** The rows (and parts) asked about as "Capital or expense?" (BusinessSummary.capitalChecks), by ID. */
   capitalChecks: Set<string>;
+  /** Money out on the sales line of a business with credit notes (BusinessSummary.salesRefunds), by ID. */
+  salesRefunds: Set<string>;
 }
 
 function build(input: YearEndInput): Built {
   const { year, businesses, parts, categories, accountsById, registration, receipts } = input;
   const invoices = input.invoices ?? [];
   const payments = input.payments ?? [];
-  const basis = withUnconfirmedPayments(invoiceBasis(businesses, invoices, payments), { transactions: parts, categories, accountsById, businesses, invoices, payments });
-  const hst = registration?.registered ? hstRows(parts, categories, accountsById, businesses, registration, year, receipts, invoices, payments) : null;
+  const creditNotes = input.creditNotes ?? [];
+  const basis = withUnconfirmedPayments(invoiceBasis(businesses, invoices, payments), { transactions: parts, categories, accountsById, businesses, invoices, payments, creditNotes });
+  const hst = registration?.registered ? hstRows(parts, categories, accountsById, businesses, registration, year, receipts, invoices, payments, creditNotes) : null;
   const summaries = businesses.map((business) => ({
     business,
     summary: summarizeBusiness(parts, categories, accountsById, businesses, business.id, year, {
       hst: hst ?? undefined,
       invoices,
       payments,
+      creditNotes,
       dismissedCapitalChecks: input.dismissedCapitalChecks,
     }),
     personal: ((who) => (who ? paidPersonally(parts, categories, accountsById, businesses, business.id, who, year) : null))(input.owners?.get(business.id)),
   }));
   const capitalChecks = new Set(summaries.flatMap((s) => s.summary.capitalChecks.map((t) => t.id)));
+  const salesRefunds = new Set(summaries.flatMap((s) => s.summary.salesRefunds.list.map((t) => t.id)));
   const order = new Map(businesses.map((b, i) => [b.id, i]));
   const rows = parts
     .flatMap((t) => {
@@ -146,7 +157,7 @@ function build(input: YearEndInput): Built {
     const part = partOf(p.id);
     if (part) partCounts.set(part.rowId, (partCounts.get(part.rowId) ?? 0) + 1);
   }
-  return { input, hst, summaries, categoriesById: new Map(categories.map((c) => [c.id, c])), rows, partCounts, onInvoices: invoiceBasisIds(basis, year), basis, capitalChecks };
+  return { input, hst, summaries, categoriesById: new Map(categories.map((c) => [c.id, c])), rows, partCounts, onInvoices: invoiceBasisIds(basis, year), basis, capitalChecks, salesRefunds };
 }
 
 /** All the businesses' sales deposits held out as maybe paying invoices, not confirmed yet (BusinessSummary.unconfirmed). */
@@ -302,6 +313,11 @@ function hstSection(b: Built): Field[][] {
         );
       }
       for (const c of r.otherCurrencies) notes.push(`${c.count} rows in ${c.currency} accounts are not counted: no currency conversion yet.`);
+      if (r.creditNotes) {
+        notes.push(
+          `${r.creditNotes} credit note${r.creditNotes === 1 ? '' : 's'} take${r.creditNotes === 1 ? 's' : ''} $${csvMoney(r.creditNotesTaxCents)} of tax off line 103 (and ${r.creditNotes === 1 ? 'its' : 'their'} amount off line 101), in the period of ${r.creditNotes === 1 ? 'its' : 'their'} own date, not ${r.creditNotes === 1 ? 'its invoice’s' : 'their invoices’'} (see Credit notes).`
+        );
+      }
       for (const c of r.otherCurrencyInvoices) {
         notes.push(`${c.count} invoice${c.count === 1 ? '' : 's'} in ${c.currency} ${c.count === 1 ? 'is' : 'are'} not counted: no currency conversion yet.`);
       }
@@ -373,6 +389,9 @@ function attentionSection(b: Built): Field[][] {
     else if (category.group !== 'business') reason = `On a personal category (${category.name}): re-file it on a business one`;
     else if (!category.t2125) reason = `Business category with no T2125 line (${category.name})`;
     else if (maybePaysInvoice(b, t, businessId)) reason = 'Deposit not matched to an invoice: may pay one, so not counted; confirm it on the Invoices screen';
+    else if (b.salesRefunds.has(t.id)) {
+      reason = 'Money out on Sales, counted off revenue: if it is money back for a credit note, the note already took it off (see Credit notes), so it is counted twice';
+    }
     else if (b.capitalChecks.has(t.id)) {
       reason = `Capital or expense? Counted as an expense on ${category.name}; something that lasts more than a year (a computer, furniture) is capital, claimed as CCA. Mark it on the Business tab`;
     }
@@ -414,6 +433,48 @@ function invoicesSection(b: Built): Field[][] {
   }
   if (rows.length === 2) rows.push(['No business counts revenue from invoices: every one is on the cash basis.']);
   return rows;
+}
+
+const CREDIT_NOTE_SKIPS: Record<CreditNoteSkip, string> = {
+  'other-currency': 'Not counted: in another currency, no currency conversion yet',
+  'invoice-void': 'Not counted: its invoice is void',
+  'invoice-before-basis': 'Not counted: its invoice is from before revenue counted from invoices (cash basis then)',
+  'invoice-missing': 'Not counted: its invoice is not synced',
+};
+
+/**
+ * The credit notes dated in the year on the invoices of each business counting revenue from them: what each takes
+ * off, in the period of its own date, or why it doesn't. Left out when there are none.
+ */
+function creditNotesSection(b: Built): Field[][] {
+  const { year, registration } = b.input;
+  const rows: Field[][] = [
+    ['Credit notes: off revenue and GST/HST collected on their own date, not their invoice’s'],
+    ['Business', 'Number', 'Invoice', 'Client', 'Date', 'Currency', 'Subtotal', 'Tax', 'Total', 'Counted'],
+  ];
+  for (const business of b.input.businesses) {
+    const from = b.basis.from.get(business.id);
+    if (!b.onInvoices.has(business.id) || !from) continue;
+    const invoices = b.input.invoices ?? [];
+    const found = creditNotesIn(b.input.creditNotes ?? [], invoices, business.id, `${year}-01-01`, `${year}-12-31`, from);
+    const why = new Map(found.notCounted.map((x) => [x.note, x.why]));
+    const all = [...found.counted.map((x) => x.note), ...found.notCounted.map((x) => x.note)].sort(
+      (x, y) => x.issueDate.localeCompare(y.issueDate) || x.number.localeCompare(y.number, undefined, { numeric: true })
+    );
+    for (const c of all) {
+      const skip = why.get(c);
+      const how = skip
+        ? CREDIT_NOTE_SKIPS[skip]
+        : b.hst?.byId.has(creditNoteRowId(c))
+          ? registration?.method === 'quick'
+            ? 'Off revenue (with HST, less the Quick Method remittance)'
+            : 'Off revenue (subtotal) and GST/HST collected (tax)'
+          : 'Off revenue (total: not registered on its date or its invoice’s)';
+      const invoice = invoices.find((i) => i.businessId === business.id && i.id === c.invoiceId);
+      rows.push([business.name, c.number, invoice?.number ?? '', c.client.name, c.issueDate, c.currency, money(c.subtotalCents), money(c.taxCents), money(c.totalCents), how]);
+    }
+  }
+  return rows.length === 2 ? [] : rows;
 }
 
 /** (c) Every business row in the year, a split row's parts each on their own. */
@@ -503,6 +564,7 @@ export function yearEndCsv(input: YearEndInput): string {
     receiptLogSection(b),
     attentionSection(b),
     invoicesSection(b),
+    creditNotesSection(b),
     transactionsSection(b),
   ].filter((s) => s.length > 0);
   return toCsv(sections.flatMap((s, i) => (i > 0 ? [[], ...s] : s)));

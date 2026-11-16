@@ -3,9 +3,19 @@ import { matchesPattern } from './categorize';
 import { BUSINESS_CATEGORIES, FOREIGN_SOFTWARE_KEYWORDS } from './defaults';
 import { rowCurrency } from './mirrors';
 import type { ReceiptResult } from './receipts';
-import { invoiceBasis, invoiceBasisIds, invoiceRowId, invoicesIn, isInvoicePayment, isUnconfirmedPayment, withUnconfirmedPayments } from './revenue-basis';
+import {
+  creditNoteRowId,
+  creditNotesIn,
+  invoiceBasis,
+  invoiceBasisIds,
+  invoiceRowId,
+  invoicesIn,
+  isInvoicePayment,
+  isUnconfirmedPayment,
+  withUnconfirmedPayments,
+} from './revenue-basis';
 import { partOf } from './splits';
-import type { Account, Business, Category, Currency, HstRegistration, HstTreatment, Invoice, InvoicePayment, Transaction } from './types';
+import type { Account, Business, Category, CreditNote, Currency, HstRegistration, HstTreatment, Invoice, InvoicePayment, Transaction } from './types';
 
 /**
  * GST/HST for a sole proprietor in Ontario. Registration is the person's, not a business's, so all of the
@@ -150,15 +160,19 @@ export interface RowHst {
   /**
    * Where the tax came from: on a taxable purchase, the receipt read for this row, 13/113 of the amount, or
    * none for software billed from abroad with no receipt ('foreign', isForeignSoftware); on a sale, the
-   * invoice's own tax ('invoice', an 'invoices' business's invoice). A sale deposit's: null.
+   * invoice's own tax ('invoice', an 'invoices' business's invoice), or a credit note's, taken off ('credit-note':
+   * a sale with its gross and tax negative, on the note's date). A sale deposit's: null.
    */
-  taxFrom: 'receipt' | 'estimate' | 'foreign' | 'invoice' | null;
+  taxFrom: 'receipt' | 'estimate' | 'foreign' | 'invoice' | 'credit-note' | null;
   /** What comes off the T2125 amount: the HST collected (Quick Method: the remittance less the credit), or the ITC. */
   offT2125Cents: number;
 }
 
 export interface HstRows {
-  /** Every business's rows, and the 'invoices' businesses' invoices (by invoiceRowId), in date order (then by ID). */
+  /**
+   * Every business's rows, and the 'invoices' businesses' invoices (by invoiceRowId) and credit notes (by
+   * creditNoteRowId), in date order (then by ID).
+   */
   rows: RowHst[];
   byId: Map<string, RowHst>;
   /** The businesses' rows while registered, in non-CAD accounts: left out, as there's no FX conversion yet. */
@@ -184,6 +198,11 @@ export interface HstRows {
  * invoice). Its deposits that pay those invoices are left out altogether (isInvoicePayment, with `payments`
  * saying which invoice each pays); its other deposits count as above, except a sales deposit that may pay
  * one of them and isn't confirmed yet (withUnconfirmedPayments), which is left out and listed in `unconfirmed`.
+ *
+ * Its `creditNotes` against those invoices (creditNotesIn) take their tax off in the period of their own issue
+ * date, not the invoice's: a sale of minus their total with minus their tax. Only while registered on both the
+ * note's date and its invoice's: an invoice issued before registration counted no HST, so its note takes none off
+ * (summarizeBusiness takes it off revenue at its total instead, as the invoice was counted).
  */
 export function hstRows(
   transactions: Transaction[],
@@ -194,13 +213,14 @@ export function hstRows(
   year: string,
   receipts: ReceiptTaxes = new Map(),
   invoices: Invoice[] = [],
-  payments: InvoicePayment[] = []
+  payments: InvoicePayment[] = [],
+  creditNotes: CreditNote[] = []
 ): HstRows {
   const categoriesById = new Map(categories.map((c) => [c.id, c]));
   const quick = registration?.method === 'quick';
   const quickPermille = QUICK_RATE_PERMILLE[registration?.quickRate ?? 'services'];
   const receiptsOnly = registration?.itcSource === 'receipts';
-  const basis = withUnconfirmedPayments(invoiceBasis(businesses, invoices, payments), { transactions, categories, accountsById, businesses, invoices, payments });
+  const basis = withUnconfirmedPayments(invoiceBasis(businesses, invoices, payments), { transactions, categories, accountsById, businesses, invoices, payments, creditNotes });
   const onInvoices = invoiceBasisIds(basis, year);
   const rows: RowHst[] = [];
   const result: HstRows = { rows, byId: new Map(), otherCurrencies: [], otherCurrencyInvoices: [], unfiled: [], unconfirmed: [] };
@@ -295,6 +315,26 @@ export function hstRows(
       if (i.businessId !== businessId || i.status === 'void' || i.currency === 'CAD' || i.issueDate.slice(0, 4) !== year || !registeredOn(registration, i.issueDate)) continue;
       result.otherCurrencyInvoices.push({ id: invoiceRowId(i), date: i.issueDate, businessId, currency: i.currency, totalCents: i.totalCents });
     }
+    const notes = creditNotesIn(creditNotes, invoices, businessId, `${year}-01-01`, `${year}-12-31`, basis.from.get(businessId)!);
+    for (const { note, invoice } of notes.counted) {
+      if (!registeredOn(registration, note.issueDate) || !registeredOn(registration, invoice.issueDate)) continue;
+      const treatment: HstTreatment = note.taxCents > 0 ? 'taxable' : 'zero-rated';
+      rows.push({
+        id: creditNoteRowId(note),
+        date: note.issueDate,
+        businessId,
+        kind: 'sale',
+        treatment,
+        grossCents: -note.totalCents,
+        taxCents: -note.taxCents || 0,
+        itcCents: 0,
+        itcNotClaimedCents: 0,
+        quickCents: quick && treatment === 'taxable' ? share(-note.totalCents, quickPermille, 1000) : 0,
+        quickCreditCents: 0,
+        taxFrom: 'credit-note',
+        offT2125Cents: 0,
+      });
+    }
   }
 
   rows.sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
@@ -344,6 +384,9 @@ export interface HstLines {
   foreignSoftware: number;
   /** Sales from invoices (an 'invoices' business's), whose tax is the invoice's own. */
   invoices: number;
+  /** Credit notes on those invoices dated in the period, and the tax they take off (positive): lines 101 and 103 have them already. */
+  creditNotes: number;
+  creditNotesTaxCents: number;
 }
 
 export interface HstReturn extends HstLines {
@@ -376,6 +419,8 @@ const noLines = (): HstLines => ({
   itcNotClaimedCents: 0,
   foreignSoftware: 0,
   invoices: 0,
+  creditNotes: 0,
+  creditNotesTaxCents: 0,
 });
 
 function addRow(lines: HstLines, row: RowHst, quick: boolean) {
@@ -384,6 +429,10 @@ function addRow(lines: HstLines, row: RowHst, quick: boolean) {
     lines.collectedCents += quick ? row.quickCents : row.taxCents;
     lines.quickCreditCents += row.quickCreditCents;
     if (row.taxFrom === 'invoice') lines.invoices++;
+    else if (row.taxFrom === 'credit-note') {
+      lines.creditNotes++;
+      lines.creditNotesTaxCents -= row.taxCents;
+    }
   } else {
     lines.line106Cents += row.itcCents;
     // Quick Method: only capital purchases' tax is claimed, so only theirs matters.
@@ -470,7 +519,8 @@ export interface SmallSupplier {
  * `invoices` instead (not void, in CAD; their totals, as no HST is charged before registering), on their
  * issue dates, and not the deposits that pay them (`payments` say which invoice a deposit pays) or may pay
  * them, not confirmed yet (withUnconfirmedPayments): in the quarters from its switch on, as a run of four can
- * start before it, where its deposits count.
+ * start before it, where its deposits count. Its `creditNotes` on those invoices come off in the quarter of their
+ * own date, as their invoice was counted (at the subtotal while registered on both days, else the total).
  */
 export function smallSupplier(
   transactions: Transaction[],
@@ -481,7 +531,8 @@ export function smallSupplier(
   year: string,
   today: string,
   invoices: Invoice[] = [],
-  payments: InvoicePayment[] = []
+  payments: InvoicePayment[] = [],
+  creditNotes: CreditNote[] = []
 ): SmallSupplier {
   const categoriesById = new Map(categories.map((c) => [c.id, c]));
   const last = today.slice(0, 4) === year ? quarterOf(today) : `${year}-Q4`;
@@ -493,7 +544,7 @@ export function smallSupplier(
     }
   }
   const totals = new Map(keys.map((k) => [k, 0]));
-  const basis = withUnconfirmedPayments(invoiceBasis(businesses, invoices, payments), { transactions, categories, accountsById, businesses, invoices, payments });
+  const basis = withUnconfirmedPayments(invoiceBasis(businesses, invoices, payments), { transactions, categories, accountsById, businesses, invoices, payments, creditNotes });
   const onInvoices = invoiceBasisIds(basis, year);
 
   for (const t of transactions) {
@@ -515,6 +566,12 @@ export function smallSupplier(
       if (!totals.has(quarter)) continue;
       // Without any HST charged: an invoice issued while registered counts at its subtotal.
       totals.set(quarter, totals.get(quarter)! + (registeredOn(registration, i.issueDate) ? i.subtotalCents : i.totalCents));
+    }
+    for (const { note, invoice } of creditNotesIn(creditNotes, invoices, businessId, from, `${year}-12-31`, basis.from.get(businessId)!).counted) {
+      const quarter = quarterOf(note.issueDate);
+      if (!totals.has(quarter)) continue;
+      const taxed = registeredOn(registration, note.issueDate) && registeredOn(registration, invoice.issueDate);
+      totals.set(quarter, totals.get(quarter)! - (taxed ? note.subtotalCents : note.totalCents));
     }
   }
 

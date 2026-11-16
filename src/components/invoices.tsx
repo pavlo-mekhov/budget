@@ -240,7 +240,7 @@ export function InvoicesSummaryCard({
 }) {
   const { mode } = useAuth();
   const data = useInvoiceData();
-  const balances = data ? invoiceBalances(data.invoices.filter((i) => i.businessId === business.id), data.payments) : null;
+  const balances = data ? invoiceBalances(data.invoices.filter((i) => i.businessId === business.id), data.payments, data.creditNotes) : null;
   const open = balances?.filter((b) => b.balanceCents > 0) ?? [];
   const owing = formatTotals(totalsByCurrency(open, (b) => b.invoice.currency, (b) => b.balanceCents));
   const from = invoiceBasisFrom(business);
