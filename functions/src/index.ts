@@ -1,7 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
-import { FieldValue, getFirestore, type DocumentReference } from 'firebase-admin/firestore';
+import { FieldPath, FieldValue, getFirestore, type DocumentReference } from 'firebase-admin/firestore';
 import { getStorage } from 'firebase-admin/storage';
 import { onDocumentDeleted, onDocumentUpdated } from 'firebase-functions/firestore';
 import { HttpsError, onCall, onRequest } from 'firebase-functions/https';
@@ -10,7 +10,18 @@ import { defineSecret } from 'firebase-functions/params';
 import { onSchedule } from 'firebase-functions/scheduler';
 
 import { isReportContentType, MAX_REPORT_BYTES, parseCspReports } from './csp-report';
-import { authenticateWebhook, invoiceWrite, MAX_BODY_BYTES, parseWebhookEvent, storedId, timestampFresh } from './invoice-webhook';
+import {
+  authenticateWebhook,
+  creditNoteWrite,
+  heldVersions,
+  invoiceWrite,
+  MAX_BODY_BYTES,
+  parseWebhookEvent,
+  paymentRevisionRange,
+  paymentWrite,
+  storedId,
+  timestampFresh,
+} from './invoice-webhook';
 import { syncRow } from './mirror-sync';
 import { removedMembers } from './members';
 import { mediaTypeOf, RECEIPT_PROMPT, RECEIPT_SCHEMA } from './receipt';
@@ -203,7 +214,7 @@ async function readClaimed(doc: DocumentReference, transaction: DocumentReferenc
 }
 
 /**
- * Invoices and payments pushed by the user's own invoicing platform (README, "Invoice sync"). The URL names the
+ * Invoices, payments (recorded or reversed) and credit notes pushed by the user's own invoicing platform (README, "Invoice sync"). The URL names the
  * business (?b=<businessId>), and for one still in its owner's profile the user too (?u=<uid>&b=…; without it, the
  * owner its business document names, as after a rollback): webhookTarget says which. The request is theirs only if
  * its X-Signature is the HMAC of `<X-Timestamp>.<raw body>` with that business's secret, which the app wrote to
@@ -296,12 +307,47 @@ export const invoiceWebhook = onRequest({ region: REGION, maxInstances: 2, concu
       res.status(200).json({ result: result === 'write' ? 'stored' : 'stale' });
       return;
     }
+    if (event.type === 'credit_note.upserted') {
+      const creditNote = event.creditNote;
+      const ref = db.doc(`${base}/creditNotes/${storedId(businessId, creditNote.id)}`);
+      // As an invoice: the latest update wins, whatever order they arrive in.
+      const result = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        const action = creditNoteWrite(snap.exists ? { updatedAt: snap.get('updatedAt') } : null, creditNote.updatedAt);
+        if (action === 'write') tx.set(ref, { ...creditNote, businessId, receivedAt });
+        return action;
+      });
+      res.status(200).json({ result: result === 'write' ? 'stored' : 'stale' });
+      return;
+    }
+    if (event.type === 'payment.reversed') {
+      const reversal = event.payment;
+      const payments = db.collection(`${base}/invoicePayments`);
+      const own = payments.doc(storedId(businessId, reversal.id));
+      const { start, end } = paymentRevisionRange(businessId, reversal.id);
+      // Every version still counted, under its own ID or `<id>-r<n>`, is marked reversed (kept, not deleted:
+      // paymentIsHeld). None held is fine too: there's nothing to take off.
+      const reversed = await db.runTransaction(async (tx) => {
+        const [snap, revisions] = await Promise.all([
+          tx.get(own),
+          tx.get(payments.where(FieldPath.documentId(), '>=', start).where(FieldPath.documentId(), '<', end)),
+        ]);
+        const stored = [snap, ...revisions.docs].filter((d) => d.exists).map((d) => ({ id: d.id, reversedAt: d.get('reversedAt'), ref: d.ref }));
+        const held = heldVersions(businessId, reversal.id, stored);
+        for (const d of held) tx.update(d.ref, { reversedAt: receivedAt, reversalReason: reversal.reason });
+        return held.length;
+      });
+      logger.info('invoiceWebhook reversed a payment', { reason: reversal.reason, versions: reversed });
+      res.status(200).json({ result: reversed ? 'reversed' : 'none' });
+      return;
+    }
     const payment = event.payment;
     const ref = db.doc(`${base}/invoicePayments/${storedId(businessId, payment.id)}`);
-    // A payment is stored once: the same ID again is a retry, and changes nothing.
+    // A payment is stored once: the same ID again is a retry, and changes nothing. One reversed since is stored
+    // afresh (paymentWrite).
     const result = await db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
-      if (snap.exists) return 'duplicate';
+      if (paymentWrite(snap.exists ? { reversedAt: snap.get('reversedAt') } : null) === 'duplicate') return 'duplicate';
       tx.set(ref, { ...payment, businessId, receivedAt });
       return 'stored';
     });

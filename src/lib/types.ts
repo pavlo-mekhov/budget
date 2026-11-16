@@ -234,7 +234,11 @@ export interface Invoice {
   receivedAt: number;
 }
 
-/** A payment recorded on an invoice in the platform, written once by the function. users/{uid}/invoicePayments/{businessId}:{id}. */
+/**
+ * A payment recorded on an invoice in the platform, written by the function. users/{uid}/invoicePayments/{businessId}:{id}.
+ * One the platform reversed since (deleted, or replaced by an edit under `<id>-r<n>`) stays stored with `reversedAt`,
+ * and the app never sees it: the store leaves it out (firestore-store.ts).
+ */
 export interface InvoicePayment {
   /** The platform's ID, as for Invoice. */
   id: string;
@@ -247,6 +251,37 @@ export interface InvoicePayment {
   date: string;
   method: PaymentMethod;
   reference: string | null;
+  receivedAt: number;
+  /** When the platform reversed it (ms): it no longer counts. */
+  reversedAt?: number;
+  reversalReason?: 'deleted' | 'edited';
+}
+
+/**
+ * A credit note from the platform against one of the business's invoices: its total, tax included, comes off that
+ * invoice's revenue. Written only by the invoiceWebhook function, latest update winning as for an Invoice.
+ * users/{uid}/creditNotes/{businessId}:{id} (or the business's space). Stored only, for now: the app doesn't read
+ * them yet, so revenue and GST/HST don't take them off.
+ */
+export interface CreditNote {
+  /** The platform's ID, as for Invoice. */
+  id: string;
+  businessId: string;
+  number: string;
+  /** The platform's ID of the business's invoice it's against. */
+  invoiceId: string;
+  client: { id: string; name: string };
+  /** "YYYY-MM-DD" */
+  issueDate: string;
+  currency: Currency;
+  subtotalCents: number;
+  taxCents: number;
+  totalCents: number;
+  status: 'issued' | 'void';
+  reason: string | null;
+  /** The platform's last change (ms): an older update than this one is ignored. */
+  updatedAt: number;
+  /** When the function stored it (ms). */
   receivedAt: number;
 }
 

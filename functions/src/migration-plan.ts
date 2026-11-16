@@ -3,12 +3,14 @@
  * Jest tests it (functions/src/__tests__). index.ts reads the snapshot and applies the plan.
  *
  * Each business in the profile becomes a space of its own, businesses/{id}, with the same IDs as before: its
- * accounts (users/{uid}/accounts with that businessId), their transactions, imports and receipts, its invoices and
- * payments and invoice sync secret, and the business and transfer categories with the rules that point at them. The
- * user's own copies stay where they are until cleanupLegacyBusinessData. Every write is a whole `set` by ID, so
- * running it again writes the same; invoices and payments are written only where the space has none or an older one.
+ * accounts (users/{uid}/accounts with that businessId), their transactions, imports and receipts, its invoices,
+ * payments, credit notes and invoice sync secret, and the business and transfer categories with the rules that point
+ * at them. The user's own copies stay where they are until cleanupLegacyBusinessData. Every write is a whole `set` by
+ * ID, so running it again writes the same; invoices, payments and credit notes are written only where the space has
+ * none or an older one (a payment's age is its last change, recorded or reversed: paymentChangedAt).
  */
 
+import { paymentChangedAt } from './invoice-webhook';
 import { ownerNamesOf } from './members';
 
 /** A stored document: its ID and fields. */
@@ -50,10 +52,14 @@ export interface MigrationSnapshot {
   rules: Doc[];
   invoices: Doc[];
   payments: Doc[];
+  creditNotes: Doc[];
   /** users/{uid}/webhookSecrets, by business ID. */
   secrets: Doc[];
-  /** What each business's space already holds of its invoices (by document ID: their updatedAt) and payments (IDs). */
-  existing: Record<string, { invoices: Record<string, unknown>; payments: string[] }>;
+  /**
+   * What each business's space already holds, by document ID: its invoices' and credit notes' updatedAt, and its
+   * payments' paymentChangedAt (null for one with none).
+   */
+  existing: Record<string, { invoices: Record<string, unknown>; payments: Record<string, unknown>; creditNotes: Record<string, unknown> }>;
   now: number;
 }
 
@@ -93,10 +99,22 @@ export function ownerMember(uid: string, email: string | null, name: string, now
   return { role: 'owner', email, name, since: now, addedBy: uid };
 }
 
-/** Is the incoming invoice newer than the one a space already has (or does it have none)? Equal: no, so a second run writes nothing. */
+/**
+ * Is the incoming invoice (or credit note, by updatedAt) newer than the one a space already has (or does it have
+ * none: undefined)? Equal: no, so a second run writes nothing.
+ */
 export function invoiceIsNewer(stored: unknown, updatedAt: unknown): boolean {
   if (stored === undefined) return true;
   return typeof stored === 'number' && typeof updatedAt === 'number' ? stored < updatedAt : false;
+}
+
+/**
+ * Is the incoming payment newer than the one a space already has (`stored`: its paymentChangedAt, null for one with
+ * none, undefined for no copy)? A copy reversed (or recorded again) since the other wins over it, so a copy never
+ * brings back a payment the platform reversed. Equal: no.
+ */
+export function paymentIsNewer(stored: unknown, incoming: Record<string, unknown>): boolean {
+  return invoiceIsNewer(stored, paymentChangedAt(incoming));
 }
 
 export function planMigration(s: MigrationSnapshot): MigrationPlan {
@@ -193,15 +211,18 @@ export function planMigration(s: MigrationSnapshot): MigrationPlan {
       if (typeof r.data.path === 'string') files.push({ from: r.data.path, to: path });
     }
 
-    const existing = s.existing[b] ?? { invoices: {}, payments: [] };
+    const existing = s.existing[b] ?? { invoices: {}, payments: {}, creditNotes: {} };
     for (const inv of s.invoices) {
       if (inv.data.businessId !== b || !invoiceIsNewer(existing.invoices[inv.id], inv.data.updatedAt)) continue;
       add({ path: `${base}/invoices/${inv.id}`, data: inv.data, kind: 'invoices', businessId: b });
     }
-    const paid = new Set(existing.payments);
     for (const p of s.payments) {
-      if (p.data.businessId !== b || paid.has(p.id)) continue;
+      if (p.data.businessId !== b || !paymentIsNewer(existing.payments[p.id], p.data)) continue;
       add({ path: `${base}/invoicePayments/${p.id}`, data: p.data, kind: 'payments', businessId: b });
+    }
+    for (const cn of s.creditNotes) {
+      if (cn.data.businessId !== b || !invoiceIsNewer(existing.creditNotes[cn.id], cn.data.updatedAt)) continue;
+      add({ path: `${base}/creditNotes/${cn.id}`, data: cn.data, kind: 'credit notes', businessId: b });
     }
     const secret = s.secrets.find((x) => x.id === b);
     if (secret) add({ path: `${base}/secrets/webhook`, data: secret.data, kind: 'secrets', businessId: b });

@@ -1,6 +1,22 @@
 import { createHmac } from 'node:crypto';
 
-import { authenticateWebhook, invoiceWrite, MAX_BODY_BYTES, parseWebhookEvent, signatureFor, signatureMatches, storedId, timestampFresh } from '../invoice-webhook';
+import {
+  authenticateWebhook,
+  creditNoteWrite,
+  heldVersions,
+  invoiceWrite,
+  isPaymentVersion,
+  MAX_BODY_BYTES,
+  parseWebhookEvent,
+  paymentChangedAt,
+  paymentIsHeld,
+  paymentRevisionRange,
+  paymentWrite,
+  signatureFor,
+  signatureMatches,
+  storedId,
+  timestampFresh,
+} from '../invoice-webhook';
 
 const secret = 'a'.repeat(64);
 const now = Date.UTC(2026, 9, 24, 15, 0, 0);
@@ -21,6 +37,22 @@ const invoice = {
   updatedAt: '2026-10-24T15:04:05Z',
 };
 const payment = { id: 'pay_9', invoiceId: 'inv_1024', amountCents: 113000, date: '2026-10-20', method: 'etransfer', reference: 'CA1234' };
+// As the Benjamin Civil ops app sends them (its docs/BUDGET_SYNC.md).
+const reversal = { id: 'pay_9', invoiceId: 'inv_1024', amountCents: 25000, date: '2026-11-10', reason: 'deleted', reversedAt: '2026-11-15T15:00:00.000Z' };
+const creditNote = {
+  id: 'cn1',
+  number: 'CN-0001',
+  invoiceId: 'inv_1024',
+  client: { id: 'cli_7', name: 'Acme Ltd.' },
+  issueDate: '2026-11-12',
+  currency: 'CAD',
+  subtotalCents: 10000,
+  taxCents: 1300,
+  totalCents: 11300,
+  status: 'issued',
+  reason: 'Step re-laid',
+  updatedAt: '2026-11-12T14:00:00.000Z',
+};
 
 describe('timestampFresh', () => {
   it('takes unix seconds within 5 minutes either way', () => {
@@ -160,8 +192,89 @@ describe('parseWebhookEvent', () => {
     }
   });
 
+  it('reads a payment reversal, with reversedAt as milliseconds', () => {
+    expect(parseWebhookEvent({ type: 'payment.reversed', payment: { ...reversal, extra: 1 } })).toEqual({
+      ok: true,
+      event: { type: 'payment.reversed', payment: { ...reversal, reversedAt: Date.UTC(2026, 10, 15, 15, 0, 0) } },
+    });
+    const edited = parseWebhookEvent({ type: 'payment.reversed', payment: { ...reversal, reason: 'edited' } });
+    expect(edited.ok && edited.event.type === 'payment.reversed' && edited.event.payment.reason).toBe('edited');
+  });
+
+  it('takes a reversal of money that was client credit: no invoice, amount or day', () => {
+    const credit = { ...reversal, invoiceId: null, amountCents: null, date: null };
+    expect(parseWebhookEvent({ type: 'payment.reversed', payment: credit })).toEqual({
+      ok: true,
+      event: { type: 'payment.reversed', payment: { ...credit, reversedAt: Date.UTC(2026, 10, 15, 15, 0, 0) } },
+    });
+    const { invoiceId: _i, amountCents: _a, date: _d, ...bare } = reversal;
+    const parsed = parseWebhookEvent({ type: 'payment.reversed', payment: bare });
+    expect(parsed.ok && parsed.event.type === 'payment.reversed' && parsed.event.payment).toMatchObject({ invoiceId: null, amountCents: null, date: null });
+  });
+
+  it('refuses a reversal with any field wrong', () => {
+    const cases: [string, Record<string, unknown>][] = [
+      ['id', { id: undefined }],
+      ['id', { id: 'a/b' }],
+      ['invoiceId', { invoiceId: '../x' }],
+      ['amountCents', { amountCents: 0 }],
+      ['amountCents', { amountCents: 12.5 }],
+      ['date', { date: '2026-11-31' }],
+      ['reason', { reason: 'refunded' }],
+      ['reason', { reason: undefined }],
+      ['reversedAt', { reversedAt: 1731682800000 }],
+      ['reversedAt', { reversedAt: undefined }],
+    ];
+    for (const [field, patch] of cases) {
+      expect(parseWebhookEvent({ type: 'payment.reversed', payment: { ...reversal, ...patch } })).toEqual({ ok: false, error: `payment.${field} is missing or invalid.` });
+    }
+    expect(parseWebhookEvent({ type: 'payment.reversed' })).toEqual({ ok: false, error: 'payment is missing or invalid.' });
+  });
+
+  it('reads a credit note, trimming the reason and leaving a blank one null', () => {
+    expect(parseWebhookEvent({ type: 'credit_note.upserted', creditNote: { ...creditNote, reason: ' Step re-laid ', notes: 'x' } })).toEqual({
+      ok: true,
+      event: { type: 'credit_note.upserted', creditNote: { ...creditNote, updatedAt: Date.UTC(2026, 10, 12, 14, 0, 0) } },
+    });
+    for (const reason of ['', null, undefined]) {
+      const parsed = parseWebhookEvent({ type: 'credit_note.upserted', creditNote: { ...creditNote, reason } });
+      expect(parsed.ok && parsed.event.type === 'credit_note.upserted' && parsed.event.creditNote.reason).toBeNull();
+    }
+    const voided = parseWebhookEvent({ type: 'credit_note.upserted', creditNote: { ...creditNote, status: 'void' } });
+    expect(voided.ok && voided.event.type === 'credit_note.upserted' && voided.event.creditNote.status).toBe('void');
+  });
+
+  it('refuses a credit note with any field wrong, naming the field', () => {
+    const cases: [string, Record<string, unknown>][] = [
+      ['id', { id: '' }],
+      ['number', { number: '  ' }],
+      ['number', { number: 'x'.repeat(65) }],
+      ['invoiceId', { invoiceId: null }],
+      ['client', { client: 'Acme' }],
+      ['client.id', { client: { id: 'a/b', name: 'Acme' } }],
+      ['client.name', { client: { id: 'c', name: '' } }],
+      ['issueDate', { issueDate: '12/11/2026' }],
+      ['currency', { currency: 'EUR' }],
+      ['subtotalCents', { subtotalCents: -1 }],
+      ['taxCents', { taxCents: 1.5 }],
+      ['totalCents', { subtotalCents: 0, taxCents: 0, totalCents: 0 }],
+      ['status', { status: 'draft' }],
+      ['reason', { reason: 'x'.repeat(201) }],
+      ['updatedAt', { updatedAt: '2026-11-12' }],
+    ];
+    for (const [field, patch] of cases) {
+      expect(parseWebhookEvent({ type: 'credit_note.upserted', creditNote: { ...creditNote, ...patch } })).toEqual({ ok: false, error: `creditNote.${field} is missing or invalid.` });
+    }
+    expect(parseWebhookEvent({ type: 'credit_note.upserted', creditNote: { ...creditNote, totalCents: 11301 } })).toEqual({
+      ok: false,
+      error: 'creditNote.totalCents must equal subtotalCents + taxCents.',
+    });
+    expect(parseWebhookEvent({ type: 'credit_note.upserted', creditNote: null })).toEqual({ ok: false, error: 'creditNote is missing or invalid.' });
+  });
+
   it('refuses an unknown event, or a body that isn’t an object', () => {
     expect(parseWebhookEvent({ type: 'invoice.deleted', invoice })).toEqual({ ok: false, error: 'Unknown event type.' });
+    expect(parseWebhookEvent({ type: 'payment.deleted', payment: reversal })).toEqual({ ok: false, error: 'Unknown event type.' });
     expect(parseWebhookEvent([{ type: 'invoice.upserted', invoice }]).ok).toBe(false);
     expect(parseWebhookEvent(null).ok).toBe(false);
     expect(parseWebhookEvent({ type: 'invoice.upserted' })).toEqual({ ok: false, error: 'invoice is missing or invalid.' });
@@ -182,6 +295,114 @@ describe('invoiceWrite', () => {
 
   it('ignores an older update that arrived late', () => {
     expect(invoiceWrite({ updatedAt: 101 }, 100)).toBe('stale');
+  });
+});
+
+describe('creditNoteWrite', () => {
+  it('keeps the latest update, as for an invoice', () => {
+    expect(creditNoteWrite(null, 100)).toBe('write');
+    expect(creditNoteWrite({ updatedAt: 100 }, 100)).toBe('write');
+    expect(creditNoteWrite({ updatedAt: 101 }, 100)).toBe('stale');
+  });
+});
+
+describe('payment versions and reversals', () => {
+  it('knows a payment’s versions: its own ID, and <id>-r<n>', () => {
+    expect(['pay_9', 'pay_9-r1', 'pay_9-r12'].map((id) => isPaymentVersion('pay_9', id))).toEqual([true, true, true]);
+    expect(['pay_90', 'pay_9-r', 'pay_9-rx', 'pay_9-r1-r2', 'pay_9-s1', 'pay', 'pay_9_r1'].map((id) => isPaymentVersion('pay_9', id))).toEqual([
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+    ]);
+  });
+
+  it('reads every revision’s document ID in the range, and no other business’s', () => {
+    const { start, end } = paymentRevisionRange('biz', 'pay_9');
+    const inRange = (id: string) => id >= start && id < end;
+    for (const n of [1, 9, 10, 99, 123456789]) expect(inRange(storedId('biz', `pay_9-r${n}`))).toBe(true);
+    for (const id of [storedId('biz', 'pay_9'), storedId('biz', 'pay_9x'), storedId('biz', 'pay_9-s'), storedId('bizz', 'pay_9-r1'), storedId('bi', 'pay_9-r1')]) {
+      expect(inRange(id)).toBe(false);
+    }
+    expect(() => paymentRevisionRange('biz', 'a/b')).toThrow();
+  });
+
+  it('counts a stored payment until it’s reversed', () => {
+    expect([paymentIsHeld(null), paymentIsHeld({}), paymentIsHeld({ reversedAt: null }), paymentIsHeld({ reversedAt: 5 })]).toEqual([false, true, true, false]);
+    expect([paymentWrite(null), paymentWrite({}), paymentWrite({ reversedAt: 5 })]).toEqual(['store', 'duplicate', 'store']);
+  });
+
+  it('dates a payment’s last change by its record or its reversal, whichever is later', () => {
+    expect(paymentChangedAt({ receivedAt: 5 })).toBe(5);
+    expect(paymentChangedAt({ receivedAt: 5, reversedAt: 8 })).toBe(8);
+    expect(paymentChangedAt({ receivedAt: 9, reversedAt: 8 })).toBe(9);
+    expect(paymentChangedAt({})).toBeUndefined();
+    expect(paymentChangedAt(undefined)).toBeUndefined();
+  });
+
+  it('takes off every version still counted, and nothing else', () => {
+    const docs = [
+      { id: 'biz:pay_9', reversedAt: undefined },
+      { id: 'biz:pay_9-r1', reversedAt: 7 },
+      { id: 'biz:pay_9-r2', reversedAt: undefined },
+      { id: 'biz:pay_9', reversedAt: undefined },
+      { id: 'biz:pay_9x', reversedAt: undefined },
+      { id: 'other:pay_9', reversedAt: undefined },
+    ];
+    expect(heldVersions('biz', 'pay_9', docs).map((d) => d.id)).toEqual(['biz:pay_9', 'biz:pay_9-r2']);
+    expect(heldVersions('biz', 'pay_1', docs)).toEqual([]);
+  });
+
+  /** The webhook's handling of payments, on a map in place of Firestore (functions/src/index.ts does the same in transactions). */
+  function fakeBusiness() {
+    const stored = new Map<string, { id: string; receivedAt: number; reversedAt?: number }>();
+    let now = 0;
+    return {
+      stored,
+      record(id: string) {
+        const ref = storedId('biz', id);
+        if (paymentWrite(stored.get(ref) ?? null) === 'duplicate') return 'duplicate';
+        stored.set(ref, { id, receivedAt: ++now });
+        return 'stored';
+      },
+      reverse(id: string) {
+        const { start, end } = paymentRevisionRange('biz', id);
+        const read = [...stored.entries()].filter(([k]) => k === storedId('biz', id) || (k >= start && k < end)).map(([k, v]) => ({ id: k, reversedAt: v.reversedAt, doc: v }));
+        const held = heldVersions('biz', id, read);
+        for (const d of held) stored.set(d.id, { ...d.doc, reversedAt: ++now });
+        return held.length ? 'reversed' : 'none';
+      },
+      counted: () => [...stored.values()].filter((p) => paymentIsHeld(p)).map((p) => p.id),
+    };
+  }
+
+  it('follows the platform through an edit, a refused reversal, a deletion and a backfill, never counting a payment twice', () => {
+    const biz = fakeBusiness();
+    expect(biz.record('pay_9')).toBe('stored');
+    expect(biz.record('pay_9')).toBe('duplicate');
+    // Edited: reversed, then the new version under a new ID.
+    expect(biz.reverse('pay_9')).toBe('reversed');
+    expect(biz.record('pay_9-r1')).toBe('stored');
+    expect(biz.counted()).toEqual(['pay_9-r1']);
+    // Edited again (a note-only edit moved the revision on, so -r3 follows -r1).
+    expect(biz.reverse('pay_9')).toBe('reversed');
+    expect(biz.record('pay_9-r3')).toBe('stored');
+    expect(biz.counted()).toEqual(['pay_9-r3']);
+    // The backfill reverses, then sends the current version again: the same ID, taken off a moment ago, counts again.
+    expect(biz.reverse('pay_9')).toBe('reversed');
+    expect(biz.record('pay_9-r3')).toBe('stored');
+    expect(biz.counted()).toEqual(['pay_9-r3']);
+    // Deleted: off, and a second reversal (a retry) finds nothing, which is fine.
+    expect(biz.reverse('pay_9')).toBe('reversed');
+    expect(biz.reverse('pay_9')).toBe('none');
+    expect(biz.counted()).toEqual([]);
+    // Money that was only ever client credit is reversed before it first goes: nothing to take off.
+    expect(biz.reverse('pay_1')).toBe('none');
+    expect(biz.record('pay_1')).toBe('stored');
+    expect(biz.counted()).toEqual(['pay_1']);
   });
 });
 

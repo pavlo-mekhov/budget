@@ -3,10 +3,10 @@ import { getStorage } from 'firebase-admin/storage';
 import { HttpsError, onCall, type CallableRequest } from 'firebase-functions/https';
 import { logger } from 'firebase-functions/logger';
 
-import { ID, UID } from './invoice-webhook';
+import { ID, paymentChangedAt, UID } from './invoice-webhook';
 import { acceptProblem, INVITE_MS, isMemberRole, joinUrl, MAX_MEMBERS, MAX_PENDING_INVITES, memberName, normalizeEmail, ownerNamesOf, type MemberRole, type StoredInvite } from './members';
 import { enforceAppCheck } from './params';
-import { invoiceIsNewer, ownerMember, planMigration, type Doc, type MigrationSnapshot, type ProfileBusiness } from './migration-plan';
+import { invoiceIsNewer, ownerMember, paymentIsNewer, planMigration, type Doc, type MigrationSnapshot, type ProfileBusiness } from './migration-plan';
 import { syncUserMirrors } from './mirror-sync';
 import { BATCH_SIZE, commitAll, copyFile, deleteFile, moveAccountDocs, roleIn } from './spaces';
 
@@ -29,7 +29,13 @@ const FILE_COPIES = 5;
 
 const MOVE_OPTIONS = { region: REGION, timeoutSeconds: 540, memory: '512MiB' as const, maxInstances: 3, enforceAppCheck };
 
-const COLLECTIONS = ['accounts', 'transactions', 'imports', 'receipts', 'categories', 'rules', 'invoices', 'invoicePayments'] as const;
+const COLLECTIONS = ['accounts', 'transactions', 'imports', 'receipts', 'categories', 'rules', 'invoices', 'invoicePayments', 'creditNotes'] as const;
+
+/** The invoice sync's collections, which only the invoiceWebhook function writes. */
+type SyncedCollection = 'invoices' | 'invoicePayments' | 'creditNotes';
+
+/** A stored payment's paymentChangedAt, null for one with none (it's there all the same). */
+const changedAtOf = (d: DocumentSnapshot) => paymentChangedAt(d.data()) ?? null;
 
 function signedIn(request: CallableRequest): string {
   const uid = request.auth?.uid;
@@ -84,22 +90,32 @@ async function copyFiles(files: { from: string; to: string }[]) {
 }
 
 /**
- * Copies business `b`'s invoices and payments from one place to another: its space (businesses/{b}), or its
- * owner's own (users/{uid}, where they're told apart by `businessId`). An invoice is copied where it's missing or
- * older, a payment where it's missing, so copying again changes nothing. The webhook stores into whichever place
- * its read of the business's status says, and a switchover changes that status only at its end: so each copies
- * again once it has, and before an old copy is deleted, or an invoice or payment stored meanwhile would be lost
- * (the platform sends each once).
+ * Copies business `b`'s invoices, payments and credit notes from one place to another: its space (businesses/{b}),
+ * or its owner's own (users/{uid}, where they're told apart by `businessId`). Each is copied where it's missing or
+ * older (a payment by its last change, recorded or reversed: paymentIsNewer, so a payment reversed in one place
+ * isn't brought back from the other), so copying again changes nothing. The webhook stores into whichever place its
+ * read of the business's status says, and a switchover changes that status only at its end: so each copies again
+ * once it has, and before an old copy is deleted, or anything stored meanwhile would be lost (the platform sends
+ * each once).
  */
 async function copyInvoices(db: Firestore, from: string, to: string, b: string) {
-  const of = (base: string, c: 'invoices' | 'invoicePayments') =>
+  const of = (base: string, c: SyncedCollection) =>
     base === `businesses/${b}` ? db.collection(`${base}/${c}`) : db.collection(`${base}/${c}`).where('businessId', '==', b);
-  const [inv, pay, have, paid] = await Promise.all([of(from, 'invoices').get(), of(from, 'invoicePayments').get(), of(to, 'invoices').get(), of(to, 'invoicePayments').get()]);
+  const [inv, pay, notes, have, paid, noted] = await Promise.all([
+    of(from, 'invoices').get(),
+    of(from, 'invoicePayments').get(),
+    of(from, 'creditNotes').get(),
+    of(to, 'invoices').get(),
+    of(to, 'invoicePayments').get(),
+    of(to, 'creditNotes').get(),
+  ]);
   const stored = new Map(have.docs.map((d) => [d.id, d.get('updatedAt')]));
-  const paidIds = new Set(paid.docs.map((d) => d.id));
+  const storedPayments = new Map(paid.docs.map((d) => [d.id, changedAtOf(d)]));
+  const storedNotes = new Map(noted.docs.map((d) => [d.id, d.get('updatedAt')]));
   await commitAll(db, [
     ...inv.docs.filter((d) => invoiceIsNewer(stored.get(d.id), d.get('updatedAt'))).map((d) => (batch: WriteBatch) => batch.set(db.doc(`${to}/invoices/${d.id}`), d.data())),
-    ...pay.docs.filter((d) => !paidIds.has(d.id)).map((d) => (batch: WriteBatch) => batch.set(db.doc(`${to}/invoicePayments/${d.id}`), d.data())),
+    ...pay.docs.filter((d) => paymentIsNewer(storedPayments.get(d.id), d.data())).map((d) => (batch: WriteBatch) => batch.set(db.doc(`${to}/invoicePayments/${d.id}`), d.data())),
+    ...notes.docs.filter((d) => invoiceIsNewer(storedNotes.get(d.id), d.get('updatedAt'))).map((d) => (batch: WriteBatch) => batch.set(db.doc(`${to}/creditNotes/${d.id}`), d.data())),
   ]);
 }
 
@@ -307,13 +323,21 @@ export const migrateToSharedBusinesses = onCall({ region: REGION, timeoutSeconds
     // 2. Everything the user has.
     await progress('running', 'Reading your data');
     const base = `users/${uid}`;
-    const [accounts, transactions, imports, receipts, categories, rules, invoices, payments, secrets] = await Promise.all(
-      ['accounts', 'transactions', 'imports', 'receipts', 'categories', 'rules', 'invoices', 'invoicePayments', 'webhookSecrets'].map((c) => readAll(db, `${base}/${c}`))
+    const [accounts, transactions, imports, receipts, categories, rules, invoices, payments, creditNotes, secrets] = await Promise.all(
+      ['accounts', 'transactions', 'imports', 'receipts', 'categories', 'rules', 'invoices', 'invoicePayments', 'creditNotes', 'webhookSecrets'].map((c) => readAll(db, `${base}/${c}`))
     );
     const existing: MigrationSnapshot['existing'] = {};
     for (const b of businesses) {
-      const [inv, pay] = await Promise.all([db.collection(`businesses/${b.id}/invoices`).get(), db.collection(`businesses/${b.id}/invoicePayments`).get()]);
-      existing[b.id] = { invoices: Object.fromEntries(inv.docs.map((d) => [d.id, d.get('updatedAt')])), payments: pay.docs.map((d) => d.id) };
+      const [inv, pay, notes] = await Promise.all([
+        db.collection(`businesses/${b.id}/invoices`).get(),
+        db.collection(`businesses/${b.id}/invoicePayments`).get(),
+        db.collection(`businesses/${b.id}/creditNotes`).get(),
+      ]);
+      existing[b.id] = {
+        invoices: Object.fromEntries(inv.docs.map((d) => [d.id, d.get('updatedAt')])),
+        payments: Object.fromEntries(pay.docs.map((d) => [d.id, changedAtOf(d)])),
+        creditNotes: Object.fromEntries(notes.docs.map((d) => [d.id, d.get('updatedAt')])),
+      };
     }
     const plan = planMigration({
       uid,
@@ -334,6 +358,7 @@ export const migrateToSharedBusinesses = onCall({ region: REGION, timeoutSeconds
       rules: rules.map(asDoc),
       invoices: invoices.map(asDoc),
       payments: payments.map(asDoc),
+      creditNotes: creditNotes.map(asDoc),
       secrets: secrets.map(asDoc),
       existing,
       now: Date.now(),
@@ -444,12 +469,13 @@ export const rollbackSharedBusinesses = onCall({ region: REGION, timeoutSeconds:
   for (const business of owned) {
     const b = business.id;
     const space = `businesses/${b}`;
-    const [accounts, transactions, imports, receipts, categories, rules, invoices, payments] = await Promise.all(COLLECTIONS.map((c) => readAll(db, `${space}/${c}`)));
-    const [secret, mine, myInvoices, myPayments] = await Promise.all([
+    const [accounts, transactions, imports, receipts, categories, rules, invoices, payments, creditNotes] = await Promise.all(COLLECTIONS.map((c) => readAll(db, `${space}/${c}`)));
+    const [secret, mine, myInvoices, myPayments, myCreditNotes] = await Promise.all([
       db.doc(`${space}/secrets/webhook`).get(),
       db.collection(`${base}/accounts`).where('businessId', '==', b).get(),
       db.collection(`${base}/invoices`).where('businessId', '==', b).get(),
       db.collection(`${base}/invoicePayments`).where('businessId', '==', b).get(),
+      db.collection(`${base}/creditNotes`).where('businessId', '==', b).get(),
     ]);
     const accountIds = new Set(accounts.map((a) => a.id));
     for (const a of accounts) {
@@ -493,8 +519,10 @@ export const rollbackSharedBusinesses = onCall({ region: REGION, timeoutSeconds:
     for (const r of rules) ops.push((batch) => batch.set(db.doc(`${base}/rules/${r.id}`), r.data()));
     const storedInvoices = new Map(myInvoices.docs.map((d) => [d.id, d.get('updatedAt')]));
     for (const inv of invoices) if (invoiceIsNewer(storedInvoices.get(inv.id), inv.get('updatedAt'))) ops.push((batch) => batch.set(db.doc(`${base}/invoices/${inv.id}`), inv.data()));
-    const paid = new Set(myPayments.docs.map((d) => d.id));
-    for (const p of payments) if (!paid.has(p.id)) ops.push((batch) => batch.set(db.doc(`${base}/invoicePayments/${p.id}`), p.data()));
+    const storedPayments = new Map(myPayments.docs.map((d) => [d.id, changedAtOf(d)]));
+    for (const p of payments) if (paymentIsNewer(storedPayments.get(p.id), p.data())) ops.push((batch) => batch.set(db.doc(`${base}/invoicePayments/${p.id}`), p.data()));
+    const storedNotes = new Map(myCreditNotes.docs.map((d) => [d.id, d.get('updatedAt')]));
+    for (const cn of creditNotes) if (invoiceIsNewer(storedNotes.get(cn.id), cn.get('updatedAt'))) ops.push((batch) => batch.set(db.doc(`${base}/creditNotes/${cn.id}`), cn.data()));
     // The space's secret replaces the old copy; with none (deleted since, a leaked one say), the old copy goes too,
     // or the legacy webhook would take the secret that was revoked.
     const secretRef = db.doc(`${base}/webhookSecrets/${b}`);
@@ -559,12 +587,14 @@ async function legacyCopies(db: Firestore, base: string, b: string, del: (kind: 
     imports.docs.forEach((d) => del('imports', d.ref));
     del('accounts', a.ref);
   }
-  const [invoices, payments] = await Promise.all([
+  const [invoices, payments, creditNotes] = await Promise.all([
     db.collection(`${base}/invoices`).where('businessId', '==', b).get(),
     db.collection(`${base}/invoicePayments`).where('businessId', '==', b).get(),
+    db.collection(`${base}/creditNotes`).where('businessId', '==', b).get(),
   ]);
   invoices.docs.forEach((d) => del('invoices', d.ref));
   payments.docs.forEach((d) => del('payments', d.ref));
+  creditNotes.docs.forEach((d) => del('credit notes', d.ref));
   del('secrets', db.doc(`${base}/webhookSecrets/${b}`));
 }
 

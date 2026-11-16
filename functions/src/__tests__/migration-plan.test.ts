@@ -1,4 +1,4 @@
-import { invoiceIsNewer, planMigration, type Doc, type MigrationSnapshot } from '../migration-plan';
+import { invoiceIsNewer, paymentIsNewer, planMigration, type Doc, type MigrationSnapshot } from '../migration-plan';
 import { spaceReceiptFileOf, webhookTarget } from '../spaces';
 
 const doc = (id: string, data: Record<string, unknown>): Doc => ({ id, data });
@@ -52,6 +52,7 @@ function snapshot(patch: Partial<MigrationSnapshot> = {}): MigrationSnapshot {
     rules: [doc('loblaws', { categoryId: 'groceries' }), doc('business--client', { categoryId: 'biz-sales' })],
     invoices: [doc('acme:inv1', { id: 'inv1', businessId: 'acme', updatedAt: 10 }), doc('acme:inv2', { id: 'inv2', businessId: 'acme', updatedAt: 10 }), doc('beta:inv1', { id: 'inv1', businessId: 'beta', updatedAt: 3 })],
     payments: [doc('acme:pay1', { id: 'pay1', businessId: 'acme' }), doc('beta:pay1', { id: 'pay1', businessId: 'beta' })],
+    creditNotes: [doc('acme:cn1', { id: 'cn1', businessId: 'acme', updatedAt: 10 })],
     secrets: [doc('acme', { secret: 'a'.repeat(64), createdAt: 1 })],
     existing: {},
     now: 100,
@@ -141,12 +142,39 @@ describe('planMigration', () => {
     const fresh = planMigration(snapshot());
     expect(paths(fresh, 'acme', 'invoices')).toEqual(['businesses/acme/invoices/acme:inv1', 'businesses/acme/invoices/acme:inv2']);
     expect(paths(fresh, 'beta', 'payments')).toEqual(['businesses/beta/invoicePayments/beta:pay1']);
-    const again = planMigration(snapshot({ existing: { acme: { invoices: { 'acme:inv1': 10, 'acme:inv2': 7 }, payments: ['acme:pay1'] }, beta: { invoices: { 'beta:inv1': 4 }, payments: [] } } }));
+    const again = planMigration(
+      snapshot({ existing: { acme: { invoices: { 'acme:inv1': 10, 'acme:inv2': 7 }, payments: { 'acme:pay1': null }, creditNotes: {} }, beta: { invoices: { 'beta:inv1': 4 }, payments: {}, creditNotes: {} } } })
+    );
     expect(paths(again, 'acme', 'invoices')).toEqual(['businesses/acme/invoices/acme:inv2']);
     expect(paths(again, 'acme', 'payments')).toEqual([]);
     // The webhook stored a newer one in the space: the older one under the user doesn't overwrite it.
     expect(paths(again, 'beta', 'invoices')).toEqual([]);
     expect([invoiceIsNewer(undefined, 1), invoiceIsNewer(1, 2), invoiceIsNewer(2, 2), invoiceIsNewer(3, 2)]).toEqual([true, true, false, false]);
+  });
+
+  it('copies a payment by its last change, so a reversed one isn’t brought back and one recorded again goes over it', () => {
+    const recorded = { id: 'pay1', businessId: 'acme', receivedAt: 5 };
+    const reversed = { ...recorded, reversedAt: 8, reversalReason: 'deleted' };
+    const plan = (user: Record<string, unknown>, space: unknown) =>
+      paths(planMigration(snapshot({ payments: [doc('acme:pay1', user)], existing: { acme: { invoices: {}, payments: { 'acme:pay1': space }, creditNotes: {} } } })), 'acme', 'payments');
+    // Reversed in the space since: the user's copy, still counted, doesn't overwrite it.
+    expect(plan(recorded, 8)).toEqual([]);
+    // Reversed under the user since: that goes over the space's counted copy.
+    expect(plan(reversed, 5)).toEqual(['businesses/acme/invoicePayments/acme:pay1']);
+    // Recorded again after it was reversed: the newer record wins.
+    expect(plan({ ...recorded, receivedAt: 9 }, 8)).toEqual(['businesses/acme/invoicePayments/acme:pay1']);
+    // The same copy: nothing.
+    expect(plan(reversed, 8)).toEqual([]);
+    expect(paymentIsNewer(undefined, {})).toBe(true);
+    expect(paymentIsNewer(null, reversed)).toBe(false);
+  });
+
+  it('copies credit notes a space doesn’t have or has an older copy of', () => {
+    expect(paths(planMigration(snapshot()), 'acme', 'credit notes')).toEqual(['businesses/acme/creditNotes/acme:cn1']);
+    const plan = (stored: unknown) =>
+      paths(planMigration(snapshot({ existing: { acme: { invoices: {}, payments: {}, creditNotes: { 'acme:cn1': stored } } } })), 'acme', 'credit notes');
+    expect([plan(9), plan(10), plan(11)]).toEqual([['businesses/acme/creditNotes/acme:cn1'], [], []]);
+    expect(paths(planMigration(snapshot()), 'beta', 'credit notes')).toEqual([]);
   });
 
   it('plans the same writes from the same data, so running it again is safe', () => {

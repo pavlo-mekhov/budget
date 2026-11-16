@@ -496,3 +496,20 @@ describe('createFirestoreStore: your data', () => {
     jest.restoreAllMocks();
   });
 });
+
+describe('createFirestoreStore: invoice sync', () => {
+  it('leaves out a payment the invoicing platform reversed, by its stored ID', () => {
+    const store = createFirestoreStore({} as Firestore, 'u1', {});
+    let latest: string[] = [];
+    store.watchInvoicePayments((payments) => (latest = payments.map((p) => p.id)));
+    const doc = (id: string, data: object) => ({ id, data: () => data });
+    mockSnapshot!({
+      docs: [
+        doc('acme:pay1', { id: 'pay1', businessId: 'acme', amountCents: 100, reversedAt: 5, reversalReason: 'edited' }),
+        doc('acme:pay1-r1', { id: 'pay1-r1', businessId: 'acme', amountCents: 80 }),
+        doc('acme:pay2', { id: 'pay2', businessId: 'acme', amountCents: 50, reversedAt: null }),
+      ],
+    });
+    expect(latest).toEqual(['pay1-r1', 'pay2']);
+  });
+});

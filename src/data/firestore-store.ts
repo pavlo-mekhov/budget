@@ -283,12 +283,13 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
   /**
    * Watch a collection the app only reads: a failure (the rules not deployed yet, say) shows as none, and onError
    * runs so a screen counting on them can say so. An invoice's or payment's stored `id` (the platform's) replaces
-   * its document ID (`<businessId>:<id>`) in fromDoc.
+   * its document ID (`<businessId>:<id>`) in fromDoc. A payment the platform reversed (`reversedAt`) is left out:
+   * it no longer counts anywhere.
    */
   function watchAll<T>(name: 'invoices' | 'invoicePayments', cb: (rows: T[]) => void, onError?: () => void) {
     return onSnapshot(
       col(name),
-      (s) => cb(s.docs.map((d) => fromDoc<T>(d))),
+      (s) => cb(s.docs.map((d) => fromDoc<T & { reversedAt?: unknown }>(d)).filter((row) => row.reversedAt == null)),
       (e) => {
         console.error(`Watching ${name} failed`, e);
         cb([]);
