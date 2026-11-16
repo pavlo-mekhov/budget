@@ -67,6 +67,26 @@ jobs:
           workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
 
+      # Functions that retry on failure (`retry: true`). The CLI refuses to give a function a failure policy without
+      # --force ("Pass the --force option to deploy functions with a failure policy"), and the deploy below never
+      # passes --force, so revokeLeaversReceiptLinks stopped every deploy from 2026-11-13. Each one is deployed here
+      # first, on its own, with --force: the flag only covers the functions named in --only, so nothing else can be
+      # deleted by it. Found from the source (`export const <name> = onX({ … retry: true` on one line), so a new one
+      # needs no list kept; one written otherwise is missed and the deploy below stops at the --force message as before.
+      - name: Deploy functions that retry on failure
+        if: github.event_name == 'push' && vars.GCP_WORKLOAD_IDENTITY_PROVIDER != ''
+        run: |
+          set -u
+          names=$(grep -hoE 'export const [A-Za-z0-9_]+ = on[A-Za-z]+\(\{.*retry: *true' functions/src/*.ts \
+            | sed -E 's/^export const ([A-Za-z0-9_]+).*/\1/' | sort -u || true)
+          if [ -z "$names" ]; then
+            echo "No functions retry on failure."
+            exit 0
+          fi
+          only=$(echo "$names" | sed 's/^/functions:/' | paste -sd, -)
+          echo "Deploying with their failure policy: $only"
+          npx --yes firebase-tools@15.34.0 deploy --only "$only" --project mekhov-budget --non-interactive --force
+
       # Functions and Storage rules only with the keyless account: the old key's account may lack the roles, and a
       # failed functions deploy would hold back the rest. The Claude API key is in Secret Manager; no secret here.
       - name: Deploy to Firebase
