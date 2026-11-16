@@ -338,22 +338,33 @@ export function hstRows(
   }
 
   rows.sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
-  // The Quick Method's credit goes to the year's first $30,000 of eligible sales, all businesses together,
-  // earliest first, so a row earns the same part of it whether the return is yearly or by quarter. A refund
-  // gives back what its sale earned when it brings the total back under the limit.
-  let eligible = 0;
-  const capped = (cents: number) => Math.min(Math.max(cents, 0), QUICK_CREDIT_LIMIT_CENTS);
+  const credits = quick ? quickCredits(rows) : null;
   for (const row of rows) {
-    if (quick && row.kind === 'sale' && row.treatment === 'taxable') {
-      const within = capped(eligible + row.grossCents) - capped(eligible);
-      eligible += row.grossCents;
-      row.quickCreditCents = share(within, QUICK_CREDIT_PERCENT, 100);
-    }
+    if (credits) row.quickCreditCents = credits.get(row.id) ?? 0;
     // Quick Method sales are reported with their HST, less what's remitted on them (see summarizeBusiness).
     row.offT2125Cents = row.kind !== 'sale' ? row.itcCents : quick ? row.quickCents - row.quickCreditCents : row.taxCents;
     result.byId.set(row.id, row);
   }
   return result;
+}
+
+/**
+ * The Quick Method's 1% credit each taxable sale in `rows` (a year's, in date order) earns, by row ID. It goes to
+ * the year's first $30,000 of eligible sales, all businesses together, earliest first, so a row earns the same part
+ * of it whether the return is yearly or by quarter. A refund gives back what its sale earned when it brings the
+ * total back under the limit.
+ */
+function quickCredits(rows: RowHst[]): Map<string, number> {
+  const credits = new Map<string, number>();
+  let eligible = 0;
+  const capped = (cents: number) => Math.min(Math.max(cents, 0), QUICK_CREDIT_LIMIT_CENTS);
+  for (const row of rows) {
+    if (row.kind !== 'sale' || row.treatment !== 'taxable') continue;
+    const within = capped(eligible + row.grossCents) - capped(eligible);
+    eligible += row.grossCents;
+    credits.set(row.id, share(within, QUICK_CREDIT_PERCENT, 100));
+  }
+  return credits;
 }
 
 /**
@@ -384,9 +395,14 @@ export interface HstLines {
   foreignSoftware: number;
   /** Sales from invoices (an 'invoices' business's), whose tax is the invoice's own. */
   invoices: number;
-  /** Credit notes on those invoices dated in the period, and the tax they take off (positive): lines 101 and 103 have them already. */
+  /**
+   * Credit notes on those invoices dated in the period, and what they take off line 103 (positive): lines 101 and
+   * 103 have them already. Regular method: their tax. Quick Method: the remittance on them at the flat rate less
+   * their part of the 1% credit, and any change to the credit the period's later sales earn, as a note can bring
+   * the year's sales back under the credit's $30,000: line 103 with the year's notes less line 103 without them.
+   */
   creditNotes: number;
-  creditNotesTaxCents: number;
+  creditNotesLine103Cents: number;
 }
 
 export interface HstReturn extends HstLines {
@@ -420,18 +436,22 @@ const noLines = (): HstLines => ({
   foreignSoftware: 0,
   invoices: 0,
   creditNotes: 0,
-  creditNotesTaxCents: 0,
+  creditNotesLine103Cents: 0,
 });
 
-function addRow(lines: HstLines, row: RowHst, quick: boolean) {
+/** `creditsWithoutNotes`: Quick Method, with credit notes in the year, the 1% credit each sale would earn without them. */
+function addRow(lines: HstLines, row: RowHst, quick: boolean, creditsWithoutNotes: Map<string, number> | null) {
   if (row.kind === 'sale') {
     lines.line101Cents += quick ? row.grossCents : row.grossCents - row.taxCents;
     lines.collectedCents += quick ? row.quickCents : row.taxCents;
     lines.quickCreditCents += row.quickCreditCents;
     if (row.taxFrom === 'invoice') lines.invoices++;
-    else if (row.taxFrom === 'credit-note') {
+    if (row.taxFrom === 'credit-note') {
       lines.creditNotes++;
-      lines.creditNotesTaxCents -= row.taxCents;
+      lines.creditNotesLine103Cents -= quick ? row.quickCents - row.quickCreditCents : row.taxCents;
+    } else if (creditsWithoutNotes) {
+      // A note can bring the year's sales back under the credit's limit, so a later sale earns more of it.
+      lines.creditNotesLine103Cents += row.quickCreditCents - (creditsWithoutNotes.get(row.id) ?? 0);
     }
   } else {
     lines.line106Cents += row.itcCents;
@@ -470,10 +490,12 @@ export function hstReturn(hst: HstRows, registration: HstRegistration | undefine
     unconfirmed: hst.unconfirmed.filter(within).reduce((u, d) => ({ count: u.count + 1, cents: u.cents + d.amountCents }), { count: 0, cents: 0 }),
     registeredFrom: from && from > period.from && from <= period.to ? from : null,
   };
+  const notes = quick && hst.rows.some((row) => row.taxFrom === 'credit-note');
+  const creditsWithoutNotes = notes ? quickCredits(hst.rows.filter((row) => row.taxFrom !== 'credit-note')) : null;
   for (const row of hst.rows.filter(within)) {
-    addRow(r, row, quick);
+    addRow(r, row, quick, creditsWithoutNotes);
     const own = shares.get(row.businessId);
-    if (own) addRow(own, row, quick);
+    if (own) addRow(own, row, quick, creditsWithoutNotes);
   }
   finish(r);
   r.byBusiness = [...shares.values()];

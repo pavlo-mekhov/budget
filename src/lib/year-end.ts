@@ -314,8 +314,14 @@ function hstSection(b: Built): Field[][] {
       }
       for (const c of r.otherCurrencies) notes.push(`${c.count} rows in ${c.currency} accounts are not counted: no currency conversion yet.`);
       if (r.creditNotes) {
+        const its = r.creditNotes === 1 ? 'its' : 'their';
+        // Quick Method: line 103 drops by the remittance on them less the 1% credit, not by their HST.
+        const off =
+          r.method === 'quick'
+            ? `off line 103 (the Quick Method remittance on ${r.creditNotes === 1 ? 'it' : 'them'} less the 1% credit, not ${its} HST) and ${its} amount off line 101`
+            : `of tax off line 103 (and ${its} amount off line 101)`;
         notes.push(
-          `${r.creditNotes} credit note${r.creditNotes === 1 ? '' : 's'} take${r.creditNotes === 1 ? 's' : ''} $${csvMoney(r.creditNotesTaxCents)} of tax off line 103 (and ${r.creditNotes === 1 ? 'its' : 'their'} amount off line 101), in the period of ${r.creditNotes === 1 ? 'its' : 'their'} own date, not ${r.creditNotes === 1 ? 'its invoice’s' : 'their invoices’'} (see Credit notes).`
+          `${r.creditNotes} credit note${r.creditNotes === 1 ? '' : 's'} take${r.creditNotes === 1 ? 's' : ''} $${csvMoney(r.creditNotesLine103Cents)} ${off}, in the period of ${r.creditNotes === 1 ? 'its' : 'their'} own date, not ${r.creditNotes === 1 ? 'its invoice’s' : 'their invoices’'} (see Credit notes).`
         );
       }
       for (const c of r.otherCurrencyInvoices) {

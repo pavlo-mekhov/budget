@@ -202,12 +202,16 @@ describe('hstRows and hstReturn: credit notes, registered, regular method', () =
   it('puts each note in the period of its date, not its invoice’s', () => {
     const q1 = period(0);
     expect(lines(q1)).toEqual([100000 - 20000, 13000 - 2600, 0, 13000 - 2600]);
-    expect([q1.creditNotes, q1.creditNotesTaxCents, q1.invoices]).toEqual([1, 2600, 1]);
+    expect([q1.creditNotes, q1.creditNotesLine103Cents, q1.invoices]).toEqual([1, 2600, 1]);
     // Q2 has only CN1: a refund of tax, with no sale against it.
     const q2 = period(1);
     expect(lines(q2)).toEqual([-10000, -1300, 0, -1300]);
-    expect([q2.creditNotes, q2.creditNotesTaxCents]).toEqual([1, 1300]);
+    expect([q2.creditNotes, q2.creditNotesLine103Cents]).toEqual([1, 1300]);
     expect(lines(year)).toEqual([70000, 9100, 0, 9100]);
+    // Their tax: line 103 without them less line 103 with them.
+    const without = hstReturn(hstRows(txs, categories, accountsById, businesses, registration, '2026', new Map(), invoices, payments, []), registration, year.period, businesses);
+    expect(year.creditNotesLine103Cents).toBe(without.line103Cents - year.line103Cents);
+    expect(year.creditNotesLine103Cents).toBe(2600 + 1300);
     expect(year.byBusiness.find((b) => b.businessId === 'acme')?.creditNotes).toBe(2);
   });
 
@@ -260,6 +264,53 @@ describe('credit notes, Quick Method', () => {
     expect(r.collectedCents).toBe(9944 - 994);
     expect(r.quickCreditCents).toBe(1130 - 113);
     expect(lines(r)).toEqual([113000 - 11300, 7933, 0, 7933]);
+    // Line 103 drops by the note's remittance less its credit, $8.81, not by its HST of $13.00.
+    expect([r.creditNotes, r.creditNotesLine103Cents]).toEqual([1, 994 - 113]);
+    const without = hstRows([], categories, accountsById, businesses, registration, '2026', new Map(), quickInvoices, [], []);
+    expect(hstReturn(without, registration, r.period, businesses).line103Cents - r.line103Cents).toBe(881);
+  });
+
+  it('says so in the year-end pack', () => {
+    const csv = yearEndCsv({
+      year: '2026',
+      today: '2026-10-25',
+      businesses,
+      parts: [],
+      categories,
+      accountsById,
+      registration,
+      receipts: new Map(),
+      invoices: quickInvoices,
+      payments: [],
+      creditNotes: quickNotes,
+    });
+    expect(csv).toContain(
+      '1 credit note takes $8.81 off line 103 (the Quick Method remittance on it less the 1% credit, not its HST) and its amount off line 101, in the period of its own date'
+    );
+  });
+
+  it('counts the change to the credit later sales earn when a note brings the year back under its $30,000', () => {
+    // $30,510 of sales, then a $1,130 note (back to $29,380), then a $1,130 sale in Q2 (back to $30,510).
+    const quarterly: HstRegistration = { ...registration, period: 'quarterly' };
+    const capInvoices = [inv('C1', '2026-01-10', 2700000, 351000), inv('C2', '2026-04-15', 100000, 13000)];
+    const capNotes = [note('CN-cap', 'C1', '2026-02-01', 100000, 13000)];
+    const run = (notes: CreditNote[]) => hstRows([], categories, accountsById, businesses, quarterly, '2026', new Map(), capInvoices, [], notes);
+    const [withNotes, withoutNotes] = [run(capNotes), run([])];
+    // The note gives back $620 of the credit, which C2 then earns; without it C2 earns none.
+    expect(withNotes.byId.get('credit:acme:CN-cap')?.quickCreditCents).toBe(-620);
+    expect(withNotes.byId.get('invoice:acme:C2')?.quickCreditCents).toBe(620);
+    expect(withoutNotes.byId.get('invoice:acme:C2')?.quickCreditCents).toBe(0);
+    for (const period of [hstPeriods(undefined, '2026')[0], ...hstPeriods(quarterly, '2026')]) {
+      const r = hstReturn(withNotes, quarterly, period, businesses);
+      const off = hstReturn(withoutNotes, quarterly, period, businesses).line103Cents - r.line103Cents;
+      expect(r.creditNotesLine103Cents).toBe(off);
+      expect(r.byBusiness.reduce((sum, b) => sum + b.creditNotesLine103Cents, 0)).toBe(off);
+    }
+    // The year: the note's remittance alone, as the credit is the full $300 either way.
+    expect(hstReturn(withNotes, quarterly, hstPeriods(undefined, '2026')[0], businesses).creditNotesLine103Cents).toBe(9944);
+    // Q1: the remittance less the credit given back. Q2 has no note, but C2's credit is the note's doing.
+    expect(hstReturn(withNotes, quarterly, hstPeriods(quarterly, '2026')[0], businesses).creditNotesLine103Cents).toBe(9944 - 620);
+    expect(hstReturn(withNotes, quarterly, hstPeriods(quarterly, '2026')[1], businesses).creditNotesLine103Cents).toBe(620);
   });
 
   it('reports the sales with their HST, less what’s remitted on them, net of the note', () => {

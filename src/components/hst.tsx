@@ -187,8 +187,8 @@ export function HstReturnCard({
       ) : null}
       {r.creditNotes ? (
         <ThemedText type="small" tabular>
-          {r.creditNotes} credit note{r.creditNotes === 1 ? '' : 's'} dated in this period take{r.creditNotes === 1 ? 's' : ''} {money(r.creditNotesTaxCents)} of tax
-          off line 103, and {r.creditNotes === 1 ? 'its' : 'their'} amount off line 101: in the period of {r.creditNotes === 1 ? 'its' : 'their'} own date, not{' '}
+          {r.creditNotes} credit note{r.creditNotes === 1 ? '' : 's'} dated in this period take{r.creditNotes === 1 ? 's' : ''} {money(r.creditNotesLine103Cents)}
+          {quick ? ` off line 103 (the ${rate}% remittance on ${r.creditNotes === 1 ? 'it' : 'them'} less the 1% credit, not ${r.creditNotes === 1 ? 'its' : 'their'} HST)` : ' of tax off line 103'}, and {r.creditNotes === 1 ? 'its' : 'their'} amount off line 101: in the period of {r.creditNotes === 1 ? 'its' : 'their'} own date, not{' '}
           {r.creditNotes === 1 ? 'its invoice’s' : 'their invoices’'}.
         </ThemedText>
       ) : null}
