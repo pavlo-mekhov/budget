@@ -43,7 +43,8 @@ SECRET=ANTHROPIC_API_KEY
 #                                  is made public (the CLI refuses to create one without cloudfunctions.functions.setIamPolicy)
 #   run.viewer                     2nd-gen functions are Cloud Run services: the CLI reads their invoker policy
 #   artifactregistry.reader        the CLI checks the function images' cleanup policy after a deploy
-ROLES="roles/firebasehosting.admin roles/firebaserules.admin roles/firebasestorage.viewer roles/datastore.indexAdmin roles/serviceusage.serviceUsageConsumer roles/cloudfunctions.admin roles/run.viewer roles/artifactregistry.reader"
+#   cloudscheduler.admin           scheduled functions (onSchedule) are Cloud Scheduler jobs the CLI creates and updates
+ROLES="roles/firebasehosting.admin roles/firebaserules.admin roles/firebasestorage.viewer roles/datastore.indexAdmin roles/serviceusage.serviceUsageConsumer roles/cloudfunctions.admin roles/run.viewer roles/artifactregistry.reader roles/cloudscheduler.admin"
 # A custom role for the rest, narrower than the predefined ones that hold it (run.admin, secretmanager.admin):
 #   run.services.*IamPolicy        make a new function's Cloud Run service public, as the function says
 #   secretmanager.secrets.get, .getIamPolicy, versions.get, .list
