@@ -1,7 +1,9 @@
 import { addDays, daysBetween, toISODate } from './dates';
 import { randomId } from './hash';
+import { moneyHolder, rowEditable } from './members';
+import { isMirror, rowCurrency } from './mirrors';
 import { formatMoney } from './money';
-import { MAX_NAME_LENGTH, type Transaction } from './types';
+import { MAX_NAME_LENGTH, type Account, type Currency, type Role, type Transaction } from './types';
 
 /**
  * Projects: work the user clocks time on and logs costs against, each for a business, a category, both or neither.
@@ -251,6 +253,41 @@ export const LONG_RUNNING_MS = 12 * 3_600_000;
 /** What a bank row tagged to a project cost it: money out is positive, a refund takes off. */
 export const bankCostCents = (t: Pick<Transaction, 'amountCents'>) => -t.amountCents;
 
+/**
+ * Whether a tagged bank row counts in a project's totals: only in CAD. One in another currency (a US card) is left
+ * out, as everywhere the app adds up money, there being no FX conversion; it's listed in its own currency instead.
+ */
+export const countsInCad = (t: Pick<Transaction, 'accountId' | 'currency'>, accountsById: Map<string, Pick<Account, 'currency'>>) =>
+  rowCurrency(t, accountsById) === 'CAD';
+
+/**
+ * Is a row's tag another member's? Projects are each user's own, but a business's row is shared, with one projectId:
+ * on a business's row shared with the user (moneyHolder), a tag that isn't one of `projectIds` is its owner's, and is
+ * left as it is. On the user's own money (personal, or a business they own) only they tag (taggable), so an unknown
+ * tag there is one of theirs since deleted, and reads as none.
+ */
+export function taggedByOthers(
+  t: Pick<Transaction, 'accountId' | 'projectId'>,
+  accountsById: Map<string, Pick<Account, 'businessId'>>,
+  roleOf: (businessId: string) => Role | null,
+  projectIds: ReadonlySet<string>
+): boolean {
+  return !!t.projectId && !projectIds.has(t.projectId) && !!moneyHolder(accountsById.get(t.accountId), roleOf);
+}
+
+/**
+ * May the user tag this row to one of their projects? Their own money (personal, or a business they own:
+ * moneyHolder) that they may change (rowEditable; not a mirror), in CAD (countsInCad). A bookkeeper's tag on the
+ * owner's row would be a project the owner's app can't read, and the reverse, so each would replace the other's unseen.
+ */
+export function taggable(
+  t: Pick<Transaction, 'accountId' | 'businessId' | 'source' | 'currency'>,
+  accountsById: Map<string, Pick<Account, 'businessId' | 'currency'>>,
+  roleOf: (businessId: string) => Role | null
+): boolean {
+  return !isMirror(t) && rowEditable(t, accountsById, roleOf) && !moneyHolder(accountsById.get(t.accountId), roleOf) && countsInCad(t, accountsById);
+}
+
 export interface Period {
   /** Inclusive "YYYY-MM-DD"; null: open. */
   from: string | null;
@@ -272,7 +309,7 @@ export interface ProjectTotals {
   costCents: number;
 }
 
-/** A project's time and costs in a period (by the day an entry started, a cost's or row's date). */
+/** A project's time and costs in a period (by the day an entry started, a cost's or row's date). `rows`: in CAD (countsInCad). */
 export function projectTotals(
   project: Pick<Project, 'id' | 'hourlyRateCents'>,
   entries: readonly TimeEntry[],
@@ -300,7 +337,7 @@ export interface AssignmentTotals {
 /**
  * Every project's time and costs in a period, by what they're assigned to: an entry's or typed cost's own
  * assignment, else its project's; a bank row's own owner and category (`rowAssignment`), as the rest of the app
- * files it. Projects not in `projects` (deleted) are left out. Largest first.
+ * files it. Projects not in `projects` (deleted) are left out. `rows`: in CAD (countsInCad). Largest first.
  */
 export function totalsByAssignment(
   projects: readonly Project[],
@@ -344,7 +381,7 @@ export const MATCH_DAYS = 10;
 
 /**
  * Bank rows that may be the money a typed cost recorded: the same amount out, within MATCH_DAYS, not tagged to
- * another project. Closest first.
+ * another project. Closest first. The caller keeps the ones the user may tag (taggable).
  */
 export function bankMatches(cost: Pick<ProjectCost, 'cents' | 'date' | 'projectId'>, rows: readonly Transaction[]): Transaction[] {
   return rows
@@ -354,16 +391,24 @@ export function bankMatches(cost: Pick<ProjectCost, 'cents' | 'date' | 'projectI
 
 /* ------------------------------------------------------------------------- CSV */
 
-const cell = (v: string | number) => {
-  const s = String(v);
-  const safe = typeof v === 'string' && /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+/** A number's cell (money, hours): never escaped as a formula, even when negative, so a spreadsheet adds it up. */
+class NumberCell {
+  constructor(readonly text: string) {}
+}
+type Cell = string | NumberCell;
+
+/** Text that starts like a formula (=, +, -, @, a tab or CR) gets a leading apostrophe, so it's shown, not run. */
+const cell = (v: Cell) => {
+  const safe = v instanceof NumberCell ? v.text : /^[=+\-@\t\r]/.test(v) ? `'${v}` : v;
   return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 };
-const decimal = (cents: number) => (cents / 100).toFixed(2);
+const decimal = (cents: number) => new NumberCell((cents / 100).toFixed(2));
+const hours = (ms: number) => new NumberCell((ms / 3_600_000).toFixed(2));
 
 /**
  * One project's time and costs as a CSV, oldest first: what to bill from, or keep. Hours as a decimal (to the
- * hundredth) for a spreadsheet to add up. `assignmentLabel` names an assignment ("Studio · Supplies").
+ * hundredth) for a spreadsheet to add up. `assignmentLabel` names an assignment ("Studio · Supplies"). A bank row in
+ * another currency (`currencyOf`) is listed in it, marked not counted, and left out of the totals (countsInCad).
  */
 export function projectCsv(
   project: Project,
@@ -371,12 +416,13 @@ export function projectCsv(
   costs: readonly ProjectCost[],
   rows: readonly Transaction[],
   assignmentLabel: (a: Assignment) => string,
-  now: number
+  now: number,
+  currencyOf: (t: Transaction) => Currency
 ): string {
-  const lines: (string | number)[][] = [['Project', project.name], ['For', assignmentLabel(assignmentOf({}, project))]];
+  const lines: Cell[][] = [['Project', project.name], ['For', assignmentLabel(assignmentOf({}, project))]];
   if (project.hourlyRateCents) lines.push(['Rate per hour', decimal(project.hourlyRateCents)]);
-  const totals = projectTotals(project, entries, costs, rows, now);
-  lines.push(['Hours', (totals.ms / 3_600_000).toFixed(2)]);
+  const totals = projectTotals(project, entries, costs, rows.filter((t) => currencyOf(t) === 'CAD'), now);
+  lines.push(['Hours', hours(totals.ms)]);
   if (project.hourlyRateCents) lines.push(['Time value', decimal(totals.valueCents)]);
   lines.push(['Costs', decimal(totals.costCents)], []);
 
@@ -387,16 +433,17 @@ export function projectCsv(
       localDate(e.start),
       localClock(e.start),
       e.end == null ? 'running' : localClock(e.end),
-      (ms / 3_600_000).toFixed(2),
+      hours(ms),
       project.hourlyRateCents ? decimal(timeValueCents(ms, project.hourlyRateCents)) : '',
       e.note,
       assignmentLabel(assignmentOf(e, project)),
     ]);
   }
   lines.push([], ['Costs'], ['Date', 'Amount', 'Description', 'From', 'For']);
-  const costRows: [string, (string | number)[]][] = [
-    ...costs.filter((c) => c.projectId === project.id).map((c): [string, (string | number)[]] => [c.date, [c.date, decimal(c.cents), c.description, 'Typed in', assignmentLabel(assignmentOf(c, project))]]),
-    ...rows.filter((t) => t.projectId === project.id).map((t): [string, (string | number)[]] => [t.date, [t.date, decimal(bankCostCents(t)), t.description, 'Bank', '']]),
+  const bankFrom = (currency: Currency) => (currency === 'CAD' ? 'Bank' : `Bank, in ${currency}: not counted`);
+  const costRows: [string, Cell[]][] = [
+    ...costs.filter((c) => c.projectId === project.id).map((c): [string, Cell[]] => [c.date, [c.date, decimal(c.cents), c.description, 'Typed in', assignmentLabel(assignmentOf(c, project))]]),
+    ...rows.filter((t) => t.projectId === project.id).map((t): [string, Cell[]] => [t.date, [t.date, decimal(bankCostCents(t)), t.description, bankFrom(currencyOf(t)), '']]),
   ];
   for (const [, row] of costRows.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))) lines.push(row);
   return lines.map((l) => l.map(cell).join(',')).join('\r\n') + '\r\n';

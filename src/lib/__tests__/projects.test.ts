@@ -2,6 +2,7 @@ import { parseCsvText } from '../csv-text';
 import {
   atLocal,
   bankMatches,
+  countsInCad,
   entryTimes,
   formatDuration,
   isValidProject,
@@ -14,13 +15,15 @@ import {
   projectDocData,
   projectTotals,
   runningEntry,
+  taggable,
+  taggedByOthers,
   timeValueCents,
   totalsByAssignment,
   type Project,
   type ProjectCost,
   type TimeEntry,
 } from '../projects';
-import type { Transaction } from '../types';
+import type { Account, Currency, Transaction } from '../types';
 
 const H = 3_600_000;
 const project = (patch: Partial<Project> = {}): Project => ({
@@ -173,6 +176,48 @@ describe('finding a typed-in cost in the bank', () => {
   });
 });
 
+describe('which bank rows the user may tag', () => {
+  const accountsById = new Map<string, Pick<Account, 'businessId' | 'currency'>>([
+    ['visa', { currency: 'CAD' }],
+    ['us-visa', { currency: 'USD' }],
+    ['studio-chq', { businessId: 'studio', currency: 'CAD' }],
+    ['acme-chq', { businessId: 'acme', currency: 'CAD' }],
+  ]);
+  // The user owns Studio, and keeps Acme's books for its owner.
+  const roleOf = (id: string) => (id === 'studio' ? 'owner' : id === 'acme' ? 'editor' : null);
+  const mine = new Set(['p1']);
+  const may = (t: Transaction) => taggable(t, accountsById, roleOf);
+
+  it('their own money in CAD: personal, or a business they own', () => {
+    expect(may(row('t', '2026-11-01', -500))).toBe(true);
+    expect(may(row('t', '2026-11-01', -500, { accountId: 'studio-chq', projectId: 'p1' }))).toBe(true);
+  });
+
+  it('not a row in another currency, which no total could count', () => {
+    expect(countsInCad(row('t', '2026-11-01', -500, { accountId: 'us-visa' }), accountsById)).toBe(false);
+    expect(may(row('t', '2026-11-01', -500, { accountId: 'us-visa' }))).toBe(false);
+  });
+
+  it('not a business’s money shared with them, nor a mirror: its projects are its owner’s', () => {
+    expect(may(row('t', '2026-11-01', -500, { accountId: 'acme-chq' }))).toBe(false);
+    expect(may(row('t', '2026-11-01', -500, { accountId: 'studio-chq', source: 'mirror' }))).toBe(false);
+  });
+
+  it('a shared business’s row tagged to a project not theirs is someone else’s, and left alone', () => {
+    const others = row('t', '2026-11-01', -500, { accountId: 'acme-chq', projectId: 'their-project' });
+    expect(taggedByOthers(others, accountsById, roleOf, mine)).toBe(true);
+    expect(taggedByOthers({ ...others, projectId: 'p1' }, accountsById, roleOf, mine)).toBe(false);
+  });
+
+  it('on their own money an unknown tag is a project of theirs since deleted: untagged, and taggable again', () => {
+    for (const accountId of ['visa', 'studio-chq']) {
+      const deleted = row('t', '2026-11-01', -500, { accountId, projectId: 'deleted-project' });
+      expect(taggedByOthers(deleted, accountsById, roleOf, mine)).toBe(false);
+      expect(may(deleted)).toBe(true);
+    }
+  });
+});
+
 describe('what’s saved', () => {
   it('checks documents as firestore.rules does', () => {
     expect(isValidProject(project())).toBe(true);
@@ -204,7 +249,8 @@ describe('the CSV', () => {
       [cost('c1', '2026-11-03', 2500, { description: 'Screws' })],
       [row('t1', '2026-11-01', -4000, { projectId: 'p1', description: 'HOME DEPOT' })],
       (a) => `${a.businessId ?? '-'}/${a.categoryId ?? '-'}`,
-      0
+      0,
+      () => 'CAD'
     );
     const rows = parseCsvText(csv).rows;
     expect(rows[0]).toEqual(['Project', "'=Kitchen"]);
@@ -217,5 +263,25 @@ describe('the CSV', () => {
       ['2026-11-01', '40.00', 'HOME DEPOT', 'Bank', ''],
       ['2026-11-03', '25.00', 'Screws', 'Typed in', 'studio/materials'],
     ]);
+  });
+
+  it('leaves a refund a number a spreadsheet adds up, and lists a row in another currency without counting it', () => {
+    const csv = projectCsv(
+      project(),
+      [],
+      [],
+      [
+        row('t1', '2026-11-01', -30000, { projectId: 'p1', description: 'LUMBER' }),
+        row('t2', '2026-11-02', 5000, { projectId: 'p1', description: '-REFUND' }),
+        row('t3', '2026-11-03', -20000, { projectId: 'p1', description: 'US TOOLS', accountId: 'us-visa' }),
+      ],
+      () => 'Studio',
+      0,
+      (t): Currency => (t.accountId === 'us-visa' ? 'USD' : 'CAD')
+    );
+    const rows = parseCsvText(csv).rows;
+    expect(rows).toContainEqual(['Costs', '250.00']);
+    expect(rows).toContainEqual(['2026-11-02', '-50.00', "'-REFUND", 'Bank', '']);
+    expect(rows).toContainEqual(['2026-11-03', '200.00', 'US TOOLS', 'Bank, in USD: not counted', '']);
   });
 });

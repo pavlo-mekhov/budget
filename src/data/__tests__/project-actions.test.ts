@@ -2,7 +2,7 @@ import type { Project, ProjectCost, ProjectDocs, ProjectKind, TimeEntry } from '
 import type { Transaction } from '@/lib/types';
 
 import { createMemoryStore } from '../memory-store';
-import { clockIn, clockOut, deleteProject } from '../project-actions';
+import { archiveProject, clockIn, clockOut, deleteProject } from '../project-actions';
 import type { FinanceStore } from '../store';
 
 function latest<T>(watch: (cb: (value: T) => void) => () => void): Promise<T> {
@@ -97,6 +97,32 @@ describe('the clock', () => {
 
     await clockOut(store, running, 'Kitchen', 5);
     expect((await docs(store, 'timeEntries'))[0].end).toBe(10_000);
+  });
+});
+
+describe('archiving a project', () => {
+  it('stops the clock running on it in the same write; Undo puts the project back and starts the clock again', async () => {
+    const store = await setup();
+    await clockIn(store, project, null, 1000);
+    const [running] = await docs(store, 'timeEntries');
+
+    const done = await archiveProject(store, project, true, running, 4000);
+    expect(done.message).toBe('Archived Kitchen and clocked out');
+    expect((await docs(store, 'projects')).find((p) => p.id === 'p1')?.archived).toBe(true);
+    expect((await docs(store, 'timeEntries'))[0].end).toBe(4000);
+
+    await done.undo();
+    expect((await docs(store, 'projects')).find((p) => p.id === 'p1')?.archived).toBe(false);
+    expect((await docs(store, 'timeEntries'))[0].end).toBeNull();
+  });
+
+  it('leaves a clock running on another project alone', async () => {
+    const store = await setup();
+    await clockIn(store, other, null, 1000);
+    const [running] = await docs(store, 'timeEntries');
+    const done = await archiveProject(store, project, true, running, 4000);
+    expect(done.message).toBe('Archived Kitchen');
+    expect((await docs(store, 'timeEntries'))[0].end).toBeNull();
   });
 });
 

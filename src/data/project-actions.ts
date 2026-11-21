@@ -33,6 +33,22 @@ export async function clockOut(store: FinanceStore, running: TimeEntry, projectN
 }
 
 /**
+ * Archives a project, or puts it back in the list. Archiving stops the clock `running` on it, in the same write;
+ * Undo puts the project back as it was and starts the clock again.
+ */
+export async function archiveProject(store: FinanceStore, project: Project, archived: boolean, running: TimeEntry | null, now = Date.now()): Promise<Done> {
+  const stopped = archived && running?.projectId === project.id ? running : null;
+  await store.writeProjectDocs([
+    { kind: 'projects', put: { ...project, archived } },
+    ...(stopped ? [{ kind: 'timeEntries' as const, put: { ...stopped, end: Math.max(now, stopped.start) } }] : []),
+  ]);
+  return {
+    message: archived ? `Archived ${project.name}${stopped ? ' and clocked out' : ''}` : `${project.name} is back in the list`,
+    undo: () => store.writeProjectDocs([{ kind: 'projects', put: project }, ...(stopped ? [{ kind: 'timeEntries' as const, put: stopped }] : [])]),
+  };
+}
+
+/**
  * Deletes a project with its time and typed-in costs, in one write; Undo puts them all back. Bank rows tagged to it
  * keep the tag, so Undo finds them tagged still; otherwise they read as untagged (no such project).
  */

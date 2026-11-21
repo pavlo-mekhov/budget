@@ -9,17 +9,19 @@ import { Button, Card, ChipGroup, Divider, EmptyState, Grid, InlineError, Screen
 import { useUndo } from '@/components/undo-toast';
 import { Radius, Spacing } from '@/constants/theme';
 import { useAllTransactions, useFinance } from '@/data/finance';
-import { clockIn, clockOut, deleteProject } from '@/data/project-actions';
+import { archiveProject, clockIn, clockOut, deleteProject } from '@/data/project-actions';
 import { useNow, useProjects } from '@/data/projects';
 import { useTheme } from '@/hooks/use-theme';
 import { businessOf } from '@/lib/business';
 import { formatDay, monthKey, todayISO } from '@/lib/dates';
+import { rowCurrency } from '@/lib/mirrors';
 import { formatMoney } from '@/lib/money';
 import {
   ALL_TIME,
   LONG_RUNNING_MS,
   assignmentOf,
   bankCostCents,
+  countsInCad,
   entryMs,
   formatDuration,
   localClock,
@@ -35,7 +37,7 @@ import {
   type ProjectCost,
   type TimeEntry,
 } from '@/lib/projects';
-import type { Transaction } from '@/lib/types';
+import type { Currency, Transaction } from '@/lib/types';
 
 type PeriodKey = 'month' | 'year' | 'all';
 
@@ -58,9 +60,12 @@ const PERIOD_OPTIONS: { value: PeriodKey; label: string }[] = [
 export default function ProjectsScreen() {
   const { id } = useLocalSearchParams<{ id?: string }>();
   const { projects, entries, costs, running, error } = useProjects();
+  const { accountsById } = useFinance();
   // Bank rows tagged to projects can be from any time: the whole history, once (shared with the Business tab's).
   const all = useAllTransactions(true);
-  const tagged = useMemo(() => (all ? all.filter((t) => t.projectId) : null), [all]);
+  // Counted in CAD only (countsInCad); one in another currency is listed on its project, not counted.
+  const tagged = useMemo(() => (all ? all.filter((t) => t.projectId && countsInCad(t, accountsById)) : null), [all, accountsById]);
+  const otherCurrency = useMemo(() => (all ? all.filter((t) => t.projectId && !countsInCad(t, accountsById)) : []), [all, accountsById]);
   const [periodKey, setPeriodKey] = useState<PeriodKey>('month');
   const [sheet, setSheet] = useState<{ kind: 'project'; project: Project | null } | null>(null);
 
@@ -69,7 +74,7 @@ export default function ProjectsScreen() {
   const open = (projectId: string | null) => router.setParams({ id: projectId ?? undefined });
 
   if (!loading && project) {
-    return <ProjectDetail project={project} entries={entries!} costs={costs!} all={all} tagged={tagged} running={running} periodKey={periodKey} setPeriodKey={setPeriodKey} onBack={() => open(null)} />;
+    return <ProjectDetail project={project} entries={entries!} costs={costs!} all={all} tagged={tagged} otherCurrency={otherCurrency} running={running} periodKey={periodKey} setPeriodKey={setPeriodKey} onBack={() => open(null)} />;
   }
 
   return (
@@ -359,6 +364,7 @@ function ProjectDetail({
   costs,
   all,
   tagged,
+  otherCurrency,
   running,
   periodKey,
   setPeriodKey,
@@ -369,6 +375,8 @@ function ProjectDetail({
   costs: ProjectCost[];
   all: Transaction[] | null;
   tagged: Transaction[] | null;
+  /** Tagged rows in another currency: listed in it, not counted. */
+  otherCurrency: Transaction[];
   running: TimeEntry | null;
   periodKey: PeriodKey;
   setPeriodKey: (k: PeriodKey) => void;
@@ -389,20 +397,23 @@ function ProjectDetail({
   const totals = projectTotals(project, entries, costs, tagged ?? [], now, period);
   const inPeriod = (date: string) => (!period.from || date >= period.from) && (!period.to || date <= period.to);
   const ownEntries = entries.filter((e) => e.projectId === project.id && inPeriod(localDate(e.start))).sort((a, b) => b.start - a.start);
-  type CostLine = { key: string; date: string; text: string; source: string; cents: number; cost?: ProjectCost };
+  type CostLine = { key: string; date: string; text: string; source: string; cents: number; currency?: Currency; cost?: ProjectCost };
   const lines: CostLine[] = [
     ...costs.filter((c) => c.projectId === project.id && inPeriod(c.date)).map((c) => ({ key: c.id, date: c.date, text: c.description || 'Cost', source: 'Typed in', cents: c.cents, cost: c })),
-    ...(tagged ?? [])
+    ...[...(tagged ?? []), ...otherCurrency]
       .filter((t) => t.projectId === project.id && inPeriod(t.date))
-      .map((t) => ({ key: t.id, date: t.date, text: t.description, source: accountsById.get(t.accountId)?.name ?? 'Bank', cents: bankCostCents(t) })),
+      .map((t) => {
+        const currency = rowCurrency(t, accountsById);
+        const source = accountsById.get(t.accountId)?.name ?? 'Bank';
+        return { key: t.id, date: t.date, text: t.description, source: currency === 'CAD' ? source : `${source} · in ${currency}, not counted`, cents: bankCostCents(t), currency };
+      }),
   ].sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
 
   async function setArchived(archived: boolean) {
     setError(null);
     try {
-      if (archived && isRunning && running) await clockOut(store, running, project.name);
-      await store.writeProjectDocs([{ kind: 'projects', put: { ...project, archived } }]);
-      undo({ message: archived ? `Archived ${project.name}` : `${project.name} is back in the list`, undo: () => store.writeProjectDocs([{ kind: 'projects', put: project }]) });
+      // A clock running on it stops with it, in the same write; Undo starts it again.
+      undo(await archiveProject(store, project, archived, isRunning ? running : null));
     } catch (e) {
       setError(e instanceof Error ? e.message : 'That didn’t save.');
     }
@@ -423,7 +434,7 @@ function ProjectDetail({
   async function download() {
     setError(null);
     try {
-      await saveCsv(projectFileName(project), projectCsv(project, entries, costs, tagged ?? [], label, Date.now()));
+      await saveCsv(projectFileName(project), projectCsv(project, entries, costs, [...(tagged ?? []), ...otherCurrency], label, Date.now(), (t) => rowCurrency(t, accountsById)));
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Couldn’t make the file.');
     }
@@ -523,7 +534,7 @@ function ProjectDetail({
                   </ThemedText>
                 </View>
                 <ThemedText tabular style={[styles.num, { fontWeight: 600 }]}>
-                  {formatMoney(l.cents)}
+                  {formatMoney(l.cents, { currency: l.currency })}
                 </ThemedText>
               </Pressable>
             </View>

@@ -17,6 +17,7 @@ import { addDays, addMonths, formatDay, formatMonth, monthKey, parseDate, todayI
 import { GROUP_LABELS, GROUP_ORDER } from '@/lib/defaults';
 import { isMirror, rowCurrency } from '@/lib/mirrors';
 import { centsToInput, formatMoney, parseUserMoney } from '@/lib/money';
+import { taggable, taggedByOthers } from '@/lib/projects';
 import { businessOf, categoryFitsOwner, categoryGroupsFor, ownerPatch, ruleId, rowsToRefile, ruleSide } from '@/lib/business';
 import { filedElsewhere, filingBusiness, learnsRules, moveTargets, ownerChoices, READ_ONLY_NOTE, rowEditable, sameMoneyRows } from '@/lib/members';
 import { isSplit, MAX_SPLITS, remainder, rowNeedsCategory, splitProblem } from '@/lib/splits';
@@ -304,18 +305,30 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   const [notes, setNotes] = useState(transaction?.notes ?? '');
   // The project it's a cost of (Projects screen); written only when changed, so one since deleted isn't cleared unseen.
   const { projects } = useProjects();
-  const [projectId, setProjectId] = useState<string | null>(transaction?.projectId ?? null);
-  const projectChanged = projectId !== (transaction?.projectId ?? null);
+  const tag = transaction?.projectId ?? null;
+  const [projectId, setProjectId] = useState<string | null>(tag);
+  const projectIds = useMemo(() => new Set((projects ?? []).map((p) => p.id)), [projects]);
+  // Another member's project on a shared business's row: shown as such, and left as it is (taggedByOthers).
+  const othersTag = !!projects && !!transaction && taggedByOthers(transaction, accountsById, roleOf, projectIds);
+  // Any project on money out the user may tag (taggable: their own, in CAD); otherwise only the one it's on, to take off.
+  const canTag =
+    !!projects &&
+    direction === 'out' &&
+    !!accountId &&
+    taggable({ accountId, businessId: transaction?.businessId, source: transaction?.source ?? 'manual', currency: transaction?.currency }, accountsById, roleOf);
   const projectOptions = useMemo(
     () => [
       { value: '', label: 'None' },
       ...(projects ?? [])
-        .filter((p) => !p.archived || p.id === transaction?.projectId)
+        .filter((p) => (canTag ? !p.archived || p.id === tag : p.id === tag))
         .sort((a, b) => a.name.localeCompare(b.name))
         .map((p) => ({ value: p.id, label: p.name })),
     ],
-    [projects, transaction?.projectId]
+    [projects, canTag, tag]
   );
+  // One picked, then not offered (the row turned into money in, say), isn't saved: the row keeps its own.
+  const pickedProject = projectOptions.some((o) => o.value === (projectId ?? '')) ? projectId : tag;
+  const projectChanged = pickedProject !== tag;
   // Who the money belongs to, when the user picks it: '' personal, or a business. Null follows the account.
   const [pickedOwner, setPickedOwner] = useState<string | null>(null);
   // The row in parts (null: not split). A part's owner null follows the row's. A linked transfer isn't split.
@@ -415,7 +428,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
           notes,
           ...ownerPatch(transaction, accountId, owner || null, accountsById, businesses),
           ...splitPatch,
-          ...(projectChanged ? { projectId } : {}),
+          ...(projectChanged ? { projectId: pickedProject } : {}),
         });
         if (learning && remember && cleanPattern.length >= 3) {
           // Saved for the side its category is on, next to the other side's rule for this merchant; with a business's
@@ -446,7 +459,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
             notes,
             source: 'manual',
             ...ownerPatch(null, accountId, owner || null, accountsById, businesses),
-            ...(projectId ? { projectId } : {}),
+            ...(pickedProject ? { projectId: pickedProject } : {}),
           },
         ]);
       }
@@ -656,8 +669,12 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
           onSplit={(split) => setParts(split.map((p) => ({ amount: centsToInput(Math.abs(p.amountCents)), categoryId: p.categoryId, owner: null })))}
         />
       ) : null}
-      {projectOptions.length > 1 ? (
-        <ChipGroup label="Project" scroll options={projectOptions} value={projectId && projectOptions.some((o) => o.value === projectId) ? projectId : ''} onChange={(v) => setProjectId(v || null)} />
+      {othersTag ? (
+        <ThemedText type="small" themeColor="textSecondary">
+          Project: someone else’s on this business, not yours. It stays as it is.
+        </ThemedText>
+      ) : projectOptions.length > 1 ? (
+        <ChipGroup label="Project" scroll options={projectOptions} value={pickedProject && projectOptions.some((o) => o.value === pickedProject) ? pickedProject : ''} onChange={(v) => setProjectId(v || null)} />
       ) : null}
       <TextField label="Notes" value={notes} onChangeText={setNotes} multiline placeholder="Optional" maxLength={MAX_NOTES_LENGTH} />
       {transaction?.transferId ? (

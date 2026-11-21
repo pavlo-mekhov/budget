@@ -11,7 +11,6 @@ import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 import { categoryFitsOwner, categoryGroupsFor } from '@/lib/business';
 import { addDays, formatDay, todayISO } from '@/lib/dates';
-import { rowEditable } from '@/lib/members';
 import { centsToInput, formatMoney, parseUserMoney } from '@/lib/money';
 import {
   MAX_PROJECT_CENTS,
@@ -26,6 +25,7 @@ import {
   localDate,
   newProjectDocId,
   parseClock,
+  taggable,
   type Assignment,
   type Project,
   type ProjectCost,
@@ -314,7 +314,7 @@ function CostForm({ cost, project, rows, onClose }: { cost: ProjectCost | null; 
   const [opened] = useState(draft);
 
   const matches = useMemo(
-    () => (cost && rows ? bankMatches(cost, rows).filter((t) => t.projectId !== project.id && rowEditable(t, accountsById, roleOf)).slice(0, 5) : []),
+    () => (cost && rows ? bankMatches(cost, rows).filter((t) => t.projectId !== project.id && taggable(t, accountsById, roleOf)).slice(0, 5) : []),
     [cost, rows, project.id, accountsById, roleOf]
   );
 
@@ -451,7 +451,8 @@ export function BankRowsSheet({ visible, project, rows, onClose }: { visible: bo
     if (!rows) return [];
     const q = query.trim().toLowerCase();
     return rows
-      .filter((t) => t.amountCents < 0 && t.date >= since && !t.transferId && rowEditable(t, accountsById, roleOf))
+      // Money out of the user's own, in CAD (taggable).
+      .filter((t) => t.amountCents < 0 && t.date >= since && !t.transferId && taggable(t, accountsById, roleOf))
       .filter((t) => !q || t.description.toLowerCase().includes(q) || centsToInput(-t.amountCents).includes(q))
       .sort((a, b) => Number(b.projectId === project.id) - Number(a.projectId === project.id) || (a.date < b.date ? 1 : a.date > b.date ? -1 : 0))
       .slice(0, BANK_SHOWN);
