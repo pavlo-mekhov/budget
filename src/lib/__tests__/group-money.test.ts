@@ -173,8 +173,12 @@ describe('finding rows', () => {
   it('finds rows still filed as shared that nothing links, to put back whole', () => {
     const split = row({ id: 'split', date: '2026-11-03', splits: [{ amountCents: -120000, categoryId: 'housing' }, { amountCents: -120000, categoryId: SHARED_OTHERS_ID }] });
     const owed = row({ id: 'owed', categoryId: SHARED_OTHERS_ID, noOtherSide: true });
-    const linkedOne = row({ id: 'linked', categoryId: SHARED_MINE_ID });
-    const stranded = strandedRows([row({ id: 'plain' }), owed, split, linkedOne], new Set(['linked']));
+    const linkedOne = row({ id: 'linked', categoryId: SHARED_OTHERS_ID, noOtherSide: true });
+    // Filed by hand, as no link files a row: the user's own choice, not left behind.
+    const mine = row({ id: 'mine', categoryId: SHARED_MINE_ID });
+    const handOthers = row({ id: 'hand-others', categoryId: SHARED_OTHERS_ID });
+    const mineSplit = row({ id: 'mine-split', splits: [{ amountCents: -120000, categoryId: 'housing' }, { amountCents: -120000, categoryId: SHARED_MINE_ID }] });
+    const stranded = strandedRows([row({ id: 'plain' }), owed, split, linkedOne, mine, handOthers, mineSplit], new Set(['linked']));
     expect(stranded.map((t) => t.id)).toEqual(['split', 'owed']);
     expect(strandedFiling(split)).toEqual({ categoryId: 'housing', businessId: null, splits: null, noOtherSide: false });
     expect(strandedFiling(owed)).toEqual({ categoryId: null, businessId: null, splits: null, noOtherSide: false });

@@ -184,14 +184,21 @@ export function otherLinkers(links: Record<string, BankLink> | undefined, uid: s
 const isSharedCategory = (id: string | null | undefined) => id === SHARED_OTHERS_ID || id === SHARED_MINE_ID;
 
 /**
- * The user's rows still filed as shared (a shared category, on the row or a split part) that no group's cost or
- * payment links any more: left so when a group was deleted, a cost or payment deleted on someone else's phone, or the
- * user left a group. `linked`: linkedRowIds of every group the user is in, all loaded. Newest first.
+ * Filed the way only a link files a row: split with a part owed by others (costFiling), or whole on what others owe
+ * with no other side (costFiling or paymentFiling). Not a whole row on "Your share of shared costs": that's an
+ * ordinary needs category the user may pick themselves, and no link files a shared row so.
  */
-export function strandedRows<T extends Pick<Transaction, 'id' | 'date' | 'categoryId' | 'splits'>>(rows: readonly T[], linked: ReadonlySet<string>): T[] {
-  return rows
-    .filter((t) => !linked.has(t.id) && (isSharedCategory(t.categoryId) || !!t.splits?.some((s) => isSharedCategory(s.categoryId))))
-    .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+const linkShaped = (t: Pick<Transaction, 'categoryId' | 'splits' | 'noOtherSide'>) =>
+  t.splits?.length ? t.splits.some((s) => s.categoryId === SHARED_OTHERS_ID) : t.categoryId === SHARED_OTHERS_ID && !!t.noOtherSide;
+
+/**
+ * The user's rows still filed as a link files them (linkShaped) that no group's cost or payment links any more: left
+ * so when a group was deleted, a cost or payment deleted on someone else's phone, or the user left a group. A row the
+ * user filed so by hand looks the same, so the caller lets them keep it. `linked`: linkedRowIds of every group the
+ * user is in, all loaded. Newest first.
+ */
+export function strandedRows<T extends Pick<Transaction, 'id' | 'date' | 'categoryId' | 'splits' | 'noOtherSide'>>(rows: readonly T[], linked: ReadonlySet<string>): T[] {
+  return rows.filter((t) => !linked.has(t.id) && linkShaped(t)).sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
 }
 
 /**

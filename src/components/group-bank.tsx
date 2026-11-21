@@ -200,16 +200,18 @@ export function FromBankSheet({ visible, onPick, onClose }: { visible: boolean; 
 const stamp = () => Date.now();
 
 const DISMISSED_KEY = 'budget-dismissed-paybacks';
-function readDismissed(): string[] {
+/** Rows the user kept as filed from "Still filed as shared": one they filed so by hand looks just like one stranded. */
+const KEPT_SHARED_KEY = 'budget-kept-shared-rows';
+function readDismissed(key = DISMISSED_KEY): string[] {
   try {
-    return JSON.parse(globalThis.localStorage?.getItem(DISMISSED_KEY) ?? '[]') as string[];
+    return JSON.parse(globalThis.localStorage?.getItem(key) ?? '[]') as string[];
   } catch {
     return [];
   }
 }
-function writeDismissed(ids: string[]) {
+function writeDismissed(ids: string[], key = DISMISSED_KEY) {
   try {
-    globalThis.localStorage?.setItem(DISMISSED_KEY, JSON.stringify(ids.slice(-200)));
+    globalThis.localStorage?.setItem(key, JSON.stringify(ids.slice(-200)));
   } catch {
     // A convenience: without storage, a dismissed row shows again next time.
   }
@@ -273,18 +275,26 @@ export function PaybacksCard({ data }: { data: GroupData }) {
 
 /**
  * On the Shared screen: the user's bank rows still filed as shared that no group links any more (a group deleted, a
- * cost or payment deleted on someone else's phone, a group left), each to put back whole. Only once every group the
- * user is in has loaded, so a row isn't taken for stranded while its link is on its way.
+ * cost or payment deleted on someone else's phone, a group left), each to put back whole, or keep as it is (one the
+ * user filed so themselves). Only once every group the user is in has loaded, so a row isn't taken for stranded while
+ * its link is on its way.
  */
 export function StrandedRowsCard() {
   const { finance, uid, all, personal, ownCategories } = useGroupBank();
   const { groups, error } = useGroups();
   const undo = useUndo();
   const [failed, setFailed] = useState<string | null>(null);
+  const [kept, setKept] = useState(() => readDismissed(KEPT_SHARED_KEY));
   const stranded = useMemo(() => {
     if (!all || !uid || !groups || error || groups.some((g) => !g.expenses || !g.settlements)) return [];
-    return strandedRows(all.filter(personal), linkedRowIds(groups.flatMap((g) => [...g.expenses!, ...g.settlements!]), uid));
-  }, [all, uid, groups, error, personal]);
+    return strandedRows(all.filter(personal), linkedRowIds(groups.flatMap((g) => [...g.expenses!, ...g.settlements!]), uid)).filter((t) => !kept.includes(t.id));
+  }, [all, uid, groups, error, personal, kept]);
+
+  function keep(id: string) {
+    const next = [...kept, id];
+    setKept(next);
+    writeDismissed(next, KEPT_SHARED_KEY);
+  }
 
   async function putBack(row: Transaction) {
     setFailed(null);
@@ -299,12 +309,16 @@ export function StrandedRowsCard() {
   return (
     <Card title="Still filed as shared">
       <ThemedText type="small" themeColor="textSecondary">
-        {stranded.length === 1 ? 'This bank row is' : `These ${stranded.length} bank rows are`} still split as shared costs, but no group links {stranded.length === 1 ? 'it' : 'them'} any more: a group or a cost was deleted, or you left a group. Put one back to count it whole again, on your share’s category or uncategorized.
+        {stranded.length === 1 ? 'This bank row is' : `These ${stranded.length} bank rows are`} still split as shared costs, but no group links {stranded.length === 1 ? 'it' : 'them'} any more: a group or a cost was deleted, or you left a group. Put one back to count it whole again, on your share’s category or uncategorized, or keep it as it is if you filed it so yourself.
       </ThemedText>
       {stranded.slice(0, 10).map((t, i) => (
         <View key={t.id}>
           {i > 0 ? <Divider /> : null}
-          <BankRowLine row={t} action="Put back" onPress={() => putBack(t)} />
+          <BankRowLine row={t} />
+          <View style={styles.actions}>
+            <Button size="sm" variant="primary" label="Put back" accessibilityLabel={`Put back: ${t.description}, ${formatMoney(t.amountCents)}`} onPress={() => putBack(t)} />
+            <Button size="sm" variant="ghost" label="Keep as it is" accessibilityLabel={`Keep as it is: ${t.description}`} onPress={() => keep(t.id)} />
+          </View>
         </View>
       ))}
       <InlineError message={failed} />
