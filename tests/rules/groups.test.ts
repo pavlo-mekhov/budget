@@ -73,12 +73,28 @@ describe('a group', () => {
   });
 
   it('lets a member leave, its maker remove others, and nobody remove its maker', async () => {
-    await assertSucceeds(updateDoc(doc(db(ROOMIE), `groups/${G}`), { memberUids: arrayRemove(ROOMIE), 'parties.rm.uid': null }));
+    await assertSucceeds(updateDoc(doc(db(ROOMIE), `groups/${G}`), { memberUids: arrayRemove(ROOMIE), 'parties.rm.uid': null, [`formerMembers.${ROOMIE}`]: 'rm' }));
     await env.withSecurityRulesDisabled((ctx) => setDoc(doc(ctx.firestore() as unknown as Firestore, `groups/${G}`), group));
-    await assertSucceeds(updateDoc(doc(db(MAKER), `groups/${G}`), { memberUids: arrayRemove(ROOMIE) }));
+    await assertSucceeds(updateDoc(doc(db(MAKER), `groups/${G}`), { memberUids: arrayRemove(ROOMIE), [`formerMembers.${ROOMIE}`]: 'rm' }));
     await env.withSecurityRulesDisabled((ctx) => setDoc(doc(ctx.firestore() as unknown as Firestore, `groups/${G}`), group));
-    await assertFails(updateDoc(doc(db(ROOMIE), `groups/${G}`), { memberUids: arrayRemove(MAKER) }));
-    await assertFails(updateDoc(doc(db(MAKER), `groups/${G}`), { memberUids: arrayRemove(MAKER) }));
+    await assertFails(updateDoc(doc(db(ROOMIE), `groups/${G}`), { memberUids: arrayRemove(MAKER), [`formerMembers.${MAKER}`]: 'me' }));
+    await assertFails(updateDoc(doc(db(MAKER), `groups/${G}`), { memberUids: arrayRemove(MAKER), [`formerMembers.${MAKER}`]: 'me' }));
+  });
+
+  it('keeps who someone was when they go, so they can come back only as them', async () => {
+    const g = doc(db(ROOMIE), `groups/${G}`);
+    // Not without it, nor as someone else (the person whose link they'd take), nor with anyone else's.
+    await assertFails(updateDoc(g, { memberUids: arrayRemove(ROOMIE), 'parties.rm.uid': null }));
+    await assertFails(updateDoc(g, { memberUids: arrayRemove(ROOMIE), 'parties.rm.uid': null, [`formerMembers.${ROOMIE}`]: 'x' }));
+    await assertFails(updateDoc(g, { memberUids: arrayRemove(ROOMIE), 'parties.rm.uid': null, [`formerMembers.${ROOMIE}`]: 'rm', [`formerMembers.${STRANGER}`]: 'x' }));
+    // Nobody still in it, or never in it, is written in.
+    await assertFails(updateDoc(g, { [`formerMembers.${STRANGER}`]: 'x' }));
+    await assertFails(updateDoc(doc(db(MAKER), `groups/${G}`), { [`formerMembers.${ROOMIE}`]: 'rm' }));
+    await assertSucceeds(updateDoc(g, { memberUids: arrayRemove(ROOMIE), 'parties.rm.uid': null, [`formerMembers.${ROOMIE}`]: 'rm' }));
+    // Never changed or taken away after.
+    await assertFails(updateDoc(doc(db(MAKER), `groups/${G}`), { [`formerMembers.${ROOMIE}`]: 'x' }));
+    await assertFails(updateDoc(doc(db(MAKER), `groups/${G}`), { [`formerMembers.${ROOMIE}`]: deleteField() }));
+    await assertSucceeds(updateDoc(doc(db(MAKER), `groups/${G}`), { name: 'Our house' }));
   });
 
   it('is deleted only by its maker', async () => {

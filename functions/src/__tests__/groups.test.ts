@@ -1,4 +1,4 @@
-import { groupAfterAccountDeleted, groupJoinUrl, joinProblem, linkProblem, MAX_GROUP_MEMBERS } from '../groups';
+import { groupAfterAccountDeleted, groupJoinUrl, joinedFields, joinProblem, linkProblem, MAX_GROUP_MEMBERS } from '../groups';
 
 const NOW = 1_800_000_000_000;
 const group = (patch: Record<string, unknown> = {}) => ({
@@ -51,6 +51,18 @@ describe('joining', () => {
   it('stops at the most people a group can have', () => {
     const full = group({ memberUids: Array.from({ length: MAX_GROUP_MEMBERS }, (_, i) => `m${i}`) });
     expect(joinProblem(link(), full, 'u2', NOW)).toEqual(expect.objectContaining({ code: 'resource-exhausted' }));
+  });
+
+  it('lets someone who left back in only as who they were', () => {
+    // Sam was "x", left, and kept a link someone made for Alex: not theirs to take.
+    const left = group({ parties: { ...group().parties, x: { name: 'Sam', kind: 'person', uid: null } }, formerMembers: { u2: 'x' } });
+    expect(joinProblem(link(), left, 'u2', NOW)).toEqual(expect.objectContaining({ problem: 'You were in this group as Sam, so you can only come back as them. Ask for a link for them.' }));
+    expect(joinProblem(link({ partyId: 'x' }), left, 'u2', NOW)).toEqual({ again: false, partyId: 'x' });
+    expect(joinProblem(link(), left, 'u3', NOW)).toEqual({ again: false, partyId: 'rm' });
+  });
+
+  it('records who joined and when', () => {
+    expect(joinedFields('rm', 'u2', NOW)).toEqual({ 'parties.rm.uid': 'u2', 'parties.rm.joinedAt': NOW });
   });
 
   it('refuses a link made by someone no longer in the group', () => {

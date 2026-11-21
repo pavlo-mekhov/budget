@@ -13,18 +13,22 @@ import { businessOf } from '@/lib/business';
 import { addDays, formatDay, todayISO } from '@/lib/dates';
 import {
   billReminders,
+  costFiling,
+  costLinkSuggestions,
   linkableRows,
   linkedRowIds,
   linkOf,
   missingSharedCategories,
+  myCategoryFor,
   paybackSuggestions,
   paymentFiling,
   rowMatches,
   strandedFiling,
   strandedRows,
+  type CostLinkSuggestion,
   type PaybackSuggestion,
 } from '@/lib/group-money';
-import { myParty, newGroupDocId, pairwiseDebts, type PartyId, type Settlement } from '@/lib/groups';
+import { myParty, newGroupDocId, pairwiseDebts, type GroupExpense, type PartyId, type Settlement } from '@/lib/groups';
 import { formatMoney } from '@/lib/money';
 import { taggable } from '@/lib/projects';
 import type { Transaction } from '@/lib/types';
@@ -218,6 +222,72 @@ function writeDismissed(ids: string[], key = DISMISSED_KEY) {
 }
 
 /**
+ * Costs the user paid with no bank row linked yet (one added before the row was imported, say), each with the row that
+ * may be it: one tap links it as the cost form does (costFiling), so their budget counts only their share, and a
+ * payback for the rest, recorded as settling up, isn't left counting the others' shares as their spending.
+ */
+export function LinkCostsCard({ data }: { data: GroupData }) {
+  const { finance, uid, rows, owned, ownCategories } = useGroupBank();
+  const undo = useUndo();
+  const { store } = useGroups();
+  const [dismissed, setDismissed] = useState(readDismissed);
+  const [error, setError] = useState<string | null>(null);
+  const me = uid ? myParty(data.group, uid) : null;
+  const key = (s: CostLinkSuggestion) => `${s.expense.id}/${s.row.id}`;
+  const found = useMemo(
+    () => (rows && me && uid && data.expenses ? costLinkSuggestions(data.expenses, data.group, me, uid, rows).filter((s) => !dismissed.includes(key(s))).slice(0, 5) : []),
+    [rows, me, uid, data.expenses, data.group, dismissed]
+  );
+
+  async function link({ expense, row }: CostLinkSuggestion) {
+    if (!store || !uid || !me) return;
+    setError(null);
+    // Linked meanwhile (on another of the user's devices): nothing to do.
+    if (expense.bankLinks?.[uid]) return;
+    const filing = costFiling(row, expense, me, data.group, myCategoryFor(row, undefined, expense.category, ownCategories), owned);
+    if (!filing) return setError('That split can’t be filed in your bank: check it adds up.');
+    const next: GroupExpense = { ...expense, bankLinks: { ...expense.bankLinks, [uid]: linkOf(row) } };
+    try {
+      const done = await withRows(finance, ownCategories, [{ row, filing }], () =>
+        putGroupDocs(store, data.group.id, 'expenses', [next], [expense], `Linked ${expense.description || 'the cost'} to your bank`)
+      );
+      undo(done);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'That didn’t save.');
+    }
+  }
+
+  function dismiss(s: CostLinkSuggestion) {
+    const next = [...dismissed, key(s)];
+    setDismissed(next);
+    writeDismissed(next);
+  }
+
+  if (!found.length || !me || !store || !uid) return null;
+  return (
+    <Card title="Costs you paid">
+      <ThemedText type="small" themeColor="textSecondary">
+        These aren’t linked to your bank yet, so your budget counts all of each, the others’ shares too. Link one, and only your share counts: the rest is owed to you.
+      </ThemedText>
+      {found.map((s, i) => (
+        <View key={key(s)}>
+          {i > 0 ? <Divider /> : null}
+          <ThemedText type="smallBold" numberOfLines={1}>
+            {s.expense.description || s.expense.category || 'Cost'}, {formatDay(s.expense.date)}
+          </ThemedText>
+          <BankRowLine row={s.row} />
+          <View style={styles.actions}>
+            <Button size="sm" variant="primary" icon="check" label="Link it" accessibilityLabel={`Link ${s.expense.description || 'the cost'} to ${s.row.description}, ${formatMoney(s.row.amountCents)}`} onPress={() => link(s)} />
+            <Button size="sm" variant="ghost" label="Not this one" onPress={() => dismiss(s)} />
+          </View>
+        </View>
+      ))}
+      <InlineError message={error} />
+    </Card>
+  );
+}
+
+/**
  * e-Transfers in the user's bank that name someone in the group: one tap records the payment and links the row, so
  * it's settling up (paymentFiling), out of both their spending and their income.
  */
@@ -256,7 +326,7 @@ export function PaybacksCard({ data }: { data: GroupData }) {
   return (
     <Card title="From your bank">
       <ThemedText type="small" themeColor="textSecondary">
-        These look like payments between you and someone here. Record one, and your budget counts it as settling up, neither spending nor income: each share counted when its cost was added.
+        These look like payments between you and someone here. Record one, and it’s kept out of your spending and income: your shares count with the costs instead (yours of what others paid, from the day you joined). Link the costs you paid to your bank too, so only your share of those counts.
       </ThemedText>
       {found.map((s, i) => (
         <View key={s.row.id}>

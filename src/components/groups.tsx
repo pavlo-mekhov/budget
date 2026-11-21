@@ -15,8 +15,8 @@ import { deleteGroupDocs, putGroupDocs, withRows, type RowChange } from '@/data/
 import type { GroupData } from '@/data/groups';
 import { useGroups } from '@/data/groups';
 import { addMonths, formatMonth, monthKey, todayISO } from '@/lib/dates';
-import { costFiling, guessCategory, linkOf, otherLinkers, paymentFiling, SHARED_OTHERS_ID, unlinkedFiling } from '@/lib/group-money';
-import type { Category, Transaction } from '@/lib/types';
+import { costFiling, linkOf, myCategoryFor, otherLinkers, paymentFiling, unlinkedFiling } from '@/lib/group-money';
+import type { Transaction } from '@/lib/types';
 import {
   allocate,
   BASIS_POINTS,
@@ -346,13 +346,6 @@ function GroupForm({ data, onClose, onCreated }: { data: GroupData | null; onClo
 export function ExpenseSheet({ visible, data, expense, fromRow, onClose }: { visible: boolean; data: GroupData; expense: GroupExpense | null; fromRow?: Transaction | null; onClose: () => void }) {
   if (!visible) return null;
   return <ExpenseForm key={expense?.id ?? fromRow?.id ?? 'new'} data={data} expense={expense} fromRow={fromRow ?? null} onClose={onClose} />;
-}
-
-/** The category the user's share of a linked cost goes under: the row's own if it's spending, else one for the label. */
-function myCategoryFor(row: Transaction, link: BankLink | undefined, label: string, categories: Category[]): string | null {
-  const base = link ? link.before.categoryId : row.categoryId;
-  const spending = (id: string | null) => !!id && categories.some((c) => c.id === id && (c.group === 'needs' || c.group === 'wants'));
-  return spending(base) ? base : (guessCategory(label, categories) ?? (base === SHARED_OTHERS_ID ? null : base));
 }
 
 /**

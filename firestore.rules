@@ -750,14 +750,15 @@ service cloud.firestore {
 
     function isValidGroupDoc(d) {
       return d.keys().hasAll(['name', 'createdBy', 'createdAt', 'memberUids', 'parties', 'defaultSplit'])
-        && d.keys().hasOnly(['name', 'createdBy', 'createdAt', 'memberUids', 'parties', 'defaultSplit', 'archived'])
+        && d.keys().hasOnly(['name', 'createdBy', 'createdAt', 'memberUids', 'parties', 'defaultSplit', 'archived', 'formerMembers'])
         && isName(d.name) && d.name.size() >= 1
         && d.createdBy is string
         && d.createdAt is int
         && d.memberUids is list && d.memberUids.size() >= 1 && d.memberUids.size() <= 12
         && d.parties is map && d.parties.size() >= 1 && d.parties.size() <= 12
         && isGroupSplit(d.defaultSplit)
-        && d.get('archived', false) is bool;
+        && d.get('archived', false) is bool
+        && d.get('formerMembers', {}) is map;
     }
 
     // A change to who's in it: nobody added (only joinGroup adds), its maker never taken out, and only themselves
@@ -769,6 +770,21 @@ service cloud.firestore {
       return after.difference(before).size() == 0
         && !(resource.data.createdBy in gone)
         && (gone == [request.auth.uid].toSet() || resource.data.createdBy == request.auth.uid);
+    }
+
+    // Who has left or been taken out (formerMembers, uid → the party they were), for joinGroup to let them back only
+    // as that person: written as they go, one at a time, as the party that was theirs, and never changed or taken away,
+    // so nobody leaves without it or writes one for someone still in it (or never in it).
+    function groupFormerChangeOk() {
+      let before = resource.data.get('formerMembers', {});
+      let after = request.resource.data.get('formerMembers', {});
+      let gone = resource.data.memberUids.removeAll(request.resource.data.memberUids);
+      let touched = after.diff(before);
+      return gone.size() <= 1
+        && touched.removedKeys().size() == 0 && touched.changedKeys().size() == 0
+        && touched.addedKeys().hasOnly(gone)
+        && (gone.size() == 0 || (after.get(gone[0], null) is string
+          && resource.data.parties.get(after[gone[0]], {}).get('uid', null) == gone[0]));
     }
 
     // Who wrote a document and when: written by the app, not checked against the caller (Undo puts back one another
@@ -864,9 +880,10 @@ service cloud.firestore {
         && request.resource.data.memberUids == [request.auth.uid]
         && isValidGroupDoc(request.resource.data);
       allow update: if request.auth != null && request.auth.uid in resource.data.memberUids
-        && changedKeys().hasOnly(['name', 'parties', 'defaultSplit', 'archived', 'memberUids'])
+        && changedKeys().hasOnly(['name', 'parties', 'defaultSplit', 'archived', 'memberUids', 'formerMembers'])
         && isValidGroupDoc(request.resource.data)
-        && (!('memberUids' in changedKeys()) || groupMembersChangeOk());
+        && (!('memberUids' in changedKeys()) || groupMembersChangeOk())
+        && groupFormerChangeOk();
       allow delete: if request.auth != null && resource.data.createdBy == request.auth.uid;
 
       match /expenses/{e} {

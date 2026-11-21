@@ -45,4 +45,18 @@ describe('memory groups', () => {
     await alice.removeMember(group, 'bob');
     expect((await read(alice, 'expenses'))[0].bankLinks).toEqual({ alice: link('t1') });
   });
+
+  it('remembers who someone was when they go', async () => {
+    const alice = storeOf('alice', []);
+    await alice.removeMember(group, 'bob');
+    const [after] = await new Promise<Group[]>((resolve) => {
+      const stop = alice.watchGroups((groups) => {
+        stop();
+        resolve(groups);
+      });
+    });
+    expect(after.memberUids).toEqual(['alice']);
+    expect(after.parties.b.uid).toBeNull();
+    expect(after.formerMembers).toEqual({ bob: 'b' });
+  });
 });

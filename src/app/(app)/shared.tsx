@@ -3,7 +3,7 @@ import { useMemo, useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
 import { useConfirm } from '@/components/confirm';
-import { FromBankSheet, PaybacksCard, ROWS_LOADING, StrandedRowsCard, useGroupBank } from '@/components/group-bank';
+import { FromBankSheet, LinkCostsCard, PaybacksCard, ROWS_LOADING, StrandedRowsCard, useGroupBank } from '@/components/group-bank';
 import { BillSheet, ExpenseSheet, GroupSheet, InviteSheet, PayBillSheet, RepaySheet, SettleSheet } from '@/components/groups';
 import { saveCsv } from '@/components/save-csv';
 import { ThemedText } from '@/components/themed-text';
@@ -380,6 +380,7 @@ function GroupDetail({ data, onBack }: { data: GroupData; onBack: () => void }) 
             ) : null}
           </Card>
 
+          <LinkCostsCard data={data} />
           <PaybacksCard data={data} />
 
           <Card

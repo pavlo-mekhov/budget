@@ -3,6 +3,7 @@ import { parseCsvText } from '../csv-text';
 import {
   billReminders,
   costFiling,
+  costLinkSuggestions,
   guessCategory,
   isSharePartId,
   linkableRows,
@@ -11,6 +12,7 @@ import {
   loanStatementCsv,
   missingSharedCategories,
   monthStatementCsv,
+  myCategoryFor,
   myShareParts,
   otherLinkers,
   paybackSuggestions,
@@ -18,6 +20,7 @@ import {
   rowMatches,
   SHARED_MINE_ID,
   SHARED_OTHERS_ID,
+  sharesFrom,
   strandedFiling,
   strandedRows,
   unlinkedFiling,
@@ -152,6 +155,54 @@ describe('my share of costs someone else paid', () => {
     expect(parts.every((p) => isSharePartId(p.id) && p.accountId === '' && !partOf(p.id))).toBe(true);
     expect(() => assertRowId(parts[0].id)).toThrow(/share of a shared group/);
     expect(myShareParts([{ group, expenses: [groceries] }], 'someone-else', cats)).toEqual([]);
+  });
+
+  it('counts only from the day I joined, or the group was made: what I paid before is in my bank already', () => {
+    const at = (iso: string) => new Date(`${iso}T12:00:00`).getTime();
+    const sep = expense({ id: 'sep', date: '2026-09-01', paidBy: { rm: 240000 } });
+    const oct = expense({ id: 'oct', date: '2026-10-01', paidBy: { rm: 240000 } });
+    const joined: Group = { ...group, createdAt: at('2026-08-01'), parties: { ...group.parties, me: { ...group.parties.me, joinedAt: at('2026-10-01') } } };
+    expect(myShareParts([{ group: joined, expenses: [sep, oct] }], 'u1', cats).map((p) => p.date)).toEqual(['2026-10-01']);
+    // Its maker (or someone who joined before it was recorded): from the day it was made.
+    const made: Group = { ...group, createdAt: at('2026-09-15') };
+    expect(myShareParts([{ group: made, expenses: [sep, oct] }], 'u1', cats).map((p) => p.date)).toEqual(['2026-10-01']);
+    expect(sharesFrom(joined, 'me')).toBe('2026-10-01');
+    expect(sharesFrom(made, 'me')).toBe('2026-09-15');
+  });
+});
+
+describe('costs I paid with no bank row linked', () => {
+  const at = (iso: string) => new Date(`${iso}T12:00:00`).getTime();
+  const costco = expense({ id: 'costco', date: '2026-11-10', cents: 10000, description: 'Costco', paidBy: { me: 10000 } });
+  const bank = row({ id: 'b1', date: '2026-11-12', amountCents: -10000, description: 'COSTCO' });
+
+  it('are offered with the row that may be each, one row per cost', () => {
+    const twin = expense({ id: 'twin', date: '2026-11-09', cents: 10000, paidBy: { me: 10000 } });
+    expect(costLinkSuggestions([twin, costco], group, 'me', 'u1', [bank]).map((s) => [s.expense.id, s.row.id])).toEqual([['costco', 'b1']]);
+  });
+
+  it('leave out what’s linked already, paid by someone else or together, all mine, or from before I joined', () => {
+    const cases = [
+      expense({ ...costco, bankLinks: { u1: linkOf(bank) } }),
+      expense({ ...costco, paidBy: { rm: 10000 } }),
+      expense({ ...costco, paidBy: { me: 5000, rm: 5000 } }),
+      expense({ ...costco, split: equalSplit(['me']) }),
+    ];
+    for (const e of cases) expect(costLinkSuggestions([e], group, 'me', 'u1', [bank])).toEqual([]);
+    expect(costLinkSuggestions([costco], { ...group, createdAt: at('2026-11-11') }, 'me', 'u1', [bank])).toEqual([]);
+  });
+
+  it('linked, counts only my share, and the payback for the rest is settling up', () => {
+    const cats: Category[] = [
+      { id: 'groceries', name: 'Groceries', group: 'needs', monthlyLimitCents: null, order: 0 },
+      { id: SHARED_OTHERS_ID, name: 'Others’ share of shared costs', group: 'transfer', monthlyLimitCents: null, order: 1 },
+    ];
+    const [s] = costLinkSuggestions([costco], group, 'me', 'u1', [{ ...bank, categoryId: 'groceries' }]);
+    const filing = costFiling(s.row, s.expense, 'me', group, myCategoryFor(s.row, undefined, s.expense.category, cats), new Set())!;
+    expect(filing.splits).toEqual([
+      { amountCents: -5000, categoryId: 'groceries' },
+      { amountCents: -5000, categoryId: SHARED_OTHERS_ID },
+    ]);
   });
 });
 

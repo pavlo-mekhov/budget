@@ -29,6 +29,12 @@ export interface Party {
   inactive?: boolean;
   /** "YYYY-MM-DD": the last day they lived there (moved out). A bill for that month counts only their days. */
   until?: string | null;
+  /**
+   * When they last joined through a link (epoch ms; the joinGroup function sets it). Their share of others' costs
+   * counts in their budget from that day (myShareParts). None for the group's maker, and for anyone who joined before
+   * it was recorded: the group's createdAt stands in.
+   */
+  joinedAt?: number;
 }
 
 /**
@@ -69,6 +75,11 @@ export interface Group {
   /** How a new cost is split, unless it says otherwise. */
   defaultSplit: SplitRule;
   archived?: boolean;
+  /**
+   * Who has left or been taken out, by uid: the party they were. Written as they go (removeMember; firestore.rules
+   * make sure, and that it's never changed): someone who left can come back only as who they were (joinGroup).
+   */
+  formerMembers?: Record<string, PartyId>;
 }
 
 export interface GroupExpense {
@@ -528,7 +539,8 @@ function isValidParty(v: unknown): v is Party {
     (p.actingUid == null || typeof p.actingUid === 'string') &&
     (p.businessId == null || typeof p.businessId === 'string') &&
     (p.inactive == null || typeof p.inactive === 'boolean') &&
-    (p.until == null || (typeof p.until === 'string' && DATE.test(p.until)))
+    (p.until == null || (typeof p.until === 'string' && DATE.test(p.until))) &&
+    (p.joinedAt == null || Number.isInteger(p.joinedAt))
   );
 }
 

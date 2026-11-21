@@ -17,7 +17,7 @@ import {
   type Firestore,
 } from 'firebase/firestore';
 
-import { GROUP_VALIDATORS, isValidGroup, type Group, type GroupDocs, type GroupKind, type JoinLink } from '@/lib/groups';
+import { GROUP_VALIDATORS, isValidGroup, myParty, type Group, type GroupDocs, type GroupKind, type JoinLink } from '@/lib/groups';
 import { rejectedWriteMessage } from '@/lib/write-errors';
 
 import { loadFunctions, loadStorage } from './firebase-lazy';
@@ -122,9 +122,17 @@ export function createFirestoreGroups(db: Firestore, uid: string, notices: Write
         await unlink.commit();
       }
       const batch = writeBatch(db);
-      batch.update(doc(db, 'groups', group.id), { memberUids: arrayRemove(member), ...Object.fromEntries(partyIds.map((id) => [`parties.${id}.uid`, null])) });
-      // Someone taken out mustn't walk back in through a link still open (one they made, or one shared where they
-      // saw it): every open link is withdrawn with them. Links are quick to make again.
+      // Who they were stays on the group (formerMembers; the rules insist): joinGroup lets them back only as that
+      // person, never through a link for someone else they saw while they were in it.
+      const was = myParty(group, member);
+      batch.update(doc(db, 'groups', group.id), {
+        memberUids: arrayRemove(member),
+        ...Object.fromEntries(partyIds.map((id) => [`parties.${id}.uid`, null])),
+        ...(was ? { [`formerMembers.${member}`]: was } : {}),
+      });
+      // Someone taken out mustn't walk back in through a link still open (one for their own place, made before they
+      // joined through another): every open link is withdrawn with them. Links are quick to make again. Someone who
+      // leaves may come back as themselves, so the links others are waiting on stay.
       if (member !== uid) {
         const open = await getDocsFromServer(query(collection(db, 'groups', group.id, 'joinLinks'), where('status', '==', 'open')));
         open.docs.forEach((d) => batch.update(d.ref, { status: 'revoked' }));
@@ -135,11 +143,24 @@ export function createFirestoreGroups(db: Firestore, uid: string, notices: Write
 
     async deleteGroup(groupId) {
       // Everything under it first (a member can delete those), then the group (only its maker): from the server, so
-      // nothing not loaded on this device is left behind. Receipts' files first, while their costs still say so.
-      const withReceipts = (await getDocsFromServer(collection(db, 'groups', groupId, 'expenses'))).docs.filter((d) => d.get('receipt'));
-      if (withReceipts.length && app) {
-        const { deleteObject, getStorage, ref } = await loadStorage();
-        await Promise.all(withReceipts.map((d) => deleteObject(ref(getStorage(app), `groups/${groupId}/receipts/${d.id}`)).catch(() => undefined)));
+      // nothing not loaded on this device is left behind. Receipts' files first, while the rules still let a member
+      // at them: every file in its folder, a deleted cost's too (kept for its Undo), which no cost names any more.
+      // A file that can't be deleted stops it here, the group still there to try again: once it's gone, nobody can.
+      if (app) {
+        const { deleteObject, getStorage, listAll, ref } = await loadStorage();
+        try {
+          const { items } = await listAll(ref(getStorage(app), `groups/${groupId}/receipts`));
+          await Promise.all(
+            items.map((item) =>
+              deleteObject(item).catch((e: unknown) => {
+                if ((e as { code?: string })?.code !== 'storage/object-not-found') throw e;
+              })
+            )
+          );
+        } catch (e) {
+          console.error('Deleting the receipts failed', e);
+          throw new Error('Couldn’t delete its receipts. Check your connection and try again.');
+        }
       }
       for (const kind of SUBCOLLECTIONS) {
         const docs = (await getDocsFromServer(collection(db, 'groups', groupId, kind))).docs;

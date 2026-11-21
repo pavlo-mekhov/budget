@@ -1,4 +1,4 @@
-import { addDays, daysBetween, formatMonth, monthKey, monthRange } from './dates';
+import { addDays, daysBetween, formatMonth, monthKey, monthRange, todayISO } from './dates';
 import {
   allocate,
   balances,
@@ -25,7 +25,7 @@ import type { Category, Split, Transaction } from './types';
  *
  * A cost counts when it's recorded: one they paid counts their share when it's paid, the rest is money owed to them
  * ("Others' share of shared costs", a transfer: neither spending nor income). Their share of a cost someone else
- * paid counts on its day (myShareParts: in the budget only, not a bank row). Money between them and someone in the
+ * paid counts on its day (myShareParts: in the budget only, not a bank row), from the day they joined the group. Money between them and someone in the
  * group, either way, is settling up what's owed (the same transfer category): debts that cancel out need no money
  * to move, and each share still counts once.
  */
@@ -74,6 +74,13 @@ export function guessCategory(label: string, categories: Pick<Category, 'id' | '
   const spending = categories.filter((c) => c.group === 'needs' || c.group === 'wants');
   const name = (c: { name: string }) => c.name.toLowerCase();
   return (spending.find((c) => name(c) === l) ?? spending.find((c) => name(c).startsWith(l)) ?? spending.find((c) => name(c).includes(l) || l.includes(name(c))))?.id ?? null;
+}
+
+/** The category the user's share of a linked cost goes under: the row's own if it's spending, else one for the label. */
+export function myCategoryFor(row: Pick<Transaction, 'categoryId'>, link: BankLink | undefined, label: string, categories: Pick<Category, 'id' | 'name' | 'group'>[]): string | null {
+  const base = link ? link.before.categoryId : (row.categoryId ?? null);
+  const spending = (id: string | null) => !!id && categories.some((c) => c.id === id && (c.group === 'needs' || c.group === 'wants'));
+  return spending(base) ? base : (guessCategory(label, categories) ?? (base === SHARED_OTHERS_ID ? null : base));
 }
 
 /**
@@ -137,10 +144,20 @@ const SHARE_PART_PREFIX = 'group-share/';
 export const isSharePartId = (id: string) => id.startsWith(SHARE_PART_PREFIX);
 
 /**
+ * The day ("YYYY-MM-DD", on this device's clock) the user's shares of the group's costs count from: the day they last
+ * joined it, or for its maker (and anyone who joined before that was recorded) the day it was made.
+ */
+export function sharesFrom(group: Pick<Group, 'parties' | 'createdAt'>, me: PartyId): string {
+  return todayISO(new Date(group.parties[me]?.joinedAt ?? group.createdAt));
+}
+
+/**
  * The user's share of each cost someone else paid, as parts for the household budget's category totals: money out on
  * the cost's day, on their own category for its label (else SHARED_MINE_ID). Not bank rows: no account, never in a
  * list to change, nor in anything that looks at charges or balances. A cost they paid any of is left out, as their
  * own bank row counts it; so are groups' businesses (only a person's share is theirs) and costs not loaded yet.
+ * Only from the day the user joined (sharesFrom): what they paid toward the group's costs before then, an e-Transfer
+ * to whoever paid, is in their bank as spending already.
  */
 export function myShareParts(
   groups: readonly { group: Group; expenses: GroupExpense[] | null }[],
@@ -150,8 +167,9 @@ export function myShareParts(
   return groups.flatMap(({ group, expenses }) => {
     const me = myParty(group, uid);
     if (!me || !expenses) return [];
+    const from = sharesFrom(group, me);
     return expenses.flatMap((e): Transaction[] => {
-      if ((e.paidBy[me] ?? 0) > 0) return [];
+      if (e.date < from || (e.paidBy[me] ?? 0) > 0) return [];
       const share = sharesOf(e.split, e.cents)?.[me] ?? 0;
       if (share <= 0) return [];
       return [
@@ -231,6 +249,35 @@ export function rowMatches(cents: number, date: string, direction: 'out' | 'in',
  */
 export function linkableRows<T extends Pick<Transaction, 'id' | 'date' | 'transferId' | 'splits'>>(rows: readonly T[], personal: (t: T) => boolean, linked: ReadonlySet<string>): T[] {
   return rows.filter((t) => personal(t) && !t.transferId && !t.splits?.length && !linked.has(t.id)).sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+}
+
+export interface CostLinkSuggestion {
+  expense: GroupExpense;
+  /** The bank row that may be what the user paid it with. */
+  row: Transaction;
+}
+
+/**
+ * Costs the user paid all of, since they joined (sharesFrom), with no bank row of theirs linked yet, each with the
+ * closest row that may be it (rowMatches): until it's linked, that row counts whole in their budget, others' shares
+ * too. Not a cost that's all theirs (linking changes nothing). Each row for one cost at most; newest first. `rows`:
+ * linkableRows.
+ */
+export function costLinkSuggestions(expenses: readonly GroupExpense[], group: Pick<Group, 'parties' | 'createdAt'>, me: PartyId, uid: string, rows: readonly Transaction[]): CostLinkSuggestion[] {
+  const from = sharesFrom(group, me);
+  const taken = new Set<string>();
+  const out: CostLinkSuggestion[] = [];
+  for (const expense of [...expenses].sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0))) {
+    const payers = Object.keys(expense.paidBy);
+    if (expense.date < from || expense.bankLinks?.[uid] || payers.length !== 1 || payers[0] !== me) continue;
+    const shares = sharesOf(expense.split, expense.cents);
+    if (!shares || (shares[me] ?? 0) >= expense.cents) continue;
+    const row = rowMatches(expense.cents, expense.date, 'out', rows).find((t) => !taken.has(t.id));
+    if (!row) continue;
+    taken.add(row.id);
+    out.push({ expense, row });
+  }
+  return out;
 }
 
 /* -------------------------------------------------------------- paybacks */

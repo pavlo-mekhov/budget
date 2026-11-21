@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { FieldValue, getFirestore } from 'firebase-admin/firestore';
 import { HttpsError, onCall, type CallableRequest } from 'firebase-functions/https';
 
-import { groupJoinUrl, isPartyId, joinProblem, LINK_MS, linkProblem, MAX_OPEN_LINKS, type StoredGroup, type StoredLink } from './groups';
+import { groupJoinUrl, isPartyId, joinedFields, joinProblem, LINK_MS, linkProblem, MAX_OPEN_LINKS, type StoredGroup, type StoredLink } from './groups';
 import { ID } from './invoice-webhook';
 import { memberName } from './members';
 import { enforceAppCheck } from './params';
@@ -62,8 +62,8 @@ export const createGroupLink = onCall(OPTIONS, async (request) => {
 });
 
 /**
- * Whoever opens a link joins the group as the person it was made for: their uid goes on that party and into
- * memberUids, and the link is used up, in one transaction with the group, so two people can't both take the place.
+ * Whoever opens a link joins the group as the person it was made for: their uid goes on that party (with when they
+ * joined, joinedFields) and into memberUids, and the link is used up, in one transaction with the group, so two people can't both take the place.
  * Joining again through the link already used answers the same.
  */
 export const joinGroup = onCall(OPTIONS, async (request) => {
@@ -82,8 +82,9 @@ export const joinGroup = onCall(OPTIONS, async (request) => {
     const parties = (data!.parties ?? {}) as Record<string, { name?: unknown }>;
     const answer = { groupId, groupName: String(data!.name ?? ''), partyName: String(parties[check.partyId]?.name ?? '') };
     if (check.again) return answer;
-    tx.update(groupRef, { [`parties.${check.partyId}.uid`]: uid, memberUids: FieldValue.arrayUnion(uid) });
-    tx.update(linkRef, { status: 'used', usedBy: uid, usedAt: Date.now() });
+    const now = Date.now();
+    tx.update(groupRef, { ...joinedFields(check.partyId, uid, now), memberUids: FieldValue.arrayUnion(uid) });
+    tx.update(linkRef, { status: 'used', usedBy: uid, usedAt: now });
     return answer;
   });
 });

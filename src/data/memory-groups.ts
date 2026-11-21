@@ -4,6 +4,7 @@ import {
   equalSplit,
   GROUP_VALIDATORS,
   isValidGroup,
+  myParty,
   newGroupDocId,
   type Bill,
   type Group,
@@ -160,11 +161,16 @@ export function createMemoryGroups(uid: string, seed: () => State = () => demoGr
         return { ...d, bankLinks };
       };
       setDocs(group.id, (d) => ({ ...d, expenses: d.expenses.map(unlinked), settlements: d.settlements.map(unlinked) }));
-      setGroup(group.id, (g) => ({
-        ...g,
-        memberUids: g.memberUids.filter((m) => m !== member),
-        parties: Object.fromEntries(Object.entries(g.parties).map(([id, p]) => [id, p.uid === member ? { ...p, uid: null } : p])),
-      }));
+      // As in Firestore: who they were stays on the group, the only person they can come back as.
+      setGroup(group.id, (g) => {
+        const was = myParty(g, member);
+        return {
+          ...g,
+          memberUids: g.memberUids.filter((m) => m !== member),
+          parties: Object.fromEntries(Object.entries(g.parties).map(([id, p]) => [id, p.uid === member ? { ...p, uid: null } : p])),
+          ...(was ? { formerMembers: { ...g.formerMembers, [member]: was } } : {}),
+        };
+      });
       // As in Firestore: someone taken out can't come back through a link still open.
       if (member !== uid) setDocs(group.id, (d) => ({ ...d, joinLinks: d.joinLinks.map((l) => (l.status === 'open' ? { ...l, status: 'revoked' as const } : l)) }));
     },

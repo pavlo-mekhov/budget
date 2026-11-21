@@ -7,7 +7,7 @@ import { resolve } from 'path';
 
 import { assertFails, assertSucceeds, initializeTestEnvironment, type RulesTestEnvironment } from '@firebase/rules-unit-testing';
 import { doc, setDoc } from 'firebase/firestore';
-import { deleteObject, getBytes, ref, uploadBytes, type FirebaseStorage } from 'firebase/storage';
+import { deleteObject, getBytes, listAll, ref, uploadBytes, type FirebaseStorage } from 'firebase/storage';
 
 let env: RulesTestEnvironment;
 
@@ -95,5 +95,9 @@ test('a shared group’s members add, read and delete its costs’ receipts; nob
   await assertFails(getBytes(groupReceipt(env.authenticatedContext(OTHER).storage())));
   await assertFails(uploadBytes(groupReceipt(env.authenticatedContext(OTHER).storage()), JPEG, { contentType: 'image/jpeg' }));
   await assertFails(uploadBytes(groupReceipt(mine), JPEG, { contentType: 'text/html' }));
+  // Deleting the group lists every file in its folder, a deleted cost's too: its members can, nobody else.
+  const folder = (storage: FirebaseStorage) => ref(storage, 'groups/house/receipts');
+  expect((await assertSucceeds(listAll(folder(env.authenticatedContext('roomie').storage())))).items.map((i) => i.name)).toEqual(['e1']);
+  await assertFails(listAll(folder(env.authenticatedContext(OTHER).storage())));
   await assertSucceeds(deleteObject(groupReceipt(mine)));
 });

@@ -32,7 +32,7 @@ service firebase.storage {
     }
 
     // A shared group's cost's receipt (src/lib/groups.ts), groups/{g}/receipts/{expenseId}: its members read, add,
-    // replace and delete them. Adding one needs the uploader's own receiptReaders document, as for their own receipts:
+    // replace and delete them, and list the folder (read covers it: deleting the group deletes every file in it). Adding one needs the uploader's own receiptReaders document, as for their own receipts:
     // sign-up is open, and anyone can make a group.
     match /groups/{g}/receipts/{expenseId} {
       function member() {

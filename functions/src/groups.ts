@@ -33,6 +33,8 @@ export interface StoredGroup {
   memberUids?: unknown;
   parties?: unknown;
   createdBy?: unknown;
+  /** Who has left or been taken out, by uid: the party they were (removeMember writes it, firestore.rules check it). */
+  formerMembers?: unknown;
 }
 
 export interface StoredLink {
@@ -46,6 +48,8 @@ export interface StoredLink {
 const partiesOf = (group: StoredGroup | undefined): Record<string, StoredParty> =>
   group?.parties && typeof group.parties === 'object' ? (group.parties as Record<string, StoredParty>) : {};
 const membersOf = (group: StoredGroup | undefined): string[] => (Array.isArray(group?.memberUids) ? (group!.memberUids as unknown[]).filter((u): u is string => typeof u === 'string') : []);
+const formerOf = (group: StoredGroup | undefined): Record<string, unknown> =>
+  group?.formerMembers && typeof group.formerMembers === 'object' ? (group.formerMembers as Record<string, unknown>) : {};
 
 type Problem = { problem: string; code: 'not-found' | 'failed-precondition' | 'permission-denied' | 'resource-exhausted' };
 
@@ -81,9 +85,23 @@ export function joinProblem(link: StoredLink | undefined, group: StoredGroup | u
   if (typeof party.uid === 'string' && party.uid && party.uid !== uid) return { problem: `Someone has already joined as ${String(party.name ?? 'them')}. Ask for a new link.`, code: 'failed-precondition' };
   const already = Object.entries(partiesOf(group)).find(([id, p]) => id !== partyId && p.uid === uid);
   if (already) return { problem: `You’re already in this group as ${String(already[1].name ?? 'someone else')}.`, code: 'failed-precondition' };
+  // Someone who left (or was taken out) comes back only as who they were: a link for someone else, seen while they
+  // were in it, isn't theirs to take.
+  const formerly = formerOf(group)[uid];
+  if (typeof formerly === 'string' && formerly !== partyId)
+    return { problem: `You were in this group as ${String(partiesOf(group)[formerly]?.name ?? 'someone else')}, so you can only come back as them. Ask for a link for them.`, code: 'failed-precondition' };
   const members = membersOf(group);
   if (!members.includes(uid) && members.length >= MAX_GROUP_MEMBERS) return { problem: `A group can have up to ${MAX_GROUP_MEMBERS} people in the app.`, code: 'resource-exhausted' };
   return { again: false, partyId };
+}
+
+/**
+ * The fields of the group joining sets on the person (with memberUids, which joinGroup adds to): who they are, and
+ * when they joined, the latest time if they come back. The app counts their share of others' costs only from that day
+ * (myShareParts in src/lib/group-money.ts): what they paid before is in their bank as it was.
+ */
+export function joinedFields(partyId: string, uid: string, now: number): Record<string, unknown> {
+  return { [`parties.${partyId}.uid`]: uid, [`parties.${partyId}.joinedAt`]: now };
 }
 
 /**
