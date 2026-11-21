@@ -23,11 +23,44 @@ export interface ReceiptLogEntry {
   categoryId: string;
   /** Positive integer cents. */
   cents: number;
+  /**
+   * The business it's for. Unset or null: not assigned yet, so it's there for whichever business turns out to need it
+   * (byBusiness counts those apart).
+   */
+  businessId?: string | null;
   /** Epoch ms; orders the log. */
   createdAt: number;
 }
 
 export type NewReceiptLogEntry = Omit<ReceiptLogEntry, 'id' | 'createdAt'>;
+
+/** What an entry's business picker and filters use for "not assigned". */
+export const UNASSIGNED = '';
+
+/** The entry's business, or UNASSIGNED. */
+export function businessOf(e: Pick<ReceiptLogEntry, 'businessId'>): string {
+  return e.businessId || UNASSIGNED;
+}
+
+/** A business's name for the log, with "Not assigned" for none and a fallback for one that's gone (deleted, or no longer shared). */
+export function businessLabeler(businesses: readonly { id: string; name: string }[]): (id: string) => string {
+  const byId = new Map(businesses.map((b) => [b.id, b.name]));
+  return (id) => (id === UNASSIGNED ? 'Not assigned' : (byId.get(id) ?? 'Removed business'));
+}
+
+/** Count and total per business (UNASSIGNED for those not assigned): the businesses listed first, in order, then any others. */
+export function byBusiness(entries: ReceiptLogEntry[], businessIds: readonly string[] = []): { id: string; cents: number; count: number }[] {
+  const totals = new Map<string, { id: string; cents: number; count: number }>();
+  for (const e of entries) {
+    const id = businessOf(e);
+    const t = totals.get(id) ?? { id, cents: 0, count: 0 };
+    t.cents += e.cents;
+    t.count += 1;
+    totals.set(id, t);
+  }
+  const order = (id: string) => (id === UNASSIGNED ? businessIds.length : businessIds.indexOf(id) === -1 ? businessIds.length + 1 : businessIds.indexOf(id));
+  return [...totals.values()].sort((a, b) => order(a.id) - order(b.id) || (a.id < b.id ? -1 : 1));
+}
 
 /** firestore.rules rejects more, longer labels, or larger amounts. */
 export const MAX_RECEIPT_CATEGORIES = 9;
@@ -127,8 +160,9 @@ export function amountToCents(amount: string): number | null {
   return cents > 0 && cents <= MAX_RECEIPT_CENTS ? cents : null;
 }
 
-export function isValidEntry(e: Pick<ReceiptLogEntry, 'year' | 'categoryId' | 'cents'>): boolean {
+export function isValidEntry(e: Pick<ReceiptLogEntry, 'year' | 'categoryId' | 'cents' | 'businessId'>): boolean {
   return (
+    (e.businessId == null || (typeof e.businessId === 'string' && e.businessId.length > 0 && e.businessId.length <= 128)) &&
     Number.isInteger(e.year) &&
     e.year >= MIN_RECEIPT_YEAR &&
     e.year <= MAX_RECEIPT_YEAR &&
@@ -193,8 +227,9 @@ const amount = (cents: number) => (cents / 100).toFixed(2);
  * column follows: a receipt typed here has a random ID, which nothing in its row could derive, so without it the
  * file imported back would add every such receipt again.
  */
-export function receiptLogCsv(entries: ReceiptLogEntry[], categories: ReceiptLogCategory[]): string {
+export function receiptLogCsv(entries: ReceiptLogEntry[], categories: ReceiptLogCategory[], businesses: readonly { id: string; name: string }[] = []): string {
   const labelOf = categoryLabeler(categories);
+  const businessLabel = businessLabeler(businesses);
   const ids = categoryColumns(entries, categories);
   const { rows, total } = summarize(entries, ids);
   const lines: (string | number)[][] = [
@@ -202,10 +237,10 @@ export function receiptLogCsv(entries: ReceiptLogEntry[], categories: ReceiptLog
     ['Year', ...ids.map(labelOf), 'Total', 'Count'],
     ...[...rows, total].map((r) => [r.label, ...ids.map((id) => amount(r.byCategory[id] ?? 0)), amount(r.cents), r.count]),
     [],
-    ['Year', 'Category', 'Amount', 'ID'],
+    ['Year', 'Category', 'Amount', 'ID', 'Business'],
     ...[...entries]
       .sort((a, b) => a.year - b.year || a.createdAt - b.createdAt)
-      .map((e) => [e.year, labelOf(e.categoryId), amount(e.cents), e.id]),
+      .map((e) => [e.year, labelOf(e.categoryId), amount(e.cents), e.id, e.businessId ? businessLabel(e.businessId) : '']),
   ];
   return lines.map((l) => l.map(csvCell).join(',')).join('\r\n') + '\r\n';
 }
@@ -253,9 +288,15 @@ const FILE_ID = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
  * known again, and a file with one more receipt has just that one new. Category labels match the list's by
  * name, ignoring case, else a category's ID made from the label (it was renamed here since the last import); others
  * become new categories while there's room, else their rows are skipped.
- * Entries keep the file's order (createdAt counts up from `now`), so the log reads as it did.
+ * Entries keep the file's order (createdAt counts up from `now`), so the log reads as it did. A Business column (this
+ * app's export) matches `businesses` by name, ignoring case; a name that matches none leaves the receipt not assigned.
  */
-export function parseTracktableCsv(rows: string[][], categories: ReceiptLogCategory[], now: number = Date.now()): TracktableImport {
+export function parseTracktableCsv(
+  rows: string[][],
+  categories: ReceiptLogCategory[],
+  now: number = Date.now(),
+  businesses: readonly { id: string; name: string }[] = []
+): TracktableImport {
   // The entries table starts after the last Year,Category,Amount header (this app's export has a summary first).
   let start = -1;
   rows.forEach((r, i) => {
@@ -265,6 +306,8 @@ export function parseTracktableCsv(rows: string[][], categories: ReceiptLogCateg
   const body = rows.slice(start + 1);
   if (body.length > MAX_IMPORT_ROWS) throw new Error(`That file has over ${MAX_IMPORT_ROWS.toLocaleString()} rows. Is it the right file?`);
   const idColumn = rows[start].findIndex((c, i) => i >= 3 && c.trim().toLowerCase() === 'id');
+  const businessColumn = rows[start].findIndex((c, i) => i >= 3 && c.trim().toLowerCase() === 'business');
+  const businessByName = new Map(businesses.map((b) => [b.name.trim().toLowerCase(), b.id]));
 
   const list = [...categories];
   const byLabel = new Map(list.map((c) => [c.label.trim().toLowerCase(), c]));
@@ -307,7 +350,8 @@ export function parseTracktableCsv(rows: string[][], categories: ReceiptLogCateg
       seen.set(signature, n);
       id = `tt-${stableHash(`${signature}|${n}`)}`;
     }
-    entries.push({ id, year, categoryId: category.id, cents, createdAt: now + entries.length });
+    const businessId = businessColumn === -1 ? undefined : businessByName.get((r[businessColumn] ?? '').trim().toLowerCase());
+    entries.push({ id, year, categoryId: category.id, cents, ...(businessId ? { businessId } : {}), createdAt: now + entries.length });
   });
 
   return { entries, newCategories, skipped };

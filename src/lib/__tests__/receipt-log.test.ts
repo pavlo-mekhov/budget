@@ -1,9 +1,13 @@
 import {
   DEFAULT_RECEIPT_CATEGORIES,
+  UNASSIGNED,
   amountToCents,
+  businessLabeler,
+  byBusiness,
   categoryColumns,
   categoryForKey,
   isBindable,
+  isValidEntry,
   newCategoryId,
   parseTracktableCsv,
   receiptCategoriesOf,
@@ -199,5 +203,68 @@ describe('Tracktable import', () => {
   it('keeps a spreadsheet from reading a label as a formula', () => {
     const csv = receiptLogCsv([entry('a', 2026, 'x', 100)], [{ id: 'x', label: '=SUM(A1)', key: 'x' }]);
     expect(csv).toContain("'=SUM(A1)");
+  });
+});
+
+describe('receipts for a business', () => {
+  const gas = [{ id: 'gas', label: 'Gas', key: 'g' }];
+  const businesses = [
+    { id: 'studio', name: 'Studio' },
+    { id: 'shop', name: 'Shop' },
+  ];
+
+  it('byBusiness totals each business in the order given, not assigned after them, then any others', () => {
+    const totals = byBusiness(
+      [
+        { ...entry('a', 2026, 'gas', 100), businessId: 'shop' },
+        entry('b', 2026, 'gas', 200),
+        { ...entry('c', 2026, 'gas', 300), businessId: 'gone' },
+        { ...entry('d', 2026, 'gas', 400), businessId: 'studio' },
+        { ...entry('e', 2026, 'gas', 50), businessId: null },
+      ],
+      ['studio', 'shop']
+    );
+    expect(totals).toEqual([
+      { id: 'studio', cents: 400, count: 1 },
+      { id: 'shop', cents: 100, count: 1 },
+      { id: UNASSIGNED, cents: 250, count: 2 },
+      { id: 'gone', cents: 300, count: 1 },
+    ]);
+  });
+
+  it('names a business, “Not assigned” for none, and one that’s gone', () => {
+    const name = businessLabeler(businesses);
+    expect([name('studio'), name(UNASSIGNED), name('gone')]).toEqual(['Studio', 'Not assigned', 'Removed business']);
+  });
+
+  it('the CSV says which business each receipt is for, and reads it back', () => {
+    const log = [{ ...entry('r1', 2026, 'gas', 1234), businessId: 'shop' }, entry('r2', 2026, 'gas', 500)];
+    const csv = receiptLogCsv(log, gas, businesses);
+    const rows = rowsOf(csv);
+    const at = rows.findIndex((r) => r[0] === 'Year' && r[1] === 'Category');
+    expect(rows.slice(at, at + 3)).toEqual([
+      ['Year', 'Category', 'Amount', 'ID', 'Business'],
+      ['2026', 'Gas', '12.34', 'r1', 'Shop'],
+      ['2026', 'Gas', '5.00', 'r2', ''],
+    ]);
+    const back = parseTracktableCsv(rows, gas, 0, businesses).entries;
+    expect(back.map((e) => [e.id, e.businessId])).toEqual([
+      ['r1', 'shop'],
+      ['r2', undefined],
+    ]);
+  });
+
+  it('a business name in a file that matches none leaves the receipt not assigned', () => {
+    const rows = [
+      ['Year', 'Category', 'Amount', 'ID', 'Business'],
+      ['2026', 'Gas', '1.00', 'x1', 'Elsewhere'],
+    ];
+    expect(parseTracktableCsv(rows, gas, 0, businesses).entries[0].businessId).toBeUndefined();
+  });
+
+  it('an entry’s business must be an ID when it has one', () => {
+    expect(isValidEntry({ year: 2026, categoryId: 'gas', cents: 1, businessId: 'shop' })).toBe(true);
+    expect(isValidEntry({ year: 2026, categoryId: 'gas', cents: 1, businessId: null })).toBe(true);
+    expect(isValidEntry({ year: 2026, categoryId: 'gas', cents: 1, businessId: '' })).toBe(false);
   });
 });

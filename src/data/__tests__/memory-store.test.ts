@@ -244,6 +244,14 @@ describe('receipt log', () => {
     expect(log[0]).toEqual(removed);
   });
 
+  it('keeps the business a receipt is for, and takes it off again', async () => {
+    const { store } = await setup();
+    const id = await store.addReceiptLogEntry({ year: 2026, categoryId: 'gas', cents: 4000, businessId: 'studio' });
+    expect((await latest(store.watchReceiptLog))[0].businessId).toBe('studio');
+    await store.updateReceiptLogEntry(id, { businessId: null });
+    expect((await latest(store.watchReceiptLog))[0]).not.toHaveProperty('businessId');
+  });
+
   it('keeps entries added in the same millisecond in the order they were added', async () => {
     const { store } = await setup();
     const now = jest.spyOn(Date, 'now').mockReturnValue(1000);

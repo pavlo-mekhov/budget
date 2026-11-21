@@ -314,6 +314,32 @@ describe('yearEndCsv: paper receipts from the receipt log', () => {
     ]);
   });
 
+  it('counts receipts for the pack’s businesses and those not assigned, by business, and one for another business as not assigned', () => {
+    const csv = yearEndCsv(
+      input(undefined, {
+        receiptLog: {
+          categories,
+          entries: [
+            { ...entry('a', 2026, 'gas', 4000), businessId: 'acme' },
+            entry('b', 2026, 'gas', 1050),
+            { ...entry('c', 2026, 'materials', 500), businessId: 'side' },
+            { ...entry('d', 2026, 'materials', 99900), businessId: 'someone-elses' },
+          ],
+        },
+      })
+    );
+    const rows = section(csv, 'Paper receipts logged');
+    // 'someone-elses' (shared with the user, deleted, or handed on) is in no other pack: here, as not assigned.
+    expect(rows.find((r) => r.Category === 'Total')).toEqual({ Category: 'Total', Receipts: '4', Total: '1054.50' });
+    const at = rows.findIndex((r) => r.Category === 'For');
+    expect(rows.slice(at + 1, at + 4).map((r) => Object.values(r))).toEqual([
+      ['Acme', '1', '40.00'],
+      ['Side', '1', '5.00'],
+      ['Not assigned', '2', '1009.50'],
+    ]);
+    expect(rows.some((r) => Object.values(r).includes('Removed business'))).toBe(false);
+  });
+
   it('leaves the section out when nothing was logged that year', () => {
     const csv = yearEndCsv(input(undefined, { receiptLog: { categories, entries: [entry('c', 2025, 'gas', 999)] } }));
     expect(() => section(csv, 'Paper receipts logged')).toThrow(/No section/);

@@ -537,11 +537,19 @@ describe('receipt log', () => {
     await assertSucceeds(updateDoc(doc(db, path('receiptLog', 'e')), { cents: 999, categoryId: 'fuel' }));
   });
 
+  test('an entry may say which business it’s for, and be taken off it', async () => {
+    await assertSucceeds(setDoc(doc(db, path('receiptLog', 'b')), { ...entry, businessId: 'studio' }));
+    await assertSucceeds(updateDoc(doc(db, path('receiptLog', 'b')), { businessId: deleteField() }));
+    await assertSucceeds(updateDoc(doc(db, path('receiptLog', 'b')), { businessId: null }));
+  });
+
   test.each([
     ['an unknown field', { note: 'x' }],
     ['a zero amount', { cents: 0 }],
     ['a year out of range', { year: 1800 }],
     ['a bad category ID', { categoryId: 'Food!' }],
+    ['a business that isn’t an ID', { businessId: 7 }],
+    ['an empty business', { businessId: '' }],
   ])('%s is refused', async (_, patch) => {
     await assertFails(setDoc(doc(db, path('receiptLog', 'e')), { ...entry, ...patch }));
   });
