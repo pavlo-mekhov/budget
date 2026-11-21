@@ -158,6 +158,8 @@ export function createMemoryGroups(uid: string, seed: () => State = () => demoGr
         memberUids: g.memberUids.filter((m) => m !== member),
         parties: Object.fromEntries(Object.entries(g.parties).map(([id, p]) => [id, p.uid === member ? { ...p, uid: null } : p])),
       }));
+      // As in Firestore: someone taken out can't come back through a link still open.
+      if (member !== uid) setDocs(group.id, (d) => ({ ...d, joinLinks: d.joinLinks.map((l) => (l.status === 'open' ? { ...l, status: 'revoked' as const } : l)) }));
     },
     async deleteGroup(groupId) {
       const { [groupId]: _, ...docs } = state.docs;

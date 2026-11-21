@@ -1,4 +1,4 @@
-import { groupJoinUrl, joinProblem, linkProblem, MAX_GROUP_MEMBERS } from '../groups';
+import { groupAfterAccountDeleted, groupJoinUrl, joinProblem, linkProblem, MAX_GROUP_MEMBERS } from '../groups';
 
 const NOW = 1_800_000_000_000;
 const group = (patch: Record<string, unknown> = {}) => ({
@@ -51,5 +51,26 @@ describe('joining', () => {
   it('stops at the most people a group can have', () => {
     const full = group({ memberUids: Array.from({ length: MAX_GROUP_MEMBERS }, (_, i) => `m${i}`) });
     expect(joinProblem(link(), full, 'u2', NOW)).toEqual(expect.objectContaining({ code: 'resource-exhausted' }));
+  });
+
+  it('refuses a link made by someone no longer in the group', () => {
+    expect(joinProblem(link({ createdBy: 'u1' }), group(), 'u2', NOW)).toEqual({ again: false, partyId: 'rm' });
+    expect(joinProblem(link({ createdBy: 'gone' }), group(), 'u2', NOW)).toEqual(expect.objectContaining({ problem: 'Whoever made that link isn’t in the group any more. Ask for a new one.' }));
+  });
+});
+
+describe('deleting an account', () => {
+  it('deletes a group nobody else is in', () => {
+    expect(groupAfterAccountDeleted(group({ createdBy: 'u1' }), 'u1')).toBe('delete');
+  });
+
+  it('takes them out of one others are in, and hands it on if they made it', () => {
+    const shared = group({
+      createdBy: 'u1',
+      memberUids: ['u1', 'u2'],
+      parties: { ...group().parties, rm: { name: 'Alex', kind: 'person', uid: 'u2' }, biz: { name: 'Studio', kind: 'business', uid: null, actingUid: 'u1' } },
+    });
+    expect(groupAfterAccountDeleted(shared, 'u1')).toEqual({ memberUids: ['u2'], 'parties.me.uid': null, 'parties.biz.actingUid': null, createdBy: 'u2' });
+    expect(groupAfterAccountDeleted(shared, 'u2')).toEqual({ memberUids: ['u1'], 'parties.rm.uid': null });
   });
 });

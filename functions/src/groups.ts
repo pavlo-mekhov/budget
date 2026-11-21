@@ -25,12 +25,14 @@ interface StoredParty {
   name?: unknown;
   kind?: unknown;
   uid?: unknown;
+  actingUid?: unknown;
 }
 
 export interface StoredGroup {
   name?: unknown;
   memberUids?: unknown;
   parties?: unknown;
+  createdBy?: unknown;
 }
 
 export interface StoredLink {
@@ -38,6 +40,7 @@ export interface StoredLink {
   status?: unknown;
   expiresAt?: unknown;
   usedBy?: unknown;
+  createdBy?: unknown;
 }
 
 const partiesOf = (group: StoredGroup | undefined): Record<string, StoredParty> =>
@@ -72,6 +75,8 @@ export function joinProblem(link: StoredLink | undefined, group: StoredGroup | u
   if (link.status !== 'open') return { problem: 'That link was withdrawn or already used. Ask for a new one.', code: 'failed-precondition' };
   if (typeof link.expiresAt !== 'number' || link.expiresAt <= now) return { problem: 'That link has expired. Ask for a new one.', code: 'failed-precondition' };
   if (!group) return { problem: 'That group isn’t there any more.', code: 'not-found' };
+  // A link made by someone who has since left, been taken out or deleted their account no longer speaks for the group.
+  if (typeof link.createdBy === 'string' && !membersOf(group).includes(link.createdBy)) return { problem: 'Whoever made that link isn’t in the group any more. Ask for a new one.', code: 'failed-precondition' };
   if (!party || party.kind !== 'person') return { problem: 'The person this link was for isn’t in the group any more. Ask for a new one.', code: 'failed-precondition' };
   if (typeof party.uid === 'string' && party.uid && party.uid !== uid) return { problem: `Someone has already joined as ${String(party.name ?? 'them')}. Ask for a new link.`, code: 'failed-precondition' };
   const already = Object.entries(partiesOf(group)).find(([id, p]) => id !== partyId && p.uid === uid);
@@ -79,4 +84,23 @@ export function joinProblem(link: StoredLink | undefined, group: StoredGroup | u
   const members = membersOf(group);
   if (!members.includes(uid) && members.length >= MAX_GROUP_MEMBERS) return { problem: `A group can have up to ${MAX_GROUP_MEMBERS} people in the app.`, code: 'resource-exhausted' };
   return { again: false, partyId };
+}
+
+/**
+ * What deleting `uid`'s account does to a group they're in: 'delete' when nobody else in it is in the app (the group
+ * goes, with everything under it and its receipts); otherwise the group's fields to change, as an update: they're out
+ * of memberUids, their person is a name again (uid null) and no one acts for a business they acted for, as when a
+ * member leaves; and if they made it, it's handed to the next member, so someone can still take people out or delete
+ * it. Their bank links are taken off its costs and payments separately (they're documents under it).
+ */
+export function groupAfterAccountDeleted(group: StoredGroup, uid: string): 'delete' | Record<string, unknown> {
+  const rest = membersOf(group).filter((m) => m !== uid);
+  if (!rest.length) return 'delete';
+  const update: Record<string, unknown> = { memberUids: rest };
+  for (const [id, p] of Object.entries(partiesOf(group))) {
+    if (p.uid === uid) update[`parties.${id}.uid`] = null;
+    if (p.actingUid === uid) update[`parties.${id}.actingUid`] = null;
+  }
+  if (typeof group.createdBy !== 'string' || !rest.includes(group.createdBy)) update.createdBy = rest[0];
+  return update;
 }

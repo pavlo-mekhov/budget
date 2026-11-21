@@ -9,11 +9,14 @@ import {
   loanStatementCsv,
   missingSharedCategories,
   monthStatementCsv,
+  otherLinkers,
   paybackSuggestions,
   paymentFiling,
   rowMatches,
   SHARED_MINE_ID,
   SHARED_OTHERS_ID,
+  strandedFiling,
+  strandedRows,
   unlinkedFiling,
 } from '../group-money';
 import { billExpense, daysPresent, equalSplit, proratedSplit, sharesOf, splitOn, type Bill, type Group, type GroupExpense } from '../groups';
@@ -81,8 +84,9 @@ describe('filing a bank row I paid a shared cost with', () => {
     ]);
     const all = expense({ split: equalSplit(['biz']), cents: 189900, paidBy: { me: 189900 } });
     expect(costFiling(row({ amountCents: -189900 }), all, 'me', group, 'housing', new Set(['b1']))).toEqual({ categoryId: null, businessId: 'b1', splits: null, noOtherSide: false });
-    // A business someone else owns is just someone else.
-    expect(costFiling(row({ amountCents: -189900 }), all, 'me', group, 'housing', new Set())?.categoryId).toBe(SHARED_OTHERS_ID);
+    // A business someone else owns is just someone else: all of it is owed to me, with no other side to look for, so
+    // the Plan doesn't ask for one.
+    expect(costFiling(row({ amountCents: -189900 }), all, 'me', group, 'housing', new Set())).toEqual({ categoryId: SHARED_OTHERS_ID, businessId: null, splits: null, noOtherSide: true });
   });
 
   it('is the whole row on my category when it’s all mine, and refuses another amount', () => {
@@ -117,6 +121,22 @@ describe('finding rows', () => {
     const linked = linkedRowIds([{ bankLinks: { u1: linkOf(row({ id: 't2' })) } }, { bankLinks: { u2: linkOf(row({ id: 't1' })) } }], 'u1');
     expect([...linked]).toEqual(['t2']);
     expect(linkableRows(rows, () => true, linked).map((t) => t.id)).toEqual(['t3', 't1']);
+  });
+
+  it('finds rows still filed as shared that nothing links, to put back whole', () => {
+    const split = row({ id: 'split', date: '2026-11-03', splits: [{ amountCents: -120000, categoryId: 'housing' }, { amountCents: -120000, categoryId: SHARED_OTHERS_ID }] });
+    const owed = row({ id: 'owed', categoryId: SHARED_OTHERS_ID, noOtherSide: true });
+    const linkedOne = row({ id: 'linked', categoryId: SHARED_MINE_ID });
+    const stranded = strandedRows([row({ id: 'plain' }), owed, split, linkedOne], new Set(['linked']));
+    expect(stranded.map((t) => t.id)).toEqual(['split', 'owed']);
+    expect(strandedFiling(split)).toEqual({ categoryId: 'housing', businessId: null, splits: null, noOtherSide: false });
+    expect(strandedFiling(owed)).toEqual({ categoryId: null, businessId: null, splits: null, noOtherSide: false });
+  });
+
+  it('names the members still in the group who linked a cost', () => {
+    const links = { u1: linkOf(row()), u2: linkOf(row({ id: 't2' })), gone: linkOf(row({ id: 't3' })) };
+    expect(otherLinkers(links, 'u1', { memberUids: ['u1', 'u2'] })).toEqual(['u2']);
+    expect(otherLinkers(undefined, 'u1', { memberUids: ['u1'] })).toEqual([]);
   });
 
   it('spots an e-Transfer naming someone in the group', () => {

@@ -35,7 +35,8 @@ export interface GroupStore {
   updateParty(groupId: string, partyId: PartyId, patch: Partial<Pick<Party, 'name' | 'inactive' | 'until'>>): Promise<void>;
   /**
    * Takes `uid` out of the group: the user themselves leaving, or its maker removing someone. Their party stays, with
-   * its history, as a name again (uid null), so a new link can bring them back.
+   * its history, as a name again (uid null), so a new link can bring them back. Someone taken out takes every open
+   * link with them (withdrawn), so none they hold lets them back in.
    */
   removeMember(group: Group, uid: string): Promise<void>;
   /** Its maker deletes it, with everything in it. Can't be undone. */

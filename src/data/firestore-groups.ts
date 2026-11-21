@@ -108,8 +108,16 @@ export function createFirestoreGroups(db: Firestore, uid: string, notices: Write
       const partyIds = Object.entries(group.parties)
         .filter(([, p]) => p.uid === member)
         .map(([id]) => id);
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'groups', group.id), { memberUids: arrayRemove(member), ...Object.fromEntries(partyIds.map((id) => [`parties.${id}.uid`, null])) });
+      // Someone taken out mustn't walk back in through a link still open (one they made, or one shared where they
+      // saw it): every open link is withdrawn with them. Links are quick to make again.
+      if (member !== uid) {
+        const open = await getDocsFromServer(query(collection(db, 'groups', group.id, 'joinLinks'), where('status', '==', 'open')));
+        open.docs.forEach((d) => batch.update(d.ref, { status: 'revoked' }));
+      }
       // Awaited: leaving takes the group off the user's list, and the screen goes back once the server agrees.
-      await updateDoc(doc(db, 'groups', group.id), { memberUids: arrayRemove(member), ...Object.fromEntries(partyIds.map((id) => [`parties.${id}.uid`, null])) });
+      await batch.commit();
     },
 
     async deleteGroup(groupId) {

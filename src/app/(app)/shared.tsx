@@ -3,7 +3,7 @@ import { useMemo, useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
 import { useConfirm } from '@/components/confirm';
-import { FromBankSheet, PaybacksCard } from '@/components/group-bank';
+import { FromBankSheet, PaybacksCard, ROWS_LOADING, StrandedRowsCard, useGroupBank } from '@/components/group-bank';
 import { BillSheet, ExpenseSheet, GroupSheet, InviteSheet, PayBillSheet, RepaySheet, SettleSheet } from '@/components/groups';
 import { saveCsv } from '@/components/save-csv';
 import { ThemedText } from '@/components/themed-text';
@@ -11,10 +11,11 @@ import { Badge, Button, Card, Divider, EmptyState, Grid, InlineError, Screen, Sk
 import { useUndo } from '@/components/undo-toast';
 import { Radius, Spacing } from '@/constants/theme';
 import { useAuth } from '@/data/auth';
+import { refileRows } from '@/data/group-actions';
 import { useGroups, type GroupData } from '@/data/groups';
 import { useTheme } from '@/hooks/use-theme';
 import { addMonths, formatDay, formatMonth, monthKey, todayISO } from '@/lib/dates';
-import { loanStatementCsv, monthStatementCsv, statementFileName } from '@/lib/group-money';
+import { loanStatementCsv, monthStatementCsv, otherLinkers, statementFileName, unlinkedFiling } from '@/lib/group-money';
 import type { Transaction } from '@/lib/types';
 import {
   billExpense,
@@ -63,7 +64,10 @@ export default function SharedScreen() {
           </>
         )
       ) : (
-        <GroupList groups={groups} onOpen={open} onNew={() => setCreating(true)} />
+        <>
+          <StrandedRowsCard />
+          <GroupList groups={groups} onOpen={open} onNew={() => setCreating(true)} />
+        </>
       )}
       <GroupSheet visible={creating} data={null} onClose={() => setCreating(false)} onCreated={(groupId) => open(groupId)} />
     </Screen>
@@ -194,6 +198,7 @@ const STATE_BADGE: Record<BillState, { label: string; status: Status }> = {
 function GroupDetail({ data, onBack }: { data: GroupData; onBack: () => void }) {
   const theme = useTheme();
   const { store, uid } = useGroups();
+  const bank = useGroupBank();
   const { mode } = useAuth();
   const undo = useUndo();
   const [confirmDialog, confirm] = useConfirm();
@@ -244,18 +249,35 @@ function GroupDetail({ data, onBack }: { data: GroupData; onBack: () => void }) 
     }
   }
 
+  // The user's rows linked to the group: once they've left it or it's gone, nothing in the app can unlink them, so
+  // they go back to how they were filed then. Another member's can only be put back on their own phone (the Shared
+  // screen's "Still filed as shared").
+  const docs = [...(expenses ?? []), ...(settlements ?? [])];
+  const mine = uid ? docs.flatMap((d) => (d.bankLinks?.[uid] ? [d.bankLinks[uid]] : [])) : [];
+  const putMineBack = () =>
+    refileRows(
+      bank.finance,
+      mine.flatMap((link) => {
+        const row = bank.byId.get(link.txId);
+        return row ? [{ row, filing: unlinkedFiling(link) }] : [];
+      })
+    );
+
   async function leave() {
     if (!store || !uid) return;
+    setError(null);
+    if (mine.length && bank.all === null) return setError(ROWS_LOADING);
     const owing = me && net ? net[me] : 0;
     const ok = await confirm({
       title: `Leave ${group.name}?`,
-      message: `${owing ? `${balanceText(owing, true)} here. ` : ''}You stop seeing it; your costs and payments stay in it for the others, under your name. Someone in it can invite you back.`,
+      message: `${owing ? `${balanceText(owing, true)} here. ` : ''}You stop seeing it; your costs and payments stay in it for the others, under your name.${mine.length ? ' Your bank rows linked to it go back to how they were filed.' : ''} Someone in it can invite you back.`,
       confirmLabel: 'Leave',
       destructive: true,
     });
     if (!ok) return;
     try {
       await store.removeMember(group, uid);
+      await putMineBack();
       onBack();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Couldn’t leave. Check your connection and try again.');
@@ -263,16 +285,21 @@ function GroupDetail({ data, onBack }: { data: GroupData; onBack: () => void }) 
   }
 
   async function remove() {
-    if (!store) return;
+    if (!store || !uid) return;
+    setError(null);
+    if (mine.length && bank.all === null) return setError(ROWS_LOADING);
+    const linkers = new Set(docs.flatMap((d) => otherLinkers(d.bankLinks, uid, group)));
+    const others = [...linkers].map((u) => Object.values(group.parties).find((p) => p.uid === u)?.name ?? 'Someone');
     const ok = await confirm({
       title: `Delete ${group.name}?`,
-      message: 'Every cost, payment and bill in it is deleted, for everyone in it. This can’t be undone. To keep its history, archive it instead.',
+      message: `Every cost, payment and bill in it is deleted, for everyone in it.${mine.length ? ' Your bank rows linked to it go back to how they were filed.' : ''}${others.length ? ` ${others.join(' and ')} linked some to their bank: they can put those back from their Shared screen.` : ''} This can’t be undone. To keep its history, archive it instead.`,
       confirmLabel: 'Delete for everyone',
       destructive: true,
     });
     if (!ok) return;
     try {
       await store.deleteGroup(group.id);
+      await putMineBack();
       onBack();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Couldn’t delete it. Check your connection and try again.');
@@ -281,7 +308,7 @@ function GroupDetail({ data, onBack }: { data: GroupData; onBack: () => void }) 
 
   async function removePerson(memberUid: string, partyName: string) {
     if (!store) return;
-    const ok = await confirm({ title: `Remove ${partyName}?`, message: `${partyName} stops seeing ${group.name}. What they added stays, under their name. You can invite them back.`, confirmLabel: 'Remove', destructive: true });
+    const ok = await confirm({ title: `Remove ${partyName}?`, message: `${partyName} stops seeing ${group.name}. What they added stays, under their name. Links still waiting to be used are withdrawn, so make new ones for anyone you’re inviting. You can invite them back.`, confirmLabel: 'Remove', destructive: true });
     if (!ok) return;
     try {
       await store.removeMember(group, memberUid);

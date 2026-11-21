@@ -19,6 +19,8 @@ import {
   paybackSuggestions,
   paymentFiling,
   rowMatches,
+  strandedFiling,
+  strandedRows,
   type PaybackSuggestion,
 } from '@/lib/group-money';
 import { myParty, newGroupDocId, pairwiseDebts, type PartyId, type Settlement } from '@/lib/groups';
@@ -41,8 +43,11 @@ export function useGroupBank() {
   const rows = useMemo(() => (all ? linkableRows(all, personal, linked) : null), [all, personal, linked]);
   const owned = useMemo(() => new Set(businesses.filter((b) => b.role === 'owner').map((b) => b.id)), [businesses]);
   const ownCategories = useMemo(() => categoriesOf(null), [categoriesOf]);
-  return { finance, uid, all, byId, rows, owned, ownCategories, accountsById };
+  return { finance, uid, all, byId, rows, owned, ownCategories, accountsById, personal };
 }
+
+/** Said when a link would change but the row it's about hasn't loaded yet: dropping the link then would strand it. */
+export const ROWS_LOADING = 'Your transactions are still loading. Try again in a moment.';
 
 /** A bank row in a line: what, where, when, how much. */
 export function BankRowLine({ row, action, onPress }: { row: Transaction; action?: string; onPress?: () => void }) {
@@ -97,10 +102,15 @@ export function BankLinkField({
               {what}
             </ThemedText>
           </>
+        ) : rows === null ? (
+          // No Unlink until the row is here: unlinking puts it back as it was, which needs it.
+          <ThemedText type="small" themeColor="textMuted">
+            Loading your transactions…
+          </ThemedText>
         ) : (
           <View style={styles.row}>
             <ThemedText type="small" themeColor="textSecondary" style={{ flex: 1 }}>
-              {rows === null ? 'Loading your transactions…' : 'Linked to a bank row that isn’t there any more.'}
+              Linked to a bank row that isn’t there any more.
             </ThemedText>
             <Button size="sm" label="Unlink" onPress={() => onChange(null)} />
           </View>
@@ -236,6 +246,47 @@ export function PaybacksCard({ data }: { data: GroupData }) {
         </View>
       ))}
       <InlineError message={error} />
+    </Card>
+  );
+}
+
+/**
+ * On the Shared screen: the user's bank rows still filed as shared that no group links any more (a group deleted, a
+ * cost or payment deleted on someone else's phone, a group left), each to put back whole. Only once every group the
+ * user is in has loaded, so a row isn't taken for stranded while its link is on its way.
+ */
+export function StrandedRowsCard() {
+  const { finance, uid, all, personal, ownCategories } = useGroupBank();
+  const { groups, error } = useGroups();
+  const undo = useUndo();
+  const [failed, setFailed] = useState<string | null>(null);
+  const stranded = useMemo(() => {
+    if (!all || !uid || !groups || error || groups.some((g) => !g.expenses || !g.settlements)) return [];
+    return strandedRows(all.filter(personal), linkedRowIds(groups.flatMap((g) => [...g.expenses!, ...g.settlements!]), uid));
+  }, [all, uid, groups, error, personal]);
+
+  async function putBack(row: Transaction) {
+    setFailed(null);
+    try {
+      undo(await withRows(finance, ownCategories, [{ row, filing: strandedFiling(row) }], async () => ({ message: `Put back ${row.description}`, undo: async () => undefined })));
+    } catch (e) {
+      setFailed(e instanceof Error ? e.message : 'That didn’t save.');
+    }
+  }
+
+  if (!stranded.length) return null;
+  return (
+    <Card title="Still filed as shared">
+      <ThemedText type="small" themeColor="textSecondary">
+        {stranded.length === 1 ? 'This bank row is' : `These ${stranded.length} bank rows are`} still split as shared costs, but no group links {stranded.length === 1 ? 'it' : 'them'} any more: a group or a cost was deleted, or you left a group. Put one back to count it whole again, on your share’s category or uncategorized.
+      </ThemedText>
+      {stranded.slice(0, 10).map((t, i) => (
+        <View key={t.id}>
+          {i > 0 ? <Divider /> : null}
+          <BankRowLine row={t} action="Put back" onPress={() => putBack(t)} />
+        </View>
+      ))}
+      <InlineError message={failed} />
     </Card>
   );
 }

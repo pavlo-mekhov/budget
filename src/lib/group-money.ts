@@ -108,7 +108,8 @@ export function costFiling(
   const rank = (key: string) => (key === 'mine' ? 0 : key === 'others' ? 2 : 1);
   const list = [...parts.entries()].sort(([a], [b]) => rank(a) - rank(b) || (a < b ? -1 : 1)).map(([, p]) => p);
   if (!list.length) return null;
-  if (list.length === 1) return { categoryId: list[0].categoryId, businessId: list[0].businessId, splits: null, noOtherSide: !!row.noOtherSide };
+  // All of it owed to them: money out that isn't theirs to count, with no other side here to look for (as a payback).
+  if (list.length === 1) return { categoryId: list[0].categoryId, businessId: list[0].businessId, splits: null, noOtherSide: list[0].categoryId === SHARED_OTHERS_ID || !!row.noOtherSide };
   return {
     categoryId: myCategoryId,
     businessId: null,
@@ -131,6 +132,33 @@ export function paymentFiling(s: Pick<Settlement, 'from' | 'to'>, me: PartyId): 
 /** Every bank row the user has linked to any group cost or payment, by its ID. */
 export function linkedRowIds(docs: { bankLinks?: Record<string, BankLink> }[], uid: string): Set<string> {
   return new Set(docs.flatMap((d) => (d.bankLinks?.[uid] ? [d.bankLinks[uid].txId] : [])));
+}
+
+/** The members still in the group, other than the user, who linked a cost or payment to their bank. */
+export function otherLinkers(links: Record<string, BankLink> | undefined, uid: string | null, group: Pick<Group, 'memberUids'>): string[] {
+  return Object.keys(links ?? {}).filter((u) => u !== uid && group.memberUids.includes(u));
+}
+
+const isSharedCategory = (id: string | null | undefined) => id === SHARED_OTHERS_ID || id === SHARED_MINE_ID;
+
+/**
+ * The user's rows still filed as shared (a shared category, on the row or a split part) that no group's cost or
+ * payment links any more: left so when a group was deleted, a cost or payment deleted on someone else's phone, or the
+ * user left a group. `linked`: linkedRowIds of every group the user is in, all loaded. Newest first.
+ */
+export function strandedRows<T extends Pick<Transaction, 'id' | 'date' | 'categoryId' | 'splits'>>(rows: readonly T[], linked: ReadonlySet<string>): T[] {
+  return rows
+    .filter((t) => !linked.has(t.id) && (isSharedCategory(t.categoryId) || !!t.splits?.some((s) => isSharedCategory(s.categoryId))))
+    .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+}
+
+/**
+ * How a stranded row is put back, how it was filed before it was linked being lost with its link: whole, on the
+ * user's own share's category (the part that's neither shared nor a business's), or uncategorized.
+ */
+export function strandedFiling(t: Pick<Transaction, 'categoryId' | 'splits'>): RowFiling {
+  const own = t.splits?.find((s) => !s.businessId && s.categoryId && !isSharedCategory(s.categoryId))?.categoryId;
+  return { categoryId: own ?? (isSharedCategory(t.categoryId) ? null : (t.categoryId ?? null)), businessId: null, splits: null, noOtherSide: false };
 }
 
 /** How far a bank row's date may be from a cost's or payment's to be offered as the same money. */

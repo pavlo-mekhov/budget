@@ -40,6 +40,11 @@ export async function withRows(
   };
 }
 
+/** Files the user's rows anew, with nothing in a group to write: their links' group deleted, say. No Undo. */
+export async function refileRows(finance: FinanceStore, changes: RowChange[]): Promise<void> {
+  if (changes.length) await finance.updateTransactions(changes.map(({ row, filing }) => ({ id: row.id, patch: patchOf(filing) })));
+}
+
 /**
  * Puts documents in a group (new or changed), as one write, and says how to take it back: a new one is deleted
  * again, a changed one put back as it was (`before`, by ID).

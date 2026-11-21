@@ -2,7 +2,7 @@ import * as DocumentPicker from 'expo-document-picker';
 import { useEffect, useMemo, useState } from 'react';
 import { Linking, Platform, Share, StyleSheet, View } from 'react-native';
 
-import { BankLinkField, useGroupBank } from '@/components/group-bank';
+import { BankLinkField, ROWS_LOADING, useGroupBank } from '@/components/group-bank';
 import { prepareReceiptFile } from '@/components/receipt';
 import { ThemedText } from '@/components/themed-text';
 import { Button, ChipGroup, DateField, Divider, InlineError, Sheet, TextField } from '@/components/ui';
@@ -15,7 +15,7 @@ import { deleteGroupDocs, putGroupDocs, withRows, type RowChange } from '@/data/
 import type { GroupData } from '@/data/groups';
 import { useGroups } from '@/data/groups';
 import { addMonths, formatMonth, monthKey, todayISO } from '@/lib/dates';
-import { costFiling, guessCategory, linkOf, paymentFiling, SHARED_OTHERS_ID, unlinkedFiling } from '@/lib/group-money';
+import { costFiling, guessCategory, linkOf, otherLinkers, paymentFiling, SHARED_OTHERS_ID, unlinkedFiling } from '@/lib/group-money';
 import type { Category, Transaction } from '@/lib/types';
 import {
   allocate,
@@ -355,6 +355,20 @@ function myCategoryFor(row: Transaction, link: BankLink | undefined, label: stri
   return spending(base) ? base : (guessCategory(label, categories) ?? (base === SHARED_OTHERS_ID ? null : base));
 }
 
+/**
+ * Why a cost or payment can't be deleted yet, as a sentence; null when it can. Its links go with it, and a link is
+ * the only record of how a member's bank row was filed before: the user's own row is put back here, so not before
+ * it's loaded; another member's only on their own phone, so they unlink it first.
+ */
+function deleteProblem(group: Group, links: Record<string, BankLink> | undefined, uid: string | null, own: BankLink | undefined, rowsLoaded: boolean): string | null {
+  const others = otherLinkers(links, uid, group);
+  if (others.length) {
+    const names = others.map((u) => Object.values(group.parties).find((p) => p.uid === u)?.name ?? 'Someone');
+    return `${names.join(' and ')} linked this to their bank. Ask them to unlink it first, so their budget files it as it was.`;
+  }
+  return own && !rowsLoaded ? ROWS_LOADING : null;
+}
+
 function ExpenseForm({ data, expense, fromRow, onClose }: { data: GroupData; expense: GroupExpense | null; fromRow: Transaction | null; onClose: () => void }) {
   const { store, uid } = useGroups();
   const bank = useGroupBank();
@@ -410,6 +424,8 @@ function ExpenseForm({ data, expense, fromRow, onClose }: { data: GroupData; exp
     };
 
     // The user's bank row: linked (filed as their share and the rest owed to them), kept, or unlinked (put back).
+    // Not before the rows load: the link's row is needed to put it back or file it anew.
+    if (existingLink && bank.all === null) return setError(ROWS_LOADING);
     const changes: RowChange[] = [];
     const links = { ...(expense?.bankLinks ?? {}) };
     const wanted = paidByMe ? linkId : null;
@@ -428,7 +444,7 @@ function ExpenseForm({ data, expense, fromRow, onClose }: { data: GroupData; exp
         changes.push({ row, filing });
         links[uid] = link;
       } else if (!existingLink) {
-        return setError('Your transactions are still loading. Try again in a moment.');
+        return setError(ROWS_LOADING);
       }
     }
     if (Object.keys(links).length) next.bankLinks = links;
@@ -453,6 +469,8 @@ function ExpenseForm({ data, expense, fromRow, onClose }: { data: GroupData; exp
 
   async function remove() {
     if (!store || !expense) return;
+    const blocked = deleteProblem(group, expense.bankLinks, uid, existingLink, bank.all !== null);
+    if (blocked) return setError(blocked);
     if (expense.billId && !(await confirm({ title: 'Mark the bill unpaid?', message: `This is ${formatMonth(expense.billMonth ?? '')}’s ${expense.description}. Deleting it shows the bill as not paid again.`, confirmLabel: 'Delete', destructive: true }))) return;
     // The user's bank row goes back to how it was filed before it was linked.
     const old = existingLink ? bank.byId.get(existingLink.txId) : undefined;
@@ -621,6 +639,7 @@ function SettleForm({ data, settlement, suggested, onClose }: { data: GroupData;
     const now = Date.now();
     const next: Settlement = { ...(settlement ?? { createdBy: uid ?? '', createdAt: now }), id, from, to, cents, date, note: note.trim().slice(0, MAX_GROUP_TEXT), ...(settlement ? { updatedBy: uid ?? '', updatedAt: now } : {}) };
 
+    if (existingLink && bank.all === null) return setError(ROWS_LOADING);
     const changes: RowChange[] = [];
     const links = { ...(settlement?.bankLinks ?? {}) };
     const wanted = linkable ? linkId : null;
@@ -639,7 +658,7 @@ function SettleForm({ data, settlement, suggested, onClose }: { data: GroupData;
           links[uid] = existingLink?.txId === row.id ? existingLink : linkOf(row);
         }
       } else if (!existingLink) {
-        return setError('Your transactions are still loading. Try again in a moment.');
+        return setError(ROWS_LOADING);
       }
     }
     if (Object.keys(links).length) next.bankLinks = links;
@@ -658,6 +677,8 @@ function SettleForm({ data, settlement, suggested, onClose }: { data: GroupData;
 
   async function remove() {
     if (!store || !settlement) return;
+    const blocked = deleteProblem(group, settlement.bankLinks, uid, existingLink, bank.all !== null);
+    if (blocked) return setError(blocked);
     const old = existingLink ? bank.byId.get(existingLink.txId) : undefined;
     try {
       const done = await withRows(bank.finance, bank.ownCategories, old && existingLink ? [{ row: old, filing: unlinkedFiling(existingLink) }] : [], () =>
@@ -871,6 +892,8 @@ function PayBillForm({ data, bill, month, onClose }: { data: GroupData; bill: Bi
     if (cents == null || cents <= 0 || cents > MAX_GROUP_CENTS) return setError('Enter what it came to.');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return setError('Pick a day.');
     const expense: GroupExpense = { ...billExpense(bill, month, group, uid ?? '', Date.now(), cents), date, paidBy: { [payer]: cents } };
+    // Someone else marked it paid meanwhile: saving over theirs would lose it, and any bank row they linked to it.
+    if (data.expenses?.some((e) => e.id === expense.id)) return setError(`${bill.name} is already marked paid for ${formatMonth(month)}. Open it under Monthly bills to change what was paid.`);
     const problem = splitProblem(expense.split, cents, group.parties);
     if (problem) return setError(`${problem} Edit the bill’s split first.`);
     // Paid from the user's own bank: their row filed as their share, the rest owed to them.
