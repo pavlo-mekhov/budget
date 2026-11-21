@@ -24,7 +24,8 @@
     "functions/src/__tests__/user-data.test.ts",
     "functions/src/__tests__/scan-validate.test.ts",
     "functions/src/__tests__/scan-extract.test.ts",
-    "functions/src/__tests__/scan-prepare.test.ts"
+    "functions/src/__tests__/scan-prepare.test.ts",
+    "functions/src/__tests__/scan-folders.test.ts"
   ],
   "include": [
     "**/*.ts",
