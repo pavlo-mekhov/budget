@@ -65,6 +65,10 @@ export async function readLive(client: Anthropic, model: string, prepared: Prepa
     return readingOf(message as AnyMessage, false);
   } catch (e) {
     if (e instanceof Anthropic.BadRequestError) return { ok: false, error: 'That file couldn’t be read as a receipt.', call: null, retryable: false };
+    // The key is wrong or not allowed: another model or another try won't help.
+    if (e instanceof Anthropic.AuthenticationError || e instanceof Anthropic.PermissionDeniedError) {
+      return { ok: false, error: 'The receipt reader’s API key isn’t working. The app’s owner needs to check it.', call: null, retryable: false };
+    }
     if (e instanceof Anthropic.RateLimitError) return { ok: false, error: 'Too many receipts at once. Try again in a minute.', call: null, retryable: true };
     if (e instanceof Anthropic.APIError) return { ok: false, error: 'The receipt reader isn’t available right now. Try again later.', call: null, retryable: true };
     throw e;
