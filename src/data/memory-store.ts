@@ -421,7 +421,12 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
       return id;
     },
     async updateReceiptLogEntry(id, patch) {
-      commit({ ...state, receiptLog: (state.receiptLog ?? []).map((e) => (e.id === id ? { ...e, ...patch } : e)) });
+      // A business taken off (null) is left unset, as Firestore's store does.
+      const merge = (e: ReceiptLogEntry) => {
+        const { businessId, ...rest } = { ...e, ...patch };
+        return businessId ? { ...rest, businessId } : rest;
+      };
+      commit({ ...state, receiptLog: (state.receiptLog ?? []).map((e) => (e.id === id ? merge(e) : e)) });
     },
     async deleteReceiptLogEntry(id) {
       commit({ ...state, receiptLog: (state.receiptLog ?? []).filter((e) => e.id !== id) });

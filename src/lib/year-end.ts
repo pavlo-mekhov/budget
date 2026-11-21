@@ -3,7 +3,7 @@ import { summarizeBusiness, type BusinessSummary } from './business-summary';
 import { hstPeriods, hstReturn, hstRows, type HstLines, type HstRows, type ReceiptTaxes } from './hst';
 import { rowCurrency } from './mirrors';
 import { paidPersonally, type OwnerOf, type PaidPersonally } from './owner-money';
-import { categoryColumns, categoryLabeler, summarize, type ReceiptLogCategory, type ReceiptLogEntry } from './receipt-log';
+import { businessLabeler, byBusiness, categoryColumns, categoryLabeler, summarize, type ReceiptLogCategory, type ReceiptLogEntry } from './receipt-log';
 import {
   creditNoteRowId,
   creditNotesIn,
@@ -545,7 +545,9 @@ function transactionsSection(b: Built): Field[][] {
 function receiptLogSection(b: Built): Field[][] {
   const log = b.input.receiptLog;
   const year = Number(b.input.year);
-  const entries = (log?.entries ?? []).filter((e) => e.year === year);
+  // The pack's businesses' receipts and those not assigned yet (there for any of them); one for another business isn't theirs.
+  const packIds = b.input.businesses.map((x) => x.id);
+  const entries = (log?.entries ?? []).filter((e) => e.year === year && (!e.businessId || packIds.includes(e.businessId)));
   if (!log || entries.length === 0) return [];
   const labelOf = categoryLabeler(log.categories);
   const { total } = summarize(entries, log.categories.map((c) => c.id));
@@ -555,6 +557,12 @@ function receiptLogSection(b: Built): Field[][] {
     if (count) rows.push([labelOf(id), count, money(total.byCategory[id] ?? 0)]);
   }
   rows.push(['Total', total.count, money(total.cents)]);
+  if (entries.some((e) => e.businessId)) {
+    const nameOf = businessLabeler(b.input.businesses);
+    rows.push(['For', 'Receipts', 'Total']);
+    for (const t of byBusiness(entries, packIds)) rows.push([nameOf(t.id), t.count, money(t.cents)]);
+    rows.push(['“Not assigned”: logged without a business, so free for whichever one needs it.']);
+  }
   rows.push(['Logged on the Receipts screen, by year and category only, with no bank row behind them. Not added to the T2125 above: one paid by a card whose statement is imported is already counted there.']);
   return rows;
 }

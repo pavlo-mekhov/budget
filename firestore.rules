@@ -369,10 +369,12 @@ service cloud.firestore {
         && (!('createdAt' in changed) || data.createdAt is number);
     }
 
-    // One paper receipt in the log: a year, a category and a positive amount in cents (under $1,000,000).
+    // One paper receipt in the log: a year, a category and a positive amount in cents (under $1,000,000), and the
+    // business it's for (unset: not assigned yet).
     function isValidReceiptLogEntry(d) {
       return d.keys().hasAll(['year', 'categoryId', 'cents', 'createdAt'])
-        && d.keys().hasOnly(['year', 'categoryId', 'cents', 'createdAt'])
+        && d.keys().hasOnly(['year', 'categoryId', 'cents', 'createdAt', 'businessId'])
+        && isIdOrNull(d.get('businessId', null))
         && d.year is int && d.year >= 1900 && d.year <= 2100
         && d.categoryId is string && d.categoryId.matches('^[a-z0-9-]{1,40}$')
         && d.cents is int && d.cents > 0 && d.cents < 100000000

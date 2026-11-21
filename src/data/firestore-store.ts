@@ -362,7 +362,8 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
 
   function receiptLogData(e: Omit<ReceiptLogEntry, 'id'>) {
     if (!isValidEntry(e)) throw new Error('That receipt can’t be saved: check the year and the amount.');
-    return { year: e.year, categoryId: e.categoryId, cents: e.cents, createdAt: e.createdAt };
+    // Not assigned is left unset, as on entries logged before receipts had a business.
+    return { year: e.year, categoryId: e.categoryId, cents: e.cents, ...(e.businessId ? { businessId: e.businessId } : {}), createdAt: e.createdAt };
   }
 
   return {
@@ -748,7 +749,8 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       if (!current) return;
       const data = receiptLogData({ ...current, ...patch });
       // updateDoc: an entry deleted meanwhile (in another tab) stays deleted.
-      trackLog(id, { id, ...data }, updateDoc(doc(col('receiptLog'), id), { year: data.year, categoryId: data.categoryId, cents: data.cents }), 'save the receipt');
+      const fields = { year: data.year, categoryId: data.categoryId, cents: data.cents, businessId: data.businessId ?? deleteField() };
+      trackLog(id, { id, ...data }, updateDoc(doc(col('receiptLog'), id), fields), 'save the receipt');
     },
     async deleteReceiptLogEntry(id) {
       trackLog(id, null, deleteDoc(doc(col('receiptLog'), id)), 'delete the receipt');

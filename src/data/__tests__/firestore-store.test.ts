@@ -246,6 +246,18 @@ describe('createFirestoreStore: the receipt log shows its own writes at once', (
     expect(latest).toEqual(['gas', 'food']);
   });
 
+  it('shows the business a receipt is for at once, and none once it’s taken off', async () => {
+    const store = createFirestoreStore({} as Firestore, 'u1', {});
+    let latest: (string | null | undefined)[] = [];
+    store.watchReceiptLog((entries) => (latest = entries.map((e) => e.businessId)));
+    mockSnapshot!({ docs: [doc('a', { year: 2026, categoryId: 'gas', cents: 100, createdAt: 1 })] });
+    mockNextWrite = () => new Promise<void>(() => {});
+    await store.updateReceiptLogEntry('a', { businessId: 'studio' });
+    expect(latest).toEqual(['studio']);
+    await store.updateReceiptLogEntry('a', { businessId: null });
+    expect(latest).toEqual([undefined]);
+  });
+
   it('refuses an entry the rules would refuse, before writing', async () => {
     const store = createFirestoreStore({} as Firestore, 'u1', {});
     await expect(store.addReceiptLogEntry({ year: 2026, categoryId: 'gas', cents: 0 })).rejects.toThrow(/can’t be saved/);

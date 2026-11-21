@@ -104,21 +104,22 @@ export function buildDemoData(now: Date = new Date()): Seed {
   // One the categorizer can't place, to show the "needs a category" flow.
   add('demo-chq', toISODate(Number(current.slice(0, 4)), Number(current.slice(5, 7)), 1), -6000, 'E-TRANSFER SENT ALEX P');
 
-  // A few paper receipts in the log, this year and last, so the Receipts screen has totals to show.
+  // A few paper receipts in the log, this year and last, so the Receipts screen has totals to show: some for the
+  // demo's business, the rest not assigned yet.
   const year = Number(today.slice(0, 4));
   const receiptLog: ReceiptLogEntry[] = [];
-  const logged: [number, string, number, number][] = [
-    [year - 1, 'gas', 40, 90],
-    [year - 1, 'materials', 25, 180],
+  const logged: [number, string, number, number, string?][] = [
+    [year - 1, 'gas', 40, 90, 'demo-studio'],
+    [year - 1, 'materials', 25, 180, 'demo-studio'],
     [year - 1, 'food', 12, 45],
+    [year, 'gas', 40, 95, 'demo-studio'],
     [year, 'gas', 40, 95],
-    [year, 'gas', 40, 95],
-    [year, 'materials', 20, 240],
+    [year, 'materials', 20, 240, 'demo-studio'],
     [year, 'food', 10, 40],
     [year, 'personal', 15, 80],
   ];
-  for (const [y, categoryId, min, max] of logged) {
-    receiptLog.push({ id: `demo-receipt-${receiptLog.length}`, year: y, categoryId, cents: between(min, max), createdAt: created + receiptLog.length });
+  for (const [y, categoryId, min, max, businessId] of logged) {
+    receiptLog.push({ id: `demo-receipt-${receiptLog.length}`, year: y, categoryId, cents: between(min, max), ...(businessId ? { businessId } : {}), createdAt: created + receiptLog.length });
   }
 
   const business = demoBusiness(now, created);

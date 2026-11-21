@@ -14,7 +14,11 @@ import { formatMoney } from '@/lib/money';
 import { decodeBankFile } from '@/lib/ofx';
 import {
   MAX_RECEIPT_CATEGORIES,
+  UNASSIGNED,
   amountToCents,
+  businessLabeler,
+  businessOf,
+  byBusiness,
   categoryColumns,
   categoryForKey,
   categoryLabeler,
@@ -38,6 +42,8 @@ import {
 const HISTORY = 20;
 /** Entries shown on the summary before "Show all". */
 const PAGE = 100;
+/** The summary's "All" chip among the businesses: not an ID a business can have, nor UNASSIGNED. */
+const ALL_BUSINESSES = '*';
 const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
 
 const isWeb = Platform.OS === 'web';
@@ -56,6 +62,24 @@ interface Notice {
   undo?: ReceiptLogEntry;
 }
 
+/**
+ * The businesses a receipt can be for (every one the user can open), its picker's options with "Not assigned" first,
+ * and their names. `keep`: a business an entry being edited has that's gone, kept as an option so it isn't lost.
+ */
+function useReceiptBusinesses() {
+  const { businesses } = useFinance();
+  return useMemo(() => {
+    const list = businesses.map((b) => ({ id: b.id, name: b.name }));
+    const labelOf = businessLabeler(list);
+    const options = (keep?: string) => [
+      { value: UNASSIGNED, label: 'Not assigned' },
+      ...list.map((b) => ({ value: b.id, label: b.name })),
+      ...(keep && keep !== UNASSIGNED && !list.some((b) => b.id === keep) ? [{ value: keep, label: labelOf(keep) }] : []),
+    ];
+    return { list, labelOf, options, ids: list.map((b) => b.id) };
+  }, [businesses]);
+}
+
 function useCategoryColors(categories: ReceiptLogCategory[]) {
   const theme = useTheme();
   return useMemo(() => {
@@ -67,7 +91,8 @@ function useCategoryColors(categories: ReceiptLogCategory[]) {
 /**
  * Log a receipt: pick a category, type the amount, save. On a keyboard it's Tracktable's flow: a category's key,
  * the digits, Enter; ↑/↓ step through recent entries to edit them, Esc cancels, Shift+Del deletes. The category
- * stays picked after saving, so a run of gas receipts is just amount, Enter. `active` is false while hidden or
+ * stays picked after saving, so a run of gas receipts is just amount, Enter. So does the business it's for ("Not
+ * assigned" until one is picked: it's there for whichever business needs it). `active` is false while hidden or
  * while a sheet is open, so the keys go elsewhere then.
  */
 export function LogPanel({
@@ -86,12 +111,15 @@ export function LogPanel({
   const showKeys = useShowKeys();
   const colorOf = useCategoryColors(categories);
   const labelOf = useMemo(() => categoryLabeler(categories), [categories]);
+  const biz = useReceiptBusinesses();
+  const hasBusinesses = biz.list.length > 0;
 
   const [categoryId, setCategoryId] = useState<string | null>(null);
+  const [businessId, setBusinessId] = useState<string>(UNASSIGNED);
   const [amount, setAmount] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
   /** The new entry being typed, held while an older one is edited. */
-  const [parked, setParked] = useState<{ categoryId: string | null; amount: string } | null>(null);
+  const [parked, setParked] = useState<{ categoryId: string | null; businessId: string; amount: string } | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const inputRef = useRef<TextInput>(null);
 
@@ -106,6 +134,14 @@ export function LogPanel({
       ).total,
     [entries, categories, year]
   );
+  const yearByBusiness = useMemo(
+    () =>
+      byBusiness(
+        entries.filter((e) => e.year === year),
+        biz.ids
+      ),
+    [entries, year, biz.ids]
+  );
   const yearCounts = useMemo(() => {
     const counts = new Map<string, number>();
     for (const e of entries) if (e.year === year) counts.set(e.categoryId, (counts.get(e.categoryId) ?? 0) + 1);
@@ -116,9 +152,12 @@ export function LogPanel({
   if (editingId && !editing) {
     setEditingId(null);
     setCategoryId(parked?.categoryId ?? null);
+    setBusinessId(parked?.businessId ?? UNASSIGNED);
     setAmount(parked?.amount ?? '');
     setParked(null);
   }
+  // The business picked was deleted, or is no longer shared with the user: new receipts go back to not assigned.
+  if (!editingId && businessId !== UNASSIGNED && !biz.ids.includes(businessId)) setBusinessId(UNASSIGNED);
 
   const say = (text: string, tone: Notice['tone'] = 'ok', undo?: ReceiptLogEntry) => setNotice((n) => ({ text, tone, seq: (n?.seq ?? 0) + 1, undo }));
   const failed = (e: unknown) => say(e instanceof Error ? e.message : 'That didn’t save.', 'warn');
@@ -134,9 +173,10 @@ export function LogPanel({
   }
 
   function startEdit(entry: ReceiptLogEntry) {
-    if (!editingId) setParked({ categoryId, amount });
+    if (!editingId) setParked({ categoryId, businessId, amount });
     setEditingId(entry.id);
     setCategoryId(entry.categoryId);
+    setBusinessId(businessOf(entry));
     setAmount((entry.cents / 100).toFixed(2));
     focusInput();
     selectAll();
@@ -145,6 +185,7 @@ export function LogPanel({
   function stopEdit() {
     setEditingId(null);
     setCategoryId(parked?.categoryId ?? null);
+    setBusinessId(parked?.businessId ?? UNASSIGNED);
     setAmount(parked?.amount ?? '');
     setParked(null);
   }
@@ -167,13 +208,15 @@ export function LogPanel({
     if (!usable) return say(`Pick a category first${showKeys ? ` (${categories.map((c) => c.key.toUpperCase()).join(' / ')})` : ''}`, 'warn');
     if (!cents) return say('Type an amount', 'warn');
 
+    const forBusiness = businessId === UNASSIGNED ? null : businessId;
+    const forText = hasBusinesses ? ` · ${biz.labelOf(businessId)}` : '';
     if (editing) {
-      store.updateReceiptLogEntry(editing.id, { categoryId, cents }).catch(failed);
-      say(`Updated #${numbers.get(editing.id)} → ${labelOf(categoryId)} ${formatMoney(cents)}`);
+      store.updateReceiptLogEntry(editing.id, { categoryId, cents, businessId: forBusiness }).catch(failed);
+      say(`Updated #${numbers.get(editing.id)} → ${labelOf(categoryId)} ${formatMoney(cents)}${forText}`);
       stopEdit();
     } else {
-      store.addReceiptLogEntry({ year, categoryId, cents }).catch(failed);
-      say(`Saved #${entries.length + 1} · ${labelOf(categoryId)} ${formatMoney(cents)}`);
+      store.addReceiptLogEntry({ year, categoryId, cents, ...(forBusiness ? { businessId: forBusiness } : {}) }).catch(failed);
+      say(`Saved #${entries.length + 1} · ${labelOf(categoryId)} ${formatMoney(cents)}${forText}`);
       setAmount('');
     }
     focusInput();
@@ -266,6 +309,18 @@ export function LogPanel({
 
   return (
     <View style={{ gap: Spacing.three }}>
+      {hasBusinesses ? (
+        <ChipGroup<string>
+          label={editing ? `#${numbers.get(editing.id)} is for` : 'For'}
+          scroll
+          options={biz.options(editing ? businessOf(editing) : undefined)}
+          value={businessId}
+          onChange={(id) => {
+            setBusinessId(id);
+            focusInput();
+          }}
+        />
+      ) : null}
       <View style={styles.categoryGrid} accessibilityRole="radiogroup" accessibilityLabel="Category">
         {categories.map((c, i) => {
           const on = c.id === categoryId;
@@ -373,7 +428,7 @@ export function LogPanel({
                 <Pressable
                   onPress={() => (e.id === editingId ? stopEdit() : startEdit(e))}
                   accessibilityRole="button"
-                  accessibilityLabel={`Edit #${numbers.get(e.id)}, ${labelOf(e.categoryId)} ${formatMoney(e.cents)}, ${e.year}`}
+                  accessibilityLabel={`Edit #${numbers.get(e.id)}, ${labelOf(e.categoryId)} ${formatMoney(e.cents)}, ${e.year}${hasBusinesses ? `, ${biz.labelOf(businessOf(e))}` : ''}`}
                   style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
                     styles.entryRow,
                     e.id === editingId && { backgroundColor: theme.backgroundSelected },
@@ -383,9 +438,7 @@ export function LogPanel({
                     #{numbers.get(e.id)}
                   </ThemedText>
                   <View style={[styles.dot, { backgroundColor: colorOf(e.categoryId) }]} />
-                  <ThemedText style={{ flex: 1 }} numberOfLines={1}>
-                    {labelOf(e.categoryId)}
-                  </ThemedText>
+                  <EntryLabel category={labelOf(e.categoryId)} business={hasBusinesses ? biz.labelOf(businessOf(e)) : null} />
                   <ThemedText type="small" themeColor="textMuted" tabular>
                     {e.year}
                   </ThemedText>
@@ -425,6 +478,24 @@ export function LogPanel({
               {formatMoney(yearTotals.cents)}
             </ThemedText>
           </View>
+          {hasBusinesses && yearTotals.count > 0 ? (
+            <>
+              <Divider />
+              {yearByBusiness.map((t) => (
+                <View key={t.id} style={styles.totalRow}>
+                  <ThemedText style={{ flex: 1 }} numberOfLines={1} themeColor={t.id === UNASSIGNED ? 'textSecondary' : undefined}>
+                    {biz.labelOf(t.id)}
+                  </ThemedText>
+                  <ThemedText type="caption" themeColor="textMuted" tabular>
+                    {t.count}
+                  </ThemedText>
+                  <ThemedText tabular style={styles.entryAmount}>
+                    {formatMoney(t.cents)}
+                  </ThemedText>
+                </View>
+              ))}
+            </>
+          ) : null}
           <ThemedText type="caption" themeColor="textMuted">
             {entries.length.toLocaleString()} receipts across all years
           </ThemedText>
@@ -434,23 +505,46 @@ export function LogPanel({
   );
 }
 
-/** Totals by year and category, for the years and categories picked, and a CSV of them. */
+/** A logged receipt's category, with the business it's for under it once the user has any. */
+function EntryLabel({ category, business }: { category: string; business: string | null }) {
+  return (
+    <View style={{ flex: 1, minWidth: 0 }}>
+      <ThemedText numberOfLines={1}>{category}</ThemedText>
+      {business ? (
+        <ThemedText type="caption" themeColor="textMuted" numberOfLines={1}>
+          {business}
+        </ThemedText>
+      ) : null}
+    </View>
+  );
+}
+
+/** Totals by year and category, for the years, categories and businesses picked, and a CSV of them. */
 export function SummaryPanel({ entries, categories }: { entries: ReceiptLogEntry[]; categories: ReceiptLogCategory[] }) {
   const theme = useTheme();
   const colorOf = useCategoryColors(categories);
   const labelOf = useMemo(() => categoryLabeler(categories), [categories]);
+  const biz = useReceiptBusinesses();
   /** null: all. */
   const [years, setYears] = useState<number[] | null>(null);
   const [hidden, setHidden] = useState<string[]>([]);
+  /** null: all. Else the businesses picked, UNASSIGNED among them for those not assigned. */
+  const [forBusinesses, setForBusinesses] = useState<string[] | null>(null);
   const [shown, setShown] = useState(PAGE);
   const [error, setError] = useState<string | null>(null);
 
   const allYears = useMemo(() => yearsOf(entries), [entries]);
   const columns = useMemo(() => categoryColumns(entries, categories), [entries, categories]);
   const picked = columns.filter((id) => !hidden.includes(id));
+  // Every business an entry is for, the ones the user can open first, so a removed one can still be picked.
+  const businessColumns = useMemo(() => byBusiness(entries, biz.ids).map((t) => t.id), [entries, biz.ids]);
+  const showBusinesses = biz.list.length > 0 || businessColumns.some((id) => id !== UNASSIGNED);
   const filtered = useMemo(
-    () => entries.filter((e) => (years === null || years.includes(e.year)) && !hidden.includes(e.categoryId)),
-    [entries, years, hidden]
+    () =>
+      entries.filter(
+        (e) => (years === null || years.includes(e.year)) && !hidden.includes(e.categoryId) && (forBusinesses === null || forBusinesses.includes(businessOf(e)))
+      ),
+    [entries, years, hidden, forBusinesses]
   );
   const { rows, total } = useMemo(() => summarize(filtered, picked), [filtered, picked]);
   const numbers = useMemo(() => new Map(entries.map((e, i) => [e.id, i + 1])), [entries]);
@@ -466,6 +560,16 @@ export function SummaryPanel({ entries, categories }: { entries: ReceiptLogEntry
     setShown(PAGE);
   }
 
+  function toggleBusiness(id: string | null) {
+    if (id === null) setForBusinesses(null);
+    else {
+      const current = forBusinesses ?? [];
+      const next = current.includes(id) ? current.filter((v) => v !== id) : [...current, id];
+      setForBusinesses(next.length ? next : null);
+    }
+    setShown(PAGE);
+  }
+
   function toggleCategory(id: string) {
     setHidden((h) => (h.includes(id) ? h.filter((v) => v !== id) : [...h, id]));
     setShown(PAGE);
@@ -476,7 +580,7 @@ export function SummaryPanel({ entries, categories }: { entries: ReceiptLogEntry
     try {
       // Only the categories picked, so the summary has no empty columns for the ones filtered out.
       const shownCategories = categories.filter((c) => !hidden.includes(c.id));
-      await saveCsv(receiptLogFileName(years), receiptLogCsv(filtered, shownCategories));
+      await saveCsv(receiptLogFileName(years), receiptLogCsv(filtered, shownCategories, biz.list));
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Couldn’t make the file.');
     }
@@ -508,6 +612,16 @@ export function SummaryPanel({ entries, categories }: { entries: ReceiptLogEntry
           value={picked}
           onChange={toggleCategory}
         />
+        {showBusinesses ? (
+          <ChipGroup<string>
+            label="For"
+            multiple
+            scroll
+            options={[{ value: ALL_BUSINESSES, label: 'All' }, ...businessColumns.map((id) => ({ value: id, label: biz.labelOf(id) }))]}
+            value={forBusinesses ?? [ALL_BUSINESSES]}
+            onChange={(id) => toggleBusiness(id === ALL_BUSINESSES ? null : id)}
+          />
+        ) : null}
         <Divider />
         <View style={styles.exportRow}>
           <Button
@@ -589,9 +703,7 @@ export function SummaryPanel({ entries, categories }: { entries: ReceiptLogEntry
                     #{numbers.get(e.id)}
                   </ThemedText>
                   <View style={[styles.dot, { backgroundColor: colorOf(e.categoryId) }]} />
-                  <ThemedText style={{ flex: 1 }} numberOfLines={1}>
-                    {labelOf(e.categoryId)}
-                  </ThemedText>
+                  <EntryLabel category={labelOf(e.categoryId)} business={showBusinesses ? biz.labelOf(businessOf(e)) : null} />
                   <ThemedText type="small" themeColor="textMuted" tabular>
                     {e.year}
                   </ThemedText>
@@ -735,6 +847,7 @@ export function ImportSheet({
   entries: ReceiptLogEntry[];
 }) {
   const { store } = useFinance();
+  const biz = useReceiptBusinesses();
   const labelOf = useMemo(() => categoryLabeler(categories), [categories]);
   const [file, setFile] = useState<(TracktableImport & { fileName: string }) | null>(null);
   // Against the log as it is now, so what's previewed is what's written.
@@ -757,7 +870,7 @@ export function ImportSheet({
     try {
       const bytes = await (asset.file ? asset.file.arrayBuffer() : fetch(asset.uri).then((r) => r.arrayBuffer()));
       const { parseCsvText } = await import('@/lib/csv-text');
-      const result = parseTracktableCsv(parseCsvText(decodeBankFile(bytes)).rows, categories);
+      const result = parseTracktableCsv(parseCsvText(decodeBankFile(bytes)).rows, categories, Date.now(), biz.list);
       if (result.entries.length === 0) return setError(result.skipped[0] ?? 'There are no receipts in that file.');
       setFile({ ...result, fileName: asset.name });
     } catch (e) {
