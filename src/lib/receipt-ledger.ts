@@ -130,6 +130,7 @@ const csvCell = (v: string | number | null) => {
   const safe = typeof v === 'string' && /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
   return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 };
+const receiptCount = (n: number) => `${n} receipt${n === 1 ? '' : 's'}`;
 const amount = (c: number | null | undefined) => (c == null ? '' : (c / 100).toFixed(2));
 export const periodOf = (e: Pick<ReceiptLogEntry, 'year' | 'month'>) => (e.month ? `${e.year}-${String(e.month).padStart(2, '0')}` : String(e.year));
 
@@ -189,7 +190,7 @@ export function ledgerCsv(rows: LedgerRow[], labels: LedgerLabels): string {
   }
   const t = ledgerTotals(rows);
   lines.push([]);
-  lines.push(['Totals (CAD)', '', '', '', '', '', '', `${t.receipts.count} receipts on file`, amount(t.receipts.subtotalCents), amount(t.receipts.taxCents), amount(t.receipts.otherTaxCents), amount(t.receipts.tipCents), amount(t.receipts.totalCents)]);
+  lines.push(['Totals (CAD)', '', '', '', '', '', '', `${receiptCount(t.receipts.count)} on file`, amount(t.receipts.subtotalCents), amount(t.receipts.taxCents), amount(t.receipts.otherTaxCents), amount(t.receipts.tipCents), amount(t.receipts.totalCents)]);
   if (t.withoutReceipt.count) lines.push(['No receipt on file', '', '', '', '', '', '', `${t.withoutReceipt.count} logged`, '', '', '', '', amount(t.withoutReceipt.totalCents)]);
   if (t.otherCurrency) lines.push([`${t.otherCurrency} receipts in another currency are listed above but not in these totals.`]);
   return lines.map((l) => l.map(csvCell).join(',')).join('\r\n') + '\r\n';
@@ -244,7 +245,7 @@ export function ledgerHtml(rows: LedgerRow[], title: string, labels: LedgerLabel
     })
     .join('\n');
   return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>${html(title)}</title>
+<html lang="en"><head><meta charset="utf-8"><title>Receipts · ${html(title)}</title>
 <style>
   body { font: 12px/1.4 -apple-system, "Segoe UI", Roboto, sans-serif; color: #111; margin: 24px; }
   h1 { font-size: 18px; margin: 0 0 4px; } .muted { color: #666; }
@@ -255,7 +256,7 @@ export function ledgerHtml(rows: LedgerRow[], title: string, labels: LedgerLabel
   .receipt { page-break-before: always; } .receipt img { max-width: 100%; max-height: 90vh; }
   @media print { body { margin: 0; } }
 </style></head><body>
-<h1>${html(title)}</h1>
+<h1>Receipts · ${html(title)}</h1>
 <p class="muted">Printed ${html(printedOn)}. GST/HST is as shown on the receipts on file; check it against the GST/HST return before claiming.</p>
 <table>
 <thead><tr><th>Date</th><th>Vendor</th><th>GST/HST no.</th><th class="num">Subtotal</th><th class="num">GST/HST</th><th class="num">Total</th><th>Status</th></tr></thead>
@@ -263,7 +264,7 @@ export function ledgerHtml(rows: LedgerRow[], title: string, labels: LedgerLabel
 ${body}
 </tbody>
 <tfoot>
-<tr><td colspan="3">${t.receipts.count} receipts on file (CAD)</td><td class="num">${money(t.receipts.subtotalCents)}</td><td class="num">${money(t.receipts.taxCents)}</td><td class="num">${money(t.receipts.totalCents)}</td><td></td></tr>
+<tr><td colspan="3">${receiptCount(t.receipts.count)} on file (CAD)</td><td class="num">${money(t.receipts.subtotalCents)}</td><td class="num">${money(t.receipts.taxCents)}</td><td class="num">${money(t.receipts.totalCents)}</td><td></td></tr>
 ${t.withoutReceipt.count ? `<tr><td colspan="5">${t.withoutReceipt.count} logged with no receipt on file</td><td class="num">${money(t.withoutReceipt.totalCents)}</td><td></td></tr>` : ''}
 </tfoot>
 </table>

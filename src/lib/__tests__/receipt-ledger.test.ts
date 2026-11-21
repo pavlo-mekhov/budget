@@ -85,7 +85,7 @@ describe('ledgerCsv', () => {
   });
 
   it('ends with the totals', () => {
-    expect(csv).toContain('Totals (CAD),,,,,,,1 receipts on file,100.00,13.00,0.00,0.00,113.00');
+    expect(csv).toContain('Totals (CAD),,,,,,,1 receipt on file,100.00,13.00,0.00,0.00,113.00');
     expect(csv).toContain('No receipt on file,,,,,,,2 logged,,,,,66.20');
   });
 
