@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
 import { CategorySpendRow, groupColor, MonthSwitcher } from '@/components/finance';
+import { SharedRemindersCard } from '@/components/group-bank';
 import { ThemedText } from '@/components/themed-text';
 import { Button, Card, Divider, EmptyState, Loading, Meter, Screen, SkeletonCard, StatusIcon } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
@@ -73,6 +74,7 @@ export default function OverviewScreen() {
 
   const right = overview ? (
     <View style={styles.column}>
+      {isCurrent ? <SharedRemindersCard /> : null}
       <InsightsCard insights={overview.insights} month={overview.summary.month} />
       {isCurrent ? <UpcomingCard upcoming={overview.upcoming} /> : null}
       <PlanCard />

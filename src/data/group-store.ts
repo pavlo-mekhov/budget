@@ -32,7 +32,7 @@ export interface GroupStore {
   /** Adds a party (a person not in the app yet, or a business). */
   addParty(groupId: string, partyId: PartyId, party: Party): Promise<void>;
   /** Renames a party, or takes it out of new costs (inactive); who it is (uid) never changes here. */
-  updateParty(groupId: string, partyId: PartyId, patch: Partial<Pick<Party, 'name' | 'inactive'>>): Promise<void>;
+  updateParty(groupId: string, partyId: PartyId, patch: Partial<Pick<Party, 'name' | 'inactive' | 'until'>>): Promise<void>;
   /**
    * Takes `uid` out of the group: the user themselves leaving, or its maker removing someone. Their party stays, with
    * its history, as a name again (uid null), so a new link can bring them back.
@@ -53,6 +53,17 @@ export interface GroupStore {
   getJoinLink(groupId: string, token: string): Promise<JoinLink | null>;
   /** The user takes the party the link is for (the joinGroup function). Needs a connection. */
   joinGroup(groupId: string, token: string): Promise<Joined>;
+
+  /**
+   * Stores a cost's receipt (a photo or PDF) at groups/{g}/receipts/{expenseId}, over any there. Resolves once it's
+   * uploaded; the caller then saves the cost with its `receipt`. Needs a connection, and the uploader on the receipt
+   * reader list (storage.rules), as for their own receipts.
+   */
+  uploadReceipt(groupId: string, expenseId: string, file: { blob: Blob; contentType: string }): Promise<void>;
+  /** A link to view a cost's receipt; null where there's none. */
+  receiptUrl(groupId: string, expenseId: string): Promise<string | null>;
+  /** Whether the user may upload receipts (the reader list); false in the demo. */
+  canUploadReceipts(): Promise<boolean>;
 }
 
 /** Where a join link opens: the app's join screen, with the group and the token. */

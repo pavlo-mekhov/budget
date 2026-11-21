@@ -1,6 +1,9 @@
+import * as DocumentPicker from 'expo-document-picker';
 import { useEffect, useMemo, useState } from 'react';
-import { Platform, Share, StyleSheet, View } from 'react-native';
+import { Linking, Platform, Share, StyleSheet, View } from 'react-native';
 
+import { BankLinkField, useGroupBank } from '@/components/group-bank';
+import { prepareReceiptFile } from '@/components/receipt';
 import { ThemedText } from '@/components/themed-text';
 import { Button, ChipGroup, DateField, Divider, InlineError, Sheet, TextField } from '@/components/ui';
 import { useSheetConfirm } from '@/components/confirm';
@@ -8,10 +11,12 @@ import { useUndo } from '@/components/undo-toast';
 import { Spacing } from '@/constants/theme';
 import { afterSheetsClose } from '@/hooks/use-back-to-close';
 import { useFinance } from '@/data/finance';
-import { deleteGroupDocs, putGroupDocs } from '@/data/group-actions';
+import { deleteGroupDocs, putGroupDocs, withRows, type RowChange } from '@/data/group-actions';
 import type { GroupData } from '@/data/groups';
 import { useGroups } from '@/data/groups';
 import { addMonths, formatMonth, monthKey, todayISO } from '@/lib/dates';
+import { costFiling, guessCategory, linkOf, paymentFiling, SHARED_OTHERS_ID, unlinkedFiling } from '@/lib/group-money';
+import type { Category, Transaction } from '@/lib/types';
 import {
   allocate,
   BASIS_POINTS,
@@ -30,8 +35,10 @@ import {
   newPartyId,
   partiesOf,
   sharesOf,
+  splitOn,
   splitParties,
   splitProblem,
+  type BankLink,
   type Bill,
   type Debt,
   type Group,
@@ -236,7 +243,8 @@ function GroupForm({ data, onClose, onCreated }: { data: GroupData | null; onClo
       for (const [id, p] of Object.entries(parties)) {
         const before = group.parties[id];
         if (!before) await store.addParty(group.id, id, p);
-        else if (before.name !== p.name || !!before.inactive !== !!p.inactive) await store.updateParty(group.id, id, { name: p.name, inactive: !!p.inactive });
+        else if (before.name !== p.name || !!before.inactive !== !!p.inactive || (before.until ?? null) !== (p.until ?? null))
+          await store.updateParty(group.id, id, { name: p.name, inactive: !!p.inactive, until: p.until ?? null });
       }
       await store.updateGroup(group.id, { name: name.trim().slice(0, MAX_GROUP_NAME), defaultSplit: split });
       onClose();
@@ -271,13 +279,25 @@ function GroupForm({ data, onClose, onCreated }: { data: GroupData | null; onClo
               hint={p.kind === 'business' ? 'Its costs and loans are yours to record.' : p.uid && p.uid !== uid ? 'In the app' : p.uid ? undefined : 'Not in the app yet: invite them from the group'}
             />
             {group && p.uid !== uid ? (
-              <Button
-                size="sm"
-                variant="ghost"
-                label={p.inactive ? 'Bring back' : 'Moved out'}
-                accessibilityLabel={p.inactive ? `Bring ${p.name} back into new costs` : `Leave ${p.name} out of new costs`}
-                onPress={() => setParties((ps) => ({ ...ps, [p.id]: { ...ps[p.id], inactive: !p.inactive } }))}
-              />
+              <View style={{ gap: Spacing.one, alignItems: 'flex-end' }}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  label={p.inactive ? 'Bring back' : p.kind === 'person' ? 'Moved out' : 'Leave out'}
+                  accessibilityLabel={p.inactive ? `Bring ${p.name} back into new costs` : `Leave ${p.name} out of new costs`}
+                  onPress={() =>
+                    setParties((ps) => ({ ...ps, [p.id]: { ...ps[p.id], inactive: !p.inactive, until: !p.inactive && p.kind === 'person' ? todayISO() : null } }))
+                  }
+                />
+                {p.inactive && p.kind === 'person' ? (
+                  <DateField
+                    label="Last day there"
+                    value={p.until ?? ''}
+                    onChange={(d) => setParties((ps) => ({ ...ps, [p.id]: { ...ps[p.id], until: d || null } }))}
+                    style={{ width: 170 }}
+                  />
+                ) : null}
+              </View>
             ) : !group && p.uid !== uid ? (
               <Button
                 size="sm"
@@ -323,37 +343,51 @@ function GroupForm({ data, onClose, onCreated }: { data: GroupData | null; onClo
 
 /* ------------------------------------------------------------------ a cost */
 
-export function ExpenseSheet({ visible, data, expense, onClose }: { visible: boolean; data: GroupData; expense: GroupExpense | null; onClose: () => void }) {
+export function ExpenseSheet({ visible, data, expense, fromRow, onClose }: { visible: boolean; data: GroupData; expense: GroupExpense | null; fromRow?: Transaction | null; onClose: () => void }) {
   if (!visible) return null;
-  return <ExpenseForm key={expense?.id ?? 'new'} data={data} expense={expense} onClose={onClose} />;
+  return <ExpenseForm key={expense?.id ?? fromRow?.id ?? 'new'} data={data} expense={expense} fromRow={fromRow ?? null} onClose={onClose} />;
 }
 
-function ExpenseForm({ data, expense, onClose }: { data: GroupData; expense: GroupExpense | null; onClose: () => void }) {
+/** The category the user's share of a linked cost goes under: the row's own if it's spending, else one for the label. */
+function myCategoryFor(row: Transaction, link: BankLink | undefined, label: string, categories: Category[]): string | null {
+  const base = link ? link.before.categoryId : row.categoryId;
+  const spending = (id: string | null) => !!id && categories.some((c) => c.id === id && (c.group === 'needs' || c.group === 'wants'));
+  return spending(base) ? base : (guessCategory(label, categories) ?? (base === SHARED_OTHERS_ID ? null : base));
+}
+
+function ExpenseForm({ data, expense, fromRow, onClose }: { data: GroupData; expense: GroupExpense | null; fromRow: Transaction | null; onClose: () => void }) {
   const { store, uid } = useGroups();
+  const bank = useGroupBank();
   const undo = useUndo();
   const [confirmFooter, confirm] = useSheetConfirm();
   const { group } = data;
   const me = Object.entries(group.parties).find(([, p]) => p.uid === uid)?.[0] ?? null;
   const keep = expense ? [...Object.keys(expense.paidBy), ...Object.keys(expense.split.parts)] : [];
   const parties = activeParties(group, keep);
-  const [amount, setAmount] = useState(expense ? centsToInput(expense.cents) : '');
-  const [date, setDate] = useState(expense?.date ?? todayISO());
-  const [description, setDescription] = useState(expense?.description ?? '');
+  const [amount, setAmount] = useState(expense ? centsToInput(expense.cents) : fromRow ? centsToInput(-fromRow.amountCents) : '');
+  const [date, setDate] = useState(expense?.date ?? fromRow?.date ?? todayISO());
+  const [description, setDescription] = useState(expense?.description ?? fromRow?.description.slice(0, MAX_GROUP_TEXT) ?? '');
   const [category, setCategory] = useState(expense?.category ?? '');
   // One payer in the form; a cost several paid for (saved elsewhere) keeps its payers unless one is picked.
   const payers = expense ? Object.keys(expense.paidBy) : [];
   const [payer, setPayer] = useState<PartyId | null>(payers.length === 1 ? payers[0] : expense ? null : me);
-  const [split, setSplit] = useState<SplitRule>(expense?.split ?? group.defaultSplit);
-  const [custom, setCustom] = useState(!!expense && JSON.stringify(expense.split) !== JSON.stringify(group.defaultSplit));
+  // The usual split, without anyone moved out by then.
+  const [split, setSplit] = useState<SplitRule>(() => expense?.split ?? splitOn(group, fromRow?.date ?? todayISO()));
+  const [custom, setCustom] = useState(!!expense && JSON.stringify(expense.split) !== JSON.stringify(splitOn(group, expense.date)));
+  const existingLink = uid ? expense?.bankLinks?.[uid] : undefined;
+  const [linkId, setLinkId] = useState<string | null>(existingLink?.txId ?? fromRow?.id ?? null);
+  const [file, setFile] = useState<PickedFile | null>(null);
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [id] = useState(() => expense?.id ?? newGroupDocId());
-  const draft = JSON.stringify([amount, date, description, category, payer, split]);
+  const draft = JSON.stringify([amount, date, description, category, payer, split, linkId, file?.name]);
   const [opened] = useState(draft);
   const cents = parseUserMoney(amount);
   const categories = categoriesOf(data);
+  const paidByMe = !!me && payer === me;
 
   async function save() {
-    if (!store) return;
+    if (!store || busy) return;
     if (cents == null || cents <= 0 || cents > MAX_GROUP_CENTS) return setError('Enter an amount, like 84.50.');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return setError('Pick a day.');
     if (!payer && !expense) return setError('Pick who paid.');
@@ -374,20 +408,58 @@ function ExpenseForm({ data, expense, onClose }: { data: GroupData; expense: Gro
       split,
       ...(expense ? { updatedBy: uid ?? '', updatedAt: now } : {}),
     };
+
+    // The user's bank row: linked (filed as their share and the rest owed to them), kept, or unlinked (put back).
+    const changes: RowChange[] = [];
+    const links = { ...(expense?.bankLinks ?? {}) };
+    const wanted = paidByMe ? linkId : null;
+    if (uid && existingLink && existingLink.txId !== wanted) {
+      const old = bank.byId.get(existingLink.txId);
+      if (old) changes.push({ row: old, filing: unlinkedFiling(existingLink) });
+      delete links[uid];
+    }
+    if (uid && me && wanted) {
+      const row = bank.byId.get(wanted);
+      if (row) {
+        if (row.amountCents !== -cents) return setError(`The linked bank row is ${formatMoney(-row.amountCents)}. Unlink it to save another amount.`);
+        const link = existingLink?.txId === row.id ? existingLink : linkOf(row);
+        const filing = costFiling(row, next, me, group, myCategoryFor(row, link, next.category, bank.ownCategories), bank.owned);
+        if (!filing) return setError('That split can’t be filed in your bank: check it adds up.');
+        changes.push({ row, filing });
+        links[uid] = link;
+      } else if (!existingLink) {
+        return setError('Your transactions are still loading. Try again in a moment.');
+      }
+    }
+    if (Object.keys(links).length) next.bankLinks = links;
+    else delete next.bankLinks;
+
+    setBusy(true);
     try {
-      const done = await putGroupDocs(store, group.id, 'expenses', [next], expense ? [expense] : [], expense ? 'Saved the cost' : `Added ${formatMoney(cents)} to ${group.name}`);
+      if (file) {
+        await store.uploadReceipt(group.id, id, file);
+        next.receipt = { contentType: file.contentType, addedBy: uid ?? '', addedAt: now };
+      }
+      const done = await withRows(bank.finance, bank.ownCategories, changes, () =>
+        putGroupDocs(store, group.id, 'expenses', [next], expense ? [expense] : [], expense ? 'Saved the cost' : `Added ${formatMoney(cents)} to ${group.name}`)
+      );
       onClose();
       undo(done);
     } catch (e) {
       setError(errorText(e, 'That didn’t save.'));
+      setBusy(false);
     }
   }
 
   async function remove() {
     if (!store || !expense) return;
     if (expense.billId && !(await confirm({ title: 'Mark the bill unpaid?', message: `This is ${formatMonth(expense.billMonth ?? '')}’s ${expense.description}. Deleting it shows the bill as not paid again.`, confirmLabel: 'Delete', destructive: true }))) return;
+    // The user's bank row goes back to how it was filed before it was linked.
+    const old = existingLink ? bank.byId.get(existingLink.txId) : undefined;
     try {
-      const done = await deleteGroupDocs(store, group.id, 'expenses', [expense], `Deleted ${expense.description || 'the cost'}`);
+      const done = await withRows(bank.finance, bank.ownCategories, old && existingLink ? [{ row: old, filing: unlinkedFiling(existingLink) }] : [], () =>
+        deleteGroupDocs(store, group.id, 'expenses', [expense], `Deleted ${expense.description || 'the cost'}`)
+      );
       onClose();
       undo(done);
     } catch (e) {
@@ -407,12 +479,12 @@ function ExpenseForm({ data, expense, onClose }: { data: GroupData; expense: Gro
           <>
             {expense ? <Button label="Delete" icon="delete" variant="ghost" onPress={remove} style={{ marginRight: 'auto' }} /> : null}
             <Button label="Cancel" onPress={onClose} />
-            <Button label="Save" variant="primary" onPress={save} shortcut="Mod+Enter" />
+            <Button label="Save" variant="primary" onPress={save} shortcut="Mod+Enter" loading={busy} disabled={busy} />
           </>
         )
       }>
       <View style={styles.pair}>
-        <TextField label="Amount" prefix="$" value={amount} onChangeText={setAmount} onSubmitEditing={save} inputMode="decimal" keyboardType="decimal-pad" placeholder="0.00" style={styles.half} autoFocus={!expense} />
+        <TextField label="Amount" prefix="$" value={amount} onChangeText={setAmount} onSubmitEditing={save} inputMode="decimal" keyboardType="decimal-pad" placeholder="0.00" style={styles.half} autoFocus={!expense && !fromRow} />
         <DateField label="Day" value={date} onChange={setDate} onSubmit={save} style={styles.half} />
       </View>
       <TextField label="What for" value={description} onChangeText={setDescription} onSubmitEditing={save} placeholder="Groceries at Costco…" maxLength={MAX_GROUP_TEXT} />
@@ -436,8 +508,76 @@ function ExpenseForm({ data, expense, onClose }: { data: GroupData; expense: Gro
           <Button size="sm" label="Change split" onPress={() => setCustom(true)} />
         </View>
       )}
+      {paidByMe ? (
+        <BankLinkField
+          linkId={linkId}
+          onChange={setLinkId}
+          cents={cents}
+          date={date}
+          direction="out"
+          what={`Your budget counts ${me && cents ? formatMoney(sharesOf(split, cents)?.[me] ?? 0) : 'your share'} of it; the rest is filed as owed to you.`}
+        />
+      ) : null}
+      <ReceiptField groupId={group.id} expense={expense} file={file} onFile={setFile} />
       <InlineError message={error} />
     </Sheet>
+  );
+}
+
+type PickedFile = { blob: Blob; contentType: string; name: string };
+
+/** A cost's receipt: open the one saved, or pick a photo or PDF to save with it. */
+function ReceiptField({ groupId, expense, file, onFile }: { groupId: string; expense: GroupExpense | null; file: PickedFile | null; onFile: (f: PickedFile | null) => void }) {
+  const { store } = useGroups();
+  const [can, setCan] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    store?.canUploadReceipts().then(
+      (c) => live && setCan(c),
+      () => undefined
+    );
+    return () => {
+      live = false;
+    };
+  }, [store]);
+
+  async function pick() {
+    setError(null);
+    try {
+      const res = await DocumentPicker.getDocumentAsync({ type: ['image/*', 'application/pdf'], copyToCacheDirectory: true, multiple: false });
+      if (res.canceled) return;
+      const asset = res.assets[0];
+      const blob = asset.file ?? (await (await fetch(asset.uri)).blob());
+      const prepared = await prepareReceiptFile(blob, asset.mimeType ?? blob.type);
+      if (prepared.blob.size > 10 * 1024 * 1024) return setError('That file is over 10 MB. Try a smaller photo.');
+      if (!['image/jpeg', 'image/png', 'image/webp', 'application/pdf'].includes(prepared.contentType)) return setError('Pick a photo or a PDF.');
+      onFile({ ...prepared, name: asset.name });
+    } catch (e) {
+      setError(errorText(e, 'That file couldn’t be opened.'));
+    }
+  }
+
+  async function open() {
+    if (!store || !expense) return;
+    const url = await store.receiptUrl(groupId, expense.id);
+    if (!url) return setError('Couldn’t open the receipt. Check your connection and try again.');
+    if (Platform.OS === 'web') window.open(url, '_blank', 'noopener');
+    else await Linking.openURL(url);
+  }
+
+  if (!expense?.receipt && !can) return null;
+  return (
+    <View style={{ gap: Spacing.one }}>
+      <View style={styles.inline}>
+        <ThemedText type="small" themeColor="textSecondary" style={{ flex: 1 }}>
+          {file ? `Receipt: ${file.name}` : expense?.receipt ? 'Receipt saved' : 'Receipt'}
+        </ThemedText>
+        {expense?.receipt && !file ? <Button size="sm" icon="receipt" label="Open" onPress={open} /> : null}
+        {can ? <Button size="sm" icon="add" label={file || expense?.receipt ? 'Replace' : 'Add a photo or PDF'} onPress={pick} /> : null}
+      </View>
+      <InlineError message={error} />
+    </View>
   );
 }
 
@@ -450,31 +590,65 @@ export function SettleSheet({ visible, data, settlement, suggested, onClose }: {
 
 function SettleForm({ data, settlement, suggested, onClose }: { data: GroupData; settlement: Settlement | null; suggested: Debt | null; onClose: () => void }) {
   const { store, uid } = useGroups();
+  const bank = useGroupBank();
   const undo = useUndo();
   const { group } = data;
+  const me = Object.entries(group.parties).find(([, p]) => p.uid === uid)?.[0] ?? null;
   const parties = activeParties(group, settlement ? [settlement.from, settlement.to] : suggested ? [suggested.from, suggested.to] : []);
   const [from, setFrom] = useState<PartyId | null>(settlement?.from ?? suggested?.from ?? null);
   const [to, setTo] = useState<PartyId | null>(settlement?.to ?? suggested?.to ?? null);
   const [amount, setAmount] = useState(settlement ? centsToInput(settlement.cents) : suggested ? centsToInput(suggested.cents) : '');
   const [date, setDate] = useState(settlement?.date ?? todayISO());
   const [note, setNote] = useState(settlement?.note ?? '');
+  const existingLink = uid ? settlement?.bankLinks?.[uid] : undefined;
+  const [linkId, setLinkId] = useState<string | null>(existingLink?.txId ?? null);
   const [error, setError] = useState<string | null>(null);
   const [id] = useState(() => settlement?.id ?? newGroupDocId());
-  const draft = JSON.stringify([from, to, amount, date, note]);
+  const draft = JSON.stringify([from, to, amount, date, note, linkId]);
   const [opened] = useState(draft);
+  const cents = parseUserMoney(amount);
   const name = (p: PartyId | null) => (p ? (group.parties[p]?.name ?? 'Someone') : '…');
+  // A payment between the user and another person: theirs to find in their bank (a business's is its own books').
+  const other = from === me ? to : to === me ? from : null;
+  const linkable = !!me && !!other && group.parties[other]?.kind === 'person';
 
   async function save() {
     if (!store) return;
-    const cents = parseUserMoney(amount);
     if (!from || !to) return setError('Pick who paid and who got it.');
     if (from === to) return setError('Pick two different people.');
     if (cents == null || cents <= 0 || cents > MAX_GROUP_CENTS) return setError('Enter an amount, like 600.');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return setError('Pick a day.');
     const now = Date.now();
     const next: Settlement = { ...(settlement ?? { createdBy: uid ?? '', createdAt: now }), id, from, to, cents, date, note: note.trim().slice(0, MAX_GROUP_TEXT), ...(settlement ? { updatedBy: uid ?? '', updatedAt: now } : {}) };
+
+    const changes: RowChange[] = [];
+    const links = { ...(settlement?.bankLinks ?? {}) };
+    const wanted = linkable ? linkId : null;
+    if (uid && existingLink && existingLink.txId !== wanted) {
+      const old = bank.byId.get(existingLink.txId);
+      if (old) changes.push({ row: old, filing: unlinkedFiling(existingLink) });
+      delete links[uid];
+    }
+    if (uid && me && wanted) {
+      const row = bank.byId.get(wanted);
+      if (row) {
+        if (Math.abs(row.amountCents) !== cents) return setError(`The linked bank row is ${formatMoney(Math.abs(row.amountCents))}. Unlink it to save another amount.`);
+        const filing = paymentFiling(next, me);
+        if (filing) {
+          changes.push({ row, filing });
+          links[uid] = existingLink?.txId === row.id ? existingLink : linkOf(row);
+        }
+      } else if (!existingLink) {
+        return setError('Your transactions are still loading. Try again in a moment.');
+      }
+    }
+    if (Object.keys(links).length) next.bankLinks = links;
+    else delete next.bankLinks;
+
     try {
-      const done = await putGroupDocs(store, group.id, 'settlements', [next], settlement ? [settlement] : [], `${name(from)} paid ${name(to)} ${formatMoney(cents)}`);
+      const done = await withRows(bank.finance, bank.ownCategories, changes, () =>
+        putGroupDocs(store, group.id, 'settlements', [next], settlement ? [settlement] : [], `${name(from)} paid ${name(to)} ${formatMoney(cents)}`)
+      );
       onClose();
       undo(done);
     } catch (e) {
@@ -484,8 +658,11 @@ function SettleForm({ data, settlement, suggested, onClose }: { data: GroupData;
 
   async function remove() {
     if (!store || !settlement) return;
+    const old = existingLink ? bank.byId.get(existingLink.txId) : undefined;
     try {
-      const done = await deleteGroupDocs(store, group.id, 'settlements', [settlement], 'Deleted the payment');
+      const done = await withRows(bank.finance, bank.ownCategories, old && existingLink ? [{ row: old, filing: unlinkedFiling(existingLink) }] : [], () =>
+        deleteGroupDocs(store, group.id, 'settlements', [settlement], 'Deleted the payment')
+      );
       onClose();
       undo(done);
     } catch (e) {
@@ -518,6 +695,16 @@ function SettleForm({ data, settlement, suggested, onClose }: { data: GroupData;
         <DateField label="Day" value={date} onChange={setDate} onSubmit={save} style={styles.half} />
       </View>
       <TextField label="Note" value={note} onChangeText={setNote} onSubmitEditing={save} placeholder="E-Transfer, cash…" maxLength={MAX_GROUP_TEXT} />
+      {linkable ? (
+        <BankLinkField
+          linkId={linkId}
+          onChange={setLinkId}
+          cents={cents}
+          date={date}
+          direction={from === me ? 'out' : 'in'}
+          what={from === me ? 'Your budget counts it as your share of what they paid.' : 'Your budget leaves it out of your income: it’s money you were owed coming back.'}
+        />
+      ) : null}
       <InlineError message={error} />
     </Sheet>
   );
@@ -663,8 +850,10 @@ export function PayBillSheet({ visible, data, bill, month, onClose }: { visible:
 
 function PayBillForm({ data, bill, month, onClose }: { data: GroupData; bill: Bill; month: string; onClose: () => void }) {
   const { store, uid } = useGroups();
+  const bank = useGroupBank();
   const undo = useUndo();
   const { group } = data;
+  const me = Object.entries(group.parties).find(([, p]) => p.uid === uid)?.[0] ?? null;
   const parties = activeParties(group, [bill.payer]);
   const [amount, setAmount] = useState(centsToInput(bill.cents));
   const [payer, setPayer] = useState<PartyId>(bill.payer);
@@ -673,18 +862,28 @@ function PayBillForm({ data, bill, month, onClose }: { data: GroupData; bill: Bi
     const today = todayISO();
     return monthKey(today) === month && today < due ? today : due;
   });
+  const [linkId, setLinkId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const cents = parseUserMoney(amount);
 
   async function save() {
     if (!store) return;
-    const cents = parseUserMoney(amount);
     if (cents == null || cents <= 0 || cents > MAX_GROUP_CENTS) return setError('Enter what it came to.');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return setError('Pick a day.');
-    const expense = { ...billExpense(bill, month, group, uid ?? '', Date.now(), cents), date, paidBy: { [payer]: cents } };
+    const expense: GroupExpense = { ...billExpense(bill, month, group, uid ?? '', Date.now(), cents), date, paidBy: { [payer]: cents } };
     const problem = splitProblem(expense.split, cents, group.parties);
     if (problem) return setError(`${problem} Edit the bill’s split first.`);
+    // Paid from the user's own bank: their row filed as their share, the rest owed to them.
+    const changes: RowChange[] = [];
+    const row = linkId && payer === me ? bank.byId.get(linkId) : undefined;
+    if (row && me && uid) {
+      const filing = costFiling(row, expense, me, group, myCategoryFor(row, undefined, expense.category, bank.ownCategories), bank.owned);
+      if (!filing) return setError(`The linked bank row is ${formatMoney(-row.amountCents)}. Unlink it to save another amount.`);
+      changes.push({ row, filing });
+      expense.bankLinks = { [uid]: linkOf(row) };
+    }
     try {
-      const done = await putGroupDocs(store, group.id, 'expenses', [expense], [], `${bill.name} for ${formatMonth(month)} is paid`);
+      const done = await withRows(bank.finance, bank.ownCategories, changes, () => putGroupDocs(store, group.id, 'expenses', [expense], [], `${bill.name} for ${formatMonth(month)} is paid`));
       onClose();
       undo(done);
     } catch (e) {
@@ -709,6 +908,9 @@ function PayBillForm({ data, bill, month, onClose }: { data: GroupData; bill: Bi
         <DateField label="Paid on" value={date} onChange={setDate} onSubmit={save} style={styles.half} />
       </View>
       <ChipGroup<PartyId> label="Paid by" options={parties.map((p) => ({ value: p.id, label: p.uid === uid ? `${p.name} (you)` : p.name }))} value={payer} onChange={setPayer} />
+      {me && payer === me ? (
+        <BankLinkField linkId={linkId} onChange={setLinkId} cents={cents} date={date} direction="out" what="Your budget counts your share of it; the rest is filed as owed to you." />
+      ) : null}
       <InlineError message={error} />
     </Sheet>
   );

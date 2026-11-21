@@ -3,7 +3,9 @@ import { useMemo, useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
 import { useConfirm } from '@/components/confirm';
+import { FromBankSheet, PaybacksCard } from '@/components/group-bank';
 import { BillSheet, ExpenseSheet, GroupSheet, InviteSheet, PayBillSheet, RepaySheet, SettleSheet } from '@/components/groups';
+import { saveCsv } from '@/components/save-csv';
 import { ThemedText } from '@/components/themed-text';
 import { Badge, Button, Card, Divider, EmptyState, Grid, InlineError, Screen, SkeletonCard, type Status } from '@/components/ui';
 import { useUndo } from '@/components/undo-toast';
@@ -12,7 +14,10 @@ import { useAuth } from '@/data/auth';
 import { useGroups, type GroupData } from '@/data/groups';
 import { useTheme } from '@/hooks/use-theme';
 import { addMonths, formatDay, formatMonth, monthKey, todayISO } from '@/lib/dates';
+import { loanStatementCsv, monthStatementCsv, statementFileName } from '@/lib/group-money';
+import type { Transaction } from '@/lib/types';
 import {
+  billExpense,
   billsFor,
   leftToPay,
   myParty,
@@ -171,7 +176,8 @@ function GroupCard({ data, onOpen }: { data: GroupData; onOpen: () => void }) {
 
 type SheetState =
   | { kind: 'edit' }
-  | { kind: 'expense'; expense: GroupExpense | null }
+  | { kind: 'expense'; expense: GroupExpense | null; fromRow?: Transaction }
+  | { kind: 'bank' }
   | { kind: 'settle'; settlement: Settlement | null; suggested: Debt | null }
   | { kind: 'bill'; bill: Bill | null }
   | { kind: 'pay'; bill: Bill; month: string }
@@ -217,6 +223,15 @@ function GroupDetail({ data, onBack }: { data: GroupData; onBack: () => void }) 
     [expenses, settlements]
   );
   const shown = showAll ? activity : activity.slice(0, 25);
+
+  async function download(fileName: string, csv: string) {
+    setError(null);
+    try {
+      await saveCsv(fileName, csv);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Couldn’t make the file.');
+    }
+  }
 
   async function setArchived(archived: boolean) {
     if (!store) return;
@@ -287,6 +302,7 @@ function GroupDetail({ data, onBack }: { data: GroupData; onBack: () => void }) 
       }>
       <View style={styles.actions}>
         <Button icon="add" label="Add cost" variant="primary" onPress={() => setSheet({ kind: 'expense', expense: null })} />
+        {me ? <Button icon="import" label="From your bank" onPress={() => setSheet({ kind: 'bank' })} /> : null}
         <Button icon="savings" label="Record a payment" onPress={() => setSheet({ kind: 'settle', settlement: null, suggested: null })} />
       </View>
       <InlineError message={error} />
@@ -333,6 +349,8 @@ function GroupDetail({ data, onBack }: { data: GroupData; onBack: () => void }) 
             ) : null}
           </Card>
 
+          <PaybacksCard data={data} />
+
           <Card
             title="Monthly bills"
             action={
@@ -350,7 +368,8 @@ function GroupDetail({ data, onBack }: { data: GroupData; onBack: () => void }) 
               </ThemedText>
             ) : (
               statuses.map((s, i) => {
-                const share = me ? (sharesOf(s.expense?.split ?? s.bill.split ?? group.defaultSplit, s.expense?.cents ?? s.bill.cents)?.[me] ?? 0) : 0;
+                const billSplit = s.expense?.split ?? billExpense(s.bill, month, group, '', 0).split;
+                const share = me ? (sharesOf(billSplit, s.expense?.cents ?? s.bill.cents)?.[me] ?? 0) : 0;
                 return (
                   <View key={s.bill.id}>
                     {i > 0 ? <Divider /> : null}
@@ -426,6 +445,14 @@ function GroupDetail({ data, onBack }: { data: GroupData; onBack: () => void }) 
                     </View>
                   </>
                 )}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  icon="download"
+                  label="Loan statement"
+                  onPress={() => download(statementFileName(group, `${b.name}-loans`), loanStatementCsv(group, b.id, expenses!, settlements!))}
+                  style={{ alignSelf: 'flex-start' }}
+                />
                 {owing.map((d) => (
                   <ThemedText key={d.from} type="small" themeColor="textSecondary">
                     {name(d.from)} owes {b.name} {formatMoney(d.cents)}.
@@ -500,6 +527,15 @@ function GroupDetail({ data, onBack }: { data: GroupData; onBack: () => void }) 
       )}
 
       <View style={styles.actions}>
+        {!loading ? (
+          <Button
+            size="sm"
+            icon="download"
+            label={`${formatMonth(month, 'short')} statement`}
+            accessibilityLabel={`Download ${formatMonth(month)}’s statement`}
+            onPress={() => download(statementFileName(group, month), monthStatementCsv(group, expenses!, settlements!, month))}
+          />
+        ) : null}
         <Button size="sm" label={group.archived ? 'Unarchive' : 'Archive'} onPress={() => setArchived(!group.archived)} />
         {group.createdBy === uid ? (
           <Button size="sm" variant="ghost" icon="delete" label="Delete group" onPress={remove} />
@@ -509,7 +545,14 @@ function GroupDetail({ data, onBack }: { data: GroupData; onBack: () => void }) 
       </View>
 
       <GroupSheet visible={sheet?.kind === 'edit'} data={data} onClose={() => setSheet(null)} />
-      <ExpenseSheet visible={sheet?.kind === 'expense'} data={data} expense={sheet?.kind === 'expense' ? sheet.expense : null} onClose={() => setSheet(null)} />
+      <ExpenseSheet
+        visible={sheet?.kind === 'expense'}
+        data={data}
+        expense={sheet?.kind === 'expense' ? sheet.expense : null}
+        fromRow={sheet?.kind === 'expense' ? sheet.fromRow : null}
+        onClose={() => setSheet(null)}
+      />
+      <FromBankSheet visible={sheet?.kind === 'bank'} onPick={(row) => setSheet({ kind: 'expense', expense: null, fromRow: row })} onClose={() => setSheet(null)} />
       <SettleSheet
         visible={sheet?.kind === 'settle'}
         data={data}
@@ -530,6 +573,7 @@ function GroupDetail({ data, onBack }: { data: GroupData; onBack: () => void }) 
 
 function ExpenseLine({ expense: e, me, name, onPress }: { expense: GroupExpense; me: PartyId | null; name: (id: PartyId) => string; onPress: () => void }) {
   const theme = useTheme();
+  const { uid } = useGroups();
   const payers = Object.keys(e.paidBy);
   const share = me ? (sharesOf(e.split, e.cents)?.[me] ?? 0) : 0;
   const paidByMe = me ? (e.paidBy[me] ?? 0) : 0;
@@ -546,6 +590,8 @@ function ExpenseLine({ expense: e, me, name, onPress }: { expense: GroupExpense;
           {formatDay(e.date)} · {payers.map(name).join(' and ')} paid
           {e.category && e.description ? ` · ${e.category}` : ''}
           {e.billMonth ? ` · ${formatMonth(e.billMonth, 'short')} bill` : ''}
+          {uid && e.bankLinks?.[uid] ? ' · in your bank' : ''}
+          {e.receipt ? ' · receipt' : ''}
         </ThemedText>
       </View>
       <View style={{ alignItems: 'flex-end' }}>

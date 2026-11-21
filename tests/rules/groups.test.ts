@@ -102,6 +102,15 @@ describe('what’s in it', () => {
     await assertFails(deleteDoc(doc(db(STRANGER), `groups/${G}/expenses/e1`)));
   });
 
+  it('keeps each member’s bank link and a receipt on a cost, and a bank link on a payment', async () => {
+    const link = { txId: 't1', before: { categoryId: 'housing', businessId: null, noOtherSide: false } };
+    const receipt = { contentType: 'image/jpeg', addedBy: MAKER, addedAt: 5 };
+    await assertSucceeds(setDoc(doc(db(MAKER), `groups/${G}/expenses/e1`), { ...expense, bankLinks: { [MAKER]: link }, receipt }));
+    await assertSucceeds(setDoc(doc(db(ROOMIE), `groups/${G}/settlements/s1`), { ...settlement, bankLinks: { [ROOMIE]: link } }));
+    await assertFails(setDoc(doc(db(MAKER), `groups/${G}/expenses/e1`), { ...expense, receipt: { ...receipt, contentType: 'text/html' } }));
+    await assertFails(setDoc(doc(db(MAKER), `groups/${G}/expenses/e1`), { ...expense, bankLinks: 'nope' }));
+  });
+
   it('refuses documents out of shape', async () => {
     await assertFails(setDoc(doc(db(ROOMIE), `groups/${G}/expenses/e2`), { ...expense, cents: 0 }));
     await assertFails(setDoc(doc(db(ROOMIE), `groups/${G}/expenses/e2`), { ...expense, date: 'today' }));

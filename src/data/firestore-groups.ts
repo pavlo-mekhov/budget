@@ -18,7 +18,7 @@ import {
 import { GROUP_VALIDATORS, isValidGroup, type Group, type GroupDocs, type GroupKind, type JoinLink } from '@/lib/groups';
 import { rejectedWriteMessage } from '@/lib/write-errors';
 
-import { loadFunctions } from './firebase-lazy';
+import { loadFunctions, loadStorage } from './firebase-lazy';
 import type { WriteNotices } from './firestore-store';
 import type { GroupStore, Joined } from './group-store';
 
@@ -114,7 +114,12 @@ export function createFirestoreGroups(db: Firestore, uid: string, notices: Write
 
     async deleteGroup(groupId) {
       // Everything under it first (a member can delete those), then the group (only its maker): from the server, so
-      // nothing not loaded on this device is left behind.
+      // nothing not loaded on this device is left behind. Receipts' files first, while their costs still say so.
+      const withReceipts = (await getDocsFromServer(collection(db, 'groups', groupId, 'expenses'))).docs.filter((d) => d.get('receipt'));
+      if (withReceipts.length && app) {
+        const { deleteObject, getStorage, ref } = await loadStorage();
+        await Promise.all(withReceipts.map((d) => deleteObject(ref(getStorage(app), `groups/${groupId}/receipts/${d.id}`)).catch(() => undefined)));
+      }
       for (const kind of SUBCOLLECTIONS) {
         const docs = (await getDocsFromServer(collection(db, 'groups', groupId, kind))).docs;
         for (let i = 0; i < docs.length; i += BATCH_LIMIT) {
@@ -173,5 +178,35 @@ export function createFirestoreGroups(db: Firestore, uid: string, notices: Write
     },
 
     joinGroup: (groupId, token) => call<Joined>('joinGroup', { groupId, token }, 'Couldn’t join. Check your connection and try again.'),
+
+    async uploadReceipt(groupId, expenseId, file) {
+      if (!app) throw new Error('This needs a signed-in account.');
+      const { getStorage, ref, uploadBytes } = await loadStorage();
+      try {
+        await uploadBytes(ref(getStorage(app), `groups/${groupId}/receipts/${expenseId}`), file.blob, { contentType: file.contentType });
+      } catch (e) {
+        console.error('Uploading the receipt failed', e);
+        throw new Error('Couldn’t upload the receipt. Check your connection and try again.');
+      }
+    },
+
+    async receiptUrl(groupId, expenseId) {
+      if (!app) return null;
+      try {
+        const { getDownloadURL, getStorage, ref } = await loadStorage();
+        return await getDownloadURL(ref(getStorage(app), `groups/${groupId}/receipts/${expenseId}`));
+      } catch (e) {
+        console.error('Opening the receipt failed', e);
+        return null;
+      }
+    },
+
+    async canUploadReceipts() {
+      try {
+        return (await getDoc(doc(db, 'receiptReaders', uid))).exists();
+      } catch {
+        return false;
+      }
+    },
   };
 }

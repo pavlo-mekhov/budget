@@ -25,6 +25,11 @@ const MAX_BYTES = 10 * 1024 * 1024;
  * something Claude reads. A PDF goes as it is.
  */
 async function prepare(blob: Blob, type: string): Promise<{ blob: Blob; contentType: string }> {
+  return prepareReceiptFile(blob, type);
+}
+
+/** prepare, for a shared group's receipt (components/groups.tsx), which isn't read, only kept. */
+export async function prepareReceiptFile(blob: Blob, type: string): Promise<{ blob: Blob; contentType: string }> {
   if (type === 'application/pdf' || Platform.OS !== 'web') return { blob, contentType: type };
   const url = URL.createObjectURL(blob);
   try {

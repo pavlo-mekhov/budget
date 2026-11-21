@@ -30,5 +30,19 @@ service firebase.storage {
         && request.resource.size < 10 * 1024 * 1024
         && request.resource.contentType.matches('image/(jpeg|png|webp)|application/pdf');
     }
+
+    // A shared group's cost's receipt (src/lib/groups.ts), groups/{g}/receipts/{expenseId}: its members read, add,
+    // replace and delete them. Adding one needs the uploader's own receiptReaders document, as for their own receipts:
+    // sign-up is open, and anyone can make a group.
+    match /groups/{g}/receipts/{expenseId} {
+      function member() {
+        return request.auth != null && request.auth.uid in firestore.get(/databases/(default)/documents/groups/$(g)).data.memberUids;
+      }
+      allow read, delete: if member();
+      allow create, update: if member()
+        && firestore.exists(/databases/(default)/documents/receiptReaders/$(request.auth.uid))
+        && request.resource.size < 10 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp)|application/pdf');
+    }
   }
 }

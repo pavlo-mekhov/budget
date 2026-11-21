@@ -5,6 +5,7 @@ import { StyleSheet, View } from 'react-native';
 import { isLiability } from '@/components/finance';
 import { HstReturnCard, SmallSupplierCard } from '@/components/hst';
 import { InvoicesSummaryCard } from '@/components/invoices';
+import { BusinessLoansCard } from '@/components/group-bank';
 import { OwnerMoneyCard } from '@/components/owner-money';
 import { TaxSetAsideCard, YearEndPackCard } from '@/components/tax';
 import { ThemedText } from '@/components/themed-text';
@@ -559,6 +560,8 @@ export default function BusinessScreen() {
             registered={!!ownRegistration?.registered}
             onSaveBefore={own ? (amounts) => updateBusiness(finance, business.id, amounts) : undefined}
           />
+
+          {own ? <BusinessLoansCard businessId={business.id} /> : null}
 
           {summary.months.length ? (
             <Card title="By month" padded={false}>

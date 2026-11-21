@@ -191,5 +191,14 @@ export function createMemoryGroups(uid: string, seed: () => State = () => demoGr
     async joinGroup() {
       throw new Error(NOT_IN_DEMO);
     },
+    async uploadReceipt() {
+      throw new Error('Not available in the demo: receipts need a real account.');
+    },
+    async receiptUrl() {
+      return null;
+    },
+    async canUploadReceipts() {
+      return false;
+    },
   };
 }

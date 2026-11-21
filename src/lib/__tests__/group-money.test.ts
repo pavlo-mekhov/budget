@@ -1,0 +1,221 @@
+import { parseCsvText } from '../csv-text';
+import {
+  billReminders,
+  costFiling,
+  guessCategory,
+  linkableRows,
+  linkedRowIds,
+  linkOf,
+  loanStatementCsv,
+  missingSharedCategories,
+  monthStatementCsv,
+  paybackSuggestions,
+  paymentFiling,
+  rowMatches,
+  SHARED_MINE_ID,
+  SHARED_OTHERS_ID,
+  unlinkedFiling,
+} from '../group-money';
+import { billExpense, daysPresent, equalSplit, proratedSplit, sharesOf, splitOn, type Bill, type Group, type GroupExpense } from '../groups';
+import type { Transaction } from '../types';
+
+const group: Group = {
+  id: 'g',
+  name: 'House',
+  createdBy: 'u1',
+  createdAt: 1,
+  memberUids: ['u1'],
+  parties: {
+    me: { name: 'Pavlo', kind: 'person', uid: 'u1' },
+    rm: { name: 'Alex Moreau', kind: 'person', uid: null },
+    biz: { name: 'Studio', kind: 'business', uid: null, actingUid: 'u1', businessId: 'b1' },
+  },
+  defaultSplit: equalSplit(['me', 'rm']),
+};
+
+const row = (patch: Partial<Transaction> = {}): Transaction => ({
+  id: 't1',
+  accountId: 'chq',
+  date: '2026-11-01',
+  amountCents: -240000,
+  description: 'RENT',
+  categoryId: 'housing',
+  notes: '',
+  source: 'csv',
+  createdAt: 1,
+  ...patch,
+});
+
+const expense = (patch: Partial<GroupExpense> = {}): GroupExpense => ({
+  id: 'e1',
+  date: '2026-11-01',
+  cents: 240000,
+  description: 'Rent',
+  category: 'Rent',
+  paidBy: { me: 240000 },
+  split: equalSplit(['me', 'rm']),
+  createdBy: 'u1',
+  createdAt: 1,
+  ...patch,
+});
+
+describe('filing a bank row I paid a shared cost with', () => {
+  it('keeps my share on its category and the rest as owed to me', () => {
+    expect(costFiling(row(), expense(), 'me', group, 'housing', new Set())).toEqual({
+      categoryId: 'housing',
+      businessId: null,
+      splits: [
+        { amountCents: -120000, categoryId: 'housing' },
+        { amountCents: -120000, categoryId: SHARED_OTHERS_ID },
+      ],
+      noOtherSide: false,
+    });
+  });
+
+  it('files a business’s share I own to that business, and a cost all its own to it whole', () => {
+    const three = expense({ split: equalSplit(['me', 'rm', 'biz']), cents: 30000, paidBy: { me: 30000 } });
+    expect(costFiling(row({ amountCents: -30000 }), three, 'me', group, 'groceries', new Set(['b1']))?.splits).toEqual([
+      { amountCents: -10000, categoryId: 'groceries' },
+      { amountCents: -10000, categoryId: null, businessId: 'b1' },
+      { amountCents: -10000, categoryId: SHARED_OTHERS_ID },
+    ]);
+    const all = expense({ split: equalSplit(['biz']), cents: 189900, paidBy: { me: 189900 } });
+    expect(costFiling(row({ amountCents: -189900 }), all, 'me', group, 'housing', new Set(['b1']))).toEqual({ categoryId: null, businessId: 'b1', splits: null, noOtherSide: false });
+    // A business someone else owns is just someone else.
+    expect(costFiling(row({ amountCents: -189900 }), all, 'me', group, 'housing', new Set())?.categoryId).toBe(SHARED_OTHERS_ID);
+  });
+
+  it('is the whole row on my category when it’s all mine, and refuses another amount', () => {
+    expect(costFiling(row(), expense({ split: equalSplit(['me']) }), 'me', group, 'housing', new Set())).toEqual({ categoryId: 'housing', businessId: null, splits: null, noOtherSide: false });
+    expect(costFiling(row({ amountCents: -1 }), expense(), 'me', group, 'housing', new Set())).toBeNull();
+  });
+
+  it('puts the row back as it was when unlinked', () => {
+    const link = linkOf(row({ categoryId: 'groceries', businessId: null, noOtherSide: true }));
+    expect(unlinkedFiling(link)).toEqual({ categoryId: 'groceries', businessId: null, splits: null, noOtherSide: true });
+  });
+});
+
+describe('filing a payment', () => {
+  it('is money owed to me coming home, or my share of what they paid', () => {
+    expect(paymentFiling({ from: 'rm', to: 'me' }, 'me')).toEqual({ categoryId: SHARED_OTHERS_ID, businessId: null, splits: null, noOtherSide: true });
+    expect(paymentFiling({ from: 'me', to: 'rm' }, 'me')?.categoryId).toBe(SHARED_MINE_ID);
+    expect(paymentFiling({ from: 'biz', to: 'rm' }, 'me')).toBeNull();
+  });
+});
+
+describe('finding rows', () => {
+  const rows = [row(), row({ id: 't2', date: '2026-11-08' }), row({ id: 't3', amountCents: 120000, date: '2026-11-04' }), row({ id: 't4', splits: [] , transferId: 'x' })];
+
+  it('matches the same amount, in its direction, closest first', () => {
+    const linkable = linkableRows(rows, () => true, new Set());
+    expect(rowMatches(240000, '2026-11-02', 'out', linkable).map((t) => t.id)).toEqual(['t1', 't2']);
+    expect(rowMatches(120000, '2026-11-02', 'in', linkable).map((t) => t.id)).toEqual(['t3']);
+  });
+
+  it('leaves out transfers, split rows and rows linked already', () => {
+    const linked = linkedRowIds([{ bankLinks: { u1: linkOf(row({ id: 't2' })) } }, { bankLinks: { u2: linkOf(row({ id: 't1' })) } }], 'u1');
+    expect([...linked]).toEqual(['t2']);
+    expect(linkableRows(rows, () => true, linked).map((t) => t.id)).toEqual(['t3', 't1']);
+  });
+
+  it('spots an e-Transfer naming someone in the group', () => {
+    const found = paybackSuggestions(
+      [
+        row({ id: 'in', amountCents: 120000, date: '2026-11-04', description: 'INTERAC E-TRANSFER FROM ALEX M' }),
+        row({ id: 'out', amountCents: -4500, date: '2026-11-05', description: 'E-TRANSFER SENT MOREAU' }),
+        row({ id: 'shop', amountCents: -4500, date: '2026-11-05', description: 'ALEX HARDWARE' }),
+        row({ id: 'old', amountCents: 5000, date: '2026-08-01', description: 'E-TRANSFER ALEX' }),
+      ],
+      group,
+      'me',
+      '2026-11-10'
+    );
+    expect(found.map((s) => [s.row.id, s.from, s.to])).toEqual([
+      ['out', 'me', 'rm'],
+      ['in', 'rm', 'me'],
+    ]);
+  });
+});
+
+describe('categories', () => {
+  it('adds the shared ones once, after the rest', () => {
+    expect(missingSharedCategories([{ id: 'a', order: 4 }]).map((c) => [c.id, c.order])).toEqual([
+      [SHARED_OTHERS_ID, 5],
+      [SHARED_MINE_ID, 6],
+    ]);
+    expect(missingSharedCategories([{ id: SHARED_OTHERS_ID, order: 0 }, { id: SHARED_MINE_ID, order: 1 }])).toEqual([]);
+  });
+
+  it('guesses mine from a group’s label', () => {
+    const cats = [
+      { id: 'groceries', name: 'Groceries', group: 'needs' as const },
+      { id: 'housing', name: 'Rent / mortgage', group: 'needs' as const },
+      { id: 'salary', name: 'Rent income', group: 'income' as const },
+    ];
+    expect(guessCategory('groceries', cats)).toBe('groceries');
+    expect(guessCategory('Rent', cats)).toBe('housing');
+    expect(guessCategory('Boat', cats)).toBeNull();
+  });
+});
+
+describe('moving out', () => {
+  const moved: Group = { ...group, parties: { ...group.parties, rm: { ...group.parties.rm, until: '2026-11-15' } } };
+
+  it('counts the days they lived there', () => {
+    expect(daysPresent(moved.parties.rm, '2026-11')).toBe(15);
+    expect(daysPresent(moved.parties.rm, '2026-12')).toBe(0);
+    expect(daysPresent(moved.parties.rm, '2026-10')).toBe(31);
+    expect(daysPresent(moved.parties.me, '2026-11')).toBe(30);
+  });
+
+  it('prorates a bill by days, and leaves them out of a month they weren’t there', () => {
+    const nov = proratedSplit(group.defaultSplit, 240000, moved.parties, '2026-11')!;
+    expect(sharesOf(nov, 240000)).toEqual({ me: 160000, rm: 80000 });
+    expect(proratedSplit(group.defaultSplit, 240000, moved.parties, '2026-12')).toEqual({ mode: 'exact', parts: { me: 240000 } });
+    expect(proratedSplit(group.defaultSplit, 240000, group.parties, '2026-11')).toBe(group.defaultSplit);
+    const bill: Bill = { id: 'rent', name: 'Rent', cents: 240000, day: 1, payer: 'me', split: null, category: 'Rent', from: '2026-01', until: null, createdBy: 'u1', createdAt: 1 };
+    expect(sharesOf(billExpense(bill, '2026-11', moved, 'u1', 1).split, 240000)).toEqual({ me: 160000, rm: 80000 });
+  });
+
+  it('leaves them out of new costs after they’ve gone, their part shared among the rest', () => {
+    const gone: Group = { ...moved, parties: { ...moved.parties, rm: { ...moved.parties.rm, inactive: true } } };
+    expect(splitOn(gone, '2026-11-20')).toEqual(equalSplit(['me']));
+    expect(splitOn(gone, '2026-11-10')).toBe(gone.defaultSplit);
+    const pct: Group = { ...gone, defaultSplit: { mode: 'percent', parts: { me: 5000, rm: 3000, biz: 2000 } } };
+    expect(splitOn(pct, '2026-12-01')).toEqual({ mode: 'percent', parts: { me: 7143, biz: 2857 } });
+  });
+});
+
+describe('reminders', () => {
+  const bill: Bill = { id: 'rent', name: 'Rent', cents: 240000, day: 1, payer: 'me', split: null, category: 'Rent', from: '2026-01', until: null, createdBy: 'u1', createdAt: 1 };
+  const internet: Bill = { ...bill, id: 'net', name: 'Internet', day: 28, payer: 'rm' };
+
+  it('reminds me of the bills I pay that are late or due soon, not others’', () => {
+    expect(billReminders([{ group, bills: [bill, internet], expenses: [] }], 'u1', '2026-11-10').map((r) => [r.bill.id, r.late])).toEqual([['rent', true]]);
+    expect(billReminders([{ group, bills: [{ ...bill, day: 13 }], expenses: [] }], 'u1', '2026-11-10').map((r) => r.late)).toEqual([false]);
+    expect(billReminders([{ group, bills: [{ ...bill, day: 20 }], expenses: [] }], 'u1', '2026-11-10')).toEqual([]);
+    expect(billReminders([{ group, bills: [bill], expenses: [billExpense(bill, '2026-11', group, 'u1', 1)] }], 'u1', '2026-11-10')).toEqual([]);
+  });
+});
+
+describe('statements', () => {
+  it('lists a month’s costs with each share, payments and balances', () => {
+    const text = monthStatementCsv(group, [expense(), expense({ id: 'e0', date: '2026-10-01' })], [{ id: 's', date: '2026-11-03', cents: 50000, from: 'rm', to: 'me', note: 'E-Transfer', createdBy: 'u1', createdAt: 1 }], '2026-11');
+    const { rows } = parseCsvText(text);
+    expect(rows[0]).toEqual(['House: November 2026']);
+    // Shares by person, in the parties' order (people by name, then businesses).
+    expect(rows).toContainEqual(['2026-11-01', 'Rent', 'Rent', '2400.00', 'Pavlo', '1200.00', '1200.00', '']);
+    expect(rows).toContainEqual(['2026-11-03', 'Alex Moreau', 'Pavlo', '500.00', 'E-Transfer']);
+    // Two months of rent, half each, less 500 paid back.
+    expect(rows).toContainEqual(['Pavlo', '2400.00', '1200.00', '1900.00']);
+  });
+
+  it('lists a business’s loans by lender, repayments, and what’s still owed', () => {
+    const loans = [expense({ id: 'l1', cents: 100000, paidBy: { me: 100000 }, split: equalSplit(['biz']) }), expense({ id: 'l2', date: '2026-11-02', cents: 50000, paidBy: { rm: 50000 }, split: equalSplit(['biz']), description: 'Hosting' })];
+    const { rows } = parseCsvText(loanStatementCsv(group, 'biz', loans, [{ id: 's', date: '2026-11-05', cents: 20000, from: 'biz', to: 'rm', note: '', createdBy: 'u1', createdAt: 1 }]));
+    expect(rows).toContainEqual(['2026-11-02', 'Alex Moreau', 'Hosting', '500.00', '']);
+    expect(rows).toContainEqual(['2026-11-05', 'Alex Moreau', 'Repayment', '', '200.00']);
+    expect(rows).toContainEqual(['Total', '1300.00']);
+  });
+});

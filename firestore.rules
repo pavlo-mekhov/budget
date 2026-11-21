@@ -785,7 +785,7 @@ service cloud.firestore {
 
     function isValidGroupExpense(d) {
       return d.keys().hasAll(['date', 'cents', 'description', 'category', 'paidBy', 'split', 'createdBy', 'createdAt'])
-        && d.keys().hasOnly(['date', 'cents', 'description', 'category', 'paidBy', 'split', 'billId', 'billMonth', 'createdBy', 'createdAt', 'updatedBy', 'updatedAt'])
+        && d.keys().hasOnly(['date', 'cents', 'description', 'category', 'paidBy', 'split', 'billId', 'billMonth', 'bankLinks', 'receipt', 'createdBy', 'createdAt', 'updatedBy', 'updatedAt'])
         && isDate(d.date)
         && isGroupCents(d.cents)
         && d.description is string && d.description.size() <= 500
@@ -794,18 +794,29 @@ service cloud.firestore {
         && isGroupSplit(d.split)
         && isIdOrNull(d.get('billId', null))
         && (d.get('billMonth', null) == null || (d.billMonth is string && d.billMonth.matches('^[0-9]{4}-[0-9]{2}$')))
+        && isGroupBankLinks(d)
+        && (d.get('receipt', null) == null || (d.receipt is map
+          && d.receipt.keys().hasOnly(['contentType', 'addedBy', 'addedAt'])
+          && d.receipt.contentType in ['image/jpeg', 'image/png', 'image/webp', 'application/pdf']
+          && d.receipt.addedBy is string && d.receipt.addedAt is int))
         && isGroupStamp(d);
+    }
+
+    // The bank rows members paid it with or got it into (BankLink), by their uid: at most one each.
+    function isGroupBankLinks(d) {
+      return d.get('bankLinks', null) == null || (d.bankLinks is map && d.bankLinks.size() <= 12);
     }
 
     function isValidGroupSettlement(d) {
       return d.keys().hasAll(['date', 'cents', 'from', 'to', 'note', 'createdBy', 'createdAt'])
-        && d.keys().hasOnly(['date', 'cents', 'from', 'to', 'note', 'createdBy', 'createdAt', 'updatedBy', 'updatedAt'])
+        && d.keys().hasOnly(['date', 'cents', 'from', 'to', 'note', 'bankLinks', 'createdBy', 'createdAt', 'updatedBy', 'updatedAt'])
         && isDate(d.date)
         && isGroupCents(d.cents)
         && d.from is string && d.from.size() >= 1 && d.from.size() <= 40
         && d.to is string && d.to.size() >= 1 && d.to.size() <= 40
         && d.from != d.to
         && d.note is string && d.note.size() <= 500
+        && isGroupBankLinks(d)
         && isGroupStamp(d);
     }
 

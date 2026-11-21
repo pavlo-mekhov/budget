@@ -27,6 +27,24 @@ export interface Party {
   businessId?: string | null;
   /** No longer part of new costs (moved out, left): kept so the history and balances still read. */
   inactive?: boolean;
+  /** "YYYY-MM-DD": the last day they lived there (moved out). A bill for that month counts only their days. */
+  until?: string | null;
+}
+
+/**
+ * A group cost or payment as a member's own bank row: which row, and how it was filed before it was linked, to put
+ * back when it's unlinked. Keyed by the member's uid: each member's rows are theirs alone.
+ */
+export interface BankLink {
+  txId: string;
+  before: { categoryId: string | null; businessId: string | null; noOtherSide: boolean };
+}
+
+/** A receipt's file for a group cost, in Storage at groups/{g}/receipts/{expenseId}. */
+export interface GroupReceipt {
+  contentType: string;
+  addedBy: string;
+  addedAt: number;
 }
 
 /**
@@ -68,6 +86,10 @@ export interface GroupExpense {
   billId?: string | null;
   /** "YYYY-MM": the month of the bill it pays. */
   billMonth?: string | null;
+  /** The bank row a member paid it with, by their uid. */
+  bankLinks?: Record<string, BankLink>;
+  /** A photo or PDF of its receipt. */
+  receipt?: GroupReceipt | null;
   createdBy: string;
   createdAt: number;
   updatedBy?: string;
@@ -82,6 +104,8 @@ export interface Settlement {
   from: PartyId;
   to: PartyId;
   note: string;
+  /** The bank row it went out of or came into, by the member's uid. */
+  bankLinks?: Record<string, BankLink>;
   createdBy: string;
   createdAt: number;
   updatedBy?: string;
@@ -377,8 +401,38 @@ export function leftToPay(statuses: BillStatus[]): number {
   return statuses.filter((s) => s.state !== 'paid').reduce((sum, s) => sum + s.bill.cents, 0);
 }
 
-/** The cost a bill's month comes to, ready to save: its payer, its split, its amount (or the one given). */
-export function billExpense(bill: Bill, month: string, group: Pick<Group, 'defaultSplit'>, by: string, now: number, cents = bill.cents): GroupExpense {
+/** The days of `month` a party lived there: all of them, or up to the day they moved out (0 if before it). */
+export function daysPresent(party: Pick<Party, 'until'> | undefined, month: string): number {
+  const days = daysInMonth(month);
+  const until = party?.until;
+  if (!until || until >= `${month}-${String(days).padStart(2, '0')}`) return days;
+  if (until < `${month}-01`) return 0;
+  return Number(until.slice(8, 10));
+}
+
+/**
+ * A bill's split for `month`, for those who lived there only part of it (moved out: Party.until): each one's part
+ * weighted by the days they were there, as exact amounts of `cents`. Unchanged when everyone was there all month.
+ * Someone gone the whole month is left out; null when no one in the split was there.
+ */
+export function proratedSplit(rule: SplitRule, cents: number, parties: Record<PartyId, Party>, month: string): SplitRule | null {
+  const ids = splitParties(rule);
+  const full = daysInMonth(month);
+  const days = Object.fromEntries(ids.map((id) => [id, daysPresent(parties[id], month)]));
+  if (ids.every((id) => days[id] === full)) return rule;
+  const base = sharesOf(rule, BASIS_POINTS * full);
+  if (!base) return null;
+  const weights = Object.fromEntries(ids.map((id) => [id, (base[id] ?? 0) * days[id]]));
+  const parts = allocate(cents, weights);
+  return Object.keys(parts).length ? { mode: 'exact', parts } : null;
+}
+
+/**
+ * The cost a bill's month comes to, ready to save: its payer, its split (prorated for anyone who moved out that
+ * month: proratedSplit), its amount (or the one given).
+ */
+export function billExpense(bill: Bill, month: string, group: Pick<Group, 'defaultSplit'> & Partial<Pick<Group, 'parties'>>, by: string, now: number, cents = bill.cents): GroupExpense {
+  const rule = bill.split ?? group.defaultSplit;
   return {
     id: billExpenseId(bill.id, month),
     date: billDate(bill, month),
@@ -386,7 +440,7 @@ export function billExpense(bill: Bill, month: string, group: Pick<Group, 'defau
     description: bill.name,
     category: bill.category,
     paidBy: { [bill.payer]: cents },
-    split: bill.split ?? group.defaultSplit,
+    split: (group.parties && proratedSplit(rule, cents, group.parties, month)) || rule,
     billId: bill.id,
     billMonth: month,
     createdBy: by,
@@ -398,6 +452,24 @@ export function billExpense(bill: Bill, month: string, group: Pick<Group, 'defau
 export const billExpenseId = (billId: string, month: string) => `bill-${billId}-${month}`;
 
 /* ------------------------------------------------------------------ helpers */
+
+/**
+ * The split a new cost on `date` starts from: the group's usual one, without anyone left out of new costs (moved out
+ * before then, or set inactive): their part shared among the rest (percentages rescaled to 100%). The usual one when
+ * no one's left out, or when everyone would be.
+ */
+export function splitOn(group: Pick<Group, 'defaultSplit' | 'parties'>, date: string): SplitRule {
+  const rule = group.defaultSplit;
+  const gone = (id: PartyId) => {
+    const p = group.parties[id];
+    return !!p?.inactive && (!p.until || p.until < date);
+  };
+  const kept = splitParties(rule).filter((id) => !gone(id));
+  if (!kept.length || kept.length === splitParties(rule).length) return rule;
+  if (rule.mode === 'equal') return equalSplit(kept);
+  if (rule.mode === 'percent') return { mode: 'percent', parts: allocate(BASIS_POINTS, Object.fromEntries(kept.map((id) => [id, rule.parts[id]]))) };
+  return { mode: rule.mode, parts: Object.fromEntries(kept.map((id) => [id, rule.parts[id]])) };
+}
 
 /** The parties in display order: people, then businesses, each by name; inactive ones last. */
 export function partiesOf(group: Pick<Group, 'parties'>): (Party & { id: PartyId })[] {
@@ -454,8 +526,37 @@ function isValidParty(v: unknown): v is Party {
     (p.uid === null || (typeof p.uid === 'string' && p.uid.length <= 128)) &&
     (p.actingUid == null || typeof p.actingUid === 'string') &&
     (p.businessId == null || typeof p.businessId === 'string') &&
-    (p.inactive == null || typeof p.inactive === 'boolean')
+    (p.inactive == null || typeof p.inactive === 'boolean') &&
+    (p.until == null || (typeof p.until === 'string' && DATE.test(p.until)))
   );
+}
+
+function isValidBankLinks(v: unknown): boolean {
+  if (v == null) return true;
+  if (typeof v !== 'object') return false;
+  const entries = Object.entries(v as Record<string, BankLink>);
+  return (
+    entries.length <= MAX_PARTIES &&
+    entries.every(
+      ([uid, l]) =>
+        uid.length <= 128 &&
+        !!l &&
+        typeof l.txId === 'string' &&
+        l.txId.length >= 1 &&
+        l.txId.length <= 128 &&
+        !!l.before &&
+        (l.before.categoryId === null || typeof l.before.categoryId === 'string') &&
+        (l.before.businessId === null || typeof l.before.businessId === 'string') &&
+        typeof l.before.noOtherSide === 'boolean'
+    )
+  );
+}
+
+const RECEIPT_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
+function isValidReceipt(v: unknown): boolean {
+  if (v == null) return true;
+  const r = v as GroupReceipt;
+  return typeof r === 'object' && RECEIPT_TYPES.includes(r.contentType) && typeof r.addedBy === 'string' && Number.isInteger(r.addedAt);
 }
 
 export function isValidGroup(g: Omit<Group, 'id'>): boolean {
@@ -491,6 +592,8 @@ export function isValidExpense(e: Omit<GroupExpense, 'id'>): boolean {
     sharesOf(e.split, e.cents) !== null &&
     (e.billId == null || typeof e.billId === 'string') &&
     (e.billMonth == null || MONTH.test(e.billMonth)) &&
+    isValidBankLinks(e.bankLinks) &&
+    isValidReceipt(e.receipt) &&
     typeof e.createdBy === 'string' &&
     Number.isInteger(e.createdAt)
   );
@@ -504,6 +607,7 @@ export function isValidSettlement(s: Omit<Settlement, 'id'>): boolean {
     PARTY_ID.test(s.to) &&
     s.from !== s.to &&
     isText(s.note, MAX_GROUP_TEXT) &&
+    isValidBankLinks(s.bankLinks) &&
     typeof s.createdBy === 'string' &&
     Number.isInteger(s.createdAt)
   );
