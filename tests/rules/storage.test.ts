@@ -62,6 +62,24 @@ test('a receipt reader can’t upload another type of file', async () => {
   await assertSucceeds(uploadBytes(receipt(storage), JPEG, { contentType: 'image/png' }));
 });
 
+test('a receipt reader uploads a scan named by its hash; others can’t read it', async () => {
+  await allowReceipts(UID);
+  const id = 'c'.repeat(64);
+  const storage = env.authenticatedContext(UID).storage();
+  await assertSucceeds(uploadBytes(ref(storage, `users/${UID}/receiptScans/${id}`), JPEG, { contentType: 'image/jpeg' }));
+  await assertSucceeds(getBytes(ref(storage, `users/${UID}/receiptScans/${id}`)));
+  await assertFails(uploadBytes(ref(storage, `users/${UID}/receiptScans/not-a-hash`), JPEG, { contentType: 'image/jpeg' }));
+  const other = env.authenticatedContext(OTHER).storage();
+  await assertFails(getBytes(ref(other, `users/${UID}/receiptScans/${id}`)));
+  await allowReceipts(OTHER);
+  await assertFails(uploadBytes(ref(other, `users/${UID}/receiptScans/${'d'.repeat(64)}`), JPEG, { contentType: 'image/jpeg' }));
+});
+
+test('without a receiptReaders document, nobody can upload a scan', async () => {
+  const storage = env.authenticatedContext(UID).storage();
+  await assertFails(uploadBytes(ref(storage, `users/${UID}/receiptScans/${'c'.repeat(64)}`), JPEG, { contentType: 'image/jpeg' }));
+});
+
 test('a file over 10 MB is refused', async () => {
   await allowReceipts(UID);
   const storage = env.authenticatedContext(UID).storage();

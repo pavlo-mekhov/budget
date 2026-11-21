@@ -66,7 +66,7 @@ afterAll(async () => {
 });
 
 describe('owner-only access', () => {
-  const collections = ['transactions', 'accounts', 'categories', 'rules', 'imports', 'receipts', 'receiptLog', 'invoices', 'invoicePayments', 'creditNotes', 'projects', 'timeEntries', 'projectCosts'];
+  const collections = ['transactions', 'accounts', 'categories', 'rules', 'imports', 'receipts', 'receiptLog', 'invoices', 'invoicePayments', 'creditNotes', 'projects', 'timeEntries', 'projectCosts', 'receiptScans', 'scanBatches'];
 
   test.each(collections)('%s: nobody else reads or deletes', async (name) => {
     await seed(path(name, 'a'), { any: 1 });
@@ -592,14 +592,76 @@ describe('receipt log', () => {
   });
 
   test.each([
-    ['an unknown field', { note: 'x' }],
+    ['an unknown field', { memo: 'x' }],
     ['a zero amount', { cents: 0 }],
     ['a year out of range', { year: 1800 }],
     ['a bad category ID', { categoryId: 'Food!' }],
     ['a business that isn’t an ID', { businessId: 7 }],
     ['an empty business', { businessId: '' }],
+    ['a month out of range', { month: 13 }],
+    ['a note too long', { note: 'x'.repeat(201) }],
+    ['a scan that isn’t a file hash', { scanId: 'abc' }],
+    ['a receipt with an unknown field', { receipt: { vendorName: 'x', memo: 'y' } }],
+    ['a receipt with a bad date', { receipt: { date: 'March 14' } }],
+    ['a receipt with a fractional amount', { receipt: { totalCents: 45.2 } }],
+    ['a receipt paid some other way', { receipt: { paymentMethod: 'barter' } }],
   ])('%s is refused', async (_, patch) => {
     await assertFails(setDoc(doc(db, path('receiptLog', 'e')), { ...entry, ...patch }));
+  });
+
+  test('an entry can have a month and a note, and a confirmed scan’s details', async () => {
+    const scanned = {
+      date: '2026-03-14', vendorName: 'Lakeshore Building Supply', vendorAddress: null, description: 'lumber', subtotalCents: 4000,
+      taxCents: 520, otherTaxCents: null, tipCents: null, totalCents: 4520, gstNumber: '123456789 RT0001', recipientName: null,
+      paymentMethod: 'card', cardType: 'Visa', cardLast4: '4242', currency: 'CAD',
+    };
+    await assertSucceeds(setDoc(doc(db, path('receiptLog', 'm')), { ...entry, month: 3, note: 'Lumber for the deck' }));
+    await assertSucceeds(updateDoc(doc(db, path('receiptLog', 'm')), { scanId: 'a'.repeat(64), receipt: scanned, cents: 4520 }));
+    await assertSucceeds(updateDoc(doc(db, path('receiptLog', 'm')), { scanId: null, receipt: null }));
+  });
+});
+
+describe('receipt scans', () => {
+  const ID = 'a'.repeat(64);
+  const scan = (id = ID) => ({ fileName: 'IMG_0001.jpg', path: `users/${UID}/receiptScans/${id}`, contentType: 'image/jpeg', bytes: 250_000, status: 'uploaded', review: 'needs_review', createdAt: Date.now() });
+
+  test('a receipt reader creates an uploaded scan, filed under a month and category', async () => {
+    await seed(`receiptReaders/${UID}`, {});
+    await assertSucceeds(setDoc(doc(db, path('receiptScans', ID)), { ...scan(), hint: { year: 2026, month: 3, categoryId: 'gas' } }));
+  });
+
+  test('without a receiptReaders document, nobody can create one', async () => {
+    await assertFails(setDoc(doc(db, path('receiptScans', ID)), scan()));
+  });
+
+  test.each([
+    ['an ID that isn’t a file hash', { }, 'abc'],
+    ['another user’s path', { path: `users/${OTHER}/receiptScans/${ID}` }, ID],
+    ['another file type', { contentType: 'image/heic' }, ID],
+    ['a file over 10 MB', { bytes: 10 * 1024 * 1024 }, ID],
+    ['a reading already in it', { status: 'read', extracted: { totalCents: 1 } }, ID],
+    ['already confirmed', { review: 'confirmed' }, ID],
+    ['a month out of range', { hint: { year: 2026, month: 0, categoryId: null } }, ID],
+  ])('%s is refused', async (_, patch, id) => {
+    await seed(`receiptReaders/${UID}`, {});
+    await assertFails(setDoc(doc(db, path('receiptScans', id)), { ...scan(id), path: `users/${UID}/receiptScans/${id}`, ...patch }));
+  });
+
+  test('the app confirms or unpairs a scan and refiles it, but can’t write a reading', async () => {
+    await seed(path('receiptScans', ID), { ...scan(), status: 'read', extracted: { totalCents: 4520 }, flags: [], calls: [], costMicros: 540 });
+    await assertSucceeds(updateDoc(doc(db, path('receiptScans', ID)), { review: 'confirmed', entryId: 'entry1' }));
+    await assertSucceeds(updateDoc(doc(db, path('receiptScans', ID)), { review: 'needs_review', entryId: null, hint: { year: 2026, month: 4, categoryId: null } }));
+    await assertFails(updateDoc(doc(db, path('receiptScans', ID)), { extracted: { totalCents: 1 } }));
+    await assertFails(updateDoc(doc(db, path('receiptScans', ID)), { status: 'uploaded' }));
+    await assertFails(updateDoc(doc(db, path('receiptScans', ID)), { costMicros: 0 }));
+    await assertFails(updateDoc(doc(db, path('receiptScans', ID)), { review: 'approved' }));
+  });
+
+  test('scan batches are read-only to their owner', async () => {
+    await seed(path('scanBatches', 'msgbatch_1'), { uid: UID, done: false });
+    await assertSucceeds(getDoc(doc(db, path('scanBatches', 'msgbatch_1'))));
+    await assertFails(setDoc(doc(db, path('scanBatches', 'msgbatch_2')), { uid: UID, done: false }));
+    await assertFails(updateDoc(doc(db, path('scanBatches', 'msgbatch_1')), { done: true }));
   });
 });
 
