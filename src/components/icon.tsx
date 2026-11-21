@@ -39,6 +39,7 @@ const ICONS = {
   receipt: ['doc.plaintext', 'receipt'],
   clock: ['clock', 'schedule'],
   project: ['folder', 'folder'],
+  people: ['person.2', 'group'],
 } as const satisfies Record<string, readonly [SFSymbol, AndroidSymbol]>;
 
 export type IconName = keyof typeof ICONS;

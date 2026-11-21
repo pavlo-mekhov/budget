@@ -10,6 +10,7 @@ import { APP_NAME } from '@/constants/app';
 import { Radius, Spacing } from '@/constants/theme';
 import { useAuth } from '@/data/auth';
 import { FinanceProvider, useFinance } from '@/data/finance';
+import { GroupsProvider } from '@/data/groups';
 import { ProjectsProvider } from '@/data/projects';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
@@ -44,7 +45,9 @@ function ReadyGate() {
   return (
     <UndoProvider>
       <ProjectsProvider>
-        <AppShell />
+        <GroupsProvider>
+          <AppShell />
+        </GroupsProvider>
       </ProjectsProvider>
     </UndoProvider>
   );

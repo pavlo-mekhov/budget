@@ -23,6 +23,7 @@ import { SaveErrorBanner } from '@/components/save-error';
 import { buildDemoData } from './demo-data';
 import { clearCacheAndReload, clearCacheAtStart, getFirebase, isFirebaseConfigured } from './firebase';
 import { createFirestoreRoot } from './firestore-store';
+import { createMemoryGroups } from './memory-groups';
 import { clearDemoData, createMemoryRoot } from './memory-store';
 import type { FinanceRoot } from './store';
 
@@ -191,7 +192,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
   const uid = user?.uid;
   const root = useMemo<FinanceRoot | null>(() => {
     if (!uid) return null;
-    if (demo) return createMemoryRoot(() => buildDemoData(), uid);
+    if (demo) return createMemoryRoot(() => buildDemoData(), uid, createMemoryGroups(uid));
     // Not once signed out: the writes then wait for this user to sign in again.
     const stillSignedIn = () => getFirebase().auth.currentUser?.uid === uid;
     // On iOS and Android, Firestore queues writes in memory only (the web keeps them in IndexedDB), so closing

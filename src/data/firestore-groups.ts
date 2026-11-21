@@ -1,0 +1,177 @@
+import type { FirebaseApp } from 'firebase/app';
+import {
+  arrayRemove,
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocsFromServer,
+  onSnapshot,
+  query,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+  type Firestore,
+} from 'firebase/firestore';
+
+import { GROUP_VALIDATORS, isValidGroup, type Group, type GroupDocs, type GroupKind, type JoinLink } from '@/lib/groups';
+import { rejectedWriteMessage } from '@/lib/write-errors';
+
+import { loadFunctions } from './firebase-lazy';
+import type { WriteNotices } from './firestore-store';
+import type { GroupStore, Joined } from './group-store';
+
+const FUNCTIONS_REGION = 'northamerica-northeast2';
+const CALL_TIMEOUT_MS = 60_000;
+const BATCH_LIMIT = 450;
+const SUBCOLLECTIONS = ['expenses', 'settlements', 'bills', 'joinLinks'] as const;
+
+/** Firestore refuses `undefined`. */
+const clean = <T extends object>(obj: T): T => Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as T;
+
+/** A callable's error as a sentence: the functions word theirs for the user. */
+function callableMessage(e: unknown, fallback: string): string {
+  const code = (e as { code?: string })?.code ?? '';
+  if (code === 'functions/unavailable' || code === 'functions/deadline-exceeded' || code === 'functions/internal') return fallback;
+  return e instanceof Error && e.message ? e.message : fallback;
+}
+
+/** Shared groups against Firestore (groups/{id}) and the join-link functions. */
+export function createFirestoreGroups(db: Firestore, uid: string, notices: WriteNotices = {}, app?: FirebaseApp): GroupStore {
+  const inBackground = (write: Promise<unknown>, action: string) =>
+    write.catch((e) => {
+      console.error('Write failed', e);
+      const message = rejectedWriteMessage(e, action);
+      if (message) notices.onRejected?.(message);
+    });
+
+  const call = async <T>(name: string, data: object, fallback: string): Promise<T> => {
+    if (!app) throw new Error('This needs a signed-in account.');
+    try {
+      const { getFunctions, httpsCallable } = await loadFunctions();
+      const { data: result } = await httpsCallable(getFunctions(app, FUNCTIONS_REGION), name, { timeout: CALL_TIMEOUT_MS })(data);
+      return result as T;
+    } catch (e) {
+      throw new Error(callableMessage(e, fallback));
+    }
+  };
+
+  return {
+    watchGroups(cb, onError) {
+      // The rules let a user list only the groups they're in, so the query must say so.
+      return onSnapshot(
+        query(collection(db, 'groups'), where('memberUids', 'array-contains', uid)),
+        (s) => cb(s.docs.map((d) => ({ ...(d.data() as Omit<Group, 'id'>), id: d.id }))),
+        (e) => {
+          console.error('Watching groups failed', e);
+          onError?.('Couldn’t load your shared groups. Check your connection and reload.');
+          cb([]);
+        }
+      );
+    },
+
+    watchGroupDocs<K extends GroupKind>(groupId: string, kind: K, cb: (rows: GroupDocs[K][]) => void, onError?: (message: string) => void) {
+      const valid = GROUP_VALIDATORS[kind] as (d: GroupDocs[K]) => boolean;
+      return onSnapshot(
+        collection(db, 'groups', groupId, kind),
+        (s) => cb(s.docs.map((d) => ({ ...(d.data() as Omit<GroupDocs[K], 'id'>), id: d.id }) as GroupDocs[K]).filter(valid)),
+        (e) => {
+          console.error(`Watching ${kind} failed`, e);
+          onError?.('Couldn’t load this group. Check your connection and reload.');
+        }
+      );
+    },
+
+    async createGroup(group) {
+      const ref = doc(collection(db, 'groups'));
+      const data: Omit<Group, 'id'> = { ...group, name: group.name.trim(), createdBy: uid, createdAt: Date.now(), memberUids: [uid] };
+      if (!isValidGroup(data)) throw new Error('That group can’t be saved: check its name and who’s in it.');
+      inBackground(setDoc(ref, data), 'make the group');
+      return ref.id;
+    },
+
+    async updateGroup(groupId, patch) {
+      inBackground(updateDoc(doc(db, 'groups', groupId), clean(patch)), 'save the group');
+    },
+
+    async addParty(groupId, partyId, party) {
+      inBackground(updateDoc(doc(db, 'groups', groupId), { [`parties.${partyId}`]: clean(party) }), 'add them');
+    },
+
+    async updateParty(groupId, partyId, patch) {
+      const fields = Object.fromEntries(Object.entries(clean(patch)).map(([k, v]) => [`parties.${partyId}.${k}`, v]));
+      inBackground(updateDoc(doc(db, 'groups', groupId), fields), 'save them');
+    },
+
+    async removeMember(group, member) {
+      const partyIds = Object.entries(group.parties)
+        .filter(([, p]) => p.uid === member)
+        .map(([id]) => id);
+      // Awaited: leaving takes the group off the user's list, and the screen goes back once the server agrees.
+      await updateDoc(doc(db, 'groups', group.id), { memberUids: arrayRemove(member), ...Object.fromEntries(partyIds.map((id) => [`parties.${id}.uid`, null])) });
+    },
+
+    async deleteGroup(groupId) {
+      // Everything under it first (a member can delete those), then the group (only its maker): from the server, so
+      // nothing not loaded on this device is left behind.
+      for (const kind of SUBCOLLECTIONS) {
+        const docs = (await getDocsFromServer(collection(db, 'groups', groupId, kind))).docs;
+        for (let i = 0; i < docs.length; i += BATCH_LIMIT) {
+          const batch = writeBatch(db);
+          docs.slice(i, i + BATCH_LIMIT).forEach((d) => batch.delete(d.ref));
+          await batch.commit();
+        }
+      }
+      await deleteDoc(doc(db, 'groups', groupId));
+    },
+
+    async writeGroupDocs(groupId, writes) {
+      for (const w of writes) {
+        if ('put' in w) {
+          const { id: _, ...data } = w.put as GroupDocs[GroupKind];
+          if (!(GROUP_VALIDATORS[w.kind] as (d: unknown) => boolean)(data)) throw new Error('That can’t be saved: check the amounts, the day and who’s in it.');
+        }
+      }
+      for (let i = 0; i < writes.length; i += BATCH_LIMIT) {
+        const batch = writeBatch(db);
+        for (const w of writes.slice(i, i + BATCH_LIMIT)) {
+          if ('put' in w) {
+            const { id, ...data } = w.put as GroupDocs[GroupKind];
+            batch.set(doc(db, 'groups', groupId, w.kind, id), clean(data));
+          } else batch.delete(doc(db, 'groups', groupId, w.kind, w.delete));
+        }
+        inBackground(batch.commit(), 'save to the group');
+      }
+    },
+
+    createJoinLink: (groupId, partyId) => call('createGroupLink', { groupId, partyId }, 'Couldn’t make the link. Check your connection and try again.'),
+
+    watchJoinLinks(groupId, cb) {
+      return onSnapshot(
+        collection(db, 'groups', groupId, 'joinLinks'),
+        (s) => cb(s.docs.map((d) => ({ ...(d.data() as Omit<JoinLink, 'id'>), id: d.id }))),
+        (e) => {
+          console.error('Watching join links failed', e);
+          cb([]);
+        }
+      );
+    },
+
+    async revokeJoinLink(groupId, token) {
+      inBackground(updateDoc(doc(db, 'groups', groupId, 'joinLinks', token), { status: 'revoked' }), 'withdraw the link');
+    },
+
+    async getJoinLink(groupId, token) {
+      try {
+        const d = await getDoc(doc(db, 'groups', groupId, 'joinLinks', token));
+        return d.exists() ? { ...(d.data() as Omit<JoinLink, 'id'>), id: d.id } : null;
+      } catch (e) {
+        console.error('Reading the link failed', e);
+        return null;
+      }
+    },
+
+    joinGroup: (groupId, token) => call<Joined>('joinGroup', { groupId, token }, 'Couldn’t join. Check your connection and try again.'),
+  };
+}

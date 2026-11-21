@@ -32,9 +32,10 @@ const INCOME_LABEL: Record<MonthSummary['incomeBasis'], string> = {
 export default function OverviewScreen() {
   const { accounts, profile } = useFinance();
   const { isWide, hasSidebar } = useBreakpoint();
-  // On phones Settings and Projects aren't in the tab bar: they're here, on the first screen.
+  // On phones Settings, Projects and Shared aren't in the tab bar: they're here, on the first screen.
   const settings = hasSidebar ? null : (
     <View style={{ flexDirection: 'row', gap: Spacing.one }}>
+      <Button size="sm" variant="ghost" icon="people" accessibilityLabel="Shared" onPress={() => router.navigate('/shared')} />
       <Button size="sm" variant="ghost" icon="clock" accessibilityLabel="Projects" onPress={() => router.navigate('/projects')} />
       <Button size="sm" variant="ghost" icon="settings" accessibilityLabel="Settings" onPress={() => router.navigate('/settings')} />
     </View>

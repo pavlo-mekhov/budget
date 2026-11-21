@@ -10,6 +10,8 @@ import { assertRowId } from '@/lib/splits';
 import { freePartners, SIDE_TAKEN } from '@/lib/transfers';
 import { MAX_NAME_LENGTH, type Account, type BusinessDoc, type Category, type DateRange, type ImportBatch, type Invite, type Invoice, type InvoicePayment, type CreditNote, type Profile, type Rule, type Transaction } from '@/lib/types';
 
+import type { GroupStore } from './group-store';
+import { clearDemoGroups, createMemoryGroups } from './memory-groups';
 import { createMergedStore } from './merged-store';
 import { PERSONAL, type CrossSpaceWrites, type PersonalStore, type SpaceKey, type SpaceStore } from './space-store';
 import type { FinanceRoot, FinanceStore, SharingStore, TransactionPatch } from './store';
@@ -93,6 +95,7 @@ export function clearDemoData() {
   } catch {
     // ignore
   }
+  clearDemoGroups();
 }
 
 /** Whose money a row is, in this space: its own setting, else the space's (null: personal). */
@@ -145,7 +148,11 @@ export function moveAccountBetween(spaces: Record<SpaceKey, SpaceState>, account
  * calls that work on one device (adding, changing and deleting a business, moving an account). The migration
  * needs the server: there's nothing to migrate in the demo.
  */
-export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
+/**
+ * `groups`: the shared groups (memory-groups.ts); none, kept in memory only, unless given. The demo passes its own,
+ * which it keeps in the browser's storage like the rest of its data.
+ */
+export function createMemoryRoot(seed: () => Seed, uid = 'demo', groups: GroupStore = createMemoryGroups(uid, () => ({ groups: [], docs: {} }), false)): FinanceRoot {
   let state: State = load() ?? { profile: null, spaces: {}, businesses: {} };
   const listeners = new Set<() => void>();
   /**
@@ -605,6 +612,7 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
     },
     across,
     sharing,
+    groups,
   };
 }
 

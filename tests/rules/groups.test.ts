@@ -1,0 +1,129 @@
+/**
+ * Shared groups (firestore.rules), on the emulators: `npm run test:rules`. Members read and write everything in a
+ * group; nobody is added from the app (only joinGroup does that); a member may leave, its maker may remove others and
+ * delete it; a join link is read by whoever has its token.
+ */
+import { assertFails, assertSucceeds, initializeTestEnvironment, type RulesTestEnvironment } from '@firebase/rules-unit-testing';
+import { arrayRemove, arrayUnion, collection, deleteDoc, doc, getDoc, getDocs, query, setDoc, updateDoc, where, type Firestore } from 'firebase/firestore';
+import { readFileSync } from 'fs';
+
+let env: RulesTestEnvironment;
+
+const MAKER = 'maker-uid';
+const ROOMIE = 'roomie-uid';
+const STRANGER = 'stranger-uid';
+const G = 'house';
+const TOKEN = 'a'.repeat(32);
+
+const split = { mode: 'equal', parts: { me: 1, rm: 1 } };
+const group = {
+  name: 'House',
+  createdBy: MAKER,
+  createdAt: 1,
+  memberUids: [MAKER, ROOMIE],
+  parties: { me: { name: 'Pavlo', kind: 'person', uid: MAKER }, rm: { name: 'Alex', kind: 'person', uid: ROOMIE }, x: { name: 'Sam', kind: 'person', uid: null } },
+  defaultSplit: split,
+};
+const expense = { date: '2026-11-01', cents: 200000, description: 'Rent', category: 'Rent', paidBy: { me: 200000 }, split, createdBy: MAKER, createdAt: 1 };
+const settlement = { date: '2026-11-03', cents: 100000, from: 'rm', to: 'me', note: '', createdBy: ROOMIE, createdAt: 2 };
+const bill = { name: 'Rent', cents: 200000, day: 1, payer: 'me', split: null, category: 'Rent', from: '2026-09', until: null, createdBy: MAKER, createdAt: 1 };
+const link = { partyId: 'x', groupName: 'House', partyName: 'Sam', invitedByName: 'Pavlo', createdBy: MAKER, createdAt: 1, expiresAt: 9e12, status: 'open' };
+
+const db = (uid: string): Firestore => env.authenticatedContext(uid).firestore() as unknown as Firestore;
+
+beforeAll(async () => {
+  env = await initializeTestEnvironment({ projectId: 'demo-budget-groups', firestore: { rules: readFileSync('firestore.rules', 'utf8') } });
+});
+
+afterAll(async () => {
+  await env?.cleanup();
+});
+
+beforeEach(async () => {
+  await env.clearFirestore();
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    const admin = ctx.firestore() as unknown as Firestore;
+    await setDoc(doc(admin, `groups/${G}`), group);
+    await setDoc(doc(admin, `groups/${G}/expenses/e1`), expense);
+    await setDoc(doc(admin, `groups/${G}/joinLinks/${TOKEN}`), link);
+  });
+});
+
+describe('a group', () => {
+  it('is read by its members, listed only by asking for theirs, and hidden from anyone else', async () => {
+    await assertSucceeds(getDoc(doc(db(ROOMIE), `groups/${G}`)));
+    await assertSucceeds(getDocs(query(collection(db(ROOMIE), 'groups'), where('memberUids', 'array-contains', ROOMIE))));
+    await assertFails(getDocs(collection(db(ROOMIE), 'groups')));
+    await assertFails(getDoc(doc(db(STRANGER), `groups/${G}`)));
+  });
+
+  it('is made by someone as its only member', async () => {
+    const mine = { ...group, createdBy: STRANGER, memberUids: [STRANGER], parties: { me: { name: 'Me', kind: 'person', uid: STRANGER } }, defaultSplit: { mode: 'equal', parts: { me: 1 } } };
+    await assertSucceeds(setDoc(doc(db(STRANGER), 'groups/new'), mine));
+    await assertFails(setDoc(doc(db(STRANGER), 'groups/new2'), { ...mine, memberUids: [STRANGER, MAKER] }));
+    await assertFails(setDoc(doc(db(STRANGER), 'groups/new3'), { ...mine, createdBy: MAKER }));
+    await assertFails(setDoc(doc(db(STRANGER), 'groups/new4'), { ...mine, extra: true }));
+  });
+
+  it('is changed by any member, but nobody is added from the app', async () => {
+    await assertSucceeds(updateDoc(doc(db(ROOMIE), `groups/${G}`), { name: 'Our house', 'parties.y': { name: 'Studio', kind: 'business', uid: null, actingUid: ROOMIE } }));
+    await assertFails(updateDoc(doc(db(ROOMIE), `groups/${G}`), { memberUids: arrayUnion(STRANGER) }));
+    await assertFails(updateDoc(doc(db(STRANGER), `groups/${G}`), { name: 'Mine now' }));
+    await assertFails(updateDoc(doc(db(ROOMIE), `groups/${G}`), { createdBy: ROOMIE }));
+  });
+
+  it('lets a member leave, its maker remove others, and nobody remove its maker', async () => {
+    await assertSucceeds(updateDoc(doc(db(ROOMIE), `groups/${G}`), { memberUids: arrayRemove(ROOMIE), 'parties.rm.uid': null }));
+    await env.withSecurityRulesDisabled((ctx) => setDoc(doc(ctx.firestore() as unknown as Firestore, `groups/${G}`), group));
+    await assertSucceeds(updateDoc(doc(db(MAKER), `groups/${G}`), { memberUids: arrayRemove(ROOMIE) }));
+    await env.withSecurityRulesDisabled((ctx) => setDoc(doc(ctx.firestore() as unknown as Firestore, `groups/${G}`), group));
+    await assertFails(updateDoc(doc(db(ROOMIE), `groups/${G}`), { memberUids: arrayRemove(MAKER) }));
+    await assertFails(updateDoc(doc(db(MAKER), `groups/${G}`), { memberUids: arrayRemove(MAKER) }));
+  });
+
+  it('is deleted only by its maker', async () => {
+    await assertFails(deleteDoc(doc(db(ROOMIE), `groups/${G}`)));
+    await assertSucceeds(deleteDoc(doc(db(MAKER), `groups/${G}`)));
+  });
+});
+
+describe('what’s in it', () => {
+  it('is written by any member, in shape', async () => {
+    await assertSucceeds(setDoc(doc(db(ROOMIE), `groups/${G}/expenses/e2`), { ...expense, createdBy: ROOMIE }));
+    await assertSucceeds(setDoc(doc(db(ROOMIE), `groups/${G}/settlements/s1`), settlement));
+    await assertSucceeds(setDoc(doc(db(ROOMIE), `groups/${G}/bills/b1`), bill));
+    await assertSucceeds(setDoc(doc(db(ROOMIE), `groups/${G}/expenses/e1`), { ...expense, cents: 210000, paidBy: { me: 210000 }, updatedBy: ROOMIE, updatedAt: 3 }));
+    await assertSucceeds(deleteDoc(doc(db(ROOMIE), `groups/${G}/expenses/e1`)));
+  });
+
+  it('is closed to anyone not in it', async () => {
+    await assertFails(getDocs(collection(db(STRANGER), `groups/${G}/expenses`)));
+    await assertFails(setDoc(doc(db(STRANGER), `groups/${G}/expenses/e2`), expense));
+    await assertFails(deleteDoc(doc(db(STRANGER), `groups/${G}/expenses/e1`)));
+  });
+
+  it('refuses documents out of shape', async () => {
+    await assertFails(setDoc(doc(db(ROOMIE), `groups/${G}/expenses/e2`), { ...expense, cents: 0 }));
+    await assertFails(setDoc(doc(db(ROOMIE), `groups/${G}/expenses/e2`), { ...expense, date: 'today' }));
+    await assertFails(setDoc(doc(db(ROOMIE), `groups/${G}/expenses/e2`), { ...expense, split: { mode: 'magic', parts: { me: 1 } } }));
+    await assertFails(setDoc(doc(db(ROOMIE), `groups/${G}/expenses/e2`), { ...expense, secret: 'x' }));
+    await assertFails(setDoc(doc(db(ROOMIE), `groups/${G}/settlements/s1`), { ...settlement, to: 'rm' }));
+    await assertFails(setDoc(doc(db(ROOMIE), `groups/${G}/bills/b1`), { ...bill, day: 32 }));
+    await assertFails(setDoc(doc(db(ROOMIE), `groups/${G}/bills/b1`), { ...bill, until: '2026-01' }));
+  });
+});
+
+describe('join links', () => {
+  it('are read by whoever has the token, and listed only by members', async () => {
+    await assertSucceeds(getDoc(doc(db(STRANGER), `groups/${G}/joinLinks/${TOKEN}`)));
+    await assertFails(getDocs(collection(db(STRANGER), `groups/${G}/joinLinks`)));
+    await assertSucceeds(getDocs(collection(db(ROOMIE), `groups/${G}/joinLinks`)));
+  });
+
+  it('are made only by the function, and only withdrawn by a member', async () => {
+    await assertFails(setDoc(doc(db(MAKER), `groups/${G}/joinLinks/${'b'.repeat(32)}`), link));
+    await assertFails(updateDoc(doc(db(STRANGER), `groups/${G}/joinLinks/${TOKEN}`), { status: 'revoked' }));
+    await assertFails(updateDoc(doc(db(ROOMIE), `groups/${G}/joinLinks/${TOKEN}`), { status: 'used', usedBy: STRANGER }));
+    await assertSucceeds(updateDoc(doc(db(ROOMIE), `groups/${G}/joinLinks/${TOKEN}`), { status: 'revoked' }));
+  });
+});

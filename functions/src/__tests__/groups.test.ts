@@ -1,0 +1,55 @@
+import { groupJoinUrl, joinProblem, linkProblem, MAX_GROUP_MEMBERS } from '../groups';
+
+const NOW = 1_800_000_000_000;
+const group = (patch: Record<string, unknown> = {}) => ({
+  name: 'House',
+  memberUids: ['u1'],
+  parties: { me: { name: 'Pavlo', kind: 'person', uid: 'u1' }, rm: { name: 'Alex', kind: 'person', uid: null }, biz: { name: 'Studio', kind: 'business', uid: null } },
+  ...patch,
+});
+const link = (patch: Record<string, unknown> = {}) => ({ partyId: 'rm', status: 'open', expiresAt: NOW + 1000, ...patch });
+
+describe('making a link', () => {
+  it('is for a member inviting a person not in the app yet', () => {
+    expect(linkProblem(group(), 'u1', 'rm')).toBeNull();
+    expect(linkProblem(group(), 'stranger', 'rm')?.code).toBe('permission-denied');
+    expect(linkProblem(group(), 'u1', 'biz')?.code).toBe('failed-precondition');
+    expect(linkProblem(group(), 'u1', 'me')?.problem).toBe('Pavlo already joined.');
+    expect(linkProblem(group(), 'u1', 'ghost')?.code).toBe('not-found');
+    expect(linkProblem(undefined, 'u1', 'rm')?.code).toBe('not-found');
+  });
+
+  it('opens on the join screen', () => {
+    expect(groupJoinUrl('g1', 'tok')).toBe('https://mekhov-budget.web.app/join-group?g=g1&t=tok');
+  });
+});
+
+describe('joining', () => {
+  it('lets whoever has an open link in, as its person', () => {
+    expect(joinProblem(link(), group(), 'u2', NOW)).toEqual({ again: false, partyId: 'rm' });
+  });
+
+  it('answers the same to the person who already used it', () => {
+    const joined = group({ memberUids: ['u1', 'u2'], parties: { ...group().parties, rm: { name: 'Alex', kind: 'person', uid: 'u2' } } });
+    expect(joinProblem(link({ status: 'used', usedBy: 'u2' }), joined, 'u2', NOW)).toEqual({ again: true, partyId: 'rm' });
+    expect(joinProblem(link({ status: 'used', usedBy: 'u2' }), joined, 'u3', NOW)).toEqual(expect.objectContaining({ code: 'failed-precondition' }));
+  });
+
+  it('refuses one withdrawn, expired or gone', () => {
+    expect(joinProblem(link({ status: 'revoked' }), group(), 'u2', NOW)).toEqual(expect.objectContaining({ code: 'failed-precondition' }));
+    expect(joinProblem(link({ expiresAt: NOW }), group(), 'u2', NOW)).toEqual(expect.objectContaining({ problem: 'That link has expired. Ask for a new one.' }));
+    expect(joinProblem(undefined, group(), 'u2', NOW)).toEqual(expect.objectContaining({ code: 'not-found' }));
+    expect(joinProblem(link(), undefined, 'u2', NOW)).toEqual(expect.objectContaining({ code: 'not-found' }));
+  });
+
+  it('won’t let a second person take a place, or one person take two', () => {
+    const taken = group({ parties: { ...group().parties, rm: { name: 'Alex', kind: 'person', uid: 'u3' } } });
+    expect(joinProblem(link(), taken, 'u2', NOW)).toEqual(expect.objectContaining({ problem: 'Someone has already joined as Alex. Ask for a new link.' }));
+    expect(joinProblem(link(), group(), 'u1', NOW)).toEqual(expect.objectContaining({ problem: 'You’re already in this group as Pavlo.' }));
+  });
+
+  it('stops at the most people a group can have', () => {
+    const full = group({ memberUids: Array.from({ length: MAX_GROUP_MEMBERS }, (_, i) => `m${i}`) });
+    expect(joinProblem(link(), full, 'u2', NOW)).toEqual(expect.objectContaining({ code: 'resource-exhausted' }));
+  });
+});

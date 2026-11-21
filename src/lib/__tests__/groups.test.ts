@@ -1,0 +1,199 @@
+import {
+  allocate,
+  balances,
+  billDate,
+  billExpense,
+  billsFor,
+  equalSplit,
+  isValidBill,
+  isValidExpense,
+  isValidGroup,
+  isValidSettlement,
+  joinGroupParams,
+  leftToPay,
+  myParty,
+  pairwiseDebts,
+  partiesActedFor,
+  repaymentPlan,
+  settleUp,
+  sharesOf,
+  splitLabel,
+  splitProblem,
+  type Bill,
+  type Group,
+  type GroupExpense,
+  type Party,
+  type Settlement,
+} from '../groups';
+
+const parties: Record<string, Party> = {
+  me: { name: 'Pavlo', kind: 'person', uid: 'u1' },
+  rm: { name: 'Alex', kind: 'person', uid: null },
+  biz: { name: 'Studio', kind: 'business', uid: null, actingUid: 'u1', businessId: 'b1' },
+};
+
+const expense = (patch: Partial<GroupExpense> = {}): GroupExpense => ({
+  id: 'e1',
+  date: '2026-11-01',
+  cents: 200000,
+  description: 'Rent',
+  category: 'Rent',
+  paidBy: { me: 200000 },
+  split: equalSplit(['me', 'rm']),
+  createdBy: 'u1',
+  createdAt: 1,
+  ...patch,
+});
+
+const settlement = (patch: Partial<Settlement> = {}): Settlement => ({ id: 's1', date: '2026-11-03', cents: 100000, from: 'rm', to: 'me', note: '', createdBy: 'u2', createdAt: 2, ...patch });
+
+describe('allocate and sharesOf', () => {
+  it('splits a cent that doesn’t divide evenly by the largest remainder, so the parts add up', () => {
+    expect(allocate(100, { a: 1, b: 1, c: 1 })).toEqual({ a: 34, b: 33, c: 33 });
+    expect(Object.values(allocate(1001, { a: 3, b: 2 })).reduce((s, c) => s + c, 0)).toBe(1001);
+  });
+
+  it('splits by percent (basis points), shares and exact amounts', () => {
+    expect(sharesOf({ mode: 'percent', parts: { me: 6000, rm: 4000 } }, 10000)).toEqual({ me: 6000, rm: 4000 });
+    expect(sharesOf({ mode: 'shares', parts: { me: 3, rm: 2 } }, 1000)).toEqual({ me: 600, rm: 400 });
+    expect(sharesOf({ mode: 'exact', parts: { me: 700, rm: 300 } }, 1000)).toEqual({ me: 700, rm: 300 });
+  });
+
+  it('refuses a split that doesn’t add up', () => {
+    expect(sharesOf({ mode: 'percent', parts: { me: 6000, rm: 3000 } }, 1000)).toBeNull();
+    expect(sharesOf({ mode: 'exact', parts: { me: 700, rm: 200 } }, 1000)).toBeNull();
+    expect(sharesOf({ mode: 'equal', parts: { me: 0 } }, 1000)).toBeNull();
+    expect(splitProblem({ mode: 'percent', parts: { me: 6000, rm: 3000 } }, 1000, parties)).toBe('The percentages add up to 90%, not 100%.');
+    expect(splitProblem({ mode: 'exact', parts: { me: 700, rm: 200 } }, 1000, parties)).toBe('The amounts add up to 9.00, not 10.00.');
+    expect(splitProblem(equalSplit(['ghost']), 1000, parties)).toBe('Someone in the split isn’t in the group any more.');
+  });
+
+  it('says how a cost is split', () => {
+    const two = { me: parties.me, rm: parties.rm };
+    expect(splitLabel(equalSplit(['me', 'rm']), two)).toBe('Equally');
+    expect(splitLabel(equalSplit(['biz']), parties)).toBe('All Studio’s');
+    expect(splitLabel({ mode: 'percent', parts: { me: 6000, rm: 4000 } }, parties)).toBe('Pavlo 60% · Alex 40%');
+  });
+});
+
+describe('balances and settling up', () => {
+  it('nets what each paid against their share, and settlements against that', () => {
+    expect(balances(parties, [expense()], [])).toEqual({ me: 100000, rm: -100000, biz: 0 });
+    expect(balances(parties, [expense()], [settlement()])).toEqual({ me: 0, rm: 0, biz: 0 });
+  });
+
+  it('leaves out a cost whose split or payments no longer add up', () => {
+    expect(balances(parties, [expense({ split: { mode: 'exact', parts: { me: 1 } } })], [])).toEqual({ me: 0, rm: 0, biz: 0 });
+    expect(balances(parties, [expense({ paidBy: { me: 1 } })], [])).toEqual({ me: 0, rm: 0, biz: 0 });
+  });
+
+  it('settles with the fewest payments', () => {
+    const net = { a: 3000, b: -1000, c: -2000 };
+    expect(settleUp(net)).toEqual([
+      { from: 'c', to: 'a', cents: 2000 },
+      { from: 'b', to: 'a', cents: 1000 },
+    ]);
+    expect(settleUp({ a: 0, b: 0 })).toEqual([]);
+  });
+});
+
+describe('loans to a business', () => {
+  const loans = [
+    expense({ id: 'l1', cents: 120000, paidBy: { me: 120000 }, split: equalSplit(['biz']) }),
+    expense({ id: 'l2', cents: 80000, paidBy: { rm: 80000 }, split: equalSplit(['biz']) }),
+  ];
+
+  it('owes each founder what they paid for it, pair by pair', () => {
+    expect(pairwiseDebts(loans, [])).toEqual([
+      { from: 'biz', to: 'me', cents: 120000 },
+      { from: 'biz', to: 'rm', cents: 80000 },
+    ]);
+  });
+
+  it('takes a repayment off its lender only', () => {
+    expect(pairwiseDebts(loans, [settlement({ from: 'biz', to: 'rm', cents: 30000 })])).toEqual([
+      { from: 'biz', to: 'me', cents: 120000 },
+      { from: 'biz', to: 'rm', cents: 50000 },
+    ]);
+  });
+
+  it('nets two people’s costs against each other', () => {
+    const both = [expense(), expense({ id: 'e2', cents: 10000, paidBy: { rm: 10000 } })];
+    expect(pairwiseDebts(both, [])).toEqual([{ from: 'rm', to: 'me', cents: 95000 }]);
+  });
+
+  it('shares what it can pay back in proportion to each loan, never more than owed', () => {
+    const owed = pairwiseDebts(loans, []);
+    expect(repaymentPlan(50000, owed)).toEqual([
+      { from: 'biz', to: 'me', cents: 30000 },
+      { from: 'biz', to: 'rm', cents: 20000 },
+    ]);
+    expect(repaymentPlan(999999, owed)).toEqual(owed);
+    expect(repaymentPlan(0, owed)).toEqual([]);
+  });
+});
+
+describe('bills', () => {
+  const bill: Bill = { id: 'rent', name: 'Rent', cents: 200000, day: 31, payer: 'me', split: null, category: 'Rent', from: '2026-09', until: null, createdBy: 'u1', createdAt: 1 };
+  const group: Pick<Group, 'defaultSplit'> = { defaultSplit: equalSplit(['me', 'rm']) };
+
+  it('falls on a short month’s last day', () => {
+    expect(billDate(bill, '2026-11')).toBe('2026-11-30');
+    expect(billDate(bill, '2027-02')).toBe('2027-02-28');
+  });
+
+  it('is due, late or paid, and says what’s left', () => {
+    const internet: Bill = { ...bill, id: 'net', name: 'Internet', cents: 8000, day: 5 };
+    const due = billsFor('2026-11', [bill, internet], [], '2026-11-10');
+    expect(due.map((s) => [s.bill.id, s.state])).toEqual([
+      ['net', 'late'],
+      ['rent', 'due'],
+    ]);
+    expect(leftToPay(due)).toBe(208000);
+    const paid = billsFor('2026-11', [bill, internet], [billExpense(internet, '2026-11', group, 'u1', 5)], '2026-11-10');
+    expect(paid[0].state).toBe('paid');
+    expect(leftToPay(paid)).toBe(200000);
+  });
+
+  it('only comes in its months', () => {
+    expect(billsFor('2026-08', [bill], [], '2026-08-01')).toEqual([]);
+    expect(billsFor('2027-01', [{ ...bill, until: '2026-12' }], [], '2027-01-01')).toEqual([]);
+  });
+
+  it('becomes a cost with its payer and the group’s split, one per month', () => {
+    const e = billExpense(bill, '2026-11', group, 'u2', 9, 210000);
+    expect(e).toEqual(expect.objectContaining({ id: 'bill-rent-2026-11', cents: 210000, paidBy: { me: 210000 }, split: group.defaultSplit, billMonth: '2026-11', createdBy: 'u2' }));
+    expect(isValidExpense(e)).toBe(true);
+  });
+});
+
+describe('who the user is', () => {
+  it('finds their party and the businesses they act for', () => {
+    expect(myParty({ parties }, 'u1')).toBe('me');
+    expect(myParty({ parties }, 'u9')).toBeNull();
+    expect(partiesActedFor({ parties }, 'u1')).toEqual(['me', 'biz']);
+  });
+});
+
+describe('validation', () => {
+  const group: Omit<Group, 'id'> = { name: 'House', createdBy: 'u1', createdAt: 1, memberUids: ['u1'], parties, defaultSplit: equalSplit(['me', 'rm']) };
+
+  it('accepts what the app writes', () => {
+    expect(isValidGroup(group)).toBe(true);
+    expect(isValidExpense(expense())).toBe(true);
+    expect(isValidSettlement(settlement())).toBe(true);
+  });
+
+  it('refuses a split naming someone not in the group, or payments that don’t add up', () => {
+    expect(isValidGroup({ ...group, defaultSplit: equalSplit(['ghost']) })).toBe(false);
+    expect(isValidExpense(expense({ paidBy: { me: 100 } }))).toBe(false);
+    expect(isValidSettlement(settlement({ from: 'me', to: 'me' }))).toBe(false);
+    expect(isValidBill({ name: 'Rent', cents: 1, day: 32, payer: 'me', split: null, category: '', from: '2026-01', until: null, createdBy: 'u1', createdAt: 1 })).toBe(false);
+  });
+
+  it('reads a join link’s parameters', () => {
+    expect(joinGroupParams('g1', 'a'.repeat(32))).toEqual({ groupId: 'g1', token: 'a'.repeat(32) });
+    expect(joinGroupParams('g1', 'short')).toBeNull();
+    expect(joinGroupParams(undefined, 'a'.repeat(32))).toBeNull();
+  });
+});

@@ -728,6 +728,140 @@ service cloud.firestore {
       }
     }
 
+    // ---- Shared groups (src/lib/groups.ts; README, "Shared groups") ----
+    // A group, groups/{g}, is open to the app users in its memberUids, and every one of them may add to it and change
+    // what's in it: a household or a few founders, who all keep its books. Nobody is added here: only the joinGroup
+    // function puts someone in memberUids, from a join link. A member may take themselves out; its maker may take out
+    // anyone but themselves, and delete it. The documents' shapes are checked, not who's named in them: what a member
+    // writes into their own group only shows to that group.
+    function groupData(g) {
+      return get(/databases/$(database)/documents/groups/$(g)).data;
+    }
+    function inGroup(g) {
+      return request.auth != null && request.auth.uid in groupData(g).memberUids;
+    }
+
+    // How a cost is split (SplitRule): a mode, and a part for each of at most 12 parties (MAX_PARTIES).
+    function isGroupSplit(v) {
+      return v is map && v.keys().hasAll(['mode', 'parts']) && v.keys().hasOnly(['mode', 'parts'])
+        && v.mode in ['equal', 'percent', 'shares', 'exact']
+        && v.parts is map && v.parts.size() >= 1 && v.parts.size() <= 12;
+    }
+
+    function isValidGroupDoc(d) {
+      return d.keys().hasAll(['name', 'createdBy', 'createdAt', 'memberUids', 'parties', 'defaultSplit'])
+        && d.keys().hasOnly(['name', 'createdBy', 'createdAt', 'memberUids', 'parties', 'defaultSplit', 'archived'])
+        && isName(d.name) && d.name.size() >= 1
+        && d.createdBy is string
+        && d.createdAt is int
+        && d.memberUids is list && d.memberUids.size() >= 1 && d.memberUids.size() <= 12
+        && d.parties is map && d.parties.size() >= 1 && d.parties.size() <= 12
+        && isGroupSplit(d.defaultSplit)
+        && d.get('archived', false) is bool;
+    }
+
+    // A change to who's in it: nobody added (only joinGroup adds), its maker never taken out, and only themselves
+    // unless it's its maker taking someone out.
+    function groupMembersChangeOk() {
+      let before = resource.data.memberUids.toSet();
+      let after = request.resource.data.memberUids.toSet();
+      let gone = before.difference(after);
+      return after.difference(before).size() == 0
+        && !(resource.data.createdBy in gone)
+        && (gone == [request.auth.uid].toSet() || resource.data.createdBy == request.auth.uid);
+    }
+
+    // Who wrote a document and when: written by the app, not checked against the caller (Undo puts back one another
+    // member wrote, as they wrote it).
+    function isGroupStamp(d) {
+      return d.createdBy is string && d.createdBy.size() <= 128 && d.createdAt is int
+        && (d.get('updatedBy', null) == null || (d.updatedBy is string && d.updatedBy.size() <= 128))
+        && (d.get('updatedAt', null) == null || d.updatedAt is int);
+    }
+
+    function isGroupCents(v) {
+      return v is int && v > 0 && v < 100000000;
+    }
+
+    function isValidGroupExpense(d) {
+      return d.keys().hasAll(['date', 'cents', 'description', 'category', 'paidBy', 'split', 'createdBy', 'createdAt'])
+        && d.keys().hasOnly(['date', 'cents', 'description', 'category', 'paidBy', 'split', 'billId', 'billMonth', 'createdBy', 'createdAt', 'updatedBy', 'updatedAt'])
+        && isDate(d.date)
+        && isGroupCents(d.cents)
+        && d.description is string && d.description.size() <= 500
+        && d.category is string && d.category.size() <= 60
+        && d.paidBy is map && d.paidBy.size() >= 1 && d.paidBy.size() <= 12
+        && isGroupSplit(d.split)
+        && isIdOrNull(d.get('billId', null))
+        && (d.get('billMonth', null) == null || (d.billMonth is string && d.billMonth.matches('^[0-9]{4}-[0-9]{2}$')))
+        && isGroupStamp(d);
+    }
+
+    function isValidGroupSettlement(d) {
+      return d.keys().hasAll(['date', 'cents', 'from', 'to', 'note', 'createdBy', 'createdAt'])
+        && d.keys().hasOnly(['date', 'cents', 'from', 'to', 'note', 'createdBy', 'createdAt', 'updatedBy', 'updatedAt'])
+        && isDate(d.date)
+        && isGroupCents(d.cents)
+        && d.from is string && d.from.size() >= 1 && d.from.size() <= 40
+        && d.to is string && d.to.size() >= 1 && d.to.size() <= 40
+        && d.from != d.to
+        && d.note is string && d.note.size() <= 500
+        && isGroupStamp(d);
+    }
+
+    function isValidGroupBill(d) {
+      return d.keys().hasAll(['name', 'cents', 'day', 'payer', 'split', 'category', 'from', 'until', 'createdBy', 'createdAt'])
+        && d.keys().hasOnly(['name', 'cents', 'day', 'payer', 'split', 'category', 'from', 'until', 'createdBy', 'createdAt'])
+        && isName(d.name) && d.name.size() >= 1
+        && isGroupCents(d.cents)
+        && d.day is int && d.day >= 1 && d.day <= 31
+        && d.payer is string && d.payer.size() >= 1 && d.payer.size() <= 40
+        && (d.split == null || isGroupSplit(d.split))
+        && d.category is string && d.category.size() <= 60
+        && d.from is string && d.from.matches('^[0-9]{4}-[0-9]{2}$')
+        && (d.until == null || (d.until is string && d.until.matches('^[0-9]{4}-[0-9]{2}$') && d.until >= d.from))
+        && isGroupStamp(d);
+    }
+
+    match /groups/{g} {
+      // A member reads it; listing needs the query to ask only for theirs (where memberUids array-contains uid).
+      allow get, list: if request.auth != null && request.auth.uid in resource.data.memberUids;
+      allow create: if request.auth != null
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.memberUids == [request.auth.uid]
+        && isValidGroupDoc(request.resource.data);
+      allow update: if request.auth != null && request.auth.uid in resource.data.memberUids
+        && changedKeys().hasOnly(['name', 'parties', 'defaultSplit', 'archived', 'memberUids'])
+        && isValidGroupDoc(request.resource.data)
+        && (!('memberUids' in changedKeys()) || groupMembersChangeOk());
+      allow delete: if request.auth != null && resource.data.createdBy == request.auth.uid;
+
+      match /expenses/{e} {
+        allow read, delete: if inGroup(g);
+        allow create, update: if inGroup(g) && isValidGroupExpense(request.resource.data);
+      }
+
+      match /settlements/{s} {
+        allow read, delete: if inGroup(g);
+        allow create, update: if inGroup(g) && isValidGroupSettlement(request.resource.data);
+      }
+
+      match /bills/{b} {
+        allow read, delete: if inGroup(g);
+        allow create, update: if inGroup(g) && isValidGroupBill(request.resource.data);
+      }
+
+      // Join links: the createGroupLink function writes them, with a secret token as the ID, and joinGroup uses one
+      // up. Whoever has the token may read it (the join screen shows what it's for); a member lists them, withdraws
+      // one still open, and deletes them with the group.
+      match /joinLinks/{t} {
+        allow get: if request.auth != null;
+        allow list, delete: if inGroup(g);
+        allow update: if inGroup(g) && resource.data.status == 'open'
+          && changedKeys().hasOnly(['status']) && request.resource.data.status == 'revoked';
+      }
+    }
+
     // An invitation is readable by the person it's for: signed in with the address it was sent to, confirmed
     // (email_verified), so a stranger's sign-up with someone else's address sees nothing. Invitations store the
     // address lowercased; the token's is compared lowercased too. For the "Invitations for you" list (a

@@ -48,6 +48,8 @@ export {
   setMemberRole,
   transferOwnership,
 } from './sharing';
+// Shared groups (README, "Shared groups"): a link to invite someone to one, and joining through it.
+export { createGroupLink, joinGroup } from './group-calls';
 // Mirrors (README, "Mirrors"): a business's read-only copy of a personal-card business expense.
 export { mirrorAccountChange, mirrorPersonalTransaction, syncMirrors } from './mirror-sync';
 

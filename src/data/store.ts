@@ -4,6 +4,7 @@ import type { NewReceiptLogEntry, ReceiptLogEntry } from '@/lib/receipt-log';
 import type { ReceiptResult, SavedReceipt } from '@/lib/receipts';
 import type { Account, BusinessDoc, Category, CreditNote, DateRange, ImportBatch, Invite, Invoice, InvoicePayment, NewImportBatch, NewTransaction, Profile, Role, Rule, RuleSide, Transaction } from '@/lib/types';
 
+import type { GroupStore } from './group-store';
 import type { CrossSpaceWrites, PersonalStore, SpaceStore } from './space-store';
 
 export type Unsubscribe = () => void;
@@ -299,4 +300,6 @@ export interface FinanceRoot {
   /** Transaction writes across spaces in one batch: the two sides of a transfer between them. */
   across: CrossSpaceWrites;
   sharing: SharingStore;
+  /** Shared groups (lib/groups.ts): costs split with other people and businesses. */
+  groups: GroupStore;
 }

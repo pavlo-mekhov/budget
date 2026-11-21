@@ -1,0 +1,82 @@
+/**
+ * Shared groups (src/lib/groups.ts): the checks behind a join link and someone joining through it. Pure, so the root
+ * Jest tests them (functions/src/__tests__); group-calls.ts reads the documents and applies them.
+ */
+
+import { APP_URL } from './members';
+
+/** How long a join link can be used (JOIN_LINK_DAYS in src/lib/groups.ts). */
+export const LINK_DAYS = 14;
+export const LINK_MS = LINK_DAYS * 24 * 60 * 60 * 1000;
+/** People and businesses in a group, and app users in it (MAX_PARTIES in src/lib/groups.ts). */
+export const MAX_GROUP_MEMBERS = 12;
+/** Links waiting at once in one group. */
+export const MAX_OPEN_LINKS = 20;
+
+const PARTY_ID = /^[A-Za-z0-9_-]{1,40}$/;
+export const isPartyId = (v: unknown): v is string => typeof v === 'string' && PARTY_ID.test(v);
+
+/** Where a link opens: the app's join screen, with the group and the token. */
+export function groupJoinUrl(groupId: string, token: string): string {
+  return `${APP_URL}/join-group?g=${encodeURIComponent(groupId)}&t=${encodeURIComponent(token)}`;
+}
+
+interface StoredParty {
+  name?: unknown;
+  kind?: unknown;
+  uid?: unknown;
+}
+
+export interface StoredGroup {
+  name?: unknown;
+  memberUids?: unknown;
+  parties?: unknown;
+}
+
+export interface StoredLink {
+  partyId?: unknown;
+  status?: unknown;
+  expiresAt?: unknown;
+  usedBy?: unknown;
+}
+
+const partiesOf = (group: StoredGroup | undefined): Record<string, StoredParty> =>
+  group?.parties && typeof group.parties === 'object' ? (group.parties as Record<string, StoredParty>) : {};
+const membersOf = (group: StoredGroup | undefined): string[] => (Array.isArray(group?.memberUids) ? (group!.memberUids as unknown[]).filter((u): u is string => typeof u === 'string') : []);
+
+type Problem = { problem: string; code: 'not-found' | 'failed-precondition' | 'permission-denied' | 'resource-exhausted' };
+
+/**
+ * Why `uid` can't make a link for `partyId`, as a sentence; null when they can: a member, for a person in the group
+ * not in the app yet.
+ */
+export function linkProblem(group: StoredGroup | undefined, uid: string, partyId: string): Problem | null {
+  if (!group) return { problem: 'That group isn’t there any more.', code: 'not-found' };
+  if (!membersOf(group).includes(uid)) return { problem: 'Only someone in the group can invite people to it.', code: 'permission-denied' };
+  const party = partiesOf(group)[partyId];
+  if (!party) return { problem: 'That person isn’t in the group any more.', code: 'not-found' };
+  if (party.kind !== 'person') return { problem: 'A business can’t join: whoever acts for it is in the group as themselves.', code: 'failed-precondition' };
+  if (typeof party.uid === 'string' && party.uid) return { problem: `${String(party.name ?? 'They')} already joined.`, code: 'failed-precondition' };
+  return null;
+}
+
+/**
+ * Why `uid` can't join through this link, as a sentence; or `again` when they already have (a second tap, a retry),
+ * which answers the same. A link lets one person in, as the person it was made for, once.
+ */
+export function joinProblem(link: StoredLink | undefined, group: StoredGroup | undefined, uid: string, now: number): Problem | { again: boolean; partyId: string } {
+  if (!link || !isPartyId(link.partyId)) return { problem: 'That link isn’t there any more. Ask for a new one.', code: 'not-found' };
+  const partyId = link.partyId;
+  const party = partiesOf(group)[partyId];
+  if (link.status === 'used' && link.usedBy === uid && party?.uid === uid && membersOf(group).includes(uid)) return { again: true, partyId };
+  if (link.status !== 'open') return { problem: 'That link was withdrawn or already used. Ask for a new one.', code: 'failed-precondition' };
+  if (typeof link.expiresAt !== 'number' || link.expiresAt <= now) return { problem: 'That link has expired. Ask for a new one.', code: 'failed-precondition' };
+  if (!group) return { problem: 'That group isn’t there any more.', code: 'not-found' };
+  if (!party || party.kind !== 'person') return { problem: 'The person this link was for isn’t in the group any more. Ask for a new one.', code: 'failed-precondition' };
+  if (typeof party.uid === 'string' && party.uid && party.uid !== uid) return { problem: `Someone has already joined as ${String(party.name ?? 'them')}. Ask for a new link.`, code: 'failed-precondition' };
+  const already = Object.entries(partiesOf(group)).find(([id, p]) => id !== partyId && p.uid === uid);
+  if (already) return { problem: `You’re already in this group as ${String(already[1].name ?? 'someone else')}.`, code: 'failed-precondition' };
+  const members = membersOf(group);
+  if (!members.includes(uid) && members.length >= MAX_GROUP_MEMBERS) return { problem: `A group can have up to ${MAX_GROUP_MEMBERS} people in the app.`, code: 'resource-exhausted' };
+  return { again: false, partyId };
+}
