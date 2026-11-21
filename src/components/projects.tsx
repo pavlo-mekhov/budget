@@ -78,7 +78,8 @@ export function AssignmentFields({ value, onChange }: { value: Assignment; onCha
   };
   return (
     <View style={{ gap: Spacing.three }}>
-      {businesses.length ? <ChipGroup label="Business" options={options} value={value.businessId ?? ''} onChange={pickBusiness} /> : null}
+      {/* Shown for a removed business too, even with none left: "No business" is the way off it. */}
+      {businesses.length || value.businessId ? <ChipGroup label="Business" options={options} value={value.businessId ?? ''} onChange={pickBusiness} /> : null}
       <View style={{ gap: 6 }}>
         <ThemedText type="smallBold">Category</ThemedText>
         <CategoryPicker

@@ -13,7 +13,7 @@ import { archiveProject, clockIn, clockOut, deleteProject } from '@/data/project
 import { useNow, useProjects } from '@/data/projects';
 import { useTheme } from '@/hooks/use-theme';
 import { businessOf } from '@/lib/business';
-import { formatDay, monthKey, todayISO } from '@/lib/dates';
+import { formatDay, monthKey, monthRange, todayISO } from '@/lib/dates';
 import { rowCurrency } from '@/lib/mirrors';
 import { formatMoney } from '@/lib/money';
 import {
@@ -41,9 +41,10 @@ import type { Currency, Transaction } from '@/lib/types';
 
 type PeriodKey = 'month' | 'year' | 'all';
 
+/** The whole month or year, not up to today: a cost or time dated later this month still counts in it. */
 function periodOf(key: PeriodKey, today: string): Period {
-  if (key === 'month') return { from: `${monthKey(today)}-01`, to: today };
-  if (key === 'year') return { from: `${today.slice(0, 4)}-01-01`, to: today };
+  if (key === 'month') return monthRange(monthKey(today));
+  if (key === 'year') return { from: `${today.slice(0, 4)}-01-01`, to: `${today.slice(0, 4)}-12-31` };
   return ALL_TIME;
 }
 
