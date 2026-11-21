@@ -96,7 +96,10 @@ export interface YearEndInput {
   payments?: InvoicePayment[];
   /** The credit notes on them: off revenue and GST/HST collected on their own dates. */
   creditNotes?: CreditNote[];
-  /** The receipt log (Receipts screen): paper receipts tallied by year and category, with no bank row behind them. */
+  /**
+   * The receipt log (Receipts screen): paper receipts tallied by year and category, with no bank row behind them. Only
+   * in a pack of the log owner's own businesses (all of them), as no one else can read it.
+   */
   receiptLog?: { entries: ReceiptLogEntry[]; categories: ReceiptLogCategory[] };
   /** Rows the user said are expenses, not capital (Profile.dismissedCapitalChecks): not asked about again. */
   dismissedCapitalChecks?: string[];
@@ -545,9 +548,12 @@ function transactionsSection(b: Built): Field[][] {
 function receiptLogSection(b: Built): Field[][] {
   const log = b.input.receiptLog;
   const year = Number(b.input.year);
-  // The pack's businesses' receipts and those not assigned yet (there for any of them); one for another business isn't theirs.
+  // The log is its owner's, given only to the pack of their own businesses. A receipt for none of them (one deleted,
+  // handed on, or shared with them) is in no other pack, so it counts here as not assigned rather than being lost.
   const packIds = b.input.businesses.map((x) => x.id);
-  const entries = (log?.entries ?? []).filter((e) => e.year === year && (!e.businessId || packIds.includes(e.businessId)));
+  const entries = (log?.entries ?? [])
+    .filter((e) => e.year === year)
+    .map((e) => (!e.businessId || packIds.includes(e.businessId) ? e : { ...e, businessId: null }));
   if (!log || entries.length === 0) return [];
   const labelOf = categoryLabeler(log.categories);
   const { total } = summarize(entries, log.categories.map((c) => c.id));
@@ -561,7 +567,7 @@ function receiptLogSection(b: Built): Field[][] {
     const nameOf = businessLabeler(b.input.businesses);
     rows.push(['For', 'Receipts', 'Total']);
     for (const t of byBusiness(entries, packIds)) rows.push([nameOf(t.id), t.count, money(t.cents)]);
-    rows.push(['“Not assigned”: logged without a business, so free for whichever one needs it.']);
+    rows.push(['“Not assigned”: logged without a business, or for one that isn’t yours now, so free for whichever one needs it.']);
   }
   rows.push(['Logged on the Receipts screen, by year and category only, with no bank row behind them. Not added to the T2125 above: one paid by a card whose statement is imported is already counted there.']);
   return rows;

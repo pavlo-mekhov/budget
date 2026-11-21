@@ -63,20 +63,23 @@ interface Notice {
 }
 
 /**
- * The businesses a receipt can be for (every one the user can open), its picker's options with "Not assigned" first,
- * and their names. `keep`: a business an entry being edited has that's gone, kept as an option so it isn't lost.
+ * The businesses a receipt can be for, its picker's options with "Not assigned" first, and the names of every one the
+ * user can open (`named`). Only those the user owns: the log is theirs (only they can read it), so only their own
+ * year-end pack has it, and a receipt for a business shared with them would be in no one's. `keep`: a business an
+ * entry being edited has that isn't one of those (gone, or shared), kept as an option so it isn't lost.
  */
 function useReceiptBusinesses() {
   const { businesses } = useFinance();
   return useMemo(() => {
-    const list = businesses.map((b) => ({ id: b.id, name: b.name }));
-    const labelOf = businessLabeler(list);
+    const list = businesses.filter((b) => b.role === 'owner').map((b) => ({ id: b.id, name: b.name }));
+    const named = businesses.map((b) => ({ id: b.id, name: b.name }));
+    const labelOf = businessLabeler(named);
     const options = (keep?: string) => [
       { value: UNASSIGNED, label: 'Not assigned' },
       ...list.map((b) => ({ value: b.id, label: b.name })),
       ...(keep && keep !== UNASSIGNED && !list.some((b) => b.id === keep) ? [{ value: keep, label: labelOf(keep) }] : []),
     ];
-    return { list, labelOf, options, ids: list.map((b) => b.id) };
+    return { list, named, labelOf, options, ids: list.map((b) => b.id) };
   }, [businesses]);
 }
 
@@ -156,7 +159,7 @@ export function LogPanel({
     setAmount(parked?.amount ?? '');
     setParked(null);
   }
-  // The business picked was deleted, or is no longer shared with the user: new receipts go back to not assigned.
+  // The business picked was deleted, or is no longer the user's: new receipts go back to not assigned.
   if (!editingId && businessId !== UNASSIGNED && !biz.ids.includes(businessId)) setBusinessId(UNASSIGNED);
 
   const say = (text: string, tone: Notice['tone'] = 'ok', undo?: ReceiptLogEntry) => setNotice((n) => ({ text, tone, seq: (n?.seq ?? 0) + 1, undo }));
@@ -536,7 +539,7 @@ export function SummaryPanel({ entries, categories }: { entries: ReceiptLogEntry
   const allYears = useMemo(() => yearsOf(entries), [entries]);
   const columns = useMemo(() => categoryColumns(entries, categories), [entries, categories]);
   const picked = columns.filter((id) => !hidden.includes(id));
-  // Every business an entry is for, the ones the user can open first, so a removed one can still be picked.
+  // Every business an entry is for, the user's own first, so a removed or shared one can still be picked.
   const businessColumns = useMemo(() => byBusiness(entries, biz.ids).map((t) => t.id), [entries, biz.ids]);
   const showBusinesses = biz.list.length > 0 || businessColumns.some((id) => id !== UNASSIGNED);
   const filtered = useMemo(
@@ -580,7 +583,7 @@ export function SummaryPanel({ entries, categories }: { entries: ReceiptLogEntry
     try {
       // Only the categories picked, so the summary has no empty columns for the ones filtered out.
       const shownCategories = categories.filter((c) => !hidden.includes(c.id));
-      await saveCsv(receiptLogFileName(years), receiptLogCsv(filtered, shownCategories, biz.list));
+      await saveCsv(receiptLogFileName(years), receiptLogCsv(filtered, shownCategories, biz.named));
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Couldn’t make the file.');
     }
