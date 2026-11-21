@@ -127,6 +127,29 @@ describe('what’s in it', () => {
     await assertSucceeds(updateDoc(doc(db(MAKER), `groups/${G}/expenses/e1`), new FieldPath('bankLinks', MAKER), deleteField()));
   });
 
+  it('lets only a member add or change their own bank link, and anyone in it take one away', async () => {
+    const link = { txId: 't1', before: { categoryId: 'housing', businessId: null, noOtherSide: false } };
+    const evil = { txId: 't9', before: { categoryId: 'x', businessId: null, noOtherSide: true } };
+    const e1 = doc(db(ROOMIE), `groups/${G}/expenses/e1`);
+    await env.withSecurityRulesDisabled((ctx) => setDoc(doc(ctx.firestore() as unknown as Firestore, `groups/${G}/expenses/e1`), { ...expense, bankLinks: { [MAKER]: link } }));
+    // Another member's link: not changed, nor added, on a cost or a payment, new or not.
+    await assertFails(updateDoc(e1, new FieldPath('bankLinks', MAKER), evil));
+    await assertFails(setDoc(e1, { ...expense, bankLinks: { [MAKER]: evil, [ROOMIE]: link } }));
+    await assertFails(setDoc(doc(db(ROOMIE), `groups/${G}/expenses/e2`), { ...expense, bankLinks: { [MAKER]: evil } }));
+    await assertFails(setDoc(doc(db(ROOMIE), `groups/${G}/settlements/s1`), { ...settlement, bankLinks: { [MAKER]: evil } }));
+    // Their own: added and changed, kept to a link's shape; another's left as it is.
+    await assertSucceeds(updateDoc(e1, new FieldPath('bankLinks', ROOMIE), link));
+    await assertSucceeds(updateDoc(e1, new FieldPath('bankLinks', ROOMIE), { ...link, txId: 't2' }));
+    await assertFails(updateDoc(e1, new FieldPath('bankLinks', ROOMIE), { txId: 't2' }));
+    await assertFails(updateDoc(e1, new FieldPath('bankLinks', ROOMIE), { ...link, extra: 1 }));
+    await assertSucceeds(setDoc(e1, { ...expense, description: 'Rent, Nov', bankLinks: { [MAKER]: link, [ROOMIE]: link } }));
+    await assertSucceeds(setDoc(doc(db(ROOMIE), `groups/${G}/expenses/e3`), { ...expense, bankLinks: { [ROOMIE]: link } }));
+    await assertSucceeds(setDoc(doc(db(ROOMIE), `groups/${G}/settlements/s2`), { ...settlement, bankLinks: { [ROOMIE]: link } }));
+    // Anyone's taken away: removeMember, by the maker taking someone out.
+    await assertSucceeds(updateDoc(doc(db(MAKER), `groups/${G}/expenses/e1`), new FieldPath('bankLinks', ROOMIE), deleteField()));
+    await assertSucceeds(updateDoc(e1, new FieldPath('bankLinks', MAKER), deleteField()));
+  });
+
   it('refuses documents out of shape', async () => {
     await assertFails(setDoc(doc(db(ROOMIE), `groups/${G}/expenses/e2`), { ...expense, cents: 0 }));
     await assertFails(setDoc(doc(db(ROOMIE), `groups/${G}/expenses/e2`), { ...expense, date: 'today' }));

@@ -245,6 +245,14 @@ describe('moving out', () => {
     expect(sharesOf(billExpense(bill, '2026-11', moved, 'u1', 1).split, 240000)).toEqual({ me: 160000, rm: 80000 });
   });
 
+  it('prorates a bill split in exact amounts the same way, each amount weighted by the days', () => {
+    const bill: Bill = { id: 'rent', name: 'Rent', cents: 240000, day: 1, payer: 'me', split: { mode: 'exact', parts: { me: 140000, rm: 100000 } }, category: 'Rent', from: '2026-01', until: null, createdBy: 'u1', createdAt: 1 };
+    // November: $1,400 × 30 days to $1,000 × 15.
+    expect(billExpense(bill, '2026-11', moved, 'u1', 1).split).toEqual({ mode: 'exact', parts: { me: 176842, rm: 63158 } });
+    expect(billExpense(bill, '2026-12', moved, 'u1', 1).split).toEqual({ mode: 'exact', parts: { me: 240000 } });
+    expect(billExpense(bill, '2026-11', group, 'u1', 1).split).toBe(bill.split);
+  });
+
   it('leaves them out of new costs after they’ve gone, their part shared among the rest', () => {
     const gone: Group = { ...moved, parties: { ...moved.parties, rm: { ...moved.parties.rm, inactive: true } } };
     expect(splitOn(gone, '2026-11-20')).toEqual(equalSplit(['me']));

@@ -1,5 +1,6 @@
 import { businessOf } from './business';
 import { addDays, addMonths, daysBetween, daysInMonth, monthKey } from './dates';
+import { SHARED_OTHERS_ID } from './group-money';
 import { rowCurrency } from './mirrors';
 import { detectRecurring, type RecurringCharge } from './recurring';
 import { expandSplits, isSplit } from './splits';
@@ -140,14 +141,19 @@ export function ownedRows<T extends Transaction>(
     const byOwner = new Map<string | null, T[]>();
     for (const p of expandSplits([t])) {
       const category = p.categoryId ? categoriesById.get(p.categoryId) : undefined;
-      if (!category || !accept(category)) continue;
+      // Others' share of a shared cost the user paid (group-money.ts costFiling) is a transfer, but it left the
+      // account all the same, as a whole row of it does (noOtherSide, above): it stays with the user's own share, and
+      // the paybacks for it are money in.
+      const othersShare = p.categoryId === SHARED_OTHERS_ID && isSplit(t);
+      if (!othersShare && (!category || !accept(category))) continue;
       const owner = businessOf(p, accountsById, businesses);
       const list = byOwner.get(owner);
       if (list) list.push(p);
       else byOwner.set(owner, [p]);
     }
     for (const [owner, parts] of byOwner) {
-      const largest = parts.reduce((a, b) => (Math.abs(b.amountCents) > Math.abs(a.amountCents) ? b : a));
+      const own = parts.filter((p) => p.categoryId !== SHARED_OTHERS_ID);
+      const largest = (own.length ? own : parts).reduce((a, b) => (Math.abs(b.amountCents) > Math.abs(a.amountCents) ? b : a));
       result.push({ ...t, amountCents: parts.reduce((s, p) => s + p.amountCents, 0), categoryId: largest.categoryId, businessId: owner, splits: undefined });
     }
   }

@@ -807,6 +807,28 @@ service cloud.firestore {
       return d.get('bankLinks', null) == null || (d.bankLinks is map && d.bankLinks.size() <= 12);
     }
 
+    // A member's app puts their own rows back as their link says, so a link is its member's alone to add or change:
+    // another member may only take one away (removeMember, while taking them out). Checked on a write of a cost or a
+    // payment, against what's stored (nothing, for a new one).
+    function groupBankLinksChangeOk() {
+      let stored = resource == null ? null : resource.data.get('bankLinks', null);
+      let sent = request.resource.data.get('bankLinks', null);
+      let diff = (sent == null ? {} : sent).diff(stored == null ? {} : stored);
+      let mine = diff.addedKeys().union(diff.changedKeys());
+      return mine.hasOnly([request.auth.uid])
+        && (mine.size() == 0 || isOwnBankLink(sent[request.auth.uid]));
+    }
+    function isOwnBankLink(l) {
+      return l is map && l.keys().hasAll(['txId', 'before']) && l.keys().hasOnly(['txId', 'before'])
+        && l.txId is string && l.txId.size() >= 1 && l.txId.size() <= 128
+        && l.before is map
+        && l.before.keys().hasAll(['categoryId', 'businessId', 'noOtherSide'])
+        && l.before.keys().hasOnly(['categoryId', 'businessId', 'noOtherSide'])
+        && (l.before.categoryId == null || l.before.categoryId is string)
+        && (l.before.businessId == null || l.before.businessId is string)
+        && l.before.noOtherSide is bool;
+    }
+
     function isValidGroupSettlement(d) {
       return d.keys().hasAll(['date', 'cents', 'from', 'to', 'note', 'createdBy', 'createdAt'])
         && d.keys().hasOnly(['date', 'cents', 'from', 'to', 'note', 'bankLinks', 'createdBy', 'createdAt', 'updatedBy', 'updatedAt'])
@@ -849,12 +871,12 @@ service cloud.firestore {
 
       match /expenses/{e} {
         allow read, delete: if inGroup(g);
-        allow create, update: if inGroup(g) && isValidGroupExpense(request.resource.data);
+        allow create, update: if inGroup(g) && isValidGroupExpense(request.resource.data) && groupBankLinksChangeOk();
       }
 
       match /settlements/{s} {
         allow read, delete: if inGroup(g);
-        allow create, update: if inGroup(g) && isValidGroupSettlement(request.resource.data);
+        allow create, update: if inGroup(g) && isValidGroupSettlement(request.resource.data) && groupBankLinksChangeOk();
       }
 
       match /bills/{b} {

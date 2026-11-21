@@ -1,4 +1,5 @@
 import { missingBusinessCategories } from '../business';
+import { merchantKey } from '../categorize';
 import { defaultCategories } from '../defaults';
 import {
   everydaySpending,
@@ -11,6 +12,7 @@ import {
   transferAccountIds,
   type Forecast,
 } from '../forecast';
+import { SHARED_OTHERS_ID } from '../group-money';
 import { findRecurring, type RecurringItem } from '../subscriptions';
 import type { Account, Transaction } from '../types';
 
@@ -269,6 +271,24 @@ describe('forecast', () => {
       ['2026-11-16', 'TFSA', -50000],
     ]);
   });
+
+  it('counts a shared cost the user paid whole, as it leaves the account, and the paybacks for it as money in', () => {
+    // Rent paid from chequing and split with a roommate (costFiling), who pays their half back each month (paymentFiling).
+    const months = ['2026-06', '2026-07', '2026-08', '2026-09', '2026-10'];
+    const half = { amountCents: -100000 };
+    const rows = months.flatMap((m) => [
+      tx('chq', `${m}-01`, -200000, 'LANDLORD RENT PAP', 'housing', { splits: [{ ...half, categoryId: 'housing' }, { ...half, categoryId: SHARED_OTHERS_ID }] }),
+      tx('chq', `${m}-03`, 100000, 'E-TRANSFER FROM ALEX', SHARED_OTHERS_ID, { noOtherSide: true }),
+    ]);
+    const charges = findRecurring({ ...common(rows), direction: 'out' });
+    const income = findRecurring({ ...common(rows), direction: 'in' });
+    expect(charges.map((r) => [r.description, r.monthlyCents, r.categoryId])).toEqual([['LANDLORD RENT PAP', 200000, 'housing']]);
+    const f = run({ recurring: [...charges, ...income] });
+    expect(f.events.map((e) => [e.date, e.cents])).toEqual([
+      ['2026-11-01', -200000],
+      ['2026-11-03', 100000],
+    ]);
+  });
 });
 
 describe('everydaySpending', () => {
@@ -309,6 +329,20 @@ describe('everydaySpending', () => {
     const parts = [tx('visa', '2026-10-03', -1649, 'NETFLIX.COM', 'subscriptions'), tx('visa', '2026-10-20', -9000, 'LOBLAWS', 'groceries')];
     const loaded = [...parts, tx('visa', '2026-01-01', -100, 'OLD', 'dining')];
     expect(spend(parts, loaded, new Set(['NETFLIX COM']))?.perDayCents).toBe(100);
+  });
+
+  it('counts what the user covered of shared costs less what was paid back, but not a payback counted monthly', () => {
+    const parts = [
+      // A $180 Costco run split with a roommate: their half is on SHARED_OTHERS_ID, as its own part.
+      tx('visa', '2026-10-20', -9000, 'COSTCO', 'groceries', { id: 'c#0' }),
+      tx('visa', '2026-10-20', -9000, 'COSTCO', SHARED_OTHERS_ID, { id: 'c#1' }),
+      // Half of that paid back, and a payback that comes monthly (a deposit the forecast counts).
+      tx('visa', '2026-10-21', 4500, 'E-TRANSFER FROM ALEX', SHARED_OTHERS_ID, { noOtherSide: true }),
+      tx('visa', '2026-10-21', 100000, 'PAYMENT FROM SAM', SHARED_OTHERS_ID, { noOtherSide: true }),
+    ];
+    const loaded = [...parts, tx('visa', '2026-07-24', 0, 'FIRST', null)];
+    const result = everydaySpending({ parts, loaded, categories, accountIds: ids, recurringKeys: new Set(), depositKeys: new Set([merchantKey('PAYMENT FROM SAM')]), today });
+    expect(result?.perDayCents).toBe(Math.round((9000 + 9000 - 4500) / 90));
   });
 
   it('averages over less history when that’s all there is, and gives none under four weeks', () => {
@@ -359,5 +393,6 @@ describe('recurringKeysToSkip', () => {
       item('E', 'in', 1, '2026-11-01'),
     ];
     expect([...recurringKeysToSkip(items)]).toEqual(['A', 'B']);
+    expect([...recurringKeysToSkip(items, 'in')]).toEqual(['E']);
   });
 });

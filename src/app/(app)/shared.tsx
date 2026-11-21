@@ -276,13 +276,15 @@ function GroupDetail({ data, onBack }: { data: GroupData; onBack: () => void }) 
     });
     if (!ok) return;
     try {
-      // The rows first: leaving takes the links with it, and a link is what says how its row was filed before.
-      await putMineBack();
+      // Leaving first: if it fails, nothing has changed. Leaving takes the links with it, but `mine` has them from
+      // before, which say how each row was filed.
       await store.removeMember(group, uid);
-      onBack();
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Couldn’t leave. Check your connection and try again.');
+      return setError(e instanceof Error ? e.message : 'Couldn’t leave. Check your connection and try again.');
     }
+    // Rows not put back are left filed as shared and linked to nothing: "Still filed as shared" offers them.
+    await putMineBack().catch((e) => console.error('Putting the rows back failed', e));
+    onBack();
   }
 
   async function remove() {
@@ -300,11 +302,12 @@ function GroupDetail({ data, onBack }: { data: GroupData; onBack: () => void }) 
     if (!ok) return;
     try {
       await store.deleteGroup(group.id);
-      await putMineBack();
-      onBack();
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Couldn’t delete it. Check your connection and try again.');
+      return setError(e instanceof Error ? e.message : 'Couldn’t delete it. Check your connection and try again.');
     }
+    // As when leaving: it's gone either way, and a row not put back is offered under "Still filed as shared".
+    await putMineBack().catch((e) => console.error('Putting the rows back failed', e));
+    onBack();
   }
 
   async function removePerson(memberUid: string, partyName: string) {

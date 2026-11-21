@@ -420,7 +420,8 @@ export function proratedSplit(rule: SplitRule, cents: number, parties: Record<Pa
   const full = daysInMonth(month);
   const days = Object.fromEntries(ids.map((id) => [id, daysPresent(parties[id], month)]));
   if (ids.every((id) => days[id] === full)) return rule;
-  const base = sharesOf(rule, BASIS_POINTS * full);
+  // Exact amounts are weights as they are: they add up to the bill's usual amount, not to this.
+  const base = rule.mode === 'exact' ? rule.parts : sharesOf(rule, BASIS_POINTS * full);
   if (!base) return null;
   const weights = Object.fromEntries(ids.map((id) => [id, (base[id] ?? 0) * days[id]]));
   const parts = allocate(cents, weights);

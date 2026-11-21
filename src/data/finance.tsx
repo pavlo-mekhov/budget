@@ -743,7 +743,7 @@ export function usePlan(horizonDays: number, withEveryday: boolean) {
       : null;
     const included = forecastAccounts(accounts, savings?.id);
     const accountIds = new Set(included.map((a) => a.id));
-    const everyday = everydaySpending({ parts: household.parts, loaded: transactions, categories, accountIds, recurringKeys: recurringKeysToSkip(charges), today });
+    const everyday = everydaySpending({ parts: household.parts, loaded: transactions, categories, accountIds, recurringKeys: recurringKeysToSkip(charges), depositKeys: recurringKeysToSkip(income, 'in'), today });
     return {
       charges,
       income,
