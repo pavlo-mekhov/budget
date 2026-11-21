@@ -89,10 +89,15 @@ describe('typing time', () => {
   });
 
   it('an end at or before the start is the next day', () => {
-    const { start, end } = entryTimes('2026-11-20', parseClock('22:00')!, parseClock('1:30')!);
+    const { start, end } = entryTimes('2026-11-20', parseClock('22:00')!, parseClock('1:30')!)!;
     expect(localDate(start)).toBe('2026-11-20');
     expect(localDate(end)).toBe('2026-11-21');
     expect(end - start).toBe(3.5 * H);
+  });
+
+  it.each(['', '2026-11', '2026-11-2'])('has no times for the half-typed day %p, overnight included', (date) => {
+    expect(entryTimes(date, parseClock('22:00')!, parseClock('1:00')!)).toBeNull();
+    expect(entryTimes(date, parseClock('9:00')!, parseClock('17:00')!)).toBeNull();
   });
 
   it('formats hours and minutes, with seconds for a running clock', () => {

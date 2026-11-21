@@ -238,8 +238,12 @@ export function atLocal(date: string, minutes: number): number {
   return new Date(y, mo - 1, d, 0, minutes).getTime();
 }
 
-/** Start and end of an entry typed as a day and two times: an end at or before the start is the next day's. */
-export function entryTimes(date: string, startMinutes: number, endMinutes: number): { start: number; end: number } {
+/**
+ * Start and end of an entry typed as a day and two times: an end at or before the start is the next day's.
+ * Null while the day is half typed (not YYYY-MM-DD), so a form can call it on every render.
+ */
+export function entryTimes(date: string, startMinutes: number, endMinutes: number): { start: number; end: number } | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
   const start = atLocal(date, startMinutes);
   const end = atLocal(endMinutes <= startMinutes ? addDays(date, 1) : date, endMinutes);
   return { start, end };

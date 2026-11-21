@@ -17,6 +17,7 @@ import {
   MAX_PROJECT_NAME,
   MAX_PROJECT_TEXT,
   assignmentOf,
+  atLocal,
   bankMatches,
   entryMs,
   entryTimes,
@@ -224,7 +225,7 @@ function TimeEntryForm({ entry, project, onClose }: { entry: TimeEntry | null; p
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return setError('Pick a day.');
     if (start == null) return setError('Enter when it started, like 9:00 or 1:30pm.');
     if (end == null && !(running && !to.trim())) return setError('Enter when it ended, like 17:30.');
-    const startMs = times?.start ?? entryTimes(date, start, start).start;
+    const startMs = times?.start ?? atLocal(date, start);
     const endMs = times?.end ?? null;
     if (endMs == null && startMs > Date.now()) return setError('A running clock can’t start in the future.');
     try {
@@ -437,6 +438,11 @@ const BANK_SHOWN = 40;
  * first. A row tagged to another project says so, and moves here if picked.
  */
 export function BankRowsSheet({ visible, project, rows, onClose }: { visible: boolean; project: Project; rows: Transaction[] | null; onClose: () => void }) {
+  if (!visible) return null;
+  return <BankRowsForm project={project} rows={rows} onClose={onClose} />;
+}
+
+function BankRowsForm({ project, rows, onClose }: { project: Project; rows: Transaction[] | null; onClose: () => void }) {
   const { store, accountsById, roleOf } = useFinance();
   const { projects } = useProjects();
   const [query, setQuery] = useState('');
@@ -470,7 +476,6 @@ export function BankRowsSheet({ visible, project, rows, onClose }: { visible: bo
     }
   }
 
-  if (!visible) return null;
   return (
     <Sheet visible onClose={onClose} title={`Add from the bank`} footer={<Button label="Done" variant="primary" onPress={onClose} />}>
       <ThemedText type="small" themeColor="textSecondary">
