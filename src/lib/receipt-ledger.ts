@@ -1,0 +1,279 @@
+import type { ReceiptLogEntry } from './receipt-log';
+import { monthName, PAYMENT_LABELS, type Pairing, type ReceiptScan, type ScannedReceipt } from './receipt-scan';
+
+/**
+ * The receipt ledger: the receipt log with what was confirmed from each receipt's scan, filtered, totalled and
+ * exported for an accountant (CSV, and a printable page the browser saves as a PDF). The GST/HST here is what the
+ * receipts on file show. It isn't added to the GST/HST return: a receipt paid by a card whose statement is imported
+ * is already a bank row there, so adding these would count it twice.
+ */
+
+/** confirmed: a scan was confirmed onto it; needs_review: a scan is paired with it, waiting; no_receipt: neither. */
+export type LedgerStatus = 'confirmed' | 'needs_review' | 'no_receipt';
+export const STATUS_LABELS: Record<LedgerStatus, string> = { confirmed: 'Confirmed', needs_review: 'Needs review', no_receipt: 'No receipt' };
+
+export interface LedgerRow {
+  entry: ReceiptLogEntry;
+  status: LedgerStatus;
+  /** What was confirmed from its scan. */
+  receipt: ScannedReceipt | null;
+  /** Its confirmed scan, or the one paired with it waiting for review. */
+  scanId: string | null;
+}
+
+export function ledgerRows(entries: ReceiptLogEntry[], pairing: Pairing): LedgerRow[] {
+  const proposed = new Map<string, string>();
+  for (const [scanId, o] of pairing.pairs) proposed.set(o.entryId, scanId);
+  for (const [scanId, options] of pairing.unsure) for (const o of options) if (!proposed.has(o.entryId)) proposed.set(o.entryId, scanId);
+  return entries.map((entry) => {
+    if (entry.scanId && entry.receipt) return { entry, status: 'confirmed', receipt: entry.receipt, scanId: entry.scanId };
+    const scanId = proposed.get(entry.id) ?? null;
+    return { entry, status: scanId ? 'needs_review' : 'no_receipt', receipt: null, scanId };
+  });
+}
+
+export interface LedgerFilter {
+  year: number | null;
+  /** 1–12; an entry logged by year only matches no month. */
+  month: number | null;
+  categoryId: string | null;
+  /** A business's ID, '' for not assigned, null for any. */
+  businessId: string | null;
+  status: LedgerStatus | null;
+}
+
+export const ANY: LedgerFilter = { year: null, month: null, categoryId: null, businessId: null, status: null };
+
+export function filterLedger(rows: LedgerRow[], f: LedgerFilter): LedgerRow[] {
+  return rows.filter(
+    ({ entry, status }) =>
+      (f.year == null || entry.year === f.year) &&
+      (f.month == null || entry.month === f.month) &&
+      (f.categoryId == null || entry.categoryId === f.categoryId) &&
+      (f.businessId == null || (entry.businessId || '') === f.businessId) &&
+      (f.status == null || status === f.status)
+  );
+}
+
+/** Oldest first: by year, month (year-only entries first), the receipt's date (undated last), then as logged. */
+const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+export function sortLedger(rows: LedgerRow[]): LedgerRow[] {
+  return [...rows].sort(
+    (a, b) =>
+      a.entry.year - b.entry.year ||
+      (a.entry.month ?? 0) - (b.entry.month ?? 0) ||
+      cmp(a.receipt?.date ?? '~', b.receipt?.date ?? '~') ||
+      a.entry.createdAt - b.entry.createdAt
+  );
+}
+
+/** What a receipt's subtotal is: as printed, or else its total less tax and tip. */
+export function subtotalOf(r: ScannedReceipt): number | null {
+  if (r.subtotalCents != null) return r.subtotalCents;
+  if (r.totalCents == null) return null;
+  return r.totalCents - (r.taxCents ?? 0) - (r.otherTaxCents ?? 0) - (r.tipCents ?? 0);
+}
+
+export interface LedgerTotals {
+  count: number;
+  /** Every row's logged total (CAD). */
+  totalCents: number;
+  /** Confirmed receipts in CAD: what their scans show. */
+  receipts: { count: number; subtotalCents: number; taxCents: number; otherTaxCents: number; tipCents: number; totalCents: number };
+  /** Rows with no confirmed receipt: their logged totals, tax unknown. */
+  withoutReceipt: { count: number; totalCents: number };
+  /** Confirmed receipts in another currency, left out of the CAD totals. */
+  otherCurrency: number;
+}
+
+export function ledgerTotals(rows: LedgerRow[]): LedgerTotals {
+  const t: LedgerTotals = {
+    count: 0,
+    totalCents: 0,
+    receipts: { count: 0, subtotalCents: 0, taxCents: 0, otherTaxCents: 0, tipCents: 0, totalCents: 0 },
+    withoutReceipt: { count: 0, totalCents: 0 },
+    otherCurrency: 0,
+  };
+  for (const { entry, receipt } of rows) {
+    if (receipt && receipt.currency && receipt.currency !== 'CAD') {
+      t.otherCurrency++;
+      continue;
+    }
+    t.count++;
+    t.totalCents += entry.cents;
+    if (!receipt) {
+      t.withoutReceipt.count++;
+      t.withoutReceipt.totalCents += entry.cents;
+      continue;
+    }
+    t.receipts.count++;
+    t.receipts.subtotalCents += subtotalOf(receipt) ?? 0;
+    t.receipts.taxCents += receipt.taxCents ?? 0;
+    t.receipts.otherTaxCents += receipt.otherTaxCents ?? 0;
+    t.receipts.tipCents += receipt.tipCents ?? 0;
+    t.receipts.totalCents += receipt.totalCents ?? entry.cents;
+  }
+  return t;
+}
+
+export interface LedgerLabels {
+  category: (id: string) => string;
+  business: (id: string) => string;
+  /** A scan's file name, for the CSV's receipt column. */
+  fileName: (scanId: string) => string | null;
+}
+
+const csvCell = (v: string | number | null) => {
+  const s = v == null ? '' : String(v);
+  // Quote what CSV needs quoted, and stop a spreadsheet reading text as a formula.
+  const safe = typeof v === 'string' && /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+  return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+};
+const amount = (c: number | null | undefined) => (c == null ? '' : (c / 100).toFixed(2));
+export const periodOf = (e: Pick<ReceiptLogEntry, 'year' | 'month'>) => (e.month ? `${e.year}-${String(e.month).padStart(2, '0')}` : String(e.year));
+
+export const LEDGER_COLUMNS = [
+  'Date',
+  'Month',
+  'Category',
+  'Business',
+  'Vendor',
+  'Vendor address',
+  'Vendor GST/HST number',
+  'Description',
+  'Subtotal',
+  'GST/HST',
+  'Other tax',
+  'Tip',
+  'Total',
+  'Currency',
+  'Payment',
+  'Buyer name',
+  'Status',
+  'Note',
+  'Receipt file',
+  'Entry ID',
+];
+
+/**
+ * The ledger as CSV: one row per receipt with what CRA asks to see for an input tax credit (vendor, date, total; the
+ * vendor's GST/HST number from $100; the buyer's name, terms and a description from $500), then the totals.
+ */
+export function ledgerCsv(rows: LedgerRow[], labels: LedgerLabels): string {
+  const lines: (string | number | null)[][] = [LEDGER_COLUMNS];
+  for (const { entry, receipt: r, status, scanId } of sortLedger(rows)) {
+    const payment = r?.paymentMethod ? [PAYMENT_LABELS[r.paymentMethod], r.cardType, r.cardLast4 ? `…${r.cardLast4}` : null].filter(Boolean).join(' ') : '';
+    lines.push([
+      r?.date ?? '',
+      periodOf(entry),
+      labels.category(entry.categoryId),
+      entry.businessId ? labels.business(entry.businessId) : '',
+      r?.vendorName ?? '',
+      r?.vendorAddress ?? '',
+      r?.gstNumber ?? '',
+      r?.description ?? '',
+      amount(r ? subtotalOf(r) : null),
+      amount(r?.taxCents),
+      amount(r?.otherTaxCents),
+      amount(r?.tipCents),
+      amount(r?.totalCents ?? entry.cents),
+      r?.currency ?? 'CAD',
+      payment,
+      r?.recipientName ?? '',
+      STATUS_LABELS[status],
+      entry.note ?? '',
+      status === 'confirmed' && scanId ? (labels.fileName(scanId) ?? '') : '',
+      entry.id,
+    ]);
+  }
+  const t = ledgerTotals(rows);
+  lines.push([]);
+  lines.push(['Totals (CAD)', '', '', '', '', '', '', `${t.receipts.count} receipts on file`, amount(t.receipts.subtotalCents), amount(t.receipts.taxCents), amount(t.receipts.otherTaxCents), amount(t.receipts.tipCents), amount(t.receipts.totalCents)]);
+  if (t.withoutReceipt.count) lines.push(['No receipt on file', '', '', '', '', '', '', `${t.withoutReceipt.count} logged`, '', '', '', '', amount(t.withoutReceipt.totalCents)]);
+  if (t.otherCurrency) lines.push([`${t.otherCurrency} receipts in another currency are listed above but not in these totals.`]);
+  return lines.map((l) => l.map(csvCell).join(',')).join('\r\n') + '\r\n';
+}
+
+const html = (s: string | number | null | undefined) =>
+  String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+const money = (c: number | null | undefined) => (c == null ? '' : `$${(c / 100).toLocaleString('en-CA', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
+
+/** What the filter shows, in words: "March 2026 · Gas · Confirmed". */
+export function filterTitle(f: LedgerFilter, labels: Pick<LedgerLabels, 'category' | 'business'>): string {
+  const parts = [f.month && f.year ? `${monthName(f.month)} ${f.year}` : f.year ? String(f.year) : f.month ? monthName(f.month) : 'All receipts'];
+  if (f.categoryId) parts.push(labels.category(f.categoryId));
+  if (f.businessId != null) parts.push(f.businessId ? labels.business(f.businessId) : 'Not assigned');
+  if (f.status) parts.push(STATUS_LABELS[f.status]);
+  return parts.join(' · ');
+}
+
+/**
+ * The ledger as a page to print or save as a PDF: the table and its totals, then each confirmed receipt's image on a
+ * page of its own (`images`: scan ID → a link to its file; PDFs are listed by name, as a page can't show them).
+ */
+export function ledgerHtml(rows: LedgerRow[], title: string, labels: LedgerLabels, images: Map<string, { url: string; pdf: boolean }>, printedOn: string): string {
+  const sorted = sortLedger(rows);
+  const t = ledgerTotals(rows);
+  const body = sorted
+    .map(({ entry, receipt: r, status }) => {
+      const cells = [
+        r?.date ?? periodOf(entry),
+        `${html(r?.vendorName ?? '')}${r?.vendorName ? '<br>' : ''}<span class="muted">${html(labels.category(entry.categoryId))}${entry.businessId ? ` · ${html(labels.business(entry.businessId))}` : ''}${entry.note ? ` · ${html(entry.note)}` : ''}</span>`,
+        html(r?.gstNumber ?? ''),
+        `<span class="num">${money(r ? subtotalOf(r) : null)}</span>`,
+        `<span class="num">${money(r?.taxCents)}</span>`,
+        `<span class="num">${money(r?.totalCents ?? entry.cents)}</span>${r?.currency && r.currency !== 'CAD' ? ` ${html(r.currency)}` : ''}`,
+        html(STATUS_LABELS[status]),
+      ];
+      return `<tr>${cells.map((c, i) => `<td${i >= 3 && i <= 5 ? ' class="num"' : ''}>${i === 0 ? html(c) : c}</td>`).join('')}</tr>`;
+    })
+    .join('\n');
+  const pages = sorted
+    .filter((r) => r.status === 'confirmed' && r.scanId && images.has(r.scanId))
+    .map(({ entry, receipt: r, scanId }) => {
+      const image = images.get(scanId!)!;
+      const caption = `${html(r?.date ?? periodOf(entry))} · ${html(r?.vendorName ?? labels.category(entry.categoryId))} · ${money(r?.totalCents ?? entry.cents)}`;
+      return image.pdf
+        ? `<section class="receipt"><p>${caption}</p><p class="muted">PDF receipt: ${html(labels.fileName(scanId!) ?? '')} (kept in the app)</p></section>`
+        : `<section class="receipt"><p>${caption}</p><img src="${html(image.url)}" alt="Receipt: ${caption}"></section>`;
+    })
+    .join('\n');
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>${html(title)}</title>
+<style>
+  body { font: 12px/1.4 -apple-system, "Segoe UI", Roboto, sans-serif; color: #111; margin: 24px; }
+  h1 { font-size: 18px; margin: 0 0 4px; } .muted { color: #666; }
+  table { border-collapse: collapse; width: 100%; margin-top: 12px; }
+  th, td { border-bottom: 1px solid #ddd; padding: 4px 6px; text-align: left; vertical-align: top; }
+  th { font-weight: 600; border-bottom: 2px solid #111; } .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  tfoot td { font-weight: 600; border-top: 2px solid #111; border-bottom: none; }
+  .receipt { page-break-before: always; } .receipt img { max-width: 100%; max-height: 90vh; }
+  @media print { body { margin: 0; } }
+</style></head><body>
+<h1>${html(title)}</h1>
+<p class="muted">Printed ${html(printedOn)}. GST/HST is as shown on the receipts on file; check it against the GST/HST return before claiming.</p>
+<table>
+<thead><tr><th>Date</th><th>Vendor</th><th>GST/HST no.</th><th class="num">Subtotal</th><th class="num">GST/HST</th><th class="num">Total</th><th>Status</th></tr></thead>
+<tbody>
+${body}
+</tbody>
+<tfoot>
+<tr><td colspan="3">${t.receipts.count} receipts on file (CAD)</td><td class="num">${money(t.receipts.subtotalCents)}</td><td class="num">${money(t.receipts.taxCents)}</td><td class="num">${money(t.receipts.totalCents)}</td><td></td></tr>
+${t.withoutReceipt.count ? `<tr><td colspan="5">${t.withoutReceipt.count} logged with no receipt on file</td><td class="num">${money(t.withoutReceipt.totalCents)}</td><td></td></tr>` : ''}
+</tfoot>
+</table>
+${t.otherCurrency ? `<p class="muted">${t.otherCurrency} receipts in another currency are listed but not in the totals.</p>` : ''}
+${pages}
+</body></html>`;
+}
+
+/** A scan's file name, for the ledger's receipt column. */
+export function fileNamer(scans: ReceiptScan[]): (scanId: string) => string | null {
+  const byId = new Map(scans.map((s) => [s.id, s.fileName]));
+  return (id) => byId.get(id) ?? null;
+}
