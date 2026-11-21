@@ -23,7 +23,8 @@ service firebase.storage {
     // the user's own, and only users with a receiptReaders document can upload one.
     match /users/{uid}/receiptScans/{scanId} {
       allow read, delete: if request.auth != null && request.auth.uid == uid;
-      allow create: if request.auth != null && request.auth.uid == uid
+      // Update too: an upload whose document then couldn't be written is uploaded again over its file.
+      allow create, update: if request.auth != null && request.auth.uid == uid
         && scanId.matches('^[0-9a-f]{64}$')
         && firestore.exists(/databases/(default)/documents/receiptReaders/$(request.auth.uid))
         && request.resource.size < 10 * 1024 * 1024

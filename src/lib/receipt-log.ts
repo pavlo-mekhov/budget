@@ -1,5 +1,6 @@
 import { stableHash } from './hash';
 import { parseAmountToCents } from './money';
+import type { ScannedReceipt } from './receipt-scan';
 
 /**
  * The receipt log: a fast tally of paper receipts (gas, meals, materials…), each just a year, a category and an
@@ -28,6 +29,13 @@ export interface ReceiptLogEntry {
    * (byBusiness counts those apart).
    */
   businessId?: string | null;
+  /** 1–12: the month it's logged under. Unset on entries logged by year only (before months, or Tracktable's). */
+  month?: number | null;
+  /** A few words to know it by ("lumber for the deck"); pairing a scan uses them too. */
+  note?: string | null;
+  /** The scan confirmed onto it (receipt-scan.ts), and what the person confirmed from it. */
+  scanId?: string | null;
+  receipt?: ScannedReceipt | null;
   /** Epoch ms; orders the log. */
   createdAt: number;
 }
@@ -160,8 +168,14 @@ export function amountToCents(amount: string): number | null {
   return cents > 0 && cents <= MAX_RECEIPT_CENTS ? cents : null;
 }
 
-export function isValidEntry(e: Pick<ReceiptLogEntry, 'year' | 'categoryId' | 'cents' | 'businessId'>): boolean {
+/** firestore.rules rejects a longer note. */
+export const MAX_RECEIPT_NOTE = 200;
+
+export function isValidEntry(e: Pick<ReceiptLogEntry, 'year' | 'categoryId' | 'cents' | 'businessId' | 'month' | 'note' | 'scanId'>): boolean {
   return (
+    (e.month == null || (Number.isInteger(e.month) && e.month >= 1 && e.month <= 12)) &&
+    (e.note == null || (typeof e.note === 'string' && e.note.length <= MAX_RECEIPT_NOTE)) &&
+    (e.scanId == null || (typeof e.scanId === 'string' && /^[0-9a-f]{64}$/.test(e.scanId))) &&
     (e.businessId == null || (typeof e.businessId === 'string' && e.businessId.length > 0 && e.businessId.length <= 128)) &&
     Number.isInteger(e.year) &&
     e.year >= MIN_RECEIPT_YEAR &&

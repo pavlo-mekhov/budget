@@ -1,0 +1,206 @@
+import type { ReceiptLogEntry } from '../receipt-log';
+import {
+  confirmation,
+  estimateMicros,
+  fieldsOf,
+  formatMicros,
+  pairOption,
+  pairScans,
+  parseScan,
+  scanCosts,
+  type ReceiptScan,
+  type ScanReading,
+} from '../receipt-scan';
+
+const reading = (over: Partial<ScanReading> = {}): ScanReading => ({
+  date: '2026-03-14',
+  vendorName: 'Northway Fuels',
+  vendorAddress: null,
+  description: 'Regular gas 41.2 L',
+  subtotalCents: 4000,
+  taxCents: 520,
+  otherTaxCents: null,
+  tipCents: null,
+  totalCents: 4520,
+  gstNumber: null,
+  recipientName: null,
+  paymentMethod: 'debit',
+  cardType: 'Interac',
+  cardLast4: null,
+  currency: 'CAD',
+  confidence: 'high',
+  confidenceNote: null,
+  ...over,
+});
+
+let n = 0;
+const scan = (over: Partial<ReceiptScan> = {}): ReceiptScan => ({
+  id: (++n).toString(16).padStart(64, '0'),
+  fileName: 'IMG.jpg',
+  path: '',
+  contentType: 'image/jpeg',
+  bytes: 1,
+  status: 'read',
+  error: null,
+  hint: null,
+  extracted: reading(),
+  flags: [],
+  model: 'claude-haiku-5-5',
+  calls: [],
+  costMicros: 0,
+  review: 'needs_review',
+  entryId: null,
+  createdAt: 0,
+  ...over,
+});
+
+const entry = (id: string, over: Partial<ReceiptLogEntry> = {}): ReceiptLogEntry => ({ id, year: 2026, month: 3, categoryId: 'gas', cents: 4520, createdAt: 0, ...over });
+
+describe('pairOption', () => {
+  it('fits a logged receipt with the same total in the same month best', () => {
+    expect(pairOption(entry('a'), scan())).toMatchObject({ entryId: 'a', score: 130, flags: [] });
+  });
+
+  it('allows two cents either way', () => {
+    expect(pairOption(entry('a', { cents: 4522 }), scan())?.score).toBe(125);
+    expect(pairOption(entry('a', { cents: 4523 }), scan())).toBeNull();
+  });
+
+  it('fits a total logged as the subtotal, flagged', () => {
+    const option = pairOption(entry('a', { cents: 4000 }), scan());
+    expect(option?.flags.map((f) => f.code)).toEqual(['logged_subtotal']);
+    expect(option?.flags[0].message).toContain('$45.20');
+  });
+
+  it('fits the month either side, flagged, but nothing further', () => {
+    expect(pairOption(entry('a', { month: 4 }), scan())?.flags.map((f) => f.code)).toEqual(['logged_month']);
+    expect(pairOption(entry('a', { month: 2 }), scan())?.flags.map((f) => f.code)).toEqual(['logged_month']);
+    expect(pairOption(entry('a', { month: 5 }), scan())).toBeNull();
+    // Across a new year too.
+    expect(pairOption(entry('a', { year: 2025, month: 12 }), scan({ extracted: reading({ date: '2026-01-02' }) }))?.flags[0].code).toBe('logged_month');
+  });
+
+  it('fits an entry logged by year alone in that year', () => {
+    expect(pairOption(entry('a', { month: null }), scan())?.score).toBe(105);
+    expect(pairOption(entry('a', { month: null, year: 2025 }), scan())).toBeNull();
+  });
+
+  it('only fits the category the scan was uploaded under', () => {
+    expect(pairOption(entry('a'), scan({ hint: { year: 2026, month: 3, categoryId: 'gas' } }))?.score).toBe(140);
+    expect(pairOption(entry('a', { categoryId: 'food' }), scan({ hint: { year: 2026, month: 3, categoryId: 'gas' } }))).toBeNull();
+  });
+
+  it('fits better when the note names the vendor or what was bought', () => {
+    expect(pairOption(entry('a', { note: 'northway gas' }), scan())?.score).toBe(150);
+  });
+});
+
+describe('pairScans', () => {
+  it('pairs each scan with its logged receipt, and lists what’s left on both sides', () => {
+    const fuel = scan();
+    const lumber = scan({ extracted: reading({ vendorName: 'Lakeshore Building Supply', totalCents: 11300, subtotalCents: 10000, taxCents: 1300 }) });
+    const stray = scan({ extracted: reading({ totalCents: 999, subtotalCents: null, taxCents: null }) });
+    const result = pairScans([entry('fuel'), entry('lumber', { cents: 11300, categoryId: 'materials' }), entry('lunch', { cents: 2100 })], [fuel, lumber, stray]);
+    expect(result.pairs.get(fuel.id)?.entryId).toBe('fuel');
+    expect(result.pairs.get(lumber.id)?.entryId).toBe('lumber');
+    expect(result.unmatched).toEqual([stray.id]);
+    expect(result.missing).toEqual(['lunch']);
+  });
+
+  it('asks when a scan fits two logged receipts equally well', () => {
+    const fuel = scan();
+    const result = pairScans([entry('a', { note: 'van' }), entry('b', { note: 'truck' })], [fuel]);
+    expect(result.pairs.size).toBe(0);
+    expect(result.unsure.get(fuel.id)?.map((o) => o.entryId)).toEqual(['a', 'b']);
+    expect(result.missing).toEqual(['a', 'b']);
+  });
+
+  it('pairs two identical receipts with two identical entries without asking twice', () => {
+    // Two $45.20 fill-ups in March, logged twice: either way round is the same.
+    const [one, two] = [scan(), scan()];
+    const result = pairScans([entry('a'), entry('b')], [one, two]);
+    expect(result.unsure.size).toBe(0);
+    expect(new Set([...result.pairs.values()].map((o) => o.entryId))).toEqual(new Set(['a', 'b']));
+  });
+
+  it('lets a note settle which of two receipts it is', () => {
+    const fuel = scan();
+    const result = pairScans([entry('a', { note: 'northway' }), entry('b', { note: 'costco' })], [fuel]);
+    expect(result.pairs.get(fuel.id)?.entryId).toBe('a');
+  });
+
+  it('pairs the closer month first', () => {
+    const fuel = scan();
+    const result = pairScans([entry('april', { month: 4 }), entry('march')], [fuel]);
+    expect(result.pairs.get(fuel.id)?.entryId).toBe('march');
+  });
+
+  it('leaves confirmed scans, unread scans and entries with a scan out of it', () => {
+    const result = pairScans(
+      [entry('done', { scanId: 'f'.repeat(64) }), entry('open')],
+      [scan({ review: 'confirmed', entryId: 'done' }), scan({ status: 'queued', extracted: null }), scan({ status: 'failed', extracted: null })]
+    );
+    expect(result.pairs.size + result.unsure.size + result.unmatched.length).toBe(0);
+    expect(result.missing).toEqual(['open']);
+  });
+});
+
+describe('confirmation', () => {
+  const s = scan({ hint: { year: 2026, month: 3, categoryId: 'gas' } });
+
+  it('logs the receipt’s total and month onto the entry', () => {
+    const result = confirmation(s, fieldsOf(reading({ date: '2026-02-28' })), entry('a', { cents: 4000 }), { categoryId: 'personal' });
+    expect(result).toMatchObject({ entry: { year: 2026, month: 2, cents: 4520, categoryId: 'gas', scanId: s.id } });
+  });
+
+  it('adds a new entry under the category it was uploaded with', () => {
+    expect(confirmation(s, fieldsOf(reading()), null, { categoryId: 'personal' })).toMatchObject({ entry: { categoryId: 'gas', month: 3 } });
+    expect(confirmation(scan(), fieldsOf(reading()), null, { categoryId: 'personal', businessId: 'studio' })).toMatchObject({ entry: { categoryId: 'personal', businessId: 'studio' } });
+  });
+
+  it('needs a total, and a date or a month to file it under', () => {
+    expect(confirmation(s, fieldsOf(reading({ totalCents: null })), null, { categoryId: 'gas' })).toMatch(/total/);
+    expect(confirmation(scan(), fieldsOf(reading({ date: null })), null, { categoryId: 'gas' })).toMatch(/date/);
+    expect(confirmation(s, fieldsOf(reading({ date: null })), null, { categoryId: 'gas' })).toMatchObject({ entry: { year: 2026, month: 3 } });
+  });
+});
+
+describe('cost', () => {
+  const call = (model: string, inputTokens: number, outputTokens: number, costMicros: number) => ({ model, batch: false, inputTokens, outputTokens, costMicros, at: 0 });
+
+  it('estimates from defaults until there’s history, halved in a batch', () => {
+    // Haiku 5.5 at $0.10 / $0.50 per million: 2300 in + 700 out = 230 + 350 µ$.
+    expect(estimateMicros(10, 'haiku', 'live', [])).toBe(5800);
+    expect(estimateMicros(10, 'haiku', 'batch', [])).toBe(2900);
+    // Auto adds Sonnet for 15% of receipts: 2300 × 2 + 700 × 10 = 11600 µ$ each.
+    expect(estimateMicros(10, 'auto', 'live', [])).toBeCloseTo(5800 + 0.15 * 10 * 11600);
+  });
+
+  it('estimates from the tokens earlier scans took', () => {
+    const history = [1, 2, 3].map(() => scan({ calls: [call('claude-haiku-5-5', 1000, 200, 200)] }));
+    expect(estimateMicros(1, 'haiku', 'live', history)).toBe(1000 * 0.1 + 200 * 0.5);
+  });
+
+  it('adds up what scanning has cost', () => {
+    const scans = [scan({ calls: [call('claude-haiku-5-5', 2000, 500, 450)], costMicros: 450 }), scan({ calls: [call('claude-haiku-5-5', 2000, 500, 450), call('claude-sonnet-5-5', 2000, 600, 10000)], costMicros: 10450 }), scan()];
+    const costs = scanCosts(scans);
+    expect(costs).toMatchObject({ totalMicros: 10900, read: 2, perReceiptMicros: 5450 });
+    expect(costs.byModel.find((m) => m.model === 'claude-sonnet-5-5')).toMatchObject({ calls: 1, outputTokens: 600 });
+  });
+
+  it('shows fractions of a cent', () => {
+    expect(formatMicros(580)).toBe('$0.0006');
+    expect(formatMicros(58_000)).toBe('$0.058');
+    expect(formatMicros(1_234_000)).toBe('$1.23');
+  });
+});
+
+describe('parseScan', () => {
+  it('reads a stored scan, and refuses what isn’t one', () => {
+    const id = 'a'.repeat(64);
+    const parsed = parseScan(id, { fileName: 'r.jpg', status: 'read', extracted: reading(), flags: [{ code: 'tax_rate', message: 'x' }, { bad: 1 }], calls: [{ model: 'claude-haiku-5-5', costMicros: 5, inputTokens: 1, outputTokens: 1 }], costMicros: 5, review: 'needs_review', createdAt: 1 });
+    expect(parsed).toMatchObject({ id, status: 'read', flags: [{ code: 'tax_rate' }], costMicros: 5, extracted: { totalCents: 4520, confidence: 'high' } });
+    expect(parseScan('short', { status: 'read' })).toBeNull();
+    expect(parseScan(id, { status: 'lost' })).toBeNull();
+  });
+});

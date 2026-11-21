@@ -4,6 +4,7 @@ import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
 import { PROJECT_VALIDATORS, normalizeProjectDoc, type ProjectDocs, type ProjectKind } from '@/lib/projects';
 import { sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
+import type { ReceiptScan } from '@/lib/receipt-scan';
 import { accountRestore, goesWithImport, importRecord, sidesTakenOver, statementRowsToClear } from '@/lib/imports';
 import { isMirror } from '@/lib/mirrors';
 import { assertRowId } from '@/lib/splits';
@@ -58,6 +59,7 @@ const STORAGE_KEY = 'budget-demo-v2';
 
 /** A collection with nothing in it yet: one array, so a watch of it answers the same rows each time. */
 const NO_DOCS: never[] = [];
+const NO_SCANS: ReceiptScan[] = [];
 
 /** The demo's pretend accountant, a member of its business: there's no one to sign in as them. */
 const DEMO_ACCOUNTANT = 'demo-accountant';
@@ -428,11 +430,8 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
       return id;
     },
     async updateReceiptLogEntry(id, patch) {
-      // A business taken off (null) is left unset, as Firestore's store does.
-      const merge = (e: ReceiptLogEntry) => {
-        const { businessId, ...rest } = { ...e, ...patch };
-        return businessId ? { ...rest, businessId } : rest;
-      };
+      // A field taken off (null) is left unset, as Firestore's store does.
+      const merge = (e: ReceiptLogEntry) => Object.fromEntries(Object.entries({ ...e, ...patch }).filter(([, v]) => v != null)) as unknown as ReceiptLogEntry;
       commit({ ...state, receiptLog: (state.receiptLog ?? []).map((e) => (e.id === id ? merge(e) : e)) });
     },
     async deleteReceiptLogEntry(id) {
@@ -442,6 +441,25 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
       const byId = new Map((state.receiptLog ?? []).map((e) => [e.id, e]));
       for (const e of entries) byId.set(e.id, e);
       commit({ ...state, receiptLog: [...byId.values()] });
+    },
+
+    // Scanning reads on the server, so the demo has no scans and can't upload any.
+    watchReceiptScans: (cb) => watch(() => NO_SCANS, cb),
+    async uploadScan() {
+      throw new Error('Scanning receipts needs a signed-in account.');
+    },
+    async scanReceipts() {
+      throw new Error('Scanning receipts needs a signed-in account.');
+    },
+    async checkScanBatches() {},
+    async confirmScan() {
+      throw new Error('Scanning receipts needs a signed-in account.');
+    },
+    async unconfirmScan() {},
+    async refileScan() {},
+    async deleteScan() {},
+    async scanUrl() {
+      return null;
     },
 
     watchProjectDocs: (kind, cb) => watch(() => (state.projectDocs?.[kind] ?? NO_DOCS) as never, cb),

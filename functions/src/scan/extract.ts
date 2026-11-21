@@ -1,7 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 
 import type { Prepared } from './prepare';
-import { scanCall, type ScanCall } from './pricing';
+import { scanCall, type ScanCall, type TokenUsage } from './pricing';
 import { parseExtraction, SCAN_PROMPT, SCAN_SCHEMA, type Extraction } from './schema';
 
 /**
@@ -31,7 +31,8 @@ export type Reading =
   | { ok: true; extraction: Extraction; call: ScanCall }
   | { ok: false; error: string; call: ScanCall | null; retryable: boolean };
 
-type AnyMessage = Pick<Anthropic.Message, 'model' | 'stop_reason' | 'usage'> & { content: Array<{ type: string; text?: string }> };
+/** What readingOf reads of a response, live or from a batch. */
+type AnyMessage = { model: string; stop_reason: string | null; usage: TokenUsage; content: Array<{ type: string; text?: string }> };
 
 /** What a response says, checked: never trusted to be the right shape, even with structured output. */
 export function readingOf(message: AnyMessage, batch: boolean): Reading {
