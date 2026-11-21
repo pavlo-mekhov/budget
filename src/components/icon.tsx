@@ -37,6 +37,8 @@ const ICONS = {
   download: ['arrow.down.doc', 'download'],
   plan: ['calendar', 'calendar_month'],
   receipt: ['doc.plaintext', 'receipt'],
+  clock: ['clock', 'schedule'],
+  project: ['folder', 'folder'],
 } as const satisfies Record<string, readonly [SFSymbol, AndroidSymbol]>;
 
 export type IconName = keyof typeof ICONS;

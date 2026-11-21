@@ -66,7 +66,7 @@ afterAll(async () => {
 });
 
 describe('owner-only access', () => {
-  const collections = ['transactions', 'accounts', 'categories', 'rules', 'imports', 'receipts', 'receiptLog', 'invoices', 'invoicePayments', 'creditNotes'];
+  const collections = ['transactions', 'accounts', 'categories', 'rules', 'imports', 'receipts', 'receiptLog', 'invoices', 'invoicePayments', 'creditNotes', 'projects', 'timeEntries', 'projectCosts'];
 
   test.each(collections)('%s: nobody else reads or deletes', async (name) => {
     await seed(path(name, 'a'), { any: 1 });
@@ -267,12 +267,22 @@ describe('transactions', () => {
         invoiceIds: Array.from({ length: MAX_INVOICE_PAYMENT_IDS }, () => ID_128),
         notInvoicePayment: false,
         notInvoiceMatch: Array.from({ length: MAX_NOT_INVOICE_MATCH }, () => `invoice:${ID_128}`),
+        projectId: ID_128,
       })
     );
     const splits: Split[] = Array.from({ length: MAX_SPLITS }, (_, i) => ({ amountCents: -100 - i, categoryId: ID_128, businessId: i % 2 ? null : ID_128 }));
-    // As the editor saves a split: every field it shows, with the parts.
+    // As the editor saves a split: every field it shows, with the parts, the project changed too.
     await assertSucceeds(
-      updateDoc(doc(db, path('transactions', 't1')), { description: 'E'.repeat(MAX_DESCRIPTION_LENGTH), amountCents: -4599, date: '2026-10-04', categoryId: null, notes: 'M'.repeat(MAX_NOTES_LENGTH), businessId: ID_128, splits })
+      updateDoc(doc(db, path('transactions', 't1')), {
+        description: 'E'.repeat(MAX_DESCRIPTION_LENGTH),
+        amountCents: -4599,
+        date: '2026-10-04',
+        categoryId: null,
+        notes: 'M'.repeat(MAX_NOTES_LENGTH),
+        businessId: ID_128,
+        projectId: 'p'.repeat(128),
+        splits,
+      })
     );
   });
 
@@ -526,6 +536,44 @@ describe('imports', () => {
     ['an account change with a bad anchor', { accountChange: { before: {}, after: { balanceAnchor: { cents: 1, date: '2026-10-31', source: 'pdf', x: 1 } } } }],
   ])('%s is refused', async (_, patch) => {
     await assertFails(setDoc(doc(db, path('imports', 'i')), { ...record, ...patch }));
+  });
+});
+
+describe('projects', () => {
+  const project = { name: 'Kitchen', businessId: 'studio', categoryId: 'materials', hourlyRateCents: 8000, archived: false, createdAt: Date.now() };
+  const entry = { projectId: 'p1', start: 1_700_000_000_000, end: null, note: '', assign: null, createdAt: Date.now() };
+  const cost = { projectId: 'p1', date: '2026-11-03', cents: 2500, description: 'Screws', assign: { businessId: null, categoryId: 'groceries' }, createdAt: Date.now() };
+
+  test('a project, a running clock and its stop, and a typed-in cost are accepted', async () => {
+    await assertSucceeds(setDoc(doc(db, path('projects', 'p1')), project));
+    await assertSucceeds(setDoc(doc(db, path('projects', 'p2')), { ...project, businessId: null, categoryId: null, hourlyRateCents: null }));
+    await assertSucceeds(setDoc(doc(db, path('timeEntries', 'e1')), entry));
+    await assertSucceeds(setDoc(doc(db, path('timeEntries', 'e1')), { ...entry, end: entry.start + 3_600_000 }));
+    await assertSucceeds(setDoc(doc(db, path('projectCosts', 'c1')), cost));
+  });
+
+  test.each([
+    ['a project with no name', 'projects', { ...project, name: '' }],
+    ['a project with a long name', 'projects', { ...project, name: 'x'.repeat(101) }],
+    ['a project with a fractional rate', 'projects', { ...project, hourlyRateCents: 12.5 }],
+    ['a project with an unknown field', 'projects', { ...project, color: 'red' }],
+    ['a clock that ends before it starts', 'timeEntries', { ...entry, end: entry.start - 1 }],
+    ['a clock with no project', 'timeEntries', { ...entry, projectId: '' }],
+    ['a clock with a bad assignment', 'timeEntries', { ...entry, assign: { businessId: 'studio', extra: 1 } }],
+    ['a clock with a long note', 'timeEntries', { ...entry, note: 'x'.repeat(501) }],
+    ['a cost of nothing', 'projectCosts', { ...cost, cents: 0 }],
+    ['a cost on no day', 'projectCosts', { ...cost, date: 'Nov 3' }],
+    ['a cost with an assignment that isn’t a map', 'projectCosts', { ...cost, assign: 'studio' }],
+  ])('%s is refused', async (_, name, data) => {
+    await assertFails(setDoc(doc(db, path(name, 'x')), data));
+  });
+
+  test('a bank row can be tagged with a project, and the tag taken off', async () => {
+    const row = { accountId: 'acct1', date: '2026-10-03', amountCents: -4599, description: 'LUMBER', categoryId: null, notes: '', source: 'csv', createdAt: Date.now() };
+    await seed(path('transactions', 't1'), row);
+    await assertSucceeds(updateDoc(doc(db, path('transactions', 't1')), { projectId: 'p1' }));
+    await assertSucceeds(updateDoc(doc(db, path('transactions', 't1')), { projectId: null }));
+    await assertFails(updateDoc(doc(db, path('transactions', 't1')), { projectId: 7 }));
   });
 });
 

@@ -28,6 +28,12 @@ interface Toast extends UndoOptions {
 }
 
 const UndoContext = createContext<(options: UndoOptions) => void>(() => undefined);
+const ShowingContext = createContext(false);
+
+/** Whether a toast is up, for what floats in the same place (the clock pill) to make room. */
+export function useUndoShowing() {
+  return useContext(ShowingContext);
+}
 
 /** Shows "Done · Undo" for an action that can be taken back, instead of asking first. */
 export function useUndo() {
@@ -81,10 +87,12 @@ export function UndoProvider({ children }: PropsWithChildren) {
 
   return (
     <UndoContext.Provider value={show}>
-      <View style={styles.flex}>
-        {children}
-        {toast ? <ToastView key={toast.seq} toast={toast} onUndo={() => finish(true)} onClose={() => finish(false)} /> : null}
-      </View>
+      <ShowingContext.Provider value={!!toast}>
+        <View style={styles.flex}>
+          {children}
+          {toast ? <ToastView key={toast.seq} toast={toast} onUndo={() => finish(true)} onClose={() => finish(false)} /> : null}
+        </View>
+      </ShowingContext.Provider>
     </UndoContext.Provider>
   );
 }

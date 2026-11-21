@@ -650,6 +650,9 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
     deleteReceiptLogEntry: (id) => personal.deleteReceiptLogEntry(id),
     putReceiptLogEntries: (entries) => personal.putReceiptLogEntries(entries),
 
+    watchProjectDocs: (kind, cb, onError) => personal.watchProjectDocs(kind, cb, onError),
+    writeProjectDocs: (writes) => personal.writeProjectDocs(writes),
+
     exportMyData: () => personal.exportMyData(),
     deleteMyData: () => personal.deleteMyData(),
   };

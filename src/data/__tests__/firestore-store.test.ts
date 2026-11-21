@@ -543,3 +543,39 @@ describe('createFirestoreStore: invoice sync', () => {
     expect(invoices).toEqual(['inv1']);
   });
 });
+
+describe('createFirestoreStore: projects', () => {
+  beforeEach(() => {
+    mockBatches = [];
+    mockNextWrite = () => Promise.resolve();
+  });
+
+  it('writes documents whole with every field, deletes others in the same batch, and refuses a bad one before writing', async () => {
+    const store = createFirestoreStore({} as Firestore, 'u1', {});
+    await store.writeProjectDocs([
+      { kind: 'timeEntries', put: { id: 'e1', projectId: 'p1', start: 10, end: null, note: '', createdAt: 1 } },
+      { kind: 'projectCosts', delete: 'c1' },
+    ]);
+    expect(mockBatches).toEqual([
+      [
+        ['set', 'timeEntries/e1', { projectId: 'p1', start: 10, end: null, note: '', assign: null, createdAt: 1 }],
+        ['delete', 'projectCosts/c1'],
+      ],
+    ]);
+    await expect(store.writeProjectDocs([{ kind: 'timeEntries', put: { id: 'e2', projectId: 'p1', start: 10, end: 5, note: '', createdAt: 1 } }])).rejects.toThrow(/can’t be saved/);
+    expect(mockBatches).toHaveLength(1);
+  });
+
+  it('reads documents with their defaults filled in, and leaves out ones that don’t hold up', () => {
+    const store = createFirestoreStore({} as Firestore, 'u1', {});
+    let seen: unknown[] = [];
+    store.watchProjectDocs('projects', (rows) => (seen = rows));
+    mockSnapshot!({
+      docs: [
+        { id: 'p1', data: () => ({ name: 'Kitchen', createdAt: 1 }) },
+        { id: 'bad', data: () => ({ name: '', createdAt: 1 }) },
+      ],
+    });
+    expect(seen).toEqual([{ id: 'p1', name: 'Kitchen', businessId: null, categoryId: null, hourlyRateCents: null, archived: false, createdAt: 1 }]);
+  });
+});
