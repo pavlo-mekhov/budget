@@ -3,6 +3,7 @@ import { categorize } from '@/lib/categorize';
 import { addMonths, daysInMonth, monthKey, toISODate, todayISO } from '@/lib/dates';
 import { defaultCategories } from '@/lib/defaults';
 import type { ReceiptLogEntry } from '@/lib/receipt-log';
+import type { ReceiptScan, ScanFlag, ScanReading } from '@/lib/receipt-scan';
 import type { Account, Category, Rule, Transaction } from '@/lib/types';
 
 import type { Seed, SeedBusiness } from './memory-store';
@@ -118,9 +119,12 @@ export function buildDemoData(now: Date = new Date()): Seed {
     [year, 'food', 10, 40],
     [year, 'personal', 15, 80],
   ];
+  const thisMonth = Number(today.slice(5, 7));
   for (const [y, categoryId, min, max, businessId] of logged) {
-    receiptLog.push({ id: `demo-receipt-${receiptLog.length}`, year: y, categoryId, cents: between(min, max), ...(businessId ? { businessId } : {}), createdAt: created + receiptLog.length });
+    // This year's are logged under this month, as the log does now; last year's by year only, as Tracktable did.
+    receiptLog.push({ id: `demo-receipt-${receiptLog.length}`, year: y, ...(y === year ? { month: thisMonth } : {}), categoryId, cents: between(min, max), ...(businessId ? { businessId } : {}), createdAt: created + receiptLog.length });
   }
+  const receiptScans = demoScans(receiptLog, year, thisMonth, created);
 
   const business = demoBusiness(now, created);
   // Pay from the business lands in personal chequing, linked to its side in the business.
@@ -133,6 +137,7 @@ export function buildDemoData(now: Date = new Date()): Seed {
     rules,
     transactions,
     receiptLog,
+    receiptScans,
     businesses: [business],
     projectDocs: demoProjects(now, created, business.id),
   };
@@ -191,4 +196,62 @@ function demoBusiness(now: Date, created: number): SeedBusiness {
   }
   const accounts: Account[] = [{ id: accountId, name: 'Studio Chequing', institution: 'Demo Bank', type: 'chequing', currency: 'CAD', balanceCents: 640000, balanceUpdatedAt: created, createdAt: created + 3 }];
   return { id, name: 'Demo Studio', accounts, categories: businessSpaceCategories(defaultCategories()), transactions };
+}
+
+/**
+ * A few scanned receipts as if read already, so Review and Ledger have something to show: one paired with a logged
+ * gas receipt with nothing to check, one paired but missing the vendor's GST/HST number, and one not in the log with
+ * an unusual tax rate. The demo can't upload or read (that's on the server); confirming works.
+ */
+function demoScans(log: ReceiptLogEntry[], year: number, month: number, created: number): ReceiptScan[] {
+  const day = (d: number) => `${year}-${String(month).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+  const gas = log.find((e) => e.year === year && e.categoryId === 'gas')!;
+  const materials = log.find((e) => e.year === year && e.categoryId === 'materials')!;
+  const split = (total: number) => {
+    const subtotal = Math.round(total / 1.13);
+    return { subtotalCents: subtotal, taxCents: total - subtotal, totalCents: total };
+  };
+  const call = (input: number, output: number) => ({ model: 'claude-haiku-5-5', batch: false, inputTokens: input, outputTokens: output, costMicros: input * 0.1 + output * 0.5, at: created });
+  const scan = (n: number, fileName: string, reading: Partial<ScanReading>, flags: ScanFlag[], calls: ReturnType<typeof call>[]): ReceiptScan => ({
+    id: String(n).repeat(64).slice(0, 64),
+    fileName,
+    path: '',
+    contentType: 'image/jpeg',
+    bytes: 240_000,
+    status: 'read',
+    error: null,
+    hint: null,
+    extracted: {
+      date: null,
+      vendorName: null,
+      vendorAddress: null,
+      description: null,
+      subtotalCents: null,
+      taxCents: null,
+      otherTaxCents: null,
+      tipCents: null,
+      totalCents: null,
+      gstNumber: null,
+      recipientName: null,
+      paymentMethod: null,
+      cardType: null,
+      cardLast4: null,
+      currency: 'CAD',
+      confidence: 'high',
+      confidenceNote: null,
+      ...reading,
+    },
+    flags,
+    model: 'claude-haiku-5-5',
+    calls,
+    costMicros: calls.reduce((s, c) => s + c.costMicros, 0),
+    review: 'needs_review',
+    entryId: null,
+    createdAt: created + n,
+  });
+  return [
+    scan(1, 'IMG_0412.jpg', { date: day(3), vendorName: 'Northway Fuels', vendorAddress: '88 King St, Kingston ON', description: 'Regular gas', ...split(gas.cents), gstNumber: '812345678 RT0001', paymentMethod: 'card', cardType: 'Visa', cardLast4: '4242' }, [], [call(2210, 540)]),
+    scan(2, 'IMG_0413.jpg', { date: day(5), vendorName: 'Lakeshore Building Supply', description: 'Deck screws, 2x4 lumber', ...split(materials.cents), paymentMethod: 'debit', cardType: 'Interac' }, materials.cents >= 10000 ? [{ code: 'no_gst_number', message: 'No GST/HST number was read. CRA needs the vendor’s number to allow the HST on a purchase of $100 or more as a credit.' }] : [], [call(2380, 610)]),
+    scan(3, 'IMG_0418.jpg', { date: day(8), vendorName: 'Corner Bakery', description: 'Bread, coffee, sandwiches', subtotalCents: 3150, taxCents: 140, totalCents: 3290, paymentMethod: 'cash', confidence: 'medium', confidenceNote: 'The tax line is faint.' }, [{ code: 'tax_rate', message: 'GST/HST is 4.4% of the subtotal, not 13% or 5%. Some items may be exempt or zero-rated: check before claiming it.' }], [call(2150, 590)]),
+  ];
 }

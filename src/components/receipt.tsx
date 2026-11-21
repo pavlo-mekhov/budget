@@ -21,10 +21,10 @@ const MAX_SIDE = 2000;
 const MAX_BYTES = 10 * 1024 * 1024;
 
 /**
- * A photo as a JPEG at most MAX_SIDE px a side, on the web: phones' HEIC photos and huge originals become
- * something Claude reads. A PDF goes as it is.
+ * A photo as a JPEG at most `maxSide` px a side, on the web: phones' HEIC photos and huge originals become
+ * something Claude reads. The browser turns it upright by its EXIF orientation as it decodes it. A PDF goes as it is.
  */
-async function prepare(blob: Blob, type: string): Promise<{ blob: Blob; contentType: string }> {
+export async function prepare(blob: Blob, type: string, maxSide = MAX_SIDE): Promise<{ blob: Blob; contentType: string }> {
   if (type === 'application/pdf' || Platform.OS !== 'web') return { blob, contentType: type };
   const url = URL.createObjectURL(blob);
   try {
@@ -34,7 +34,7 @@ async function prepare(blob: Blob, type: string): Promise<{ blob: Blob; contentT
       el.onerror = () => reject(new Error('That image couldn’t be opened. Try a JPEG or PNG.'));
       el.src = url;
     });
-    const scale = Math.min(1, MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
+    const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
     const canvas = document.createElement('canvas');
     canvas.width = Math.round(img.naturalWidth * scale);
     canvas.height = Math.round(img.naturalHeight * scale);

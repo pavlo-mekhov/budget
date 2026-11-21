@@ -1,0 +1,1016 @@
+import * as DocumentPicker from 'expo-document-picker';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Image, Linking, Platform, Pressable, StyleSheet, View } from 'react-native';
+
+import { useConfirm } from '@/components/confirm';
+import { prepare } from '@/components/receipt';
+import { saveCsv } from '@/components/save-csv';
+import { ThemedText } from '@/components/themed-text';
+import { Badge, Button, Card, ChipGroup, DateField, Divider, EmptyState, InlineError, Sheet, SkeletonRows, TextField } from '@/components/ui';
+import { useUndo } from '@/components/undo-toast';
+import { Radius, Spacing } from '@/constants/theme';
+import { useFinance } from '@/data/finance';
+import { useBreakpoint } from '@/hooks/use-breakpoint';
+import { useTheme } from '@/hooks/use-theme';
+import { formatMoney, parseUserMoney } from '@/lib/money';
+import { businessLabeler, categoryLabeler, type ReceiptLogCategory, type ReceiptLogEntry } from '@/lib/receipt-log';
+import {
+  ANY,
+  fileNamer,
+  filterLedger,
+  filterTitle,
+  ledgerCsv,
+  ledgerHtml,
+  ledgerRows,
+  ledgerTotals,
+  periodOf,
+  sortLedger,
+  STATUS_LABELS,
+  subtotalOf,
+  type LedgerFilter,
+  type LedgerStatus,
+} from '@/lib/receipt-ledger';
+import {
+  averageTokens,
+  confirmation,
+  estimateMicros,
+  fieldsOf,
+  formatMicros,
+  MODEL_LABELS,
+  monthName,
+  PAYMENT_LABELS,
+  pairOption,
+  scanCosts,
+  SCAN_TYPES,
+  sha256Hex,
+  type Pairing,
+  type PaymentMethod,
+  type ReceiptScan,
+  type ScanFlag,
+  type ScanHint,
+  type ScanMode,
+  type ScanModelChoice,
+  type ScannedReceipt,
+} from '@/lib/receipt-scan';
+
+import { entryPeriod } from './receipt-log';
+
+const isWeb = Platform.OS === 'web';
+const receipts = (n: number) => `${n.toLocaleString()} receipt${n === 1 ? '' : 's'}`;
+/** What a scan is shrunk to before upload: plenty for a receipt, and what the server sends the model anyway. */
+const SCAN_MAX_SIDE = 1600;
+const MAX_BYTES = 10 * 1024 * 1024;
+/** Live reads at once: each is one call to the function. */
+const LIVE_AT_ONCE = 3;
+/** The most scans the function takes in one batch. */
+const BATCH_CHUNK = 200;
+
+const MODEL_OPTIONS: { value: ScanModelChoice; label: string }[] = [
+  { value: 'auto', label: 'Auto (Haiku, Sonnet if unsure)' },
+  { value: 'haiku', label: 'Haiku 5.5' },
+  { value: 'sonnet', label: 'Sonnet 5.5' },
+];
+const MODE_OPTIONS: { value: ScanMode; label: string }[] = [
+  { value: 'live', label: 'Now' },
+  { value: 'batch', label: 'Batch (half price, within the hour)' },
+];
+
+// ——— Upload ———
+
+interface Upload {
+  key: string;
+  name: string;
+  phase: 'preparing' | 'uploading' | 'uploaded' | 'duplicate' | 'failed';
+  progress: number;
+  scanId?: string;
+  error?: string;
+}
+
+/** A file picked or dropped: the browser's File on the web, or a picked document's URI elsewhere. */
+type Picked = { name: string; type: string; blob: () => Promise<Blob> };
+
+/**
+ * Upload scans: drop files (on the web) or pick them, file them under a month and category (or leave either for the
+ * reading and pairing to settle), pick the model and whether to read now or in a batch at half price, and see each
+ * file's progress, the estimate before and the cost after.
+ */
+export function UploadSheet({
+  visible,
+  onClose,
+  categories,
+  year,
+  month,
+  scans,
+}: {
+  visible: boolean;
+  onClose: () => void;
+  categories: ReceiptLogCategory[];
+  year: number;
+  month: number;
+  scans: ReceiptScan[];
+}) {
+  const { store } = useFinance();
+  const theme = useTheme();
+  const [fileMonth, setFileMonth] = useState<'shown' | 'any'>('shown');
+  const [categoryId, setCategoryId] = useState<string>('');
+  const [model, setModel] = useState<ScanModelChoice>('auto');
+  const [mode, setMode] = useState<ScanMode>('live');
+  const [uploads, setUploads] = useState<Upload[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const seq = useRef(0);
+
+  const scansById = useMemo(() => new Map(scans.map((s) => [s.id, s])), [scans]);
+  const hint: ScanHint | null = fileMonth === 'shown' || categoryId ? { year, month: fileMonth === 'shown' ? month : null, categoryId: categoryId || null } : null;
+  const history = averageTokens(scans, 'claude-haiku-5-5');
+
+  const patch = (key: string, change: Partial<Upload>) => setUploads((list) => list.map((u) => (u.key === key ? { ...u, ...change } : u)));
+
+  async function uploadOne(file: Picked, key: string): Promise<string | null> {
+    try {
+      const original = await file.blob();
+      const sha256 = await sha256Hex(await original.arrayBuffer());
+      const type = file.type || original.type;
+      if (!type.startsWith('image/') && type !== 'application/pdf') throw new Error('Scans can be photos or PDFs.');
+      const ready = await prepare(original, type, SCAN_MAX_SIDE);
+      if (!(SCAN_TYPES as readonly string[]).includes(ready.contentType)) throw new Error('That image couldn’t be converted. Try a JPEG or PNG.');
+      if (ready.blob.size > MAX_BYTES) throw new Error('That file is over 10 MB.');
+      patch(key, { phase: 'uploading' });
+      const result = await store.uploadScan({ blob: ready.blob, contentType: ready.contentType, name: file.name, sha256 }, hint, (progress) => patch(key, { progress }));
+      patch(key, { phase: result === 'duplicate' ? 'duplicate' : 'uploaded', scanId: sha256, progress: 1 });
+      return result === 'duplicate' ? null : sha256;
+    } catch (e) {
+      patch(key, { phase: 'failed', error: e instanceof Error ? e.message : 'That file couldn’t be uploaded.' });
+      return null;
+    }
+  }
+
+  async function addFiles(files: Picked[]) {
+    if (!files.length) return;
+    setError(null);
+    setBusy(true);
+    const added = files.map((f) => ({ file: f, key: `u${++seq.current}` }));
+    setUploads((list) => [...added.map(({ file, key }) => ({ key, name: file.name, phase: 'preparing' as const, progress: 0 })), ...list]);
+    try {
+      if (mode === 'batch') {
+        const ids: string[] = [];
+        for (const { file, key } of added) {
+          const id = await uploadOne(file, key);
+          if (id) ids.push(id);
+        }
+        for (let i = 0; i < ids.length; i += BATCH_CHUNK) await store.scanReceipts(ids.slice(i, i + BATCH_CHUNK), model, 'batch');
+      } else {
+        // Upload one at a time, and read each as soon as it's up, a few at once.
+        const reads: Promise<unknown>[] = [];
+        let running = 0;
+        const waiters: (() => void)[] = [];
+        const slot = async () => {
+          while (running >= LIVE_AT_ONCE) await new Promise<void>((r) => waiters.push(r));
+          running++;
+        };
+        for (const { file, key } of added) {
+          const id = await uploadOne(file, key);
+          if (!id) continue;
+          await slot();
+          reads.push(
+            store
+              .scanReceipts([id], model, 'live')
+              .catch((e: unknown) => patch(key, { error: e instanceof Error ? e.message : 'The receipt couldn’t be read.' }))
+              .finally(() => {
+                running--;
+                waiters.shift()?.();
+              })
+          );
+        }
+        await Promise.all(reads);
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'The receipts couldn’t be sent.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function pick() {
+    const result = await DocumentPicker.getDocumentAsync({ multiple: true, type: ['image/*', 'application/pdf'], copyToCacheDirectory: false });
+    if (result.canceled) return;
+    await addFiles(
+      result.assets.map((a) => ({
+        name: a.name,
+        type: a.mimeType ?? '',
+        blob: async () => (a.file ? a.file : await (await fetch(a.uri)).blob()),
+      }))
+    );
+  }
+
+  // Dropping files anywhere while the sheet is open, on the web: the drop zone shows where, but a near miss onto the
+  // page behind would otherwise open the file in the tab.
+  const addRef = useRef(addFiles);
+  useEffect(() => {
+    addRef.current = addFiles;
+  });
+  useEffect(() => {
+    if (!isWeb || !visible || typeof window === 'undefined') return;
+    const over = (e: DragEvent) => {
+      if (!e.dataTransfer?.types.includes('Files')) return;
+      e.preventDefault();
+      setDragging(true);
+    };
+    const leave = (e: DragEvent) => {
+      if (!e.relatedTarget) setDragging(false);
+    };
+    const drop = (e: DragEvent) => {
+      if (!e.dataTransfer?.files.length) return;
+      e.preventDefault();
+      setDragging(false);
+      const files = [...e.dataTransfer.files];
+      void addRef.current(files.map((f) => ({ name: f.name, type: f.type, blob: async () => f })));
+    };
+    window.addEventListener('dragover', over);
+    window.addEventListener('dragleave', leave);
+    window.addEventListener('drop', drop);
+    return () => {
+      window.removeEventListener('dragover', over);
+      window.removeEventListener('dragleave', leave);
+      window.removeEventListener('drop', drop);
+    };
+  }, [visible]);
+
+  const done = uploads.filter((u) => u.scanId && u.phase === 'uploaded').map((u) => scansById.get(u.scanId!));
+  const spent = done.reduce((s, x) => s + (x?.costMicros ?? 0), 0);
+  const perFile = estimateMicros(1, model, mode, scans);
+
+  return (
+    <Sheet
+      visible={visible}
+      onClose={onClose}
+      title="Scan receipts"
+      footer={
+        <View style={styles.footer}>
+          <Button label={busy ? 'Working…' : 'Done'} variant="primary" onPress={onClose} disabled={busy} />
+        </View>
+      }>
+      <View style={{ gap: Spacing.three }}>
+        <ChipGroup<'shown' | 'any'>
+          label="File under"
+          options={[
+            { value: 'shown', label: `${monthName(month)} ${year}` },
+            { value: 'any', label: 'The receipt’s own date' },
+          ]}
+          value={fileMonth}
+          onChange={setFileMonth}
+        />
+        <ChipGroup<string> label="Category" scroll options={[{ value: '', label: 'Any (pair by total)' }, ...categories.map((c) => ({ value: c.id, label: c.label }))]} value={categoryId} onChange={setCategoryId} />
+        <ChipGroup<ScanModelChoice> label="Model" options={MODEL_OPTIONS} value={model} onChange={setModel} />
+        <ChipGroup<ScanMode> label="Read" options={MODE_OPTIONS} value={mode} onChange={setMode} />
+        <ThemedText type="small" themeColor="textSecondary">
+          About {formatMicros(perFile)} a receipt{history.calls >= 3 ? `, from your last ${history.calls} readings` : ', until there are readings to go by'}.
+          {mode === 'batch' ? ' Batch readings land in Review within the hour, usually minutes.' : ''}
+        </ThemedText>
+
+        <View
+          style={[styles.drop, { borderColor: dragging ? theme.text : theme.borderStrong, backgroundColor: dragging ? theme.backgroundSelected : theme.backgroundElement }]}>
+          <ThemedText type="smallBold">{isWeb ? 'Drop receipts here' : 'Add receipts'}</ThemedText>
+          <ThemedText type="caption" themeColor="textMuted">
+            One receipt per file: photos (JPEG, PNG, WebP, HEIC on Safari) or PDFs. The same file twice is skipped.
+          </ThemedText>
+          <Button icon="add" label="Choose files" onPress={() => void pick()} disabled={busy && mode === 'batch'} />
+        </View>
+        <InlineError message={error} />
+
+        {uploads.length ? (
+          <View style={{ gap: Spacing.one }}>
+            {uploads.map((u) => {
+              const scan = u.scanId ? scansById.get(u.scanId) : undefined;
+              const status =
+                u.phase === 'failed'
+                  ? u.error
+                  : u.phase === 'duplicate'
+                    ? 'Already scanned: skipped'
+                    : u.phase === 'preparing'
+                      ? 'Preparing…'
+                      : u.phase === 'uploading'
+                        ? `Uploading ${Math.round(u.progress * 100)}%`
+                        : u.error
+                          ? u.error
+                          : scan?.status === 'read'
+                            ? `Read · ${scan.flags.length ? `${scan.flags.length} to check` : 'nothing to check'} · ${formatMicros(scan.costMicros)}`
+                            : scan?.status === 'failed'
+                              ? (scan.error ?? 'Couldn’t be read')
+                              : scan?.status === 'queued'
+                                ? 'In the batch'
+                                : 'Reading…';
+              const bad = u.phase === 'failed' || scan?.status === 'failed' || !!u.error;
+              return (
+                <View key={u.key} style={styles.uploadRow}>
+                  <ThemedText type="small" numberOfLines={1} style={{ flex: 1, minWidth: 0 }}>
+                    {u.name}
+                  </ThemedText>
+                  <ThemedText type="caption" tabular numberOfLines={2} style={{ maxWidth: '60%', textAlign: 'right', color: bad ? theme.criticalText : theme.textSecondary }}>
+                    {status}
+                  </ThemedText>
+                </View>
+              );
+            })}
+            {spent > 0 ? (
+              <ThemedText type="small" tabular>
+                Cost of these readings: {formatMicros(spent)} (estimated {formatMicros(perFile * done.length)})
+              </ThemedText>
+            ) : null}
+          </View>
+        ) : null}
+      </View>
+    </Sheet>
+  );
+}
+
+// ——— Review ———
+
+interface Form {
+  date: string;
+  vendorName: string;
+  vendorAddress: string;
+  description: string;
+  subtotal: string;
+  tax: string;
+  otherTax: string;
+  tip: string;
+  total: string;
+  gstNumber: string;
+  recipientName: string;
+  paymentMethod: PaymentMethod | '';
+  cardType: string;
+  cardLast4: string;
+  currency: string;
+}
+
+const centsText = (c: number | null) => (c == null ? '' : (c / 100).toFixed(2));
+const orNull = (s: string) => (s.trim() ? s.trim() : null);
+const moneyOrNull = (s: string) => (s.trim() ? parseUserMoney(s) : null);
+
+function formOf(r: ScannedReceipt): Form {
+  return {
+    date: r.date ?? '',
+    vendorName: r.vendorName ?? '',
+    vendorAddress: r.vendorAddress ?? '',
+    description: r.description ?? '',
+    subtotal: centsText(r.subtotalCents),
+    tax: centsText(r.taxCents),
+    otherTax: centsText(r.otherTaxCents),
+    tip: centsText(r.tipCents),
+    total: centsText(r.totalCents),
+    gstNumber: r.gstNumber ?? '',
+    recipientName: r.recipientName ?? '',
+    paymentMethod: r.paymentMethod ?? '',
+    cardType: r.cardType ?? '',
+    cardLast4: r.cardLast4 ?? '',
+    currency: r.currency ?? 'CAD',
+  };
+}
+
+function receiptOf(f: Form): ScannedReceipt {
+  return {
+    date: orNull(f.date),
+    vendorName: orNull(f.vendorName),
+    vendorAddress: orNull(f.vendorAddress),
+    description: orNull(f.description),
+    subtotalCents: moneyOrNull(f.subtotal),
+    taxCents: moneyOrNull(f.tax),
+    otherTaxCents: moneyOrNull(f.otherTax),
+    tipCents: moneyOrNull(f.tip),
+    totalCents: moneyOrNull(f.total),
+    gstNumber: orNull(f.gstNumber),
+    recipientName: orNull(f.recipientName),
+    paymentMethod: f.paymentMethod || null,
+    cardType: orNull(f.cardType),
+    cardLast4: orNull(f.cardLast4),
+    currency: orNull(f.currency)?.toUpperCase().slice(0, 3) ?? 'CAD',
+  };
+}
+
+/** The fields each flag is about, so the form marks them. */
+const FLAG_FIELDS: Record<string, (keyof Form)[]> = {
+  math: ['subtotal', 'tax', 'otherTax', 'tip', 'total'],
+  live_math: ['subtotal', 'tax', 'otherTax', 'tip', 'total'],
+  missing_total: ['total'],
+  logged_subtotal: ['total'],
+  tax_rate: ['tax'],
+  missing_date: ['date'],
+  date_outside_month: ['date'],
+  logged_month: ['date'],
+  no_gst_number: ['gstNumber'],
+  gst_number_format: ['gstNumber'],
+  large_purchase_details: ['recipientName', 'description'],
+  foreign_currency: ['currency'],
+};
+
+/** The checks that can change as the person types: the sum, and CRA's paperwork. */
+function liveFlags(r: ScannedReceipt): ScanFlag[] {
+  const flags: ScanFlag[] = [];
+  if (r.subtotalCents != null && r.totalCents != null) {
+    const parts = r.subtotalCents + (r.taxCents ?? 0) + (r.otherTaxCents ?? 0) + (r.tipCents ?? 0);
+    if (Math.abs(parts - r.totalCents) > 2) flags.push({ code: 'live_math', message: `The parts add up to ${formatMoney(parts)}, not the total of ${formatMoney(r.totalCents)}.` });
+  }
+  if ((r.currency ?? 'CAD') === 'CAD' && (r.taxCents ?? 0) > 0 && (r.totalCents ?? 0) >= 10000 && !r.gstNumber) {
+    flags.push({ code: 'no_gst_number', message: 'CRA needs the vendor’s GST/HST number to allow the HST on $100 or more.' });
+  }
+  return flags;
+}
+
+type QueueKind = 'paired' | 'unsure' | 'unmatched' | 'confirmed' | 'failed';
+interface QueueItem {
+  scan: ReceiptScan;
+  kind: QueueKind;
+}
+
+/** The queue in the order to work through it: paired first (quickest), then those to pick, then those not logged, then failures. */
+export function reviewQueue(scans: ReceiptScan[], pairing: Pairing): QueueItem[] {
+  const byId = new Map(scans.map((s) => [s.id, s]));
+  const items: QueueItem[] = [];
+  for (const id of pairing.pairs.keys()) items.push({ scan: byId.get(id)!, kind: 'paired' });
+  for (const id of pairing.unsure.keys()) items.push({ scan: byId.get(id)!, kind: 'unsure' });
+  for (const id of pairing.unmatched) items.push({ scan: byId.get(id)!, kind: 'unmatched' });
+  for (const s of scans) if (s.status === 'failed' && s.review === 'needs_review') items.push({ scan: s, kind: 'failed' });
+  return items.filter((i) => i.scan);
+}
+
+const NEW_ENTRY = '__new__';
+
+/**
+ * The review queue: each scan waiting with its receipt beside its fields (stacked on a phone), its flags shown and
+ * the fields they're about marked. Confirm copies the fields onto the logged receipt it's paired with (or the one
+ * picked, or a new one); reading it again later never changes them. `focus`: a scan to open first (from the ledger).
+ */
+export function ReviewPanel({
+  entries,
+  categories,
+  scans,
+  pairing,
+  focus,
+  canScan,
+}: {
+  entries: ReceiptLogEntry[];
+  categories: ReceiptLogCategory[];
+  scans: ReceiptScan[];
+  pairing: Pairing;
+  focus: string | null;
+  canScan: boolean;
+}) {
+  const { store, businesses } = useFinance();
+  const queue = useMemo(() => reviewQueue(scans, pairing), [scans, pairing]);
+  const [selected, setSelected] = useState<string | null>(focus);
+  const [checking, setChecking] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const showUndo = useUndo();
+  if (focus && focus !== selected && scans.some((s) => s.id === focus) && !queue.some((q) => q.scan.id === selected)) setSelected(focus);
+
+  const waiting = scans.filter((s) => s.status === 'queued' || s.status === 'reading' || s.status === 'uploaded');
+  const current = scans.find((s) => s.id === selected) ?? queue[0]?.scan ?? null;
+  const index = current ? queue.findIndex((q) => q.scan.id === current.id) : -1;
+  const kind: QueueKind = index >= 0 ? queue[index].kind : current?.review === 'confirmed' ? 'confirmed' : 'unmatched';
+  const clean = queue.filter((q) => q.kind === 'paired' && !q.scan.flags.length && !pairing.pairs.get(q.scan.id)!.flags.length);
+  const ownBusinesses = businesses.filter((b) => b.role === 'owner');
+
+  async function checkBatches() {
+    setChecking(true);
+    setNotice(null);
+    try {
+      await store.checkScanBatches();
+      setNotice('Batches checked: any that ended are in the queue now.');
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : 'Couldn’t check the batches.');
+    } finally {
+      setChecking(false);
+    }
+  }
+
+  async function confirmClean() {
+    const done: string[] = [];
+    for (const { scan } of clean) {
+      const entry = entries.find((e) => e.id === pairing.pairs.get(scan.id)!.entryId);
+      const result = confirmation(scan, fieldsOf(scan.extracted), entry ?? null, { categoryId: categories[0]?.id ?? 'personal' });
+      if (typeof result === 'string' || !entry) continue;
+      await store.confirmScan(scan.id, entry.id, result.entry);
+      done.push(scan.id);
+    }
+    showUndo({ message: `${done.length} receipts confirmed`, undo: async () => void (await Promise.all(done.map((id) => store.unconfirmScan(id)))) });
+  }
+
+  return (
+    <View style={{ gap: Spacing.three }}>
+      {waiting.length || clean.length ? (
+        <View style={styles.toolbar}>
+          {waiting.length ? (
+            <ThemedText type="small" themeColor="textSecondary">
+              {waiting.length} being read{waiting.some((s) => s.status === 'queued') ? ' (batch)' : ''}…
+            </ThemedText>
+          ) : null}
+          {waiting.some((s) => s.status === 'queued') && canScan ? <Button size="sm" label="Check batches now" loading={checking} onPress={() => void checkBatches()} /> : null}
+          {clean.length > 1 ? <Button size="sm" icon="check" label={`Confirm ${clean.length} with nothing to check`} onPress={() => void confirmClean()} /> : null}
+        </View>
+      ) : null}
+      {notice ? (
+        <ThemedText type="small" themeColor="textSecondary" accessibilityLiveRegion="polite">
+          {notice}
+        </ThemedText>
+      ) : null}
+
+      {queue.length ? (
+        <View style={styles.queue} accessibilityRole="tablist" accessibilityLabel="Receipts to review">
+          {queue.map((q, i) => (
+            <QueueChip key={q.scan.id} item={q} n={i + 1} on={q.scan.id === current?.id} onPress={() => setSelected(q.scan.id)} />
+          ))}
+        </View>
+      ) : null}
+
+      {current ? (
+        <ScanReview
+          key={current.id + (current.review === 'confirmed' ? ':c' : '')}
+          scan={current}
+          kind={kind}
+          entries={entries}
+          categories={categories}
+          pairing={pairing}
+          ownBusinesses={ownBusinesses}
+          canScan={canScan}
+          onDone={() => setSelected(queue[index + 1]?.scan.id ?? queue[index - 1]?.scan.id ?? null)}
+        />
+      ) : waiting.length ? null : (
+        <EmptyState icon="receipt" title="Nothing to review" body="Scan receipts and they’ll be paired with what you’ve logged. Each waits here until you confirm it." />
+      )}
+    </View>
+  );
+}
+
+function QueueChip({ item, n, on, onPress }: { item: QueueItem; n: number; on: boolean; onPress: () => void }) {
+  const theme = useTheme();
+  const e = item.scan.extracted;
+  const color = item.kind === 'failed' ? theme.critical : item.kind === 'paired' && !item.scan.flags.length ? theme.good : theme.warning;
+  return (
+    <Pressable
+      onPress={onPress}
+      accessibilityRole="tab"
+      accessibilityState={{ selected: on }}
+      accessibilityLabel={`Receipt ${n}: ${e?.vendorName ?? item.scan.fileName}, ${e?.totalCents != null ? formatMoney(e.totalCents) : 'no total'}, ${KIND_LABELS[item.kind]}`}
+      style={({ hovered }: { hovered?: boolean }) => [
+        styles.queueChip,
+        { borderColor: on ? theme.text : theme.border, backgroundColor: on ? theme.backgroundSelected : hovered ? theme.backgroundElement : theme.surfaceRaised },
+      ]}>
+      <View style={[styles.dot, { backgroundColor: color }]} />
+      <ThemedText type="small" numberOfLines={1} style={{ maxWidth: 140 }}>
+        {e?.vendorName ?? item.scan.fileName}
+      </ThemedText>
+      <ThemedText type="small" tabular themeColor="textSecondary">
+        {e?.totalCents != null ? formatMoney(e.totalCents) : '—'}
+      </ThemedText>
+    </Pressable>
+  );
+}
+
+const KIND_LABELS: Record<QueueKind, string> = {
+  paired: 'paired with a logged receipt',
+  unsure: 'fits more than one logged receipt',
+  unmatched: 'not in the log',
+  confirmed: 'confirmed',
+  failed: 'couldn’t be read',
+};
+
+function ScanReview({
+  scan,
+  kind,
+  entries,
+  categories,
+  pairing,
+  ownBusinesses,
+  canScan,
+  onDone,
+}: {
+  scan: ReceiptScan;
+  kind: QueueKind;
+  entries: ReceiptLogEntry[];
+  categories: ReceiptLogCategory[];
+  pairing: Pairing;
+  ownBusinesses: { id: string; name: string }[];
+  canScan: boolean;
+  onDone: () => void;
+}) {
+  const { store } = useFinance();
+  const theme = useTheme();
+  const { isWide } = useBreakpoint();
+  const [confirmDialog, ask] = useConfirm();
+  const confirmedOn = kind === 'confirmed' ? entries.find((e) => e.scanId === scan.id) : undefined;
+  const [form, setForm] = useState<Form>(() => formOf(confirmedOn?.receipt ?? fieldsOf(scan.extracted)));
+  // undefined while the link is fetched; null when there is no file to show (the demo has none).
+  const [url, setUrl] = useState<string | null | undefined>(undefined);
+  const [error, setError] = useState<string | null>(null);
+  const [rereading, setRereading] = useState(false);
+  const labelOf = useMemo(() => categoryLabeler(categories), [categories]);
+
+  // Every logged receipt this scan could be, best first: the pairing's own choice leads.
+  const options = useMemo(() => {
+    const open = entries.filter((e) => !e.scanId || e.scanId === scan.id);
+    const list = open.flatMap((e) => pairOption(e, scan) ?? []).sort((a, b) => b.score - a.score);
+    const paired = pairing.pairs.get(scan.id);
+    return paired ? [paired, ...list.filter((o) => o.entryId !== paired.entryId)] : list;
+  }, [entries, scan, pairing]);
+  const [target, setTarget] = useState<string>(() => confirmedOn?.id ?? (kind === 'paired' ? (options[0]?.entryId ?? NEW_ENTRY) : kind === 'unsure' ? '' : NEW_ENTRY));
+  const [newCategory, setNewCategory] = useState(scan.hint?.categoryId ?? categories[0]?.id ?? '');
+  const [newBusiness, setNewBusiness] = useState('');
+
+  useEffect(() => {
+    let live = true;
+    store.scanUrl(scan.id).then((u) => live && setUrl(u));
+    return () => {
+      live = false;
+    };
+  }, [store, scan.id]);
+
+  const receipt = receiptOf(form);
+  const chosen = target && target !== NEW_ENTRY ? entries.find((e) => e.id === target) : undefined;
+  const pairFlags = chosen ? (options.find((o) => o.entryId === chosen.id)?.flags ?? []) : [];
+  const flags = [...scan.flags, ...pairFlags, ...liveFlags(receipt).filter((f) => !scan.flags.some((g) => g.code === f.code))];
+  const marked = new Set(flags.flatMap((f) => FLAG_FIELDS[f.code] ?? []));
+  const set = (k: keyof Form) => (v: string) => setForm((f) => ({ ...f, [k]: v }));
+  const mark = (k: keyof Form) => (marked.has(k) ? 'Check this' : undefined);
+  const pdf = scan.contentType === 'application/pdf';
+
+  function confirm() {
+    setError(null);
+    if (!target) return setError('Pick which logged receipt this is, or add it as a new one.');
+    const result = confirmation(scan, receipt, chosen ?? null, { categoryId: newCategory, businessId: newBusiness || null });
+    if (typeof result === 'string') return setError(result);
+    store.confirmScan(scan.id, chosen?.id ?? null, result.entry).catch((e: unknown) => setError(e instanceof Error ? e.message : 'That didn’t save.'));
+    onDone();
+  }
+
+  async function reread() {
+    setRereading(true);
+    setError(null);
+    try {
+      await store.scanReceipts([scan.id], 'sonnet', 'live');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'It couldn’t be read again.');
+    } finally {
+      setRereading(false);
+    }
+  }
+
+  async function remove() {
+    const ok = await ask({
+      title: 'Delete this scan?',
+      message: confirmedOn ? 'The receipt’s file is deleted. The logged receipt keeps what you confirmed, but CRA may ask to see the receipt itself.' : 'The receipt’s file and its reading are deleted.',
+      confirmLabel: 'Delete',
+      destructive: true,
+    });
+    if (!ok) return;
+    await store.deleteScan(scan.id);
+    onDone();
+  }
+
+  const image = (
+    <View style={[styles.imageBox, { borderColor: theme.border, backgroundColor: theme.backgroundElement }, isWide && { flexBasis: 0, flexGrow: 1 }]}>
+      {url && !pdf ? (
+        <Image source={{ uri: url }} style={styles.image} resizeMode="contain" accessibilityLabel={`Receipt: ${scan.fileName}`} />
+      ) : (
+        <View style={styles.imagePlaceholder}>
+          <ThemedText type="small" themeColor="textSecondary">
+            {pdf ? 'A PDF receipt.' : url === undefined ? 'Loading the receipt…' : 'The receipt’s image isn’t available.'}
+          </ThemedText>
+        </View>
+      )}
+      <View style={styles.imageBar}>
+        <ThemedText type="caption" themeColor="textMuted" numberOfLines={1} style={{ flex: 1 }}>
+          {scan.fileName}
+        </ThemedText>
+        {url ? <Button size="sm" variant="ghost" label={pdf ? 'Open PDF' : 'Full size'} onPress={() => void Linking.openURL(url)} /> : null}
+      </View>
+    </View>
+  );
+
+  const moneyField = (label: string, k: keyof Form) => <TextField label={label} value={form[k]} onChangeText={set(k)} prefix="$" inputMode="decimal" error={mark(k)} style={styles.half} />;
+
+  return (
+    <Card>
+      <View style={[styles.reviewColumns, isWide && { flexDirection: 'row' }]}>
+        {image}
+        <View style={[{ gap: Spacing.three }, isWide && { flexBasis: 0, flexGrow: 1 }]}>
+          <View style={styles.toolbar}>
+            <Badge label={KIND_LABELS[kind]} status={kind === 'failed' ? 'critical' : kind === 'paired' && !flags.length ? 'good' : kind === 'confirmed' ? 'good' : 'warning'} />
+            {scan.extracted ? (
+              <ThemedText type="caption" themeColor="textMuted" tabular>
+                {MODEL_LABELS[scan.model ?? ''] ?? scan.model} · {scan.extracted.confidence} confidence · {formatMicros(scan.costMicros)}
+              </ThemedText>
+            ) : null}
+          </View>
+          {scan.error ? <InlineError message={scan.error} /> : null}
+          {flags.length ? (
+            <View style={[styles.flags, { borderColor: theme.warning }]} accessibilityLiveRegion="polite">
+              {flags.map((f, i) => (
+                <ThemedText key={`${f.code}-${i}`} type="small">
+                  • {f.message}
+                </ThemedText>
+              ))}
+            </View>
+          ) : null}
+
+          {kind !== 'confirmed' ? (
+            <ChipGroup<string>
+              label="This is"
+              options={[
+                ...options.map((o) => {
+                  const e = entries.find((x) => x.id === o.entryId)!;
+                  return { value: o.entryId, label: `${labelOf(e.categoryId)} · ${entryPeriod(e)} · ${formatMoney(e.cents)}${e.note ? ` · ${e.note}` : ''}` };
+                }),
+                { value: NEW_ENTRY, label: 'A receipt not in the log' },
+              ]}
+              value={target}
+              onChange={setTarget}
+            />
+          ) : (
+            <ThemedText type="small" themeColor="textSecondary">
+              Confirmed onto {confirmedOn ? `${labelOf(confirmedOn.categoryId)} · ${entryPeriod(confirmedOn)}` : 'a receipt no longer in the log'}.
+            </ThemedText>
+          )}
+          {target === NEW_ENTRY ? (
+            <>
+              <ChipGroup<string> label="Category" scroll options={categories.map((c) => ({ value: c.id, label: c.label }))} value={newCategory} onChange={setNewCategory} />
+              {ownBusinesses.length ? (
+                <ChipGroup<string> label="For" scroll options={[{ value: '', label: 'Not assigned' }, ...ownBusinesses.map((b) => ({ value: b.id, label: b.name }))]} value={newBusiness} onChange={setNewBusiness} />
+              ) : null}
+            </>
+          ) : null}
+
+          <View style={styles.fieldGrid}>
+            <DateField label="Date" value={form.date} onChange={set('date')} error={mark('date')} style={styles.half} />
+            <TextField label="Vendor" value={form.vendorName} onChangeText={set('vendorName')} style={styles.half} />
+            <TextField label="Vendor address" value={form.vendorAddress} onChangeText={set('vendorAddress')} style={styles.full} />
+            <TextField label="What was bought" value={form.description} onChangeText={set('description')} error={mark('description')} style={styles.full} />
+            {moneyField('Subtotal', 'subtotal')}
+            {moneyField('GST/HST', 'tax')}
+            {moneyField('Other tax (PST, QST)', 'otherTax')}
+            {moneyField('Tip', 'tip')}
+            {moneyField('Total', 'total')}
+            <TextField label="Currency" value={form.currency} onChangeText={set('currency')} autoCapitalize="characters" maxLength={3} error={mark('currency')} style={styles.half} />
+            <TextField label="Vendor’s GST/HST number" value={form.gstNumber} onChangeText={set('gstNumber')} placeholder="123456789 RT0001" error={mark('gstNumber')} style={styles.half} />
+            <TextField label="Your name on it (from $500)" value={form.recipientName} onChangeText={set('recipientName')} error={mark('recipientName')} style={styles.half} />
+          </View>
+          <ChipGroup<PaymentMethod | ''>
+            label="Paid by"
+            options={[{ value: '', label: 'Not shown' }, ...(Object.keys(PAYMENT_LABELS) as PaymentMethod[]).map((m) => ({ value: m, label: PAYMENT_LABELS[m] }))]}
+            value={form.paymentMethod}
+            onChange={(v) => setForm((f) => ({ ...f, paymentMethod: v }))}
+          />
+          {form.paymentMethod === 'card' || form.paymentMethod === 'debit' ? (
+            <View style={styles.fieldGrid}>
+              <TextField label="Card" value={form.cardType} onChangeText={set('cardType')} placeholder="Visa" style={styles.half} />
+              <TextField label="Last 4" value={form.cardLast4} onChangeText={(v) => set('cardLast4')(v.replace(/\D/g, '').slice(0, 4))} inputMode="numeric" style={styles.half} />
+            </View>
+          ) : null}
+
+          <InlineError message={error} />
+          <View style={styles.actions}>
+            <Button variant="primary" icon="check" label={kind === 'confirmed' ? 'Save changes' : 'Confirm'} onPress={confirm} />
+            {kind === 'confirmed' ? <Button label="Unpair" onPress={() => void store.unconfirmScan(scan.id).then(onDone)} /> : null}
+            {canScan && scan.model !== 'claude-sonnet-5-5' && scan.status !== 'reading' && scan.status !== 'queued' ? (
+              <Button label="Read again with Sonnet" loading={rereading} onPress={() => void reread()} />
+            ) : null}
+            <Button variant="ghost" icon="delete" label="Delete scan" onPress={() => void remove()} />
+          </View>
+        </View>
+      </View>
+      {confirmDialog}
+    </Card>
+  );
+}
+
+// ——— Ledger ———
+
+const STATUS_FILTERS: { value: LedgerStatus | ''; label: string }[] = [
+  { value: '', label: 'All' },
+  { value: 'confirmed', label: STATUS_LABELS.confirmed },
+  { value: 'needs_review', label: STATUS_LABELS.needs_review },
+  { value: 'no_receipt', label: STATUS_LABELS.no_receipt },
+];
+
+/**
+ * The ledger: the log with each receipt's details, filtered by month, category, business and status, its totals
+ * (GST/HST from the receipts on file: a filing period's input tax credits at a glance), what scanning has cost, and
+ * the CSV and PDF for an accountant. Tapping a row with a scan opens it in Review.
+ */
+export function LedgerPanel({
+  entries,
+  categories,
+  scans,
+  pairing,
+  onOpenScan,
+}: {
+  entries: ReceiptLogEntry[];
+  categories: ReceiptLogCategory[];
+  scans: ReceiptScan[];
+  pairing: Pairing;
+  onOpenScan: (scanId: string) => void;
+}) {
+  const { store, businesses } = useFinance();
+  const theme = useTheme();
+  const { isWide } = useBreakpoint();
+  const [filter, setFilter] = useState<LedgerFilter>(() => ({ ...ANY, year: new Date().getFullYear() }));
+  const [printing, setPrinting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const labels = useMemo(
+    () => ({ category: categoryLabeler(categories), business: businessLabeler(businesses.map((b) => ({ id: b.id, name: b.name }))), fileName: fileNamer(scans) }),
+    [categories, businesses, scans]
+  );
+  const all = useMemo(() => ledgerRows(entries, pairing), [entries, pairing]);
+  const rows = useMemo(() => sortLedger(filterLedger(all, filter)), [all, filter]);
+  const totals = useMemo(() => ledgerTotals(rows), [rows]);
+  const costs = useMemo(() => scanCosts(scans), [scans]);
+  const title = filterTitle(filter, labels);
+  const set = (change: Partial<LedgerFilter>) => setFilter((f) => ({ ...f, ...change }));
+  const owned = businesses.filter((b) => b.role === 'owner');
+
+  async function exportPdf() {
+    setError(null);
+    if (!isWeb) return setError('Save the PDF from the web app: it uses the browser’s print to PDF.');
+    // Opened now, while the click still counts: a window opened after waiting for links would be blocked.
+    const w = window.open('', '_blank');
+    if (!w) return setError('Allow pop-ups for this site to save the PDF.');
+    setPrinting(true);
+    try {
+      const images = new Map<string, { url: string; pdf: boolean }>();
+      const byId = new Map(scans.map((s) => [s.id, s]));
+      for (const r of rows) {
+        if (r.status !== 'confirmed' || !r.scanId) continue;
+        const url = await store.scanUrl(r.scanId);
+        if (url) images.set(r.scanId, { url, pdf: byId.get(r.scanId)?.contentType === 'application/pdf' });
+      }
+      w.document.open();
+      w.document.write(ledgerHtml(rows, title, labels, images, new Date().toISOString().slice(0, 10)));
+      w.document.close();
+      // Print once the receipts' images are in, so they're on the PDF.
+      const ready = () => [...w.document.images].every((img) => img.complete);
+      for (let i = 0; i < 100 && !ready(); i++) await new Promise((r) => setTimeout(r, 100));
+      w.focus();
+      w.print();
+    } catch (e) {
+      w.close();
+      setError(e instanceof Error ? e.message : 'The PDF couldn’t be made.');
+    } finally {
+      setPrinting(false);
+    }
+  }
+
+  const fileBase = `receipts_${periodOf({ year: filter.year ?? 0, month: filter.month }).replace(/^0$/, 'all')}${filter.categoryId ? `_${filter.categoryId}` : ''}`;
+
+  return (
+    <View style={{ gap: Spacing.three }}>
+      <View style={styles.toolbar}>
+        <Button size="sm" variant="ghost" icon="chevronLeft" accessibilityLabel="Previous year" onPress={() => set({ year: (filter.year ?? new Date().getFullYear()) - 1 })} />
+        <ThemedText type="heading" tabular>
+          {filter.year ?? 'All years'}
+        </ThemedText>
+        <Button size="sm" variant="ghost" icon="chevronRight" accessibilityLabel="Next year" onPress={() => set({ year: (filter.year ?? new Date().getFullYear()) + 1 })} />
+        <Button size="sm" variant="ghost" label={filter.year == null ? 'This year' : 'All years'} onPress={() => set({ year: filter.year == null ? new Date().getFullYear() : null, month: null })} />
+      </View>
+      <ChipGroup<number>
+        scroll
+        options={[{ value: 0, label: 'Whole year' }, ...Array.from({ length: 12 }, (_, i) => ({ value: i + 1, label: monthName(i + 1).slice(0, 3) }))]}
+        value={filter.month ?? 0}
+        onChange={(m) => set({ month: m || null })}
+        disabled={filter.year == null}
+      />
+      <ChipGroup<string> scroll label="Category" options={[{ value: '', label: 'All' }, ...categories.map((c) => ({ value: c.id, label: c.label }))]} value={filter.categoryId ?? ''} onChange={(c) => set({ categoryId: c || null })} />
+      {owned.length ? (
+        <ChipGroup<string>
+          scroll
+          label="Business"
+          options={[{ value: '*', label: 'All' }, { value: '', label: 'Not assigned' }, ...owned.map((b) => ({ value: b.id, label: b.name }))]}
+          value={filter.businessId ?? '*'}
+          onChange={(b) => set({ businessId: b === '*' ? null : b })}
+        />
+      ) : null}
+      <ChipGroup<LedgerStatus | ''> scroll label="Status" options={STATUS_FILTERS} value={filter.status ?? ''} onChange={(s) => set({ status: s || null })} />
+
+      <View style={styles.totalsRow}>
+        <Card title={title} style={{ flexGrow: 2, flexBasis: 320 }}>
+          <Total label={`Subtotal · ${receipts(totals.receipts.count)} on file`} cents={totals.receipts.subtotalCents} />
+          <Total label="GST/HST on those receipts" cents={totals.receipts.taxCents} strong />
+          {totals.receipts.otherTaxCents ? <Total label="Other sales tax" cents={totals.receipts.otherTaxCents} /> : null}
+          <Total label="Total of those receipts" cents={totals.receipts.totalCents} />
+          <Divider />
+          {totals.withoutReceipt.count ? <Total label={`Logged with no receipt on file · ${totals.withoutReceipt.count}`} cents={totals.withoutReceipt.totalCents} /> : null}
+          <Total label={`Everything logged · ${totals.count}`} cents={totals.totalCents} strong />
+          {totals.otherCurrency ? (
+            <ThemedText type="caption" themeColor="textMuted">
+              {totals.otherCurrency} receipts in another currency aren’t in these totals.
+            </ThemedText>
+          ) : null}
+          <ThemedText type="caption" themeColor="textMuted">
+            GST/HST as the receipts show it. The GST/HST return counts card purchases from your bank rows, so check against it rather than adding these on top.
+          </ThemedText>
+          <View style={styles.actions}>
+            <Button size="sm" icon="download" label="CSV" onPress={() => void saveCsv(`${fileBase}.csv`, ledgerCsv(rows, labels))} disabled={!rows.length} />
+            <Button size="sm" icon="download" label="PDF" loading={printing} onPress={() => void exportPdf()} disabled={!rows.length} />
+          </View>
+          <InlineError message={error} />
+        </Card>
+        <Card title="Scanning cost" style={{ flexGrow: 1, flexBasis: 240 }}>
+          <Total label={`${receipts(costs.read)} read`} cents={null} text={formatMicros(costs.totalMicros)} strong />
+          <Total label="Per receipt" cents={null} text={formatMicros(costs.perReceiptMicros)} />
+          {costs.byModel.map((m) => (
+            <ThemedText key={m.model} type="caption" themeColor="textMuted" tabular>
+              {MODEL_LABELS[m.model] ?? m.model}: {m.calls} calls, avg {Math.round(m.inputTokens / m.calls).toLocaleString()} in / {Math.round(m.outputTokens / m.calls).toLocaleString()} out tokens, {formatMicros(m.micros)}
+            </ThemedText>
+          ))}
+        </Card>
+      </View>
+
+      <Card padded={false} title={receipts(rows.length)}>
+        {rows.length === 0 ? (
+          <ThemedText type="small" themeColor="textSecondary" style={{ padding: Spacing.three }}>
+            Nothing logged for this filter.
+          </ThemedText>
+        ) : (
+          rows.map((r, i) => {
+            const rc = r.receipt;
+            return (
+              <View key={r.entry.id}>
+                {i > 0 ? <Divider /> : null}
+                <Pressable
+                  disabled={!r.scanId}
+                  onPress={() => r.scanId && onOpenScan(r.scanId)}
+                  accessibilityRole={r.scanId ? 'button' : undefined}
+                  accessibilityLabel={`${rc?.vendorName ?? labels.category(r.entry.categoryId)}, ${formatMoney(rc?.totalCents ?? r.entry.cents)}, ${STATUS_LABELS[r.status]}`}
+                  style={({ hovered }: { hovered?: boolean }) => [styles.ledgerRow, hovered && r.scanId ? { backgroundColor: theme.backgroundElement } : null]}>
+                  <ThemedText type="small" tabular themeColor="textSecondary" style={{ width: 84 }}>
+                    {rc?.date ?? entryPeriod(r.entry)}
+                  </ThemedText>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <ThemedText numberOfLines={1}>{rc?.vendorName ?? r.entry.note ?? labels.category(r.entry.categoryId)}</ThemedText>
+                    <ThemedText type="caption" themeColor="textMuted" numberOfLines={1}>
+                      {[labels.category(r.entry.categoryId), r.entry.businessId ? labels.business(r.entry.businessId) : null, rc?.gstNumber ? `GST/HST ${rc.gstNumber}` : null].filter(Boolean).join(' · ')}
+                    </ThemedText>
+                  </View>
+                  {isWide ? (
+                    <ThemedText type="small" tabular themeColor="textSecondary" style={styles.moneyCell}>
+                      {rc && subtotalOf(rc) != null ? formatMoney(subtotalOf(rc)!) : ''}
+                    </ThemedText>
+                  ) : null}
+                  <ThemedText type="small" tabular themeColor="textSecondary" style={styles.moneyCell}>
+                    {rc?.taxCents != null ? formatMoney(rc.taxCents) : ''}
+                  </ThemedText>
+                  <ThemedText tabular style={styles.moneyCell}>
+                    {formatMoney(rc?.totalCents ?? r.entry.cents)}
+                  </ThemedText>
+                  <Badge label={STATUS_LABELS[r.status]} status={r.status === 'confirmed' ? 'good' : r.status === 'needs_review' ? 'warning' : 'info'} />
+                </Pressable>
+              </View>
+            );
+          })
+        )}
+      </Card>
+    </View>
+  );
+}
+
+function Total({ label, cents, text, strong }: { label: string; cents: number | null; text?: string; strong?: boolean }) {
+  return (
+    <View style={styles.totalLine}>
+      <ThemedText type={strong ? 'smallBold' : 'small'} style={{ flex: 1 }}>
+        {label}
+      </ThemedText>
+      <ThemedText type={strong ? 'smallBold' : 'small'} tabular>
+        {text ?? formatMoney(cents ?? 0)}
+      </ThemedText>
+    </View>
+  );
+}
+
+/** While the scans load: rows shaped like the review queue. */
+export function ScanSkeleton() {
+  return <SkeletonRows count={4} />;
+}
+
+const styles = StyleSheet.create({
+  footer: { flexDirection: 'row', justifyContent: 'flex-end', gap: Spacing.two },
+  drop: { borderWidth: 2, borderStyle: 'dashed', borderRadius: Radius.lg, padding: Spacing.four, alignItems: 'center', gap: Spacing.two },
+  uploadRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, minHeight: 28 },
+  toolbar: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: Spacing.two },
+  queue: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two },
+  queueChip: { flexDirection: 'row', alignItems: 'center', gap: 6, minHeight: 44, paddingHorizontal: Spacing.three, borderWidth: 1, borderRadius: Radius.lg },
+  dot: { width: 10, height: 10, borderRadius: 5 },
+  reviewColumns: { gap: Spacing.three },
+  imageBox: { borderWidth: 1, borderRadius: Radius.md, overflow: 'hidden', minHeight: 320 },
+  image: { width: '100%', height: 560 },
+  imagePlaceholder: { height: 320, alignItems: 'center', justifyContent: 'center' },
+  imageBar: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, paddingHorizontal: Spacing.two, minHeight: 44 },
+  flags: { borderLeftWidth: 3, paddingLeft: Spacing.two, gap: 4 },
+  fieldGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two },
+  half: { flexGrow: 1, flexBasis: 180, minWidth: 0 },
+  full: { flexBasis: '100%' },
+  actions: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two },
+  totalsRow: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.three, alignItems: 'flex-start' },
+  totalLine: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, minHeight: 26 },
+  ledgerRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, minHeight: 52, paddingHorizontal: Spacing.three, paddingVertical: Spacing.one },
+  moneyCell: { width: 88, textAlign: 'right' },
+});

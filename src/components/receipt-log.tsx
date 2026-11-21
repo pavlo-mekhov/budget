@@ -12,8 +12,11 @@ import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 import { formatMoney } from '@/lib/money';
 import { decodeBankFile } from '@/lib/ofx';
+import { Icon } from '@/components/icon';
+import { monthName } from '@/lib/receipt-scan';
 import {
   MAX_RECEIPT_CATEGORIES,
+  MAX_RECEIPT_NOTE,
   UNASSIGNED,
   amountToCents,
   businessLabeler,
@@ -91,8 +94,14 @@ function useCategoryColors(categories: ReceiptLogCategory[]) {
   }, [categories, theme.textMuted]);
 }
 
+/** "Mar 2026", or the year alone for an entry logged before months. */
+export function entryPeriod(e: Pick<ReceiptLogEntry, 'year' | 'month'>): string {
+  return e.month ? `${monthName(e.month).slice(0, 3)} ${e.year}` : String(e.year);
+}
+
 /**
- * Log a receipt: pick a category, type the amount, save. On a keyboard it's Tracktable's flow: a category's key,
+ * Log a receipt: pick a category, type the total, save, into the month shown. A note ("lumber for the deck") is
+ * optional; it helps pair the receipt's scan later. On a keyboard it's Tracktable's flow: a category's key,
  * the digits, Enter; ↑/↓ step through recent entries to edit them, Esc cancels, Shift+Del deletes. The category
  * stays picked after saving, so a run of gas receipts is just amount, Enter. So does the business it's for ("Not
  * assigned" until one is picked: it's there for whichever business needs it). `active` is false while hidden or
@@ -100,11 +109,14 @@ function useCategoryColors(categories: ReceiptLogCategory[]) {
  */
 export function LogPanel({
   year,
+  month,
   entries,
   categories,
   active,
 }: {
   year: number;
+  /** 1–12: new receipts are logged under this month of `year`. */
+  month: number;
   entries: ReceiptLogEntry[];
   categories: ReceiptLogCategory[];
   active: boolean;
@@ -120,9 +132,10 @@ export function LogPanel({
   const [categoryId, setCategoryId] = useState<string | null>(null);
   const [businessId, setBusinessId] = useState<string>(UNASSIGNED);
   const [amount, setAmount] = useState('');
+  const [note, setNote] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
   /** The new entry being typed, held while an older one is edited. */
-  const [parked, setParked] = useState<{ categoryId: string | null; businessId: string; amount: string } | null>(null);
+  const [parked, setParked] = useState<{ categoryId: string | null; businessId: string; amount: string; note: string } | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const inputRef = useRef<TextInput>(null);
 
@@ -157,6 +170,7 @@ export function LogPanel({
     setCategoryId(parked?.categoryId ?? null);
     setBusinessId(parked?.businessId ?? UNASSIGNED);
     setAmount(parked?.amount ?? '');
+    setNote(parked?.note ?? '');
     setParked(null);
   }
   // The business picked was deleted, or is no longer the user's: new receipts go back to not assigned.
@@ -176,11 +190,12 @@ export function LogPanel({
   }
 
   function startEdit(entry: ReceiptLogEntry) {
-    if (!editingId) setParked({ categoryId, businessId, amount });
+    if (!editingId) setParked({ categoryId, businessId, amount, note });
     setEditingId(entry.id);
     setCategoryId(entry.categoryId);
     setBusinessId(businessOf(entry));
     setAmount((entry.cents / 100).toFixed(2));
+    setNote(entry.note ?? '');
     focusInput();
     selectAll();
   }
@@ -190,6 +205,7 @@ export function LogPanel({
     setCategoryId(parked?.categoryId ?? null);
     setBusinessId(parked?.businessId ?? UNASSIGNED);
     setAmount(parked?.amount ?? '');
+    setNote(parked?.note ?? '');
     setParked(null);
   }
 
@@ -213,14 +229,16 @@ export function LogPanel({
 
     const forBusiness = businessId === UNASSIGNED ? null : businessId;
     const forText = hasBusinesses ? ` · ${biz.labelOf(businessId)}` : '';
+    const noted = note.trim() || null;
     if (editing) {
-      store.updateReceiptLogEntry(editing.id, { categoryId, cents, businessId: forBusiness }).catch(failed);
+      store.updateReceiptLogEntry(editing.id, { categoryId, cents, businessId: forBusiness, note: noted }).catch(failed);
       say(`Updated #${numbers.get(editing.id)} → ${labelOf(categoryId)} ${formatMoney(cents)}${forText}`);
       stopEdit();
     } else {
-      store.addReceiptLogEntry({ year, categoryId, cents, ...(forBusiness ? { businessId: forBusiness } : {}) }).catch(failed);
-      say(`Saved #${entries.length + 1} · ${labelOf(categoryId)} ${formatMoney(cents)}${forText}`);
+      store.addReceiptLogEntry({ year, month, categoryId, cents, ...(noted ? { note: noted } : {}), ...(forBusiness ? { businessId: forBusiness } : {}) }).catch(failed);
+      say(`Saved #${entries.length + 1} · ${labelOf(categoryId)} ${formatMoney(cents)} · ${monthName(month).slice(0, 3)} ${year}${forText}`);
       setAmount('');
+      setNote('');
     }
     focusInput();
   }
@@ -365,7 +383,7 @@ export function LogPanel({
         {editing ? (
           <View style={styles.editingBar}>
             <ThemedText type="small" style={{ flex: 1, minWidth: 180 }}>
-              Editing <ThemedText type="smallBold">#{numbers.get(editing.id)}</ThemedText> ({editing.year})
+              Editing <ThemedText type="smallBold">#{numbers.get(editing.id)}</ThemedText> ({entryPeriod(editing)}){editing.scanId ? ' · receipt confirmed' : ''}
               {showKeys ? ' · Enter saves, Esc cancels' : ''}
             </ThemedText>
             <Button size="sm" variant="ghost" label="Cancel" onPress={stopEdit} />
@@ -398,6 +416,17 @@ export function LogPanel({
             <Button variant="primary" label={editing ? 'Update' : 'Save'} onPress={submit} />
           </View>
         </View>
+        <TextInput
+          value={note}
+          onChangeText={(t) => setNote(t.slice(0, MAX_RECEIPT_NOTE))}
+          onSubmitEditing={submit}
+          submitBehavior="submit"
+          enterKeyHint="done"
+          placeholder="Note (optional): the store, or what it was for"
+          placeholderTextColor={theme.textMuted}
+          accessibilityLabel="Note"
+          style={[styles.noteInput, { color: theme.text, borderTopColor: theme.border }, isWeb && ({ outlineStyle: 'none' } as object)]}
+        />
       </View>
 
       <View style={styles.noticeRow}>
@@ -431,7 +460,7 @@ export function LogPanel({
                 <Pressable
                   onPress={() => (e.id === editingId ? stopEdit() : startEdit(e))}
                   accessibilityRole="button"
-                  accessibilityLabel={`Edit #${numbers.get(e.id)}, ${labelOf(e.categoryId)} ${formatMoney(e.cents)}, ${e.year}${hasBusinesses ? `, ${biz.labelOf(businessOf(e))}` : ''}`}
+                  accessibilityLabel={`Edit #${numbers.get(e.id)}, ${labelOf(e.categoryId)} ${formatMoney(e.cents)}, ${entryPeriod(e)}${e.note ? `, ${e.note}` : ''}${e.scanId ? ', receipt confirmed' : ''}${hasBusinesses ? `, ${biz.labelOf(businessOf(e))}` : ''}`}
                   style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
                     styles.entryRow,
                     e.id === editingId && { backgroundColor: theme.backgroundSelected },
@@ -441,9 +470,10 @@ export function LogPanel({
                     #{numbers.get(e.id)}
                   </ThemedText>
                   <View style={[styles.dot, { backgroundColor: colorOf(e.categoryId) }]} />
-                  <EntryLabel category={labelOf(e.categoryId)} business={hasBusinesses ? biz.labelOf(businessOf(e)) : null} />
+                  <EntryLabel category={labelOf(e.categoryId)} business={[e.note, hasBusinesses ? biz.labelOf(businessOf(e)) : null].filter(Boolean).join(' · ') || null} />
+                  {e.scanId ? <Icon name="receipt" size={16} color={theme.good} /> : null}
                   <ThemedText type="small" themeColor="textMuted" tabular>
-                    {e.year}
+                    {entryPeriod(e)}
                   </ThemedText>
                   <ThemedText tabular style={styles.entryAmount}>
                     {formatMoney(e.cents)}
@@ -1026,6 +1056,7 @@ const styles = StyleSheet.create({
   dollar: { fontSize: 32, lineHeight: 40 },
   amountInput: { flex: 1, minWidth: 0, fontSize: 40, lineHeight: 48, fontWeight: 600, fontVariant: ['tabular-nums'], paddingVertical: 0 },
   amountSide: { alignItems: 'flex-end', gap: 6, maxWidth: 140 },
+  noteInput: { borderTopWidth: StyleSheet.hairlineWidth, paddingTop: Spacing.two, minHeight: 36, fontSize: 15 },
   noticeRow: { minHeight: 32, flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: Spacing.two },
   notice: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, flexShrink: 1 },
   columns: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.three, alignItems: 'flex-start' },
