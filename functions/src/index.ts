@@ -6,7 +6,6 @@ import { getStorage } from 'firebase-admin/storage';
 import { onDocumentDeleted, onDocumentUpdated } from 'firebase-functions/firestore';
 import { HttpsError, onCall, onRequest } from 'firebase-functions/https';
 import { logger } from 'firebase-functions/logger';
-import { defineSecret } from 'firebase-functions/params';
 import { onSchedule } from 'firebase-functions/scheduler';
 
 import { isReportContentType, MAX_REPORT_BYTES, parseCspReports } from './csp-report';
@@ -25,7 +24,7 @@ import {
 import { syncRow } from './mirror-sync';
 import { removedMembers } from './members';
 import { mediaTypeOf, RECEIPT_PROMPT, RECEIPT_SCHEMA } from './receipt';
-import { enforceAppCheck } from './params';
+import { anthropicKey, enforceAppCheck } from './params';
 import { revokeReceiptLinks, roleIn, spaceReceiptFileOf, webhookTarget } from './spaces';
 import { exportFields, oldEnough, receiptLeftBehind, signedInRecently } from './user-data';
 
@@ -50,9 +49,9 @@ export {
 } from './sharing';
 // Mirrors (README, "Mirrors"): a business's read-only copy of a personal-card business expense.
 export { mirrorAccountChange, mirrorPersonalTransaction, syncMirrors } from './mirror-sync';
+// Receipt scanning (docs/receipt-scanning.md): scanned receipts read by a model, live or in a Message Batch.
+export { checkScanBatches, collectScanBatches, scanReceipts } from './scan-calls';
 
-/** Set with `firebase functions:secrets:set ANTHROPIC_API_KEY`. */
-const anthropicKey = defineSecret('ANTHROPIC_API_KEY');
 
 
 /** Next to the Firestore database (Toronto). */
