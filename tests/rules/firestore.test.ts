@@ -267,12 +267,22 @@ describe('transactions', () => {
         invoiceIds: Array.from({ length: MAX_INVOICE_PAYMENT_IDS }, () => ID_128),
         notInvoicePayment: false,
         notInvoiceMatch: Array.from({ length: MAX_NOT_INVOICE_MATCH }, () => `invoice:${ID_128}`),
+        projectId: ID_128,
       })
     );
     const splits: Split[] = Array.from({ length: MAX_SPLITS }, (_, i) => ({ amountCents: -100 - i, categoryId: ID_128, businessId: i % 2 ? null : ID_128 }));
-    // As the editor saves a split: every field it shows, with the parts.
+    // As the editor saves a split: every field it shows, with the parts, the project changed too.
     await assertSucceeds(
-      updateDoc(doc(db, path('transactions', 't1')), { description: 'E'.repeat(MAX_DESCRIPTION_LENGTH), amountCents: -4599, date: '2026-10-04', categoryId: null, notes: 'M'.repeat(MAX_NOTES_LENGTH), businessId: ID_128, splits })
+      updateDoc(doc(db, path('transactions', 't1')), {
+        description: 'E'.repeat(MAX_DESCRIPTION_LENGTH),
+        amountCents: -4599,
+        date: '2026-10-04',
+        categoryId: null,
+        notes: 'M'.repeat(MAX_NOTES_LENGTH),
+        businessId: ID_128,
+        projectId: 'p'.repeat(128),
+        splits,
+      })
     );
   });
 

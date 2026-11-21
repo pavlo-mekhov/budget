@@ -64,7 +64,7 @@ const groupsFor = (businessId: string | null) => (businessId ? categoryGroupsFor
 
 /** Pick a business (or none) and a category (or none) for it. */
 export function AssignmentFields({ value, onChange }: { value: Assignment; onChange: (a: Assignment) => void }) {
-  const { businesses, categoriesById } = useFinance();
+  const { businesses, categoriesById, categoriesOf } = useFinance();
   const options = [
     { value: '', label: 'No business' },
     ...businesses.map((b) => ({ value: b.id, label: b.name })),
@@ -73,8 +73,12 @@ export function AssignmentFields({ value, onChange }: { value: Assignment; onCha
   ];
   const pickBusiness = (id: string) => {
     const businessId = id || null;
-    // A category of the other side can't stay: a business's supplies don't fit personal time.
-    onChange({ businessId, categoryId: categoryFitsOwner(value.categoryId, businessId, categoriesById) ? value.categoryId : null });
+    // A category of the other side can't stay: a business's supplies don't fit personal time. Nor can one not among
+    // the new business's own (another business's), which the picker wouldn't show; a removed one has none to check.
+    const open = !businessId || businesses.some((b) => b.id === businessId);
+    const keeps =
+      categoryFitsOwner(value.categoryId, businessId, categoriesById) && (!value.categoryId || !open || categoriesOf(businessId).some((c) => c.id === value.categoryId));
+    onChange({ businessId, categoryId: keeps ? value.categoryId : null });
   };
   return (
     <View style={{ gap: Spacing.three }}>
@@ -217,16 +221,27 @@ function TimeEntryForm({ entry, project, onClose }: { entry: TimeEntry | null; p
   const draft = JSON.stringify([date, from, to, note, assign]);
   const [opened] = useState(draft);
 
+  // While the day, From and To are as the form showed them, the entry keeps its own times: ones the form can't show
+  // (seconds, a clock run over days, one stopped in the minute it started) aren't rewritten by a changed note.
+  const asOpened = !!entry && date === localDate(entry.start) && from === localClock(entry.start) && to === (entry.end != null ? localClock(entry.end) : '');
   const start = parseClock(from);
   const end = parseClock(to);
-  const times = start != null && end != null ? entryTimes(date, start, end) : null;
+  const times =
+    entry && asOpened && entry.end != null
+      ? { start: entry.start, end: entry.end }
+      : // The same time twice would be a whole day: surely a typo.
+        start != null && end != null && start !== end
+        ? entryTimes(date, start, end)
+        : null;
   const length = times ? formatDuration(times.end - times.start) : null;
+  const endDay = times ? localDate(times.end) : date;
 
   async function save() {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return setError('Pick a day.');
     if (start == null) return setError('Enter when it started, like 9:00 or 1:30pm.');
     if (end == null && !(running && !to.trim())) return setError('Enter when it ended, like 17:30.');
-    const startMs = times?.start ?? atLocal(date, start);
+    if (!asOpened && start === end) return setError('From and To are the same time.');
+    const startMs = entry && asOpened ? entry.start : (times?.start ?? atLocal(date, start));
     const endMs = times?.end ?? null;
     if (endMs == null && startMs > Date.now()) return setError('A running clock can’t start in the future.');
     try {
@@ -279,7 +294,7 @@ function TimeEntryForm({ entry, project, onClose }: { entry: TimeEntry | null; p
       </View>
       <ThemedText type="small" themeColor="textSecondary" tabular>
         {length
-          ? `${length} h${times && localDate(times.end) !== date ? ', ending the next day' : ''}`
+          ? `${length} h${endDay === date ? '' : endDay === addDays(date, 1) ? ', ending the next day' : `, ending ${formatDay(endDay)}`}`
           : running
             ? 'Leave “To” empty to keep the clock running.'
             : 'Times like 9:00, 13:30 or 1:30pm.'}
