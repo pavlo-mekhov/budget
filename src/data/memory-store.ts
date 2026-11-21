@@ -2,6 +2,7 @@ import { ruleId } from '@/lib/business';
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
+import { PROJECT_VALIDATORS, normalizeProjectDoc, type ProjectDocs, type ProjectKind } from '@/lib/projects';
 import { sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
 import { accountRestore, goesWithImport, importRecord, sidesTakenOver, statementRowsToClear } from '@/lib/imports';
 import { isMirror } from '@/lib/mirrors';
@@ -36,6 +37,8 @@ interface State {
   /** The businesses (businesses/{id}), by ID. */
   businesses: Record<string, BusinessDoc>;
   receiptLog?: ReceiptLogEntry[];
+  /** The projects, their time and their typed-in costs (projects.ts). */
+  projectDocs?: { [K in ProjectKind]?: ProjectDocs[K][] };
 }
 
 /** What a business in the demo starts with. */
@@ -48,10 +51,13 @@ export interface SeedBusiness {
 }
 
 /** What a new demo user starts with: their own space's data, the receipt log, and any businesses. */
-export type Seed = Omit<SpaceState, 'imports'> & { receiptLog?: ReceiptLogEntry[]; businesses?: SeedBusiness[] };
+export type Seed = Omit<SpaceState, 'imports'> & { receiptLog?: ReceiptLogEntry[]; businesses?: SeedBusiness[]; projectDocs?: State['projectDocs'] };
 
 /** v2: spaces. Demo data saved before shared businesses is left behind, and the demo starts afresh. */
 const STORAGE_KEY = 'budget-demo-v2';
+
+/** A collection with nothing in it yet: one array, so a watch of it answers the same rows each time. */
+const NO_DOCS: never[] = [];
 
 /** The demo's pretend accountant, a member of its business: there's no one to sign in as them. */
 const DEMO_ACCOUNTANT = 'demo-accountant';
@@ -385,7 +391,7 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
 
     async ensureSetup(displayName) {
       if (state.profile) return;
-      const { receiptLog, businesses = [], ...own } = seed();
+      const { receiptLog, businesses = [], projectDocs, ...own } = seed();
       const now = Date.now();
       const spaces: Record<SpaceKey, SpaceState> = { [PERSONAL]: { ...own, imports: [], categories: own.categories.length ? own.categories : defaultCategories() } };
       const docs: Record<string, BusinessDoc> = {};
@@ -402,6 +408,7 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
         spaces,
         businesses: withCovers(docs),
         receiptLog,
+        projectDocs,
       });
     },
 
@@ -430,6 +437,23 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
       const byId = new Map((state.receiptLog ?? []).map((e) => [e.id, e]));
       for (const e of entries) byId.set(e.id, e);
       commit({ ...state, receiptLog: [...byId.values()] });
+    },
+
+    watchProjectDocs: (kind, cb) => watch(() => (state.projectDocs?.[kind] ?? NO_DOCS) as never, cb),
+    async writeProjectDocs(writes) {
+      for (const w of writes) {
+        if ('put' in w && !(PROJECT_VALIDATORS[w.kind] as (row: unknown) => boolean)(normalizeProjectDoc(w.kind, w.put))) {
+          throw new Error('That can’t be saved: check the name, times and amounts.');
+        }
+      }
+      const docs = { ...state.projectDocs };
+      for (const w of writes) {
+        const rows = (docs[w.kind] ?? []) as { id: string }[];
+        const id = 'put' in w ? w.put.id : w.delete;
+        const without = rows.filter((r) => r.id !== id);
+        (docs as Record<string, unknown[]>)[w.kind] = 'put' in w ? [...without, normalizeProjectDoc(w.kind, w.put)] : without;
+      }
+      commit({ ...state, projectDocs: docs });
     },
 
     async exportMyData() {

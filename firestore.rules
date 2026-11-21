@@ -82,7 +82,7 @@ service cloud.firestore {
         && changed.hasOnly(['accountId', 'date', 'amountCents', 'description', 'categoryId', 'notes', 'source',
           'notDuplicate', 'importId', 'transferId', 'categoryBeforeTransfer', 'businessId', 'splits', 'receiptId',
           'notTransfer', 'notTransferWith', 'noOtherSide', 'invoicePaymentIds', 'invoiceIds', 'notInvoicePayment',
-          'notInvoiceMatch', 'createdAt', 'learnedPayerNameId', 'postedDate', 'statementRowId', 'transferOwner'])
+          'notInvoiceMatch', 'createdAt', 'learnedPayerNameId', 'postedDate', 'statementRowId', 'transferOwner', 'projectId'])
         && (!('accountId' in changed) || isId(data.accountId))
         && (!('date' in changed) || isDate(data.date))
         && (!('amountCents' in changed) || data.amountCents is int)
@@ -98,6 +98,7 @@ service cloud.firestore {
         && (!('categoryBeforeTransfer' in changed) || isIdOrNull(data.get('categoryBeforeTransfer', null)))
         && (!('learnedPayerNameId' in changed) || isIdOrNull(data.get('learnedPayerNameId', null)))
         && (!('statementRowId' in changed) || isIdOrNull(data.get('statementRowId', null)))
+        && (!('projectId' in changed) || isIdOrNull(data.get('projectId', null)))
         && (!('postedDate' in changed) || data.get('postedDate', null) == null || isDate(data.postedDate))
         && (!('splits' in changed) || !('splits' in data) || isValidSplits(data.splits))
         && (!('notDuplicate' in changed) || data.get('notDuplicate', false) is bool)
@@ -423,6 +424,47 @@ service cloud.firestore {
       allow get: if isOwner(uid);
     }
 
+    // Projects (src/lib/projects.ts): what a project's time or a typed-in cost counts for, when not the project's.
+    function isProjectAssignment(v) {
+      return v == null || (v is map && v.keys().hasOnly(['businessId', 'categoryId'])
+        && isIdOrNull(v.get('businessId', null)) && isIdOrNull(v.get('categoryId', null)));
+    }
+
+    // A project: a name, the business and category it's for (or none), an hourly rate in cents (or none).
+    function isValidProject(d) {
+      return d.keys().hasAll(['name', 'createdAt'])
+        && d.keys().hasOnly(['name', 'businessId', 'categoryId', 'hourlyRateCents', 'archived', 'createdAt'])
+        && d.name is string && d.name.size() >= 1 && d.name.size() <= 100
+        && isIdOrNull(d.get('businessId', null)) && isIdOrNull(d.get('categoryId', null))
+        && (d.get('hourlyRateCents', null) == null || (d.hourlyRateCents is int && d.hourlyRateCents >= 0 && d.hourlyRateCents < 100000000))
+        && d.get('archived', false) is bool
+        && d.createdAt is int;
+    }
+
+    // Time on a project: a start and, once the clock stops, an end no earlier (epoch ms).
+    function isValidTimeEntry(d) {
+      return d.keys().hasAll(['projectId', 'start', 'createdAt'])
+        && d.keys().hasOnly(['projectId', 'start', 'end', 'note', 'assign', 'createdAt'])
+        && isId(d.projectId)
+        && d.start is int && d.start > 0
+        && (d.get('end', null) == null || (d.end is int && d.end >= d.start))
+        && d.get('note', '') is string && d.get('note', '').size() <= 500
+        && isProjectAssignment(d.get('assign', null))
+        && d.createdAt is int;
+    }
+
+    // A cost typed in for a project: a day and a positive amount in cents (under $1,000,000).
+    function isValidProjectCost(d) {
+      return d.keys().hasAll(['projectId', 'date', 'cents', 'createdAt'])
+        && d.keys().hasOnly(['projectId', 'date', 'cents', 'description', 'assign', 'createdAt'])
+        && isId(d.projectId)
+        && isDate(d.date)
+        && d.cents is int && d.cents > 0 && d.cents < 100000000
+        && d.get('description', '') is string && d.get('description', '').size() <= 500
+        && isProjectAssignment(d.get('assign', null))
+        && d.createdAt is int;
+    }
+
     match /users/{uid} {
       allow read, delete: if isOwner(uid);
       allow create, update: if isOwner(uid) && isValidProfile(request.resource.data, changedKeys());
@@ -506,6 +548,20 @@ service cloud.firestore {
       match /receiptLog/{entryId} {
         allow read, delete: if isOwner(uid);
         allow create, update: if isOwner(uid) && isValidReceiptLogEntry(request.resource.data);
+      }
+
+      // Projects, their time and typed-in costs: the user's own, like the receipt log, whichever business they're for.
+      match /projects/{projectId} {
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid) && isValidProject(request.resource.data);
+      }
+      match /timeEntries/{entryId} {
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid) && isValidTimeEntry(request.resource.data);
+      }
+      match /projectCosts/{costId} {
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid) && isValidProjectCost(request.resource.data);
       }
 
       // Written once by an import, deleted by its undo (or the account's deletion).

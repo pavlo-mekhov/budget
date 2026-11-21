@@ -126,7 +126,39 @@ export function buildDemoData(now: Date = new Date()): Seed {
   for (const draw of business.transactions.filter((t) => t.transferId)) {
     transactions.push({ ...draw, id: draw.transferId!, accountId: 'demo-chq', amountCents: -draw.amountCents, description: 'E-TRANSFER RECEIVED DEMO STUDIO', categoryId: 'owner-draw', transferId: draw.id, transferOwner: business.id });
   }
-  return { accounts, categories: [...categories, ...missingOwnerCategories(categories)], rules, transactions, receiptLog, businesses: [business] };
+  return {
+    accounts,
+    categories: [...categories, ...missingOwnerCategories(categories)],
+    rules,
+    transactions,
+    receiptLog,
+    businesses: [business],
+    projectDocs: demoProjects(now, created, business.id),
+  };
+}
+
+/**
+ * Two projects, so the Projects screen has something to show: a client job for the demo's business, at a rate, with a
+ * few days' time and a cost; and a personal one, under a category, with a cost.
+ */
+function demoProjects(now: Date, created: number, businessId: string): NonNullable<Seed['projectDocs']> {
+  const at = (daysAgo: number, hour: number, minute = 0) => new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysAgo, hour, minute).getTime();
+  const day = (daysAgo: number) => todayISO(new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysAgo));
+  const projects = [
+    { id: 'demo-project-site', name: 'Client website', businessId, categoryId: 'biz-sales', hourlyRateCents: 8500, archived: false, createdAt: created },
+    { id: 'demo-project-deck', name: 'Back deck', businessId: null, categoryId: 'shopping', hourlyRateCents: null, archived: false, createdAt: created + 1 },
+  ];
+  const timeEntries = [
+    { id: 'demo-time-0', projectId: 'demo-project-site', start: at(6, 9), end: at(6, 12, 30), note: 'Design', assign: null, createdAt: created },
+    { id: 'demo-time-1', projectId: 'demo-project-site', start: at(5, 13), end: at(5, 17, 15), note: 'Build', assign: null, createdAt: created },
+    { id: 'demo-time-2', projectId: 'demo-project-site', start: at(2, 10), end: at(2, 11, 45), note: 'Fixes', assign: null, createdAt: created },
+    { id: 'demo-time-3', projectId: 'demo-project-deck', start: at(3, 8), end: at(3, 14), note: 'Framing', assign: null, createdAt: created },
+  ];
+  const projectCosts = [
+    { id: 'demo-cost-0', projectId: 'demo-project-site', date: day(5), cents: 2400, description: 'Stock photos', assign: { businessId, categoryId: 'biz-advertising' }, createdAt: created },
+    { id: 'demo-cost-1', projectId: 'demo-project-deck', date: day(3), cents: 18650, description: 'Lumber (cash)', assign: null, createdAt: created },
+  ];
+  return { projects, timeEntries, projectCosts };
 }
 
 /**

@@ -10,6 +10,7 @@ import { APP_NAME } from '@/constants/app';
 import { Radius, Spacing } from '@/constants/theme';
 import { useAuth } from '@/data/auth';
 import { FinanceProvider, useFinance } from '@/data/finance';
+import { ProjectsProvider } from '@/data/projects';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 
@@ -39,10 +40,12 @@ function ReadyGate() {
       </View>
     );
   }
-  // The undo toast sits over every screen.
+  // The undo toast sits over every screen; so does a running clock (ProjectsProvider).
   return (
     <UndoProvider>
-      <AppShell />
+      <ProjectsProvider>
+        <AppShell />
+      </ProjectsProvider>
     </UndoProvider>
   );
 }

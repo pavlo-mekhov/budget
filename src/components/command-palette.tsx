@@ -69,6 +69,7 @@ function Palette({ onClose }: { onClose: () => void }) {
     { id: 'categorize', label: 'Categorize transactions', keywords: 'uncategorized sort file', icon: 'category', href: { pathname: '/transactions', params: { filter: 'uncategorized' } } },
     { id: 'import', label: 'Import a statement', keywords: 'csv ofx qfx pdf bank upload', icon: 'import', href: '/import' },
     { id: 'receipt', label: 'Log a receipt', keywords: 'paper tracktable', icon: 'receipt', href: '/receipts' },
+    { id: 'projects', label: 'Go to Projects', keywords: 'clock in out time tracking timer hours job', icon: 'clock', href: '/projects' },
     { id: 'overview', label: 'Go to Overview', keywords: 'home safe to spend dashboard', icon: 'home', href: '/' },
     { id: 'transactions', label: 'Go to Transactions', keywords: 'activity list', icon: 'transactions', href: '/transactions' },
     { id: 'budget', label: 'Go to Budget', keywords: 'limits 50 30 20 plan income', icon: 'budget', href: '/budget' },

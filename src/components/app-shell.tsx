@@ -17,6 +17,7 @@ import { landsOnBusiness } from '@/lib/members';
 
 import { CommandPalette, openCommandPalette } from './command-palette';
 import { Icon, type IconName } from './icon';
+import { ClockPill } from './projects';
 import { ThemedText } from './themed-text';
 import { Badge, Button } from './ui';
 
@@ -64,6 +65,10 @@ export function AppShell() {
             {/* In the phone's bar: logging a receipt is done standing at the till. */}
             <NavItem variant={variant} icon="receipt" label="Receipts" shortLabel="Receipts" />
           </TabTrigger>
+          <TabTrigger name="projects" href="/projects" asChild>
+            {/* On phones, Projects is reached from the Overview (and the clock pill while one runs), to keep the bar to six items. */}
+            <NavItem variant={variant} icon="clock" label="Projects" shortLabel="Projects" hiddenInBar />
+          </TabTrigger>
           <TabTrigger name="business" href="/business" asChild>
             {/* Only for someone who runs a business: six items still fit a phone's bar. */}
             <NavItem variant={variant} icon="business" label="Business" shortLabel="Business" hidden={!hasBusiness} />
@@ -90,6 +95,7 @@ export function AppShell() {
         </NavContainer>
       </TabList>
       <TabSlot style={styles.flex} />
+      <ClockPill />
       {migration && migrating ? <MigrationScreen step={migration.step} /> : null}
       <CommandPalette />
     </Tabs>

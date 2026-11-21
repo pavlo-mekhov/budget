@@ -28,6 +28,7 @@ import type { ReceiptTaxes } from '@/lib/hst';
 import { accountRestore, goesWithImport, importRecord, sidesTakenOver, statementRowsToClear } from '@/lib/imports';
 import { webhookUrl } from '@/lib/invoice-sync';
 import { isMirror } from '@/lib/mirrors';
+import { PROJECT_VALIDATORS, normalizeProjectDoc, projectDocData, type ProjectDocs, type ProjectKind } from '@/lib/projects';
 import { isValidEntry, sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
 import { parseReceiptResult, parseSavedReceipt, receiptErrorMessage } from '@/lib/receipts';
 import { assertRowId } from '@/lib/splits';
@@ -74,6 +75,7 @@ const TRANSACTION_FIELDS = new Set([
   'accountId', 'date', 'amountCents', 'description', 'categoryId', 'notes', 'source', 'notDuplicate', 'importId', 'transferId',
   'categoryBeforeTransfer', 'businessId', 'splits', 'receiptId', 'notTransfer', 'notTransferWith', 'noOtherSide', 'invoicePaymentIds',
   'invoiceIds', 'notInvoicePayment', 'notInvoiceMatch', 'createdAt', 'learnedPayerNameId', 'postedDate', 'statementRowId', 'transferOwner',
+  'projectId',
 ]);
 
 /**
@@ -202,6 +204,7 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       | 'creditNotes'
       | 'webhookSecrets'
       | 'receiptLog'
+      | ProjectKind
   ) =>
     collection(db, base, name);
   // A business's space can close to the user (they're removed from it): its watches then show it as empty, rather
@@ -773,6 +776,27 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
         void write.catch(() => undefined).finally(publishLog);
       }
       publishLog();
+    },
+
+    watchProjectDocs<K extends ProjectKind>(kind: K, cb: (rows: ProjectDocs[K][]) => void, onError?: (message: string) => void) {
+      const valid = PROJECT_VALIDATORS[kind] as (row: ProjectDocs[K]) => boolean;
+      return onSnapshot(
+        col(kind),
+        (s) => cb(s.docs.map((d) => normalizeProjectDoc(kind, fromDoc<ProjectDocs[K]>(d))).filter(valid)),
+        (e) => {
+          console.error(`Watching ${kind} failed`, e);
+          onError?.('Couldn’t load your projects. Check your connection and reload.');
+        }
+      );
+    },
+    async writeProjectDocs(writes) {
+      // Every document checked first, so nothing is written when one would be refused.
+      const ops = writes.map((w) => ('put' in w ? { ref: doc(col(w.kind), w.put.id), data: projectDocData(w.kind, w.put) } : { ref: doc(col(w.kind), w.delete), data: null }));
+      for (const chunk of chunked(ops, BATCH_LIMIT)) {
+        const batch = writeBatch(db);
+        chunk.forEach(({ ref, data }) => (data ? batch.set(ref, data) : batch.delete(ref)));
+        inBackground(batch.commit(), 'save your projects');
+      }
     },
 
     async exportMyData() {

@@ -1,4 +1,5 @@
 import type { ReceiptTaxes } from '@/lib/hst';
+import type { ProjectDocs, ProjectKind, ProjectWrite } from '@/lib/projects';
 import type { NewReceiptLogEntry, ReceiptLogEntry } from '@/lib/receipt-log';
 import type { ReceiptResult, SavedReceipt } from '@/lib/receipts';
 import type { Account, BusinessDoc, Category, CreditNote, DateRange, ImportBatch, Invite, Invoice, InvoicePayment, NewImportBatch, NewTransaction, Profile, Role, Rule, RuleSide, Transaction } from '@/lib/types';
@@ -161,6 +162,19 @@ export interface FinanceStore {
    * Like the other writes, resolves once applied locally and syncs in the background.
    */
   putReceiptLogEntries(entries: ReceiptLogEntry[]): Promise<void>;
+
+  /**
+   * One of the projects' collections (projects.ts): the projects, their time entries or their typed-in costs, in no
+   * order. The user's own, whichever business a project is for; open to every user, the demo included. A change
+   * made here shows at once. onError runs if watching fails.
+   */
+  watchProjectDocs<K extends ProjectKind>(kind: K, cb: (rows: ProjectDocs[K][]) => void, onError?: (message: string) => void): Unsubscribe;
+  /**
+   * Puts documents whole (by ID) and deletes others, together: a project deleted with its time and costs, or put
+   * back by Undo; clocking in on one project while another runs. Resolves once applied locally, and syncs in the
+   * background, offline too. Throws, before writing anything, if one wouldn't be accepted.
+   */
+  writeProjectDocs(writes: ProjectWrite[]): Promise<void>;
 
   /**
    * Everything stored for this user, as JSON text to save as a file: the profile, every collection under it and

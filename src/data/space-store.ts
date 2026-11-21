@@ -19,8 +19,8 @@ export function spaceBase(uid: string, space: SpaceKey): string {
 }
 
 /**
- * One space's data. The profile, the receipt log and receipt-reading permission are the person's, not a
- * space's, so only the personal store has them.
+ * One space's data. The profile, the receipt log, the projects and receipt-reading permission are the person's,
+ * not a space's, so only the personal store has them.
  */
 export type SpaceStore = Omit<
   FinanceStore,
@@ -33,6 +33,8 @@ export type SpaceStore = Omit<
   | 'updateReceiptLogEntry'
   | 'deleteReceiptLogEntry'
   | 'putReceiptLogEntries'
+  | 'watchProjectDocs'
+  | 'writeProjectDocs'
   | 'exportMyData'
   | 'deleteMyData'
 > & {

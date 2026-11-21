@@ -4,6 +4,7 @@ import { Linking, Pressable, StyleSheet, View } from 'react-native';
 
 import { Spacing, type Theme } from '@/constants/theme';
 import { useFinance, useRulesOf } from '@/data/finance';
+import { useProjects } from '@/data/projects';
 import { undoRule } from '@/data/rule-actions';
 import { addOtherSideEveryTime, deleteTransaction, isCreatedSide, unlink } from '@/data/transfer-actions';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
@@ -301,6 +302,20 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   );
   const [categoryId, setCategoryId] = useState<string | null>(transaction?.categoryId ?? null);
   const [notes, setNotes] = useState(transaction?.notes ?? '');
+  // The project it's a cost of (Projects screen); written only when changed, so one since deleted isn't cleared unseen.
+  const { projects } = useProjects();
+  const [projectId, setProjectId] = useState<string | null>(transaction?.projectId ?? null);
+  const projectChanged = projectId !== (transaction?.projectId ?? null);
+  const projectOptions = useMemo(
+    () => [
+      { value: '', label: 'None' },
+      ...(projects ?? [])
+        .filter((p) => !p.archived || p.id === transaction?.projectId)
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .map((p) => ({ value: p.id, label: p.name })),
+    ],
+    [projects, transaction?.projectId]
+  );
   // Who the money belongs to, when the user picks it: '' personal, or a business. Null follows the account.
   const [pickedOwner, setPickedOwner] = useState<string | null>(null);
   // The row in parts (null: not split). A part's owner null follows the row's. A linked transfer isn't split.
@@ -317,7 +332,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
   const removing = useRef(false);
   const [deleting, setDeleting] = useState(false);
   // What the form opened with, so closing it by accident (the backdrop, Esc, Back) can ask before losing edits.
-  const draft = JSON.stringify([description, amount, direction, date, accountId, categoryId, notes, pickedOwner, parts]);
+  const draft = JSON.stringify([description, amount, direction, date, accountId, categoryId, notes, pickedOwner, parts, projectId]);
   const [opened] = useState(draft);
   const dirty = draft !== opened;
 
@@ -400,6 +415,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
           notes,
           ...ownerPatch(transaction, accountId, owner || null, accountsById, businesses),
           ...splitPatch,
+          ...(projectChanged ? { projectId } : {}),
         });
         if (learning && remember && cleanPattern.length >= 3) {
           // Saved for the side its category is on, next to the other side's rule for this merchant; with a business's
@@ -430,6 +446,7 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
             notes,
             source: 'manual',
             ...ownerPatch(null, accountId, owner || null, accountsById, businesses),
+            ...(projectId ? { projectId } : {}),
           },
         ]);
       }
@@ -638,6 +655,9 @@ function TransactionForm({ visible, transaction, onClose, defaultAccountId, sibl
           amountCents={(direction === 'out' ? -1 : 1) * (parseUserMoney(amount) ?? 0)}
           onSplit={(split) => setParts(split.map((p) => ({ amount: centsToInput(Math.abs(p.amountCents)), categoryId: p.categoryId, owner: null })))}
         />
+      ) : null}
+      {projectOptions.length > 1 ? (
+        <ChipGroup label="Project" scroll options={projectOptions} value={projectId && projectOptions.some((o) => o.value === projectId) ? projectId : ''} onChange={(v) => setProjectId(v || null)} />
       ) : null}
       <TextField label="Notes" value={notes} onChangeText={setNotes} multiline placeholder="Optional" maxLength={MAX_NOTES_LENGTH} />
       {transaction?.transferId ? (

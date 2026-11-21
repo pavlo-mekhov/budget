@@ -374,6 +374,8 @@ export interface Transaction {
   mirrorOf?: { uid: string; transactionId: string };
   /** Mirrors only: the currency of the account the member paid from. */
   currency?: Currency;
+  /** The project (projects.ts) it's a cost of, or income for; unset or null for none. Only the Projects screen reads it. */
+  projectId?: string | null;
   createdAt: number;
 }
 
