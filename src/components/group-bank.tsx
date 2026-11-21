@@ -1,5 +1,5 @@
 import { router } from 'expo-router';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Platform, StyleSheet, View } from 'react-native';
 
 import { ThemedText } from '@/components/themed-text';
@@ -16,6 +16,7 @@ import {
   linkableRows,
   linkedRowIds,
   linkOf,
+  missingSharedCategories,
   paybackSuggestions,
   paymentFiling,
   rowMatches,
@@ -44,6 +45,26 @@ export function useGroupBank() {
   const owned = useMemo(() => new Set(businesses.filter((b) => b.role === 'owner').map((b) => b.id)), [businesses]);
   const ownCategories = useMemo(() => categoriesOf(null), [categoriesOf]);
   return { finance, uid, all, byId, rows, owned, ownCategories, accountsById, personal };
+}
+
+/**
+ * Adds the shared categories once the user is in a group, before any row is linked: their share of a cost someone
+ * else paid counts on "Your share of shared costs" (myShareParts) when no category of theirs fits its label, and a
+ * category the budget doesn't have would read as a row to categorize. Once a session, so one deleted isn't fought over.
+ */
+export function SharedCategories() {
+  const { store, categoriesOf } = useFinance();
+  const { groups } = useGroups();
+  const tried = useRef(false);
+  const need = !!groups?.length && missingSharedCategories(categoriesOf(null)).length > 0;
+  useEffect(() => {
+    if (!need || tried.current) return;
+    tried.current = true;
+    (async () => {
+      for (const c of missingSharedCategories(categoriesOf(null))) await store.saveCategory(c);
+    })().catch((e) => console.error('Adding the shared categories failed', e));
+  }, [need, store, categoriesOf]);
+  return null;
 }
 
 /** Said when a link would change but the row it's about hasn't loaded yet: dropping the link then would strand it. */
@@ -196,7 +217,7 @@ function writeDismissed(ids: string[]) {
 
 /**
  * e-Transfers in the user's bank that name someone in the group: one tap records the payment and links the row, so
- * it's out of their income (being paid back) or counts as their share of that person's costs (paying back).
+ * it's settling up (paymentFiling), out of both their spending and their income.
  */
 export function PaybacksCard({ data }: { data: GroupData }) {
   const { finance, uid, rows, ownCategories } = useGroupBank();
@@ -233,7 +254,7 @@ export function PaybacksCard({ data }: { data: GroupData }) {
   return (
     <Card title="From your bank">
       <ThemedText type="small" themeColor="textSecondary">
-        These look like payments between you and someone here. Record one, and your budget leaves it out of your income, or counts it as your share of what they paid.
+        These look like payments between you and someone here. Record one, and your budget counts it as settling up, neither spending nor income: each share counted when its cost was added.
       </ThemedText>
       {found.map((s, i) => (
         <View key={s.row.id}>

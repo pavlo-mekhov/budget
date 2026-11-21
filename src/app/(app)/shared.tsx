@@ -276,8 +276,9 @@ function GroupDetail({ data, onBack }: { data: GroupData; onBack: () => void }) 
     });
     if (!ok) return;
     try {
-      await store.removeMember(group, uid);
+      // The rows first: leaving takes the links with it, and a link is what says how its row was filed before.
       await putMineBack();
+      await store.removeMember(group, uid);
       onBack();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Couldn’t leave. Check your connection and try again.');
@@ -308,7 +309,7 @@ function GroupDetail({ data, onBack }: { data: GroupData; onBack: () => void }) 
 
   async function removePerson(memberUid: string, partyName: string) {
     if (!store) return;
-    const ok = await confirm({ title: `Remove ${partyName}?`, message: `${partyName} stops seeing ${group.name}. What they added stays, under their name. Links still waiting to be used are withdrawn, so make new ones for anyone you’re inviting. You can invite them back.`, confirmLabel: 'Remove', destructive: true });
+    const ok = await confirm({ title: `Remove ${partyName}?`, message: `${partyName} stops seeing ${group.name}. What they added stays, under their name; their bank rows linked to it are no longer linked, and they can put those back from their Shared screen. Links still waiting to be used are withdrawn, so make new ones for anyone you’re inviting. You can invite them back.`, confirmLabel: 'Remove', destructive: true });
     if (!ok) return;
     try {
       await store.removeMember(group, memberUid);

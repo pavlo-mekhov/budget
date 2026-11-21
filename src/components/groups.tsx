@@ -361,13 +361,29 @@ function myCategoryFor(row: Transaction, link: BankLink | undefined, label: stri
  * it's loaded; another member's only on their own phone, so they unlink it first.
  */
 function deleteProblem(group: Group, links: Record<string, BankLink> | undefined, uid: string | null, own: BankLink | undefined, rowsLoaded: boolean): string | null {
-  const others = otherLinkers(links, uid, group);
-  if (others.length) {
-    const names = others.map((u) => Object.values(group.parties).find((p) => p.uid === u)?.name ?? 'Someone');
-    return `${names.join(' and ')} linked this to their bank. Ask them to unlink it first, so their budget files it as it was.`;
-  }
+  const others = linkerNames(group, links, uid);
+  if (others) return `${others} linked this to their bank. Ask them to unlink it first, so their budget files it as it was.`;
   return own && !rowsLoaded ? ROWS_LOADING : null;
 }
+
+/** The other members who linked a cost or payment to their bank, as "Sam and Alex"; null for none. */
+function linkerNames(group: Group, links: Record<string, BankLink> | undefined, uid: string | null): string | null {
+  const others = otherLinkers(links, uid, group);
+  return others.length ? others.map((u) => Object.values(group.parties).find((p) => p.uid === u)?.name ?? 'Someone').join(' and ') : null;
+}
+
+/**
+ * Why a change to a cost's or payment's money can't be saved, as a sentence; null when it can. Another member's linked
+ * row was filed on its amount and who paid whom, and only their own phone can file it anew: they unlink it first, or
+ * make the change there. What it's for, its label and its day can still change.
+ */
+function moneyChangeProblem(group: Group, links: Record<string, BankLink> | undefined, uid: string | null, changed: boolean): string | null {
+  const others = changed ? linkerNames(group, links, uid) : null;
+  return others ? `${others} linked this to their bank. Ask them to unlink it first, or to make the change themselves.` : null;
+}
+
+/** A record's entries in one order, to tell whether two hold the same. */
+const entriesKey = (r: Record<string, number>) => JSON.stringify(Object.entries(r).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 
 function ExpenseForm({ data, expense, fromRow, onClose }: { data: GroupData; expense: GroupExpense | null; fromRow: Transaction | null; onClose: () => void }) {
   const { store, uid } = useGroups();
@@ -388,7 +404,9 @@ function ExpenseForm({ data, expense, fromRow, onClose }: { data: GroupData; exp
   // The usual split, without anyone moved out by then.
   const [split, setSplit] = useState<SplitRule>(() => expense?.split ?? splitOn(group, fromRow?.date ?? todayISO()));
   const [custom, setCustom] = useState(!!expense && JSON.stringify(expense.split) !== JSON.stringify(splitOn(group, expense.date)));
-  const existingLink = uid ? expense?.bankLinks?.[uid] : undefined;
+  // The cost as it is now, not as it was when the sheet opened: another member may have linked it meanwhile.
+  const latest = (expense && data.expenses?.find((e) => e.id === expense.id)) || expense;
+  const existingLink = uid ? latest?.bankLinks?.[uid] : undefined;
   const [linkId, setLinkId] = useState<string | null>(existingLink?.txId ?? fromRow?.id ?? null);
   const [file, setFile] = useState<PickedFile | null>(null);
   const [busy, setBusy] = useState(false);
@@ -408,11 +426,14 @@ function ExpenseForm({ data, expense, fromRow, onClose }: { data: GroupData; exp
     if (!partsValid(split)) return setError('Check the split: each part is a number.');
     const problem = splitProblem(split, cents, group.parties);
     if (problem) return setError(problem);
-    const paidBy = payer ? { [payer]: cents } : expense && cents === expense.cents ? expense.paidBy : null;
+    const paidBy = payer ? { [payer]: cents } : latest && cents === latest.cents ? latest.paidBy : null;
     if (!paidBy) return setError('Pick who paid.');
+    const moneyChanged = !!latest && (cents !== latest.cents || entriesKey(paidBy) !== entriesKey(latest.paidBy) || split.mode !== latest.split.mode || entriesKey(split.parts) !== entriesKey(latest.split.parts));
+    const blocked = moneyChangeProblem(group, latest?.bankLinks, uid, moneyChanged);
+    if (blocked) return setError(blocked);
     const now = Date.now();
     const next: GroupExpense = {
-      ...(expense ?? { createdBy: uid ?? '', createdAt: now }),
+      ...(latest ?? { createdBy: uid ?? '', createdAt: now }),
       id,
       date,
       cents,
@@ -427,7 +448,7 @@ function ExpenseForm({ data, expense, fromRow, onClose }: { data: GroupData; exp
     // Not before the rows load: the link's row is needed to put it back or file it anew.
     if (existingLink && bank.all === null) return setError(ROWS_LOADING);
     const changes: RowChange[] = [];
-    const links = { ...(expense?.bankLinks ?? {}) };
+    const links = { ...(latest?.bankLinks ?? {}) };
     const wanted = paidByMe ? linkId : null;
     if (uid && existingLink && existingLink.txId !== wanted) {
       const old = bank.byId.get(existingLink.txId);
@@ -457,7 +478,7 @@ function ExpenseForm({ data, expense, fromRow, onClose }: { data: GroupData; exp
         next.receipt = { contentType: file.contentType, addedBy: uid ?? '', addedAt: now };
       }
       const done = await withRows(bank.finance, bank.ownCategories, changes, () =>
-        putGroupDocs(store, group.id, 'expenses', [next], expense ? [expense] : [], expense ? 'Saved the cost' : `Added ${formatMoney(cents)} to ${group.name}`)
+        putGroupDocs(store, group.id, 'expenses', [next], latest ? [latest] : [], expense ? 'Saved the cost' : `Added ${formatMoney(cents)} to ${group.name}`)
       );
       onClose();
       undo(done);
@@ -468,15 +489,15 @@ function ExpenseForm({ data, expense, fromRow, onClose }: { data: GroupData; exp
   }
 
   async function remove() {
-    if (!store || !expense) return;
-    const blocked = deleteProblem(group, expense.bankLinks, uid, existingLink, bank.all !== null);
+    if (!store || !latest) return;
+    const blocked = deleteProblem(group, latest.bankLinks, uid, existingLink, bank.all !== null);
     if (blocked) return setError(blocked);
-    if (expense.billId && !(await confirm({ title: 'Mark the bill unpaid?', message: `This is ${formatMonth(expense.billMonth ?? '')}’s ${expense.description}. Deleting it shows the bill as not paid again.`, confirmLabel: 'Delete', destructive: true }))) return;
+    if (latest.billId && !(await confirm({ title: 'Mark the bill unpaid?', message: `This is ${formatMonth(latest.billMonth ?? '')}’s ${latest.description}. Deleting it shows the bill as not paid again.`, confirmLabel: 'Delete', destructive: true }))) return;
     // The user's bank row goes back to how it was filed before it was linked.
     const old = existingLink ? bank.byId.get(existingLink.txId) : undefined;
     try {
       const done = await withRows(bank.finance, bank.ownCategories, old && existingLink ? [{ row: old, filing: unlinkedFiling(existingLink) }] : [], () =>
-        deleteGroupDocs(store, group.id, 'expenses', [expense], `Deleted ${expense.description || 'the cost'}`)
+        deleteGroupDocs(store, group.id, 'expenses', [latest], `Deleted ${latest.description || 'the cost'}`)
       );
       onClose();
       undo(done);
@@ -618,7 +639,9 @@ function SettleForm({ data, settlement, suggested, onClose }: { data: GroupData;
   const [amount, setAmount] = useState(settlement ? centsToInput(settlement.cents) : suggested ? centsToInput(suggested.cents) : '');
   const [date, setDate] = useState(settlement?.date ?? todayISO());
   const [note, setNote] = useState(settlement?.note ?? '');
-  const existingLink = uid ? settlement?.bankLinks?.[uid] : undefined;
+  // The payment as it is now, not as it was when the sheet opened: another member may have linked it meanwhile.
+  const latest = (settlement && data.settlements?.find((s) => s.id === settlement.id)) || settlement;
+  const existingLink = uid ? latest?.bankLinks?.[uid] : undefined;
   const [linkId, setLinkId] = useState<string | null>(existingLink?.txId ?? null);
   const [error, setError] = useState<string | null>(null);
   const [id] = useState(() => settlement?.id ?? newGroupDocId());
@@ -636,12 +659,14 @@ function SettleForm({ data, settlement, suggested, onClose }: { data: GroupData;
     if (from === to) return setError('Pick two different people.');
     if (cents == null || cents <= 0 || cents > MAX_GROUP_CENTS) return setError('Enter an amount, like 600.');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return setError('Pick a day.');
+    const blocked = moneyChangeProblem(group, latest?.bankLinks, uid, !!latest && (cents !== latest.cents || from !== latest.from || to !== latest.to));
+    if (blocked) return setError(blocked);
     const now = Date.now();
-    const next: Settlement = { ...(settlement ?? { createdBy: uid ?? '', createdAt: now }), id, from, to, cents, date, note: note.trim().slice(0, MAX_GROUP_TEXT), ...(settlement ? { updatedBy: uid ?? '', updatedAt: now } : {}) };
+    const next: Settlement = { ...(latest ?? { createdBy: uid ?? '', createdAt: now }), id, from, to, cents, date, note: note.trim().slice(0, MAX_GROUP_TEXT), ...(settlement ? { updatedBy: uid ?? '', updatedAt: now } : {}) };
 
     if (existingLink && bank.all === null) return setError(ROWS_LOADING);
     const changes: RowChange[] = [];
-    const links = { ...(settlement?.bankLinks ?? {}) };
+    const links = { ...(latest?.bankLinks ?? {}) };
     const wanted = linkable ? linkId : null;
     if (uid && existingLink && existingLink.txId !== wanted) {
       const old = bank.byId.get(existingLink.txId);
@@ -651,7 +676,10 @@ function SettleForm({ data, settlement, suggested, onClose }: { data: GroupData;
     if (uid && me && wanted) {
       const row = bank.byId.get(wanted);
       if (row) {
-        if (Math.abs(row.amountCents) !== cents) return setError(`The linked bank row is ${formatMoney(Math.abs(row.amountCents))}. Unlink it to save another amount.`);
+        // The right money, the right way: out of the user's account when they paid, into it when they got it.
+        if (row.amountCents !== (from === me ? -cents : cents)) {
+          return setError(`The linked bank row is ${formatMoney(Math.abs(row.amountCents))} ${row.amountCents < 0 ? 'out of' : 'into'} your account. Unlink it to save another amount, or who paid whom.`);
+        }
         const filing = paymentFiling(next, me);
         if (filing) {
           changes.push({ row, filing });
@@ -666,7 +694,7 @@ function SettleForm({ data, settlement, suggested, onClose }: { data: GroupData;
 
     try {
       const done = await withRows(bank.finance, bank.ownCategories, changes, () =>
-        putGroupDocs(store, group.id, 'settlements', [next], settlement ? [settlement] : [], `${name(from)} paid ${name(to)} ${formatMoney(cents)}`)
+        putGroupDocs(store, group.id, 'settlements', [next], latest ? [latest] : [], `${name(from)} paid ${name(to)} ${formatMoney(cents)}`)
       );
       onClose();
       undo(done);
@@ -676,13 +704,13 @@ function SettleForm({ data, settlement, suggested, onClose }: { data: GroupData;
   }
 
   async function remove() {
-    if (!store || !settlement) return;
-    const blocked = deleteProblem(group, settlement.bankLinks, uid, existingLink, bank.all !== null);
+    if (!store || !latest) return;
+    const blocked = deleteProblem(group, latest.bankLinks, uid, existingLink, bank.all !== null);
     if (blocked) return setError(blocked);
     const old = existingLink ? bank.byId.get(existingLink.txId) : undefined;
     try {
       const done = await withRows(bank.finance, bank.ownCategories, old && existingLink ? [{ row: old, filing: unlinkedFiling(existingLink) }] : [], () =>
-        deleteGroupDocs(store, group.id, 'settlements', [settlement], 'Deleted the payment')
+        deleteGroupDocs(store, group.id, 'settlements', [latest], 'Deleted the payment')
       );
       onClose();
       undo(done);
@@ -723,7 +751,7 @@ function SettleForm({ data, settlement, suggested, onClose }: { data: GroupData;
           cents={cents}
           date={date}
           direction={from === me ? 'out' : 'in'}
-          what={from === me ? 'Your budget counts it as your share of what they paid.' : 'Your budget leaves it out of your income: it’s money you were owed coming back.'}
+          what={from === me ? 'Your budget leaves it out of your spending: your share of what they paid counted when it was added.' : 'Your budget leaves it out of your income: it’s money you were owed coming back.'}
         />
       ) : null}
       <InlineError message={error} />

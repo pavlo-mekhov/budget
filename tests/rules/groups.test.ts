@@ -4,7 +4,7 @@
  * delete it; a join link is read by whoever has its token.
  */
 import { assertFails, assertSucceeds, initializeTestEnvironment, type RulesTestEnvironment } from '@firebase/rules-unit-testing';
-import { arrayRemove, arrayUnion, collection, deleteDoc, doc, getDoc, getDocs, query, setDoc, updateDoc, where, type Firestore } from 'firebase/firestore';
+import { arrayRemove, arrayUnion, collection, deleteDoc, deleteField, doc, FieldPath, getDoc, getDocs, query, setDoc, updateDoc, where, type Firestore } from 'firebase/firestore';
 import { readFileSync } from 'fs';
 
 let env: RulesTestEnvironment;
@@ -109,6 +109,22 @@ describe('what’s in it', () => {
     await assertSucceeds(setDoc(doc(db(ROOMIE), `groups/${G}/settlements/s1`), { ...settlement, bankLinks: { [ROOMIE]: link } }));
     await assertFails(setDoc(doc(db(MAKER), `groups/${G}/expenses/e1`), { ...expense, receipt: { ...receipt, contentType: 'text/html' } }));
     await assertFails(setDoc(doc(db(MAKER), `groups/${G}/expenses/e1`), { ...expense, bankLinks: 'nope' }));
+  });
+
+  it('takes a save that writes only the saver’s own link, and a member’s link taken away with them', async () => {
+    const link = { txId: 't1', before: { categoryId: 'housing', businessId: null, noOtherSide: false } };
+    await env.withSecurityRulesDisabled((ctx) => setDoc(doc(ctx.firestore() as unknown as Firestore, `groups/${G}/expenses/e1`), { ...expense, bankLinks: { [MAKER]: link } }));
+    // As firestore-groups.ts writes a cost: every field but the links whole, and of the links the saver's alone.
+    const fields = { ...expense, description: 'Rent, Nov' };
+    const save = (uid: string, mine: unknown, id = 'e1') => setDoc(doc(db(uid), `groups/${G}/expenses/${id}`), { ...fields, bankLinks: { [uid]: mine } }, { mergeFields: [...Object.keys(fields), new FieldPath('bankLinks', uid)] });
+    await assertSucceeds(save(ROOMIE, { ...link, txId: 't2' }));
+    await assertSucceeds(save(ROOMIE, deleteField()));
+    await assertSucceeds(save(ROOMIE, deleteField(), 'new'));
+    const kept = await getDoc(doc(db(ROOMIE), `groups/${G}/expenses/e1`));
+    expect(kept.get('bankLinks')).toEqual({ [MAKER]: link });
+    expect(kept.get('description')).toBe('Rent, Nov');
+    // Leaving or being taken out (removeMember), while still in it.
+    await assertSucceeds(updateDoc(doc(db(MAKER), `groups/${G}/expenses/e1`), new FieldPath('bankLinks', MAKER), deleteField()));
   });
 
   it('refuses documents out of shape', async () => {

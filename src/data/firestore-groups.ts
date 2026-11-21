@@ -3,7 +3,9 @@ import {
   arrayRemove,
   collection,
   deleteDoc,
+  deleteField,
   doc,
+  FieldPath,
   getDoc,
   getDocsFromServer,
   onSnapshot,
@@ -108,6 +110,17 @@ export function createFirestoreGroups(db: Firestore, uid: string, notices: Write
       const partyIds = Object.entries(group.parties)
         .filter(([, p]) => p.uid === member)
         .map(([id]) => id);
+      // Their bank links go with them, while the remover is still in it to write them (the rules): a link left behind
+      // would have their rows taken for linked if they came back, filed whole, or put back wrongly when unlinked. From
+      // the server, so none not loaded here is missed.
+      const linked = (await Promise.all((['expenses', 'settlements'] as const).map((kind) => getDocsFromServer(collection(db, 'groups', group.id, kind))))).flatMap((s) =>
+        s.docs.filter((d) => d.get(new FieldPath('bankLinks', member)) != null)
+      );
+      for (let i = 0; i < linked.length; i += BATCH_LIMIT) {
+        const unlink = writeBatch(db);
+        linked.slice(i, i + BATCH_LIMIT).forEach((d) => unlink.update(d.ref, new FieldPath('bankLinks', member), deleteField()));
+        await unlink.commit();
+      }
       const batch = writeBatch(db);
       batch.update(doc(db, 'groups', group.id), { memberUids: arrayRemove(member), ...Object.fromEntries(partyIds.map((id) => [`parties.${id}.uid`, null])) });
       // Someone taken out mustn't walk back in through a link still open (one they made, or one shared where they
@@ -149,7 +162,14 @@ export function createFirestoreGroups(db: Firestore, uid: string, notices: Write
       for (let i = 0; i < writes.length; i += BATCH_LIMIT) {
         const batch = writeBatch(db);
         for (const w of writes.slice(i, i + BATCH_LIMIT)) {
-          if ('put' in w) {
+          if ('put' in w && (w.kind === 'expenses' || w.kind === 'settlements')) {
+            // Only the user's own bank link is theirs to write. Another member's, linked on their phone since this copy
+            // was read (a sheet left open, an Undo), stays as the server has it: every other field is put whole, and
+            // of the links bankLinks.<uid> alone.
+            const { id, bankLinks, ...data } = w.put;
+            const rest = clean(data);
+            batch.set(doc(db, 'groups', groupId, w.kind, id), { ...rest, bankLinks: { [uid]: bankLinks?.[uid] ?? deleteField() } }, { mergeFields: [...Object.keys(rest), new FieldPath('bankLinks', uid)] });
+          } else if ('put' in w) {
             const { id, ...data } = w.put as GroupDocs[GroupKind];
             batch.set(doc(db, 'groups', groupId, w.kind, id), clean(data));
           } else batch.delete(doc(db, 'groups', groupId, w.kind, w.delete));

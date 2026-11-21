@@ -36,13 +36,18 @@ export interface GroupStore {
   /**
    * Takes `uid` out of the group: the user themselves leaving, or its maker removing someone. Their party stays, with
    * its history, as a name again (uid null), so a new link can bring them back. Someone taken out takes every open
-   * link with them (withdrawn), so none they hold lets them back in.
+   * link with them (withdrawn), so none they hold lets them back in. Their bank links (bankLinks[uid]) go too: whoever
+   * leaves puts their rows back first.
    */
   removeMember(group: Group, uid: string): Promise<void>;
   /** Its maker deletes it, with everything in it. Can't be undone. */
   deleteGroup(groupId: string): Promise<void>;
 
-  /** Puts documents whole (by ID) and deletes others, together. Throws, before writing anything, if one isn't valid. */
+  /**
+   * Puts documents whole (by ID) and deletes others, together. Throws, before writing anything, if one isn't valid.
+   * Of a cost's or payment's bank links only the user's own is written: the others' stay as stored, so a copy read
+   * before another member linked theirs (a sheet left open, an Undo) doesn't take their link away.
+   */
   writeGroupDocs(groupId: string, writes: GroupWrite[]): Promise<void>;
 
   /** A link that lets whoever opens it join as `partyId` (the createGroupLink function). Needs a connection. */

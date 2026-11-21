@@ -7,6 +7,7 @@ import { balancesFrom, computedBalance, reconcileStatements, type AccountBalance
 import { addDays, addMonths, monthKey, monthsRange, todayISO } from '@/lib/dates';
 import { everydaySpending, forecast, forecastAccounts, recurringKeysToSkip, startingBalance, transferAccountIds } from '@/lib/forecast';
 import type { ReceiptTaxes } from '@/lib/hst';
+import { myShareParts } from '@/lib/group-money';
 import { generateInsights } from '@/lib/insights';
 import { CHEQUE_DAYS_BEFORE, ETRANSFER_DAYS, MATCH_MARGIN_DAYS, reviewInvoices } from '@/lib/invoice-match';
 import { paidByAccounts } from '@/lib/mirrors';
@@ -36,6 +37,7 @@ import {
 } from '@/lib/types';
 
 import { useAuth } from './auth';
+import { useGroups } from './groups';
 import { categoriesOfSpace, createMergedStore, mergeCategories, mergeRules, personSpaces, type MergedStore } from './merged-store';
 import { PERSONAL, type SpaceKey } from './space-store';
 import type { FinanceRoot, FinanceStore, MigrationStatus, SharingStore } from './store';
@@ -568,21 +570,26 @@ export function useReceiptTaxes(transactions: Transaction[] | null): ReceiptTaxe
  * and only in CAD accounts, as there's no FX conversion yet. `parts` has split rows as their parts, for
  * category totals; `rows` has them whole, for double charges and monthly bills (householdTransactions).
  * Only rows on the user's own accounts (ownAccounts): a shared business's account can hold its owner's own
- * money (businessId null), which is theirs, not the member's.
+ * money (businessId null), which is theirs, not the member's. `parts` also has the user's share of each shared
+ * group's cost someone else paid (myShareParts), on its day: spending, but no bank row, so not in `rows`.
  */
 export function useBudgetTransactions(transactions: Transaction[] | null) {
-  const { accountsById, businesses, ownAccounts } = useFinance();
+  const { accountsById, businesses, ownAccounts, categoriesOf } = useFinance();
+  const { groups, uid } = useGroups();
   const { transactions: cache } = useSharedData();
+  const ownCategories = useMemo(() => categoriesOf(null), [categoriesOf]);
   // Shared with the other screens reading the same rows (Overview and Budget load the same months): keyed on the
-  // provider's ownAccounts, which every screen sees as the same list.
+  // provider's ownAccounts, which every screen sees as the same list, and on the groups' (one list for the app).
   return useMemo(
     () =>
       transactions
-        ? cache.shared(transactions, 'household', [ownAccounts, accountsById, businesses], () =>
-            householdTransactions(ownRows(transactions, new Set(ownAccounts.map((a) => a.id))), accountsById, businesses)
-          )
+        ? cache.shared(transactions, 'household', [ownAccounts, accountsById, businesses, groups, uid, ownCategories], () => {
+            const household = householdTransactions(ownRows(transactions, new Set(ownAccounts.map((a) => a.id))), accountsById, businesses);
+            const shares = groups && uid ? myShareParts(groups, uid, ownCategories) : [];
+            return shares.length ? { ...household, parts: [...household.parts, ...shares] } : household;
+          })
         : null,
-    [cache, transactions, ownAccounts, accountsById, businesses]
+    [cache, transactions, ownAccounts, accountsById, businesses, groups, uid, ownCategories]
   );
 }
 

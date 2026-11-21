@@ -4,6 +4,7 @@ import {
   balances,
   billDate,
   billsFor,
+  myParty,
   pairwiseDebts,
   partiesOf,
   sharesOf,
@@ -22,19 +23,20 @@ import type { Category, Split, Transaction } from './types';
  * A shared group's money in the member's own books: the bank row they paid a group cost with, or a payment between
  * them and someone in the group, filed so their budget counts only their own share.
  *
- * Cash basis, as the rest of the budget: a cost they paid counts their share when it's paid, the rest is money owed
- * to them ("Others' share of shared costs", a transfer: neither spending nor income), and being paid back is that
- * money coming home (the same category). Their share of a cost someone else paid counts when they pay that person
- * back ("Shared costs paid back", a need).
+ * A cost counts when it's recorded: one they paid counts their share when it's paid, the rest is money owed to them
+ * ("Others' share of shared costs", a transfer: neither spending nor income). Their share of a cost someone else
+ * paid counts on its day (myShareParts: in the budget only, not a bank row). Money between them and someone in the
+ * group, either way, is settling up what's owed (the same transfer category): debts that cancel out need no money
+ * to move, and each share still counts once.
  */
 
 export const SHARED_OTHERS_ID = 'shared-others';
 export const SHARED_MINE_ID = 'shared-mine';
 
-/** The personal categories shared costs are filed with, added the first time a row is linked. */
+/** The personal categories shared costs are filed with, added once the user is in a group (or links a row). */
 export const SHARED_CATEGORIES: Omit<Category, 'order' | 'monthlyLimitCents'>[] = [
   { id: SHARED_OTHERS_ID, name: 'Others’ share of shared costs', group: 'transfer' },
-  { id: SHARED_MINE_ID, name: 'Shared costs paid back', group: 'needs' },
+  { id: SHARED_MINE_ID, name: 'Your share of shared costs', group: 'needs' },
 ];
 
 /** The shared categories not among `categories` yet, ready to save after them. */
@@ -119,14 +121,54 @@ export function costFiling(
 }
 
 /**
- * How a payment between the user and someone in a group is filed: money paid back to them is what they were owed
- * coming home (SHARED_OTHERS_ID, with no other side to look for: it's someone else's account); money they pay
- * someone back is their share of what that person paid (SHARED_MINE_ID). Null for a payment the user isn't in.
+ * How a payment between the user and someone in a group is filed: either way it settles what's owed, whose shares
+ * counted when the costs were recorded, so it's neither spending nor income (SHARED_OTHERS_ID, with no other side to
+ * look for: it's someone else's account). Null for a payment the user isn't in.
  */
 export function paymentFiling(s: Pick<Settlement, 'from' | 'to'>, me: PartyId): RowFiling | null {
-  if (s.to === me) return { categoryId: SHARED_OTHERS_ID, businessId: null, splits: null, noOtherSide: true };
-  if (s.from === me) return { categoryId: SHARED_MINE_ID, businessId: null, splits: null, noOtherSide: false };
+  if (s.to === me || s.from === me) return { categoryId: SHARED_OTHERS_ID, businessId: null, splits: null, noOtherSide: true };
   return null;
+}
+
+/** What a share part's ID starts with: a '/', which no stored row's ID has (Firestore's can't), nor a split part's. */
+const SHARE_PART_PREFIX = 'group-share/';
+
+/** Whether an ID is a share part's (myShareParts): budget figures only, never a row to write. */
+export const isSharePartId = (id: string) => id.startsWith(SHARE_PART_PREFIX);
+
+/**
+ * The user's share of each cost someone else paid, as parts for the household budget's category totals: money out on
+ * the cost's day, on their own category for its label (else SHARED_MINE_ID). Not bank rows: no account, never in a
+ * list to change, nor in anything that looks at charges or balances. A cost they paid any of is left out, as their
+ * own bank row counts it; so are groups' businesses (only a person's share is theirs) and costs not loaded yet.
+ */
+export function myShareParts(
+  groups: readonly { group: Group; expenses: GroupExpense[] | null }[],
+  uid: string,
+  categories: Pick<Category, 'id' | 'name' | 'group'>[]
+): Transaction[] {
+  return groups.flatMap(({ group, expenses }) => {
+    const me = myParty(group, uid);
+    if (!me || !expenses) return [];
+    return expenses.flatMap((e): Transaction[] => {
+      if ((e.paidBy[me] ?? 0) > 0) return [];
+      const share = sharesOf(e.split, e.cents)?.[me] ?? 0;
+      if (share <= 0) return [];
+      return [
+        {
+          id: `${SHARE_PART_PREFIX}${group.id}/${e.id}`,
+          accountId: '',
+          date: e.date,
+          amountCents: -share,
+          description: e.description || e.category || group.name,
+          categoryId: guessCategory(e.category, categories) ?? SHARED_MINE_ID,
+          notes: '',
+          source: 'manual',
+          createdAt: e.createdAt,
+        },
+      ];
+    });
+  });
 }
 
 /** Every bank row the user has linked to any group cost or payment, by its ID. */

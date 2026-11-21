@@ -153,6 +153,13 @@ export function createMemoryGroups(uid: string, seed: () => State = () => demoGr
       setGroup(groupId, (g) => (g.parties[partyId] ? { ...g, parties: { ...g.parties, [partyId]: { ...g.parties[partyId], ...patch } } } : g));
     },
     async removeMember(group, member) {
+      // As in Firestore: their bank links go with them.
+      const unlinked = <T extends { bankLinks?: GroupExpense['bankLinks'] }>(d: T): T => {
+        if (!d.bankLinks?.[member]) return d;
+        const { [member]: _, ...bankLinks } = d.bankLinks;
+        return { ...d, bankLinks };
+      };
+      setDocs(group.id, (d) => ({ ...d, expenses: d.expenses.map(unlinked), settlements: d.settlements.map(unlinked) }));
       setGroup(group.id, (g) => ({
         ...g,
         memberUids: g.memberUids.filter((m) => m !== member),
@@ -172,10 +179,19 @@ export function createMemoryGroups(uid: string, seed: () => State = () => demoGr
       setDocs(groupId, (d) => {
         const next = { ...d };
         for (const w of writes) {
-          const list = next[w.kind] as { id: string }[];
+          const list = next[w.kind] as { id: string; bankLinks?: GroupExpense['bankLinks'] }[];
           const id = 'put' in w ? w.put.id : w.delete;
           const rest = list.filter((x) => x.id !== id);
-          (next as Record<GroupKind, { id: string }[]>)[w.kind] = 'put' in w ? [...rest, w.put] : rest;
+          let put: { id: string; bankLinks?: GroupExpense['bankLinks'] } | null = 'put' in w ? w.put : null;
+          if ('put' in w && (w.kind === 'expenses' || w.kind === 'settlements')) {
+            // As in Firestore: of the bank links, only the user's own is written; the others' stay as stored.
+            const { [uid]: _, ...others } = list.find((x) => x.id === id)?.bankLinks ?? {};
+            const own = w.put.bankLinks?.[uid];
+            const bankLinks = { ...others, ...(own ? { [uid]: own } : {}) };
+            const { bankLinks: __, ...fields } = w.put;
+            put = Object.keys(bankLinks).length ? { ...fields, bankLinks } : fields;
+          }
+          (next as Record<GroupKind, { id: string }[]>)[w.kind] = put ? [...rest, put] : rest;
         }
         return next;
       });

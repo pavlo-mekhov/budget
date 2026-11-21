@@ -1,14 +1,17 @@
+import { summarizeMonth } from '../budget';
 import { parseCsvText } from '../csv-text';
 import {
   billReminders,
   costFiling,
   guessCategory,
+  isSharePartId,
   linkableRows,
   linkedRowIds,
   linkOf,
   loanStatementCsv,
   missingSharedCategories,
   monthStatementCsv,
+  myShareParts,
   otherLinkers,
   paybackSuggestions,
   paymentFiling,
@@ -18,9 +21,11 @@ import {
   strandedFiling,
   strandedRows,
   unlinkedFiling,
+  type RowFiling,
 } from '../group-money';
 import { billExpense, daysPresent, equalSplit, proratedSplit, sharesOf, splitOn, type Bill, type Group, type GroupExpense } from '../groups';
-import type { Transaction } from '../types';
+import { assertRowId, expandSplits, partOf } from '../splits';
+import type { Category, Transaction } from '../types';
 
 const group: Group = {
   id: 'g',
@@ -101,10 +106,52 @@ describe('filing a bank row I paid a shared cost with', () => {
 });
 
 describe('filing a payment', () => {
-  it('is money owed to me coming home, or my share of what they paid', () => {
-    expect(paymentFiling({ from: 'rm', to: 'me' }, 'me')).toEqual({ categoryId: SHARED_OTHERS_ID, businessId: null, splits: null, noOtherSide: true });
-    expect(paymentFiling({ from: 'me', to: 'rm' }, 'me')?.categoryId).toBe(SHARED_MINE_ID);
+  it('is settling up either way: neither spending nor income', () => {
+    const settling = { categoryId: SHARED_OTHERS_ID, businessId: null, splits: null, noOtherSide: true };
+    expect(paymentFiling({ from: 'rm', to: 'me' }, 'me')).toEqual(settling);
+    expect(paymentFiling({ from: 'me', to: 'rm' }, 'me')).toEqual(settling);
     expect(paymentFiling({ from: 'biz', to: 'rm' }, 'me')).toBeNull();
+  });
+});
+
+describe('my share of costs someone else paid', () => {
+  const cats: Category[] = [
+    { id: 'housing', name: 'Rent', group: 'needs', monthlyLimitCents: null, order: 0 },
+    { id: SHARED_OTHERS_ID, name: 'Others’ share of shared costs', group: 'transfer', monthlyLimitCents: null, order: 1 },
+    { id: SHARED_MINE_ID, name: 'Your share of shared costs', group: 'needs', monthlyLimitCents: null, order: 2 },
+  ];
+  const profile = { monthlyIncomeCents: null, targets: { needs: 50, wants: 30, savings: 20 } };
+  const filed = (t: Transaction, f: RowFiling | null): Transaction => ({ ...t, categoryId: f!.categoryId, businessId: f!.businessId, splits: f!.splits ?? undefined, noOtherSide: f!.noOtherSide });
+  /** What the budget counts as needs over these months: my rows (as parts) and my shares of the others' costs. */
+  const needs = (rows: Transaction[], expenses: GroupExpense[], months: string[]) => {
+    const parts = [...expandSplits(rows), ...myShareParts([{ group, expenses }], 'u1', cats)];
+    return months.reduce((s, m) => s + summarizeMonth(parts, cats, profile, m).groups.needs.spentCents, 0);
+  };
+
+  it('counts each share once when roommates take turns paying, with nothing paid back', () => {
+    const oct = expense({ id: 'oct', date: '2026-10-01' });
+    const nov = expense({ id: 'nov', date: '2026-11-01', paidBy: { rm: 240000 } });
+    const myRent = filed(row({ date: '2026-10-01' }), costFiling(row(), oct, 'me', group, 'housing', new Set()));
+    expect(needs([myRent], [oct, nov], ['2026-10', '2026-11'])).toBe(240000);
+  });
+
+  it('counts my share when they pay, and paying them back later isn’t counted again', () => {
+    const oct = expense({ id: 'oct', date: '2026-10-01', paidBy: { rm: 240000 } });
+    const payback = row({ id: 'etransfer', date: '2026-11-03', amountCents: -120000, description: 'E-TRANSFER ALEX', categoryId: null });
+    expect(needs([filed(payback, paymentFiling({ from: 'me', to: 'rm' }, 'me'))], [oct], ['2026-10', '2026-11'])).toBe(120000);
+  });
+
+  it('is on my category for the label, on its day; never a cost I paid any of, nor a row to write', () => {
+    const groceries = expense({ id: 'g1', date: '2026-11-04', cents: 9000, category: 'Groceries', description: 'Costco', paidBy: { rm: 9000 } });
+    const mixed = expense({ id: 'm1', cents: 9000, paidBy: { rm: 4000, me: 5000 } });
+    const parts = myShareParts([{ group, expenses: [expense({ paidBy: { rm: 240000 } }), groceries, mixed] }, { group: { ...group, id: 'g2' }, expenses: null }], 'u1', cats);
+    expect(parts.map((p) => [p.date, p.amountCents, p.categoryId, p.description])).toEqual([
+      ['2026-11-01', -120000, 'housing', 'Rent'],
+      ['2026-11-04', -4500, SHARED_MINE_ID, 'Costco'],
+    ]);
+    expect(parts.every((p) => isSharePartId(p.id) && p.accountId === '' && !partOf(p.id))).toBe(true);
+    expect(() => assertRowId(parts[0].id)).toThrow(/share of a shared group/);
+    expect(myShareParts([{ group, expenses: [groceries] }], 'someone-else', cats)).toEqual([]);
   });
 });
 

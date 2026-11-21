@@ -1,4 +1,5 @@
 import { businessOf, needsCategory } from './business';
+import { isSharePartId } from './group-money';
 import { rowCurrency } from './mirrors';
 import type { Account, Business, Category, Split, Transaction } from './types';
 
@@ -46,6 +47,8 @@ export const rowIdOf = (id: string) => partOf(id)?.rowId ?? id;
 /** Stores call this before writing a transaction: a part's ID names no stored row, so a write to it would be lost. */
 export function assertRowId(id: string) {
   if (partOf(id)) throw new Error(`“${id}” is a part of a split transaction, not a transaction: change the part in its row’s splits.`);
+  // A shared group's share part (group-money.ts myShareParts): the group's cost, not a row of the user's.
+  if (isSharePartId(id)) throw new Error(`“${id}” is your share of a shared group’s cost, not a transaction: change the cost on the Shared screen.`);
 }
 
 /**

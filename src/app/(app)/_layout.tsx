@@ -2,6 +2,7 @@ import { StyleSheet, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AppShell } from '@/components/app-shell';
+import { SharedCategories } from '@/components/group-bank';
 import { Icon } from '@/components/icon';
 import { ThemedText } from '@/components/themed-text';
 import { Button, InlineError, Loading, Skeleton, SkeletonCard } from '@/components/ui';
@@ -46,6 +47,7 @@ function ReadyGate() {
     <UndoProvider>
       <ProjectsProvider>
         <GroupsProvider>
+          <SharedCategories />
           <AppShell />
         </GroupsProvider>
       </ProjectsProvider>
