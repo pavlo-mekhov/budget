@@ -14,7 +14,18 @@ import { discardSharedReceipt, keepSharedReceipt, takeSharedFiles, useSharedRece
 import { autoTransfersAfterImport, type AutoTransferResult } from '@/data/transfer-actions';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
-import { applyMapping, buildTransactions, chooseMapping, columnLabels, detectInvertAmounts, findRemappedRows, importSignature, type CsvMapping, type ParsedCsv } from '@/lib/csv';
+import {
+  applyMapping,
+  buildTransactions,
+  chooseMapping,
+  columnLabels,
+  detectInvertAmounts,
+  findRemappedRows,
+  importSignature,
+  rowIds,
+  type CsvMapping,
+  type ParsedCsv,
+} from '@/lib/csv';
 import { anchorPatch, storedBalanceCents } from '@/lib/balances';
 import { businessOf, rulesFor, toBusinessCategories, toPersonalCategories } from '@/lib/business';
 import { detectDateFormat, formatDay, type DateFormat } from '@/lib/dates';
@@ -26,7 +37,7 @@ import { accountFor, accountLast4, buildOfxTransactions, decodeBankFile, looksLi
 import { readPdfText } from '@/lib/pdf-text';
 import { pickSharedFile, receiptTypeOf } from '@/lib/pwa';
 import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
-import { importProfileFits, type BalanceAnchor, type ImportBatch } from '@/lib/types';
+import { importProfileFits, type BalanceAnchor, type ImportBatch, type Transaction } from '@/lib/types';
 
 const MAX_BYTES = 5 * 1024 * 1024;
 const HISTORY_SHOWN = 5;
@@ -374,6 +385,29 @@ export default function ImportScreen() {
   const fromCsv = useMemo(
     () => (accountId && !fromOfx && !fromPdf ? buildTransactions(mapped, accountId, sideRules, validCategoryIds, lossyMapped, ownNames) : []),
     [mapped, accountId, sideRules, validCategoryIds, fromOfx, fromPdf, lossyMapped, ownNames]
+  );
+  // The IDs the file's declined rows got when they were imported, before declined rows were skipped.
+  const declinedIds = useMemo(() => {
+    if (!accountId || fromOfx || fromPdf) return [];
+    const ids = rowIds(mapped, accountId, lossyMapped);
+    return ids.filter((id, i): id is string => !!id && !!mapped[i].notCharged);
+  }, [mapped, accountId, lossyMapped, fromOfx, fromPdf]);
+  // Those still in the account, to list for deleting. Read again on coming back, so the ones deleted since drop off.
+  const [declinedStored, setDeclinedStored] = useState<Transaction[]>([]);
+  useFocusEffect(
+    useCallback(() => {
+      let live = true;
+      if (!declinedIds.length) setDeclinedStored([]);
+      else {
+        store.getTransactionsById(declinedIds).then(
+          (rows) => live && setDeclinedStored(rows.filter((t) => t.accountId === accountId && t.source === 'csv')),
+          () => live && setDeclinedStored([])
+        );
+      }
+      return () => {
+        live = false;
+      };
+    }, [declinedIds, store, accountId])
   );
   const built = fromOfx ? fromOfx.transactions : (fromPdf ?? fromCsv);
   // A business account's rows go on its T2125 lines: dining becomes meals, groceries is left to decide. A
@@ -794,6 +828,24 @@ export default function ImportScreen() {
                   …and {errors.length - 3} more.{fromOfx ? '' : ' Summary or balance lines at the end of a file are normal.'}
                 </ThemedText>
               ) : null}
+            </View>
+          ) : null}
+          {declinedStored.length ? (
+            <View style={{ gap: 2 }}>
+              <Badge
+                status="warning"
+                label={`${declinedStored.length === 1 ? '1 declined charge was' : `${declinedStored.length} declined charges were`} imported before, as if paid`}
+              />
+              <ThemedText type="small" themeColor="textSecondary">
+                The bank never charged {declinedStored.length === 1 ? 'it' : 'them'}, so delete {declinedStored.length === 1 ? 'it' : 'them'} in
+                Transactions:
+              </ThemedText>
+              {declinedStored.map((t) => (
+                <ThemedText key={t.id} type="small" themeColor="textSecondary" tabular numberOfLines={1}>
+                  {formatDay(t.date)} · {t.description} · {formatMoney(t.amountCents, { currency: account?.currency })}
+                </ThemedText>
+              ))}
+              <Button size="sm" variant="ghost" icon="transactions" label="Open transactions" onPress={() => router.navigate('/transactions')} style={{ alignSelf: 'flex-start', paddingHorizontal: 8 }} />
             </View>
           ) : null}
 
