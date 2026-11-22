@@ -3,6 +3,7 @@ import {
   applyMapping,
   buildTransactions,
   chooseMapping,
+  declinedRowIds,
   detectInvertAmounts,
   detectMapping,
   findRemappedRows,
@@ -306,6 +307,17 @@ describe('CSV import', () => {
       const ids = rowIds(rows, 'neo');
       expect(ids).toEqual(before);
       expect(buildTransactions(rows, 'neo', [], validIds).map((t) => t.id)).toEqual([before[1], before[4], before[5]]);
+    });
+
+    it('lists every declined row, marking those a real charge could be mistaken for', () => {
+      const rows = applyMapping(parsed, detectMapping(parsed, 'credit'));
+      const ids = rowIds(rows, 'neo');
+      // The Oct 15 retries share their day, amount and description with the charge that went through: listed, not to delete in one go.
+      expect(declinedRowIds(rows, 'neo')).toEqual([
+        { id: ids[0], matchesCharge: false },
+        { id: ids[2], matchesCharge: true },
+        { id: ids[3], matchesCharge: true },
+      ]);
     });
 
     it('leaves a file without one alone, and doesn’t take a text column for one', () => {
