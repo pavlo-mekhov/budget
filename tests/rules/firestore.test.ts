@@ -605,6 +605,10 @@ describe('receipt log', () => {
     ['a receipt with a bad date', { receipt: { date: 'March 14' } }],
     ['a receipt with a fractional amount', { receipt: { totalCents: 45.2 } }],
     ['a receipt paid some other way', { receipt: { paymentMethod: 'barter' } }],
+    ['a receipt of another kind', { receipt: { kind: 'exchange' } }],
+    ['a refund’s original dated wrong', { cents: -1498, receipt: { kind: 'refund', originalDate: '26/10/2026' } }],
+    ['a purchase that says it refunds a sale', { refundOf: 'sale' }],
+    ['a refund of something that isn’t an ID', { cents: -1498, refundOf: 7 }],
   ])('%s is refused', async (_, patch) => {
     await assertFails(setDoc(doc(db, path('receiptLog', 'e')), { ...entry, ...patch }));
   });
@@ -618,6 +622,18 @@ describe('receipt log', () => {
     await assertSucceeds(setDoc(doc(db, path('receiptLog', 'm')), { ...entry, month: 3, note: 'Lumber for the deck' }));
     await assertSucceeds(updateDoc(doc(db, path('receiptLog', 'm')), { scanId: 'a'.repeat(64), receipt: scanned, cents: 4520 }));
     await assertSucceeds(updateDoc(doc(db, path('receiptLog', 'm')), { scanId: null, receipt: null }));
+  });
+
+  test('a refund is a negative amount, and may name the sale it refunds', async () => {
+    const refund = {
+      kind: 'refund', date: '2026-11-03', vendorName: 'RONA Inc.', subtotalCents: -1326, taxCents: -172, totalCents: -1498,
+      documentNumber: null, originalReference: 'Orig Str 82641 Trx 28', originalDate: '2026-10-26',
+    };
+    await assertSucceeds(setDoc(doc(db, path('receiptLog', 'r')), { ...entry, cents: -1498, month: 11 }));
+    await assertSucceeds(updateDoc(doc(db, path('receiptLog', 'r')), { scanId: 'a'.repeat(64), receipt: refund, refundOf: 'sale' }));
+    // Made a purchase again, it can't still refund a sale.
+    await assertFails(updateDoc(doc(db, path('receiptLog', 'r')), { cents: 1498 }));
+    await assertSucceeds(updateDoc(doc(db, path('receiptLog', 'r')), { cents: 1498, refundOf: deleteField() }));
   });
 });
 
@@ -655,6 +671,14 @@ describe('receipt scans', () => {
     await assertFails(updateDoc(doc(db, path('receiptScans', ID)), { status: 'uploaded' }));
     await assertFails(updateDoc(doc(db, path('receiptScans', ID)), { costMicros: 0 }));
     await assertFails(updateDoc(doc(db, path('receiptScans', ID)), { review: 'approved' }));
+  });
+
+  test('the app turns a sideways scan a quarter at a time, and no other way', async () => {
+    await seed(path('receiptScans', ID), { ...scan(), status: 'read', rotation: 90 });
+    await assertSucceeds(updateDoc(doc(db, path('receiptScans', ID)), { rotation: 180 }));
+    await assertSucceeds(updateDoc(doc(db, path('receiptScans', ID)), { rotation: 0 }));
+    await assertFails(updateDoc(doc(db, path('receiptScans', ID)), { rotation: 45 }));
+    await assertFails(updateDoc(doc(db, path('receiptScans', ID)), { rotation: '90' }));
   });
 
   test('scan batches are read-only to their owner', async () => {

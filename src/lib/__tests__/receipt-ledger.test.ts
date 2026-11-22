@@ -3,6 +3,7 @@ import type { ReceiptLogEntry } from '../receipt-log';
 import type { Pairing, ScannedReceipt } from '../receipt-scan';
 
 const receipt = (over: Partial<ScannedReceipt> = {}): ScannedReceipt => ({
+  kind: 'purchase',
   date: '2026-03-14',
   vendorName: 'Lakeshore Building Supply',
   vendorAddress: '120 Front St, Kingston ON',
@@ -18,6 +19,9 @@ const receipt = (over: Partial<ScannedReceipt> = {}): ScannedReceipt => ({
   cardType: 'Visa',
   cardLast4: '4242',
   currency: 'CAD',
+  documentNumber: null,
+  originalReference: null,
+  originalDate: null,
   ...over,
 });
 
@@ -79,19 +83,74 @@ describe('ledgerCsv', () => {
   it('has a row per receipt with what CRA asks for', () => {
     expect(lines[0]).toContain('Vendor GST/HST number');
     expect(lines[1]).toBe(
-      '2026-03-14,2026-03,Materials,Renovations,Lakeshore Building Supply,"120 Front St, Kingston ON",123456789 RT0001,Lumber,100.00,13.00,,,113.00,CAD,Credit card Visa …4242,,Confirmed,,IMG_0001.jpg,lumber'
+      '2026-03-14,Purchase,2026-03,Materials,Renovations,Lakeshore Building Supply,"120 Front St, Kingston ON",123456789 RT0001,Lumber,,,100.00,13.00,,,113.00,CAD,Credit card Visa …4242,,Confirmed,,IMG_0001.jpg,lumber'
     );
     expect(lines[2]).toContain('45.20,CAD,,,Needs review,van,,gas');
   });
 
   it('ends with the totals', () => {
-    expect(csv).toContain('Totals (CAD),,,,,,,1 receipt on file,100.00,13.00,0.00,0.00,113.00');
-    expect(csv).toContain('No receipt on file,,,,,,,2 logged,,,,,66.20');
+    expect(csv).toContain('Totals (CAD),,,,,,,,1 receipt on file,,,100.00,13.00,0.00,0.00,113.00');
+    expect(csv).toContain('No receipt on file,,,,,,,,2 logged,,,,,,,66.20');
   });
 
   it('keeps a spreadsheet from reading text as a formula', () => {
     const risky = ledgerCsv(ledgerRows([{ ...entries[1], note: '=HYPERLINK("x")' }], pairing), labels);
     expect(risky).toContain(`"'=HYPERLINK(""x"")"`);
+  });
+});
+
+describe('refunds', () => {
+  // A sale, and a partial refund of it linked to it (the test receipts' Rona pair).
+  const sale: ReceiptLogEntry = {
+    id: 'sale',
+    year: 2026,
+    month: 10,
+    categoryId: 'materials',
+    cents: 7589,
+    scanId: 'c'.repeat(64),
+    receipt: receipt({ date: '2026-10-26', vendorName: 'RONA+ N.W. London', subtotalCents: 6716, taxCents: 873, totalCents: 7589, documentNumber: '0028 82641 25' }),
+    createdAt: 1,
+  };
+  const refund: ReceiptLogEntry = {
+    id: 'refund',
+    year: 2026,
+    month: 11,
+    categoryId: 'materials',
+    cents: -1498,
+    refundOf: 'sale',
+    scanId: 'd'.repeat(64),
+    receipt: receipt({ kind: 'refund', date: '2026-11-03', vendorName: 'RONA Inc.', subtotalCents: -1326, taxCents: -172, totalCents: -1498, originalReference: 'Orig Str 82641 Trx 28', originalDate: '2026-10-26' }),
+    createdAt: 2,
+  };
+  const none: Pairing = { pairs: new Map(), unsure: new Map(), unmatched: [], missing: [] };
+  const rows = ledgerRows([sale, refund], none);
+
+  it('links a refund to its sale and nets the totals', () => {
+    expect(rows[1].original?.id).toBe('sale');
+    const t = ledgerTotals(rows);
+    expect(t.receipts).toMatchObject({ count: 2, subtotalCents: 6716 - 1326, taxCents: 873 - 172, totalCents: 7589 - 1498 });
+    expect(t.refunds).toEqual({ count: 1, totalCents: -1498 });
+  });
+
+  it('says which rows are refunds, and of what, in the CSV', () => {
+    const lines = ledgerCsv(rows, labels).trim().split('\r\n');
+    expect(lines[2]).toContain('2026-11-03,Refund,2026-11,Materials');
+    expect(lines[2]).toContain(',2026-10-26 · RONA+ N.W. London · $75.89 · no. 0028 82641 25,-13.26,-1.72,,,-14.98,');
+    expect(lines[1]).toContain(',Purchase,');
+    expect(lines.at(-1)).toBe('Refunds (in the totals above),,,,,,,,1 refund,,,,,,,-14.98');
+  });
+
+  it('names what a refund prints about its sale when the sale isn’t in the log', () => {
+    const alone = ledgerRows([{ ...refund, refundOf: null }], none);
+    expect(ledgerCsv(alone, labels)).toContain(',Orig Str 82641 Trx 28,');
+  });
+
+  it('prints a refund as one, with its sale, and a sideways receipt turned', () => {
+    const page = ledgerHtml(rows, 'November 2026', labels, new Map([['d'.repeat(64), { url: 'https://x/y', pdf: false, rotation: 90 }]]), '2026-11-21');
+    expect(page).toContain('<strong>Refund</strong> RONA Inc.');
+    expect(page).toContain('Refund of 2026-10-26 · RONA+ N.W. London');
+    expect(page).toContain('−$14.98');
+    expect(page).toContain('class="r90"');
   });
 });
 

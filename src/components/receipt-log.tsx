@@ -132,10 +132,12 @@ export function LogPanel({
   const [categoryId, setCategoryId] = useState<string | null>(null);
   const [businessId, setBusinessId] = useState<string>(UNASSIGNED);
   const [amount, setAmount] = useState('');
+  /** A refund: saved as a negative amount, taking it off the totals. */
+  const [refund, setRefund] = useState(false);
   const [note, setNote] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
   /** The new entry being typed, held while an older one is edited. */
-  const [parked, setParked] = useState<{ categoryId: string | null; businessId: string; amount: string; note: string } | null>(null);
+  const [parked, setParked] = useState<{ categoryId: string | null; businessId: string; amount: string; refund: boolean; note: string } | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const inputRef = useRef<TextInput>(null);
 
@@ -170,6 +172,7 @@ export function LogPanel({
     setCategoryId(parked?.categoryId ?? null);
     setBusinessId(parked?.businessId ?? UNASSIGNED);
     setAmount(parked?.amount ?? '');
+    setRefund(parked?.refund ?? false);
     setNote(parked?.note ?? '');
     setParked(null);
   }
@@ -190,11 +193,12 @@ export function LogPanel({
   }
 
   function startEdit(entry: ReceiptLogEntry) {
-    if (!editingId) setParked({ categoryId, businessId, amount, note });
+    if (!editingId) setParked({ categoryId, businessId, amount, refund, note });
     setEditingId(entry.id);
     setCategoryId(entry.categoryId);
     setBusinessId(businessOf(entry));
-    setAmount((entry.cents / 100).toFixed(2));
+    setAmount((Math.abs(entry.cents) / 100).toFixed(2));
+    setRefund(entry.cents < 0);
     setNote(entry.note ?? '');
     focusInput();
     selectAll();
@@ -205,6 +209,7 @@ export function LogPanel({
     setCategoryId(parked?.categoryId ?? null);
     setBusinessId(parked?.businessId ?? UNASSIGNED);
     setAmount(parked?.amount ?? '');
+    setRefund(parked?.refund ?? false);
     setNote(parked?.note ?? '');
     setParked(null);
   }
@@ -221,7 +226,8 @@ export function LogPanel({
   }
 
   function submit() {
-    const cents = amountToCents(amount);
+    const typed = amountToCents(amount);
+    const cents = typed && refund ? -typed : typed;
     // A category taken off the list can stay on an entry being edited, but a new entry needs one on the list.
     const usable = categoryId && (categories.some((c) => c.id === categoryId) || editing?.categoryId === categoryId);
     if (!usable) return say(`Pick a category first${showKeys ? ` (${categories.map((c) => c.key.toUpperCase()).join(' / ')})` : ''}`, 'warn');
@@ -231,13 +237,15 @@ export function LogPanel({
     const forText = hasBusinesses ? ` · ${biz.labelOf(businessId)}` : '';
     const noted = note.trim() || null;
     if (editing) {
-      store.updateReceiptLogEntry(editing.id, { categoryId, cents, businessId: forBusiness, note: noted }).catch(failed);
+      // A refund made a purchase again no longer refunds a sale.
+      store.updateReceiptLogEntry(editing.id, { categoryId, cents, businessId: forBusiness, note: noted, ...(cents > 0 ? { refundOf: null } : {}) }).catch(failed);
       say(`Updated #${numbers.get(editing.id)} → ${labelOf(categoryId)} ${formatMoney(cents)}${forText}`);
       stopEdit();
     } else {
       store.addReceiptLogEntry({ year, month, categoryId, cents, ...(noted ? { note: noted } : {}), ...(forBusiness ? { businessId: forBusiness } : {}) }).catch(failed);
       say(`Saved #${entries.length + 1} · ${labelOf(categoryId)} ${formatMoney(cents)} · ${monthName(month).slice(0, 3)} ${year}${forText}`);
       setAmount('');
+      setRefund(false);
       setNote('');
     }
     focusInput();
@@ -294,7 +302,16 @@ export function LogPanel({
         return;
       case 'Escape':
         if (editingId) stopEdit();
-        else setAmount('');
+        else {
+          setAmount('');
+          setRefund(false);
+        }
+        return;
+      case '-':
+        // A refund, typed as one: "-14.98".
+        e.preventDefault();
+        setRefund((r) => !r);
+        focusInput();
         return;
       case 'Delete':
         if (e.shiftKey && editingId) {
@@ -391,7 +408,7 @@ export function LogPanel({
           </View>
         ) : null}
         <View style={styles.amountRow}>
-          <ThemedText style={[styles.dollar, { color: theme.textMuted }]}>$</ThemedText>
+          <ThemedText style={[styles.dollar, { color: refund ? theme.positive : theme.textMuted }]}>{refund ? '−$' : '$'}</ThemedText>
           <TextInput
             ref={inputRef}
             value={amount}
@@ -413,6 +430,16 @@ export function LogPanel({
             <ThemedText type="small" numberOfLines={1} style={{ color: picked ? colorOf(picked.id) : theme.textMuted, fontWeight: 600 }}>
               {picked?.label ?? (editing ? labelOf(editing.categoryId) : 'No category')}
             </ThemedText>
+            <Button
+              size="sm"
+              variant={refund ? 'secondary' : 'ghost'}
+              label={refund ? 'Refund' : 'Purchase'}
+              accessibilityLabel={`${refund ? 'Refund' : 'Purchase'}: tap to log it as a ${refund ? 'purchase' : 'refund'}${showKeys ? ' (− key)' : ''}`}
+              onPress={() => {
+                setRefund((r) => !r);
+                focusInput();
+              }}
+            />
             <Button variant="primary" label={editing ? 'Update' : 'Save'} onPress={submit} />
           </View>
         </View>

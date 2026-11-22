@@ -482,6 +482,9 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo'): FinanceRoot {
     async refileScan(scanId, hint) {
       commit({ ...state, receiptScans: (state.receiptScans ?? []).map((s) => (s.id === scanId ? { ...s, hint } : s)) });
     },
+    async turnScan(scanId, rotation) {
+      commit({ ...state, receiptScans: (state.receiptScans ?? []).map((s) => (s.id === scanId ? { ...s, rotation } : s)) });
+    },
     async deleteScan(scanId) {
       commit({
         ...state,

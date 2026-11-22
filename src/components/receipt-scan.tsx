@@ -26,6 +26,7 @@ import {
   ledgerTotals,
   periodOf,
   sortLedger,
+  saleLabel,
   STATUS_LABELS,
   subtotalOf,
   type LedgerFilter,
@@ -41,11 +42,15 @@ import {
   monthName,
   PAYMENT_LABELS,
   pairOption,
+  refundLink,
+  refundOptions,
+  salesOf,
   scanCosts,
   SCAN_TYPES,
   sha256Hex,
   type Pairing,
   type PaymentMethod,
+  type ReceiptKind,
   type ReceiptScan,
   type ScanFlag,
   type ScanHint,
@@ -330,6 +335,7 @@ export function UploadSheet({
 // ——— Review ———
 
 interface Form {
+  kind: ReceiptKind;
   date: string;
   vendorName: string;
   vendorAddress: string;
@@ -345,14 +351,19 @@ interface Form {
   cardType: string;
   cardLast4: string;
   currency: string;
+  documentNumber: string;
+  originalReference: string;
+  originalDate: string;
 }
 
-const centsText = (c: number | null) => (c == null ? '' : (c / 100).toFixed(2));
+/** Amounts are typed without a sign: a refund's are made negative on confirming (signed). */
+const centsText = (c: number | null) => (c == null ? '' : (Math.abs(c) / 100).toFixed(2));
 const orNull = (s: string) => (s.trim() ? s.trim() : null);
 const moneyOrNull = (s: string) => (s.trim() ? parseUserMoney(s) : null);
 
 function formOf(r: ScannedReceipt): Form {
   return {
+    kind: r.kind ?? 'purchase',
     date: r.date ?? '',
     vendorName: r.vendorName ?? '',
     vendorAddress: r.vendorAddress ?? '',
@@ -368,11 +379,15 @@ function formOf(r: ScannedReceipt): Form {
     cardType: r.cardType ?? '',
     cardLast4: r.cardLast4 ?? '',
     currency: r.currency ?? 'CAD',
+    documentNumber: r.documentNumber ?? '',
+    originalReference: r.originalReference ?? '',
+    originalDate: r.originalDate ?? '',
   };
 }
 
 function receiptOf(f: Form): ScannedReceipt {
   return {
+    kind: f.kind,
     date: orNull(f.date),
     vendorName: orNull(f.vendorName),
     vendorAddress: orNull(f.vendorAddress),
@@ -388,6 +403,9 @@ function receiptOf(f: Form): ScannedReceipt {
     cardType: orNull(f.cardType),
     cardLast4: orNull(f.cardLast4),
     currency: orNull(f.currency)?.toUpperCase().slice(0, 3) ?? 'CAD',
+    documentNumber: orNull(f.documentNumber),
+    originalReference: f.kind === 'refund' ? orNull(f.originalReference) : null,
+    originalDate: f.kind === 'refund' ? orNull(f.originalDate) : null,
   };
 }
 
@@ -400,9 +418,12 @@ const FLAG_FIELDS: Record<string, (keyof Form)[]> = {
   tax_rate: ['tax'],
   missing_date: ['date'],
   date_outside_month: ['date'],
+  date_ambiguous: ['date'],
   logged_month: ['date'],
   no_gst_number: ['gstNumber'],
   gst_number_format: ['gstNumber'],
+  gst_number_check: ['gstNumber'],
+  refund_unlinked: ['originalReference', 'originalDate'],
   large_purchase_details: ['recipientName', 'description'],
   foreign_currency: ['currency'],
 };
@@ -414,10 +435,49 @@ function liveFlags(r: ScannedReceipt): ScanFlag[] {
     const parts = r.subtotalCents + (r.taxCents ?? 0) + (r.otherTaxCents ?? 0) + (r.tipCents ?? 0);
     if (Math.abs(parts - r.totalCents) > 2) flags.push({ code: 'live_math', message: `The parts add up to ${formatMoney(parts)}, not the total of ${formatMoney(r.totalCents)}.` });
   }
-  if ((r.currency ?? 'CAD') === 'CAD' && (r.taxCents ?? 0) > 0 && (r.totalCents ?? 0) >= 10000 && !r.gstNumber) {
+  if (r.kind !== 'refund' && (r.currency ?? 'CAD') === 'CAD' && (r.taxCents ?? 0) > 0 && (r.totalCents ?? 0) >= 10000 && !r.gstNumber) {
     flags.push({ code: 'no_gst_number', message: 'CRA needs the vendor’s GST/HST number to allow the HST on $100 or more.' });
   }
   return flags;
+}
+
+/** The receipt as typed, with its amounts signed by its kind (a refund's negative), for matching. */
+const signedReceipt = (r: ScannedReceipt): ScannedReceipt => ({ ...r, totalCents: r.totalCents == null ? null : r.kind === 'refund' ? -Math.abs(r.totalCents) : Math.abs(r.totalCents) });
+
+/**
+ * A receipt's image, turned `rotation`° clockwise (the reading found the photo sideways, or the person turned it),
+ * fitted into the frame. The file itself is never changed.
+ */
+function TurnedImage({ uri, rotation, label }: { uri: string; rotation: 0 | 90 | 180 | 270; label: string }) {
+  const [frame, setFrame] = useState<{ width: number; height: number } | null>(null);
+  const [size, setSize] = useState<{ uri: string; width: number; height: number } | null>(null);
+  useEffect(() => {
+    let live = true;
+    Image.getSize(
+      uri,
+      (width, height) => live && setSize({ uri, width, height }),
+      () => undefined
+    );
+    return () => {
+      live = false;
+    };
+  }, [uri]);
+  const sideways = rotation === 90 || rotation === 270;
+  const known = size?.uri === uri ? size : null;
+  let box: { width: number; height: number } | null = null;
+  if (frame && known) {
+    const scale = sideways ? Math.min(frame.width / known.height, frame.height / known.width) : Math.min(frame.width / known.width, frame.height / known.height);
+    box = { width: known.width * scale, height: known.height * scale };
+  }
+  return (
+    <View style={[styles.image, styles.turnedFrame]} onLayout={(e) => setFrame({ width: e.nativeEvent.layout.width, height: e.nativeEvent.layout.height })}>
+      {rotation === 0 ? (
+        <Image source={{ uri }} style={StyleSheet.absoluteFill} resizeMode="contain" accessibilityLabel={label} />
+      ) : box ? (
+        <Image source={{ uri }} style={{ width: box.width, height: box.height, transform: [{ rotate: `${rotation}deg` }] }} resizeMode="contain" accessibilityLabel={label} />
+      ) : null}
+    </View>
+  );
 }
 
 type QueueKind = 'paired' | 'unsure' | 'unmatched' | 'confirmed' | 'failed';
@@ -471,7 +531,14 @@ export function ReviewPanel({
   const current = scans.find((s) => s.id === selected) ?? queue[0]?.scan ?? null;
   const index = current ? queue.findIndex((q) => q.scan.id === current.id) : -1;
   const kind: QueueKind = index >= 0 ? queue[index].kind : current?.review === 'confirmed' ? 'confirmed' : 'unmatched';
-  const clean = queue.filter((q) => q.kind === 'paired' && !q.scan.flags.length && !pairing.pairs.get(q.scan.id)!.flags.length);
+  const sales = useMemo(() => salesOf(entries, scans, pairing), [entries, scans, pairing]);
+  // A refund's sale, when one fits clearly.
+  const saleOf = (scan: ReceiptScan) => {
+    const link = scan.extracted?.kind === 'refund' ? refundLink(refundOptions(scan.extracted, sales)) : null;
+    return link ? (entries.find((e) => e.id === link.entryId) ?? null) : null;
+  };
+  // Nothing to check: no flags, and a refund linked to its sale.
+  const clean = queue.filter((q) => q.kind === 'paired' && !q.scan.flags.length && !pairing.pairs.get(q.scan.id)!.flags.length && (q.scan.extracted?.kind !== 'refund' || saleOf(q.scan)));
   const ownBusinesses = businesses.filter((b) => b.role === 'owner');
 
   async function checkBatches() {
@@ -491,7 +558,7 @@ export function ReviewPanel({
     const done: string[] = [];
     for (const { scan } of clean) {
       const entry = entries.find((e) => e.id === pairing.pairs.get(scan.id)!.entryId);
-      const result = confirmation(scan, fieldsOf(scan.extracted), entry ?? null, { categoryId: categories[0]?.id ?? 'personal' });
+      const result = confirmation(scan, fieldsOf(scan.extracted), entry ?? null, { categoryId: categories[0]?.id ?? 'personal' }, saleOf(scan));
       if (typeof result === 'string' || !entry) continue;
       await store.confirmScan(scan.id, entry.id, result.entry);
       done.push(scan.id);
@@ -534,6 +601,7 @@ export function ReviewPanel({
           entries={entries}
           categories={categories}
           pairing={pairing}
+          sales={sales}
           ownBusinesses={ownBusinesses}
           canScan={canScan}
           onDone={() => setSelected(queue[index + 1]?.scan.id ?? queue[index - 1]?.scan.id ?? null)}
@@ -584,6 +652,7 @@ function ScanReview({
   entries,
   categories,
   pairing,
+  sales,
   ownBusinesses,
   canScan,
   onDone,
@@ -593,6 +662,8 @@ function ScanReview({
   entries: ReceiptLogEntry[];
   categories: ReceiptLogCategory[];
   pairing: Pairing;
+  /** Every logged sale with what its receipt says, for a refund to name its own. */
+  sales: { entry: ReceiptLogEntry; receipt: ScannedReceipt }[];
   ownBusinesses: { id: string; name: string }[];
   canScan: boolean;
   onDone: () => void;
@@ -619,6 +690,8 @@ function ScanReview({
   const [target, setTarget] = useState<string>(() => confirmedOn?.id ?? (kind === 'paired' ? (options[0]?.entryId ?? NEW_ENTRY) : kind === 'unsure' ? '' : NEW_ENTRY));
   const [newCategory, setNewCategory] = useState(scan.hint?.categoryId ?? categories[0]?.id ?? '');
   const [newBusiness, setNewBusiness] = useState('');
+  // A refund's sale: the one the person picked, else the one that fits clearly ('' for none).
+  const [pickedSale, setPickedSale] = useState<string | null>(confirmedOn ? (confirmedOn.refundOf ?? '') : null);
 
   useEffect(() => {
     let live = true;
@@ -631,7 +704,23 @@ function ScanReview({
   const receipt = receiptOf(form);
   const chosen = target && target !== NEW_ENTRY ? entries.find((e) => e.id === target) : undefined;
   const pairFlags = chosen ? (options.find((o) => o.entryId === chosen.id)?.flags ?? []) : [];
-  const flags = [...scan.flags, ...pairFlags, ...liveFlags(receipt).filter((f) => !scan.flags.some((g) => g.code === f.code))];
+  const refund = form.kind === 'refund';
+  // A sale named by its receipt: confirmed, or read from its paired scan.
+  const saleText = (id: string) => {
+    const known = sales.find((x) => x.entry.id === id);
+    const e = known?.entry ?? entries.find((x) => x.id === id);
+    if (!e) return 'A sale no longer in the log';
+    const { vendorName, date, totalCents, documentNumber } = known?.receipt ?? e.receipt ?? ({} as Partial<ScannedReceipt>);
+    return [date ?? entryPeriod(e), vendorName ?? labelOf(e.categoryId), formatMoney(totalCents ?? e.cents), documentNumber ? `no. ${documentNumber}` : null].filter(Boolean).join(' · ');
+  };
+  const saleOptions = refund ? refundOptions(signedReceipt(receipt), sales).filter((o) => o.entryId !== chosen?.id) : [];
+  const saleId = pickedSale ?? refundLink(saleOptions)?.entryId ?? '';
+  const sale = saleId ? (entries.find((e) => e.id === saleId) ?? null) : null;
+  const refundFlags: ScanFlag[] =
+    refund && !sale
+      ? [{ code: 'refund_unlinked', message: saleOptions.length ? 'Pick the sale this refunds, or confirm it without one.' : `The sale this refunds${receipt.originalReference ? ` (${receipt.originalReference})` : ''} isn’t in the log. Log or scan it to link them, or confirm the refund on its own.` }]
+      : [];
+  const flags = [...scan.flags, ...pairFlags, ...refundFlags, ...liveFlags(receipt).filter((f) => !scan.flags.some((g) => g.code === f.code))];
   const marked = new Set(flags.flatMap((f) => FLAG_FIELDS[f.code] ?? []));
   const set = (k: keyof Form) => (v: string) => setForm((f) => ({ ...f, [k]: v }));
   const mark = (k: keyof Form) => (marked.has(k) ? 'Check this' : undefined);
@@ -640,7 +729,7 @@ function ScanReview({
   function confirm() {
     setError(null);
     if (!target) return setError('Pick which logged receipt this is, or add it as a new one.');
-    const result = confirmation(scan, receipt, chosen ?? null, { categoryId: newCategory, businessId: newBusiness || null });
+    const result = confirmation(scan, receipt, chosen ?? null, { categoryId: newCategory, businessId: newBusiness || null }, refund ? sale : null);
     if (typeof result === 'string') return setError(result);
     store.confirmScan(scan.id, chosen?.id ?? null, result.entry).catch((e: unknown) => setError(e instanceof Error ? e.message : 'That didn’t save.'));
     onDone();
@@ -673,7 +762,7 @@ function ScanReview({
   const image = (
     <View style={[styles.imageBox, { borderColor: theme.border, backgroundColor: theme.backgroundElement }, isWide && { flexBasis: 0, flexGrow: 1 }]}>
       {url && !pdf ? (
-        <Image source={{ uri: url }} style={styles.image} resizeMode="contain" accessibilityLabel={`Receipt: ${scan.fileName}`} />
+        <TurnedImage uri={url} rotation={scan.rotation} label={`Receipt: ${scan.fileName}`} />
       ) : (
         <View style={styles.imagePlaceholder}>
           <ThemedText type="small" themeColor="textSecondary">
@@ -685,6 +774,9 @@ function ScanReview({
         <ThemedText type="caption" themeColor="textMuted" numberOfLines={1} style={{ flex: 1 }}>
           {scan.fileName}
         </ThemedText>
+        {url && !pdf ? (
+          <Button size="sm" variant="ghost" icon="rotate" label="Turn" accessibilityLabel="Turn the receipt a quarter turn" onPress={() => void store.turnScan(scan.id, (((scan.rotation + 90) % 360) as 0 | 90 | 180 | 270))} />
+        ) : null}
         {url ? <Button size="sm" variant="ghost" label={pdf ? 'Open PDF' : 'Full size'} onPress={() => void Linking.openURL(url)} /> : null}
       </View>
     </View>
@@ -709,12 +801,29 @@ function ScanReview({
           {flags.length ? (
             <View style={[styles.flags, { borderColor: theme.warning }]} accessibilityLiveRegion="polite">
               {flags.map((f, i) => (
-                <ThemedText key={`${f.code}-${i}`} type="small">
-                  • {f.message}
-                </ThemedText>
+                <View key={`${f.code}-${i}`} style={styles.flagLine}>
+                  <ThemedText type="small" style={{ flexShrink: 1 }}>
+                    • {f.message}
+                  </ThemedText>
+                  {f.code === 'date_ambiguous' && f.date && form.date !== f.date ? <Button size="sm" label={`Use ${f.date}`} onPress={() => set('date')(f.date!)} /> : null}
+                </View>
               ))}
             </View>
           ) : null}
+          {scan.extracted?.handwriting ? (
+            <ThemedText type="small" themeColor="textSecondary">
+              Written on it by hand: “{scan.extracted.handwriting}” (not read as an amount)
+            </ThemedText>
+          ) : null}
+          <ChipGroup<ReceiptKind>
+            label="It’s a"
+            options={[
+              { value: 'purchase', label: 'Purchase' },
+              { value: 'refund', label: 'Refund or return' },
+            ]}
+            value={form.kind}
+            onChange={(v) => setForm((f) => ({ ...f, kind: v }))}
+          />
 
           {kind !== 'confirmed' ? (
             <ChipGroup<string>
@@ -734,7 +843,34 @@ function ScanReview({
               Confirmed onto {confirmedOn ? `${labelOf(confirmedOn.categoryId)} · ${entryPeriod(confirmedOn)}` : 'a receipt no longer in the log'}.
             </ThemedText>
           )}
-          {target === NEW_ENTRY ? (
+          {refund ? (
+            <>
+              <ChipGroup<string>
+                label="Refund of"
+                options={[
+                  ...saleOptions.map((o) => ({ value: o.entryId, label: saleText(o.entryId) })),
+                  ...(sale && !saleOptions.some((o) => o.entryId === sale.id) ? [{ value: sale.id, label: saleText(sale.id) }] : []),
+                  { value: '', label: 'A sale not in the log' },
+                ]}
+                value={saleId}
+                onChange={setPickedSale}
+              />
+              {sale && saleOptions.find((o) => o.entryId === sale.id) ? (
+                <ThemedText type="caption" themeColor="textMuted">
+                  Matched by {saleOptions.find((o) => o.entryId === sale.id)!.why.join(', ')}.
+                </ThemedText>
+              ) : null}
+              <View style={styles.fieldGrid}>
+                <TextField label="Original receipt or invoice no." value={form.originalReference} onChangeText={set('originalReference')} error={mark('originalReference')} style={styles.half} />
+                <DateField label="Original sale’s date" value={form.originalDate} onChange={set('originalDate')} style={styles.half} />
+              </View>
+            </>
+          ) : null}
+          {target === NEW_ENTRY && refund && sale ? (
+            <ThemedText type="small" themeColor="textSecondary">
+              Logged as a refund under the sale’s category, {labelOf(sale.categoryId)}.
+            </ThemedText>
+          ) : target === NEW_ENTRY ? (
             <>
               <ChipGroup<string> label="Category" scroll options={categories.map((c) => ({ value: c.id, label: c.label }))} value={newCategory} onChange={setNewCategory} />
               {ownBusinesses.length ? (
@@ -752,10 +888,11 @@ function ScanReview({
             {moneyField('GST/HST', 'tax')}
             {moneyField('Other tax (PST, QST)', 'otherTax')}
             {moneyField('Tip', 'tip')}
-            {moneyField('Total', 'total')}
+            {moneyField(refund ? 'Total refunded' : 'Total', 'total')}
             <TextField label="Currency" value={form.currency} onChangeText={set('currency')} autoCapitalize="characters" maxLength={3} error={mark('currency')} style={styles.half} />
             <TextField label="Vendor’s GST/HST number" value={form.gstNumber} onChangeText={set('gstNumber')} placeholder="123456789 RT0001" error={mark('gstNumber')} style={styles.half} />
             <TextField label="Your name on it (from $500)" value={form.recipientName} onChangeText={set('recipientName')} error={mark('recipientName')} style={styles.half} />
+            <TextField label="Receipt or invoice no." value={form.documentNumber} onChangeText={set('documentNumber')} style={styles.half} />
           </View>
           <ChipGroup<PaymentMethod | ''>
             label="Paid by"
@@ -839,12 +976,12 @@ export function LedgerPanel({
     if (!w) return setError('Allow pop-ups for this site to save the PDF.');
     setPrinting(true);
     try {
-      const images = new Map<string, { url: string; pdf: boolean }>();
+      const images = new Map<string, { url: string; pdf: boolean; rotation: number }>();
       const byId = new Map(scans.map((s) => [s.id, s]));
       for (const r of rows) {
         if (r.status !== 'confirmed' || !r.scanId) continue;
         const url = await store.scanUrl(r.scanId);
-        if (url) images.set(r.scanId, { url, pdf: byId.get(r.scanId)?.contentType === 'application/pdf' });
+        if (url) images.set(r.scanId, { url, pdf: byId.get(r.scanId)?.contentType === 'application/pdf', rotation: byId.get(r.scanId)?.rotation ?? 0 });
       }
       w.document.open();
       w.document.write(ledgerHtml(rows, title, labels, images, new Date().toISOString().slice(0, 10)));
@@ -901,6 +1038,7 @@ export function LedgerPanel({
           <Total label="Total of those receipts" cents={totals.receipts.totalCents} />
           <Divider />
           {totals.withoutReceipt.count ? <Total label={`Logged with no receipt on file · ${totals.withoutReceipt.count}`} cents={totals.withoutReceipt.totalCents} /> : null}
+          {totals.refunds.count ? <Total label={`Refunds, taken off the totals · ${totals.refunds.count}`} cents={totals.refunds.totalCents} /> : null}
           <Total label={`Everything logged · ${totals.count}`} cents={totals.totalCents} strong />
           {totals.otherCurrency ? (
             <ThemedText type="caption" themeColor="textMuted">
@@ -948,10 +1086,18 @@ export function LedgerPanel({
                     {rc?.date ?? entryPeriod(r.entry)}
                   </ThemedText>
                   <View style={{ flex: 1, minWidth: 0 }}>
-                    <ThemedText numberOfLines={1}>{rc?.vendorName ?? r.entry.note ?? labels.category(r.entry.categoryId)}</ThemedText>
+                    <ThemedText numberOfLines={1}>
+                      {r.entry.cents < 0 ? 'Refund · ' : ''}
+                      {rc?.vendorName ?? r.entry.note ?? labels.category(r.entry.categoryId)}
+                    </ThemedText>
                     <ThemedText type="caption" themeColor="textMuted" numberOfLines={1}>
                       {[labels.category(r.entry.categoryId), r.entry.businessId ? labels.business(r.entry.businessId) : null, rc?.gstNumber ? `GST/HST ${rc.gstNumber}` : null].filter(Boolean).join(' · ')}
                     </ThemedText>
+                    {r.entry.cents < 0 && (r.original || rc?.originalReference) ? (
+                      <ThemedText type="caption" themeColor="textMuted" numberOfLines={1}>
+                        Refund of {r.original ? saleLabel(r.original, labels) : rc?.originalReference}
+                      </ThemedText>
+                    ) : null}
                   </View>
                   {isWide ? (
                     <ThemedText type="small" tabular themeColor="textSecondary" style={styles.moneyCell}>
@@ -1006,6 +1152,8 @@ const styles = StyleSheet.create({
   image: { width: '100%', height: 560 },
   imagePlaceholder: { height: 320, alignItems: 'center', justifyContent: 'center' },
   imageBar: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, paddingHorizontal: Spacing.two, minHeight: 44 },
+  turnedFrame: { alignItems: 'center', justifyContent: 'center', overflow: 'hidden' },
+  flagLine: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: Spacing.two },
   flags: { borderLeftWidth: 3, paddingLeft: Spacing.two, gap: 4 },
   fieldGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two },
   half: { flexGrow: 1, flexBasis: 180, minWidth: 0 },

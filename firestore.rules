@@ -374,11 +374,13 @@ service cloud.firestore {
     // business it's for (unset: not assigned yet).
     function isValidReceiptLogEntry(d) {
       return d.keys().hasAll(['year', 'categoryId', 'cents', 'createdAt'])
-        && d.keys().hasOnly(['year', 'categoryId', 'cents', 'createdAt', 'businessId', 'month', 'note', 'scanId', 'receipt'])
+        && d.keys().hasOnly(['year', 'categoryId', 'cents', 'createdAt', 'businessId', 'month', 'note', 'scanId', 'receipt', 'refundOf'])
         && isIdOrNull(d.get('businessId', null))
         && d.year is int && d.year >= 1900 && d.year <= 2100
         && d.categoryId is string && d.categoryId.matches('^[a-z0-9-]{1,40}$')
-        && d.cents is int && d.cents > 0 && d.cents < 100000000
+        // Negative for a refund, which may name the logged sale it refunds.
+        && d.cents is int && d.cents != 0 && d.cents > -100000000 && d.cents < 100000000
+        && isIdOrNull(d.get('refundOf', null)) && (d.get('refundOf', null) == null || d.cents < 0)
         && d.createdAt is int
         && (d.get('month', null) == null || (d.month is int && d.month >= 1 && d.month <= 12))
         && isTextOrNull(d.get('note', null), 200)
@@ -403,8 +405,12 @@ service cloud.firestore {
     function isValidScannedReceipt(r) {
       return r is map
         && r.keys().hasOnly(['date', 'vendorName', 'vendorAddress', 'description', 'subtotalCents', 'taxCents', 'otherTaxCents',
-          'tipCents', 'totalCents', 'gstNumber', 'recipientName', 'paymentMethod', 'cardType', 'cardLast4', 'currency'])
+          'tipCents', 'totalCents', 'gstNumber', 'recipientName', 'paymentMethod', 'cardType', 'cardLast4', 'currency',
+          'kind', 'documentNumber', 'originalReference', 'originalDate'])
         && (r.get('date', null) == null || isDate(r.date))
+        && (r.get('kind', null) == null || r.kind in ['purchase', 'refund'])
+        && isTextOrNull(r.get('documentNumber', null), 80) && isTextOrNull(r.get('originalReference', null), 120)
+        && (r.get('originalDate', null) == null || isDate(r.originalDate))
         && isTextOrNull(r.get('vendorName', null), 120) && isTextOrNull(r.get('vendorAddress', null), 200)
         && isTextOrNull(r.get('description', null), 200) && isTextOrNull(r.get('gstNumber', null), 40)
         && isTextOrNull(r.get('recipientName', null), 120) && isTextOrNull(r.get('cardType', null), 30)
@@ -610,15 +616,17 @@ service cloud.firestore {
       }
 
       // Scanned receipts (docs/receipt-scanning.md): the app creates one per file uploaded, and confirms or unpairs it
-      // (review, entryId) or changes what it was filed under (hint); a reading's fields are the functions' only.
+      // (review, entryId), changes what it was filed under (hint) or turns it upright (rotation); a reading's fields are
+      // the functions' only.
       // Creating one needs the user's receiptReaders document, as uploading its file does.
       match /receiptScans/{scanId} {
         allow read, delete: if isOwner(uid);
         allow create: if isOwner(uid) && isValidNewScan(request.resource.data, uid, scanId)
           && exists(/databases/$(database)/documents/receiptReaders/$(uid));
         allow update: if isOwner(uid)
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['review', 'entryId', 'hint'])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['review', 'entryId', 'hint', 'rotation'])
           && request.resource.data.review in ['needs_review', 'confirmed']
+          && request.resource.data.get('rotation', 0) in [0, 90, 180, 270]
           && isIdOrNull(request.resource.data.get('entryId', null))
           && isValidScanHint(request.resource.data.get('hint', null));
       }

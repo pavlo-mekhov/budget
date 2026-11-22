@@ -200,8 +200,9 @@ function demoBusiness(now: Date, created: number): SeedBusiness {
 
 /**
  * A few scanned receipts as if read already, so Review and Ledger have something to show: one paired with a logged
- * gas receipt with nothing to check, one paired but missing the vendor's GST/HST number, and one not in the log with
- * an unusual tax rate. The demo can't upload or read (that's on the server); confirming works.
+ * gas receipt with nothing to check, one paired but missing the vendor's GST/HST number, one not in the log with an
+ * unusual tax rate, and a partial refund of the building supplies that names their sale. The demo can't upload or
+ * read (that's on the server); confirming works.
  */
 function demoScans(log: ReceiptLogEntry[], year: number, month: number, created: number): ReceiptScan[] {
   const day = (d: number) => `${year}-${String(month).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
@@ -222,7 +223,9 @@ function demoScans(log: ReceiptLogEntry[], year: number, month: number, created:
     error: null,
     hint: null,
     extracted: {
+      kind: 'purchase',
       date: null,
+      dateText: null,
       vendorName: null,
       vendorAddress: null,
       description: null,
@@ -237,6 +240,10 @@ function demoScans(log: ReceiptLogEntry[], year: number, month: number, created:
       cardType: null,
       cardLast4: null,
       currency: 'CAD',
+      documentNumber: null,
+      originalReference: null,
+      originalDate: null,
+      handwriting: null,
       confidence: 'high',
       confidenceNote: null,
       ...reading,
@@ -247,11 +254,34 @@ function demoScans(log: ReceiptLogEntry[], year: number, month: number, created:
     costMicros: calls.reduce((s, c) => s + c.costMicros, 0),
     review: 'needs_review',
     entryId: null,
+    rotation: 0,
     createdAt: created + n,
   });
+  const returned = Math.min(1130, Math.floor(materials.cents / 2));
   return [
     scan(1, 'IMG_0412.jpg', { date: day(3), vendorName: 'Northway Fuels', vendorAddress: '88 King St, Kingston ON', description: 'Regular gas', ...split(gas.cents), gstNumber: '812345678 RT0001', paymentMethod: 'card', cardType: 'Visa', cardLast4: '4242' }, [], [call(2210, 540)]),
-    scan(2, 'IMG_0413.jpg', { date: day(5), vendorName: 'Lakeshore Building Supply', description: 'Deck screws, 2x4 lumber', ...split(materials.cents), paymentMethod: 'debit', cardType: 'Interac' }, materials.cents >= 10000 ? [{ code: 'no_gst_number', message: 'No GST/HST number was read. CRA needs the vendor’s number to allow the HST on a purchase of $100 or more as a credit.' }] : [], [call(2380, 610)]),
+    scan(2, 'IMG_0413.jpg', { date: day(5), vendorName: 'Lakeshore Building Supply', description: 'Deck screws, 2x4 lumber', ...split(materials.cents), documentNumber: '0005 4471', paymentMethod: 'debit', cardType: 'Interac' }, materials.cents >= 10000 ? [{ code: 'no_gst_number', message: 'No GST/HST number was read. CRA needs the vendor’s number to allow the HST on a purchase of $100 or more as a credit.' }] : [], [call(2380, 610)]),
+    scan(
+      4,
+      'IMG_0421.jpg',
+      {
+        kind: 'refund',
+        date: day(9),
+        vendorName: 'Lakeshore Building Supply',
+        description: 'Return: deck screws',
+        subtotalCents: -split(returned).subtotalCents,
+        taxCents: -split(returned).taxCents,
+        totalCents: -returned,
+        documentNumber: 'R 0912',
+        originalReference: 'Orig Trx 4471',
+        originalDate: day(5),
+        paymentMethod: 'debit',
+        cardType: 'Interac',
+        handwriting: 'R1',
+      },
+      [],
+      [call(2290, 620)]
+    ),
     scan(3, 'IMG_0418.jpg', { date: day(8), vendorName: 'Corner Bakery', description: 'Bread, coffee, sandwiches', subtotalCents: 3150, taxCents: 140, totalCents: 3290, paymentMethod: 'cash', confidence: 'medium', confidenceNote: 'The tax line is faint.' }, [{ code: 'tax_rate', message: 'GST/HST is 4.4% of the subtotal, not 13% or 5%. Some items may be exempt or zero-rated: check before claiming it.' }], [call(2150, 590)]),
   ];
 }

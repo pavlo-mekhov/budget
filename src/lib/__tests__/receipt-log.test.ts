@@ -266,5 +266,9 @@ describe('receipts for a business', () => {
     expect(isValidEntry({ year: 2026, categoryId: 'gas', cents: 1, businessId: 'shop' })).toBe(true);
     expect(isValidEntry({ year: 2026, categoryId: 'gas', cents: 1, businessId: null })).toBe(true);
     expect(isValidEntry({ year: 2026, categoryId: 'gas', cents: 1, businessId: '' })).toBe(false);
+    // A refund: negative, and only a refund can name the sale it refunds.
+    expect(isValidEntry({ year: 2026, categoryId: 'gas', cents: -1498, refundOf: 'sale' })).toBe(true);
+    expect(isValidEntry({ year: 2026, categoryId: 'gas', cents: 1498, refundOf: 'sale' })).toBe(false);
+    expect(isValidEntry({ year: 2026, categoryId: 'gas', cents: 0 })).toBe(false);
   });
 });

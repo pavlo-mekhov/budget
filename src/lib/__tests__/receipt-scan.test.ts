@@ -7,13 +7,20 @@ import {
   pairOption,
   pairScans,
   parseScan,
+  refundLink,
+  refundOptions,
+  salesOf,
   scanCosts,
+  signed,
   type ReceiptScan,
+  type ScannedReceipt,
   type ScanReading,
 } from '../receipt-scan';
 
 const reading = (over: Partial<ScanReading> = {}): ScanReading => ({
+  kind: 'purchase',
   date: '2026-03-14',
+  dateText: null,
   vendorName: 'Northway Fuels',
   vendorAddress: null,
   description: 'Regular gas 41.2 L',
@@ -28,6 +35,10 @@ const reading = (over: Partial<ScanReading> = {}): ScanReading => ({
   cardType: 'Interac',
   cardLast4: null,
   currency: 'CAD',
+  documentNumber: null,
+  originalReference: null,
+  originalDate: null,
+  handwriting: null,
   confidence: 'high',
   confidenceNote: null,
   ...over,
@@ -50,6 +61,7 @@ const scan = (over: Partial<ReceiptScan> = {}): ReceiptScan => ({
   costMicros: 0,
   review: 'needs_review',
   entryId: null,
+  rotation: 0,
   createdAt: 0,
   ...over,
 });
@@ -162,6 +174,98 @@ describe('confirmation', () => {
     expect(confirmation(s, fieldsOf(reading({ totalCents: null })), null, { categoryId: 'gas' })).toMatch(/total/);
     expect(confirmation(scan(), fieldsOf(reading({ date: null })), null, { categoryId: 'gas' })).toMatch(/date/);
     expect(confirmation(s, fieldsOf(reading({ date: null })), null, { categoryId: 'gas' })).toMatchObject({ entry: { year: 2026, month: 3 } });
+  });
+});
+
+describe('refunds', () => {
+  // The test receipts' Rona pair: 7 bags of concrete and a form tube on 26 Oct, and 2 bags returned on 3 Nov, naming
+  // the sale by its store and transaction number and its date. (The buyer and cards are made up.)
+  const sale: ScannedReceipt = {
+    ...fieldsOf(reading()),
+    date: '2026-10-26',
+    vendorName: 'RONA+ N.W. London',
+    description: 'Tube form, concrete mix x7',
+    subtotalCents: 6716,
+    taxCents: 873,
+    totalCents: 7589,
+    documentNumber: '0028 82641 25',
+    paymentMethod: 'card',
+    cardType: 'Visa',
+    cardLast4: '1111',
+  };
+  const refund: ScannedReceipt = {
+    ...sale,
+    kind: 'refund',
+    date: '2026-11-03',
+    vendorName: 'RONA Inc.',
+    description: 'Return: concrete mix x2',
+    subtotalCents: -1326,
+    taxCents: -172,
+    totalCents: -1498,
+    documentNumber: null,
+    originalReference: 'Orig Str: 82641 Trx: 28',
+    originalDate: '2026-10-26',
+  };
+  const logged = (id: string, receipt: ScannedReceipt, over: Partial<ReceiptLogEntry> = {}) => ({
+    entry: entry(id, { year: 2026, month: Number(receipt.date!.slice(5, 7)), categoryId: 'materials', cents: receipt.totalCents!, receipt, ...over }),
+    receipt,
+  });
+
+  it('finds its sale by the date and the store and transaction numbers it prints', () => {
+    const options = refundOptions(refund, [logged('sale', sale), logged('other', { ...sale, date: '2026-10-20', documentNumber: '0003 82641 11' })]);
+    expect(options[0]).toMatchObject({ entryId: 'sale', score: 10 + 50 + 80 + 10 });
+    expect(options[0].why.join(', ')).toBe('same vendor, the sale’s date, 2026-10-26, its numbers 28, 82641, the same card …1111');
+    expect(refundLink(options)?.entryId).toBe('sale');
+  });
+
+  it('links on the date alone when the sale’s number wasn’t read', () => {
+    expect(refundLink(refundOptions(refund, [logged('sale', { ...sale, documentNumber: null })]))?.entryId).toBe('sale');
+  });
+
+  it('never a sale from another vendor, after the refund, smaller than it, or itself a refund', () => {
+    expect(refundOptions(refund, [logged('a', { ...sale, vendorName: 'Northway Fuels' })])).toEqual([]);
+    expect(refundOptions(refund, [logged('b', { ...sale, date: '2026-11-05' })])).toEqual([]);
+    expect(refundOptions(refund, [logged('c', { ...sale, totalCents: 1000 })])).toEqual([]);
+    expect(refundOptions(refund, [logged('d', refund)])).toEqual([]);
+    expect(refundOptions(sale, [logged('e', sale)])).toEqual([]);
+  });
+
+  it('leaves it to the person when nothing it prints fits, or two sales fit alike', () => {
+    const vague = { ...refund, originalReference: null, originalDate: null, cardLast4: null };
+    expect(refundLink(refundOptions(vague, [logged('sale', sale)]))).toBeNull();
+    const twins = refundOptions(refund, [logged('x', sale), logged('y', sale)]);
+    expect(twins).toHaveLength(2);
+    expect(refundLink(twins)).toBeNull();
+  });
+
+  it('reads a sale’s receipt from its paired scan before it’s confirmed', () => {
+    const s = scan({ extracted: { ...reading(), ...sale } });
+    const e = entry('sale', { year: 2026, month: 10, cents: 7589 });
+    const pairing = pairScans([e], [s]);
+    expect(salesOf([e], [s], pairing)).toEqual([{ entry: e, receipt: expect.objectContaining({ documentNumber: '0028 82641 25' }) }]);
+  });
+
+  it('signs amounts by the kind, however they were typed', () => {
+    expect(signed({ ...refund, subtotalCents: 1326, totalCents: 1498 })).toMatchObject({ subtotalCents: -1326, taxCents: -172, totalCents: -1498 });
+    expect(signed({ ...sale, totalCents: -7589 }).totalCents).toBe(7589);
+  });
+
+  it('confirms a refund as a negative entry under its sale’s category and business, linked to it', () => {
+    const original = entry('sale', { categoryId: 'materials', businessId: 'reno', cents: 7589 });
+    const result = confirmation(scan(), { ...refund, totalCents: 1498 }, null, { categoryId: 'personal' }, original);
+    expect(result).toMatchObject({ entry: { cents: -1498, categoryId: 'materials', businessId: 'reno', refundOf: 'sale', month: 11, receipt: { kind: 'refund', totalCents: -1498 } } });
+    // Unlinked, it's filed as picked.
+    expect(confirmation(scan(), refund, null, { categoryId: 'personal' })).toMatchObject({ entry: { cents: -1498, categoryId: 'personal', refundOf: null } });
+    // A purchase never refunds anything, and keeps no original's details.
+    expect(confirmation(scan(), sale, null, { categoryId: 'personal' }, original)).toMatchObject({ entry: { cents: 7589, refundOf: null, receipt: { originalReference: null } } });
+  });
+
+  it('pairs a refund with a refund logged as one, never with its sale', () => {
+    const s = scan({ extracted: { ...reading(), ...refund } });
+    expect(pairOption(entry('r', { year: 2026, month: 11, categoryId: 'materials', cents: -1498 }), s)?.score).toBe(130);
+    // A full refund matches its sale's amount: still not a pair.
+    const full = scan({ extracted: { ...reading(), ...refund, totalCents: -7589 } });
+    expect(pairOption(entry('sale', { year: 2026, month: 11, cents: 7589 }), full)).toBeNull();
   });
 });
 

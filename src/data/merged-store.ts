@@ -657,6 +657,7 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
     confirmScan: (scanId, entryId, entry) => personal.confirmScan(scanId, entryId, entry),
     unconfirmScan: (scanId) => personal.unconfirmScan(scanId),
     refileScan: (scanId, hint) => personal.refileScan(scanId, hint),
+    turnScan: (scanId, rotation) => personal.turnScan(scanId, rotation),
     deleteScan: (scanId) => personal.deleteScan(scanId),
     scanUrl: (scanId) => personal.scanUrl(scanId),
 

@@ -1,7 +1,7 @@
 import type { ReceiptTaxes } from '@/lib/hst';
 import type { ProjectDocs, ProjectKind, ProjectWrite } from '@/lib/projects';
 import type { NewReceiptLogEntry, ReceiptLogEntry } from '@/lib/receipt-log';
-import type { ReceiptScan, ScanHint, ScanMode, ScanModelChoice, ScannedReceipt } from '@/lib/receipt-scan';
+import type { ConfirmedEntry, ReceiptScan, ScanHint, ScanMode, ScanModelChoice } from '@/lib/receipt-scan';
 import type { ReceiptResult, SavedReceipt } from '@/lib/receipts';
 import type { Account, BusinessDoc, Category, CreditNote, DateRange, ImportBatch, Invite, Invoice, InvoicePayment, NewImportBatch, NewTransaction, Profile, Role, Rule, RuleSide, Transaction } from '@/lib/types';
 
@@ -185,11 +185,13 @@ export interface FinanceStore {
    * Confirms a scan onto a receipt log entry (`entryId`), or onto a new one (null), with the receipt's fields as the
    * person left them. Returns the entry's ID. Reading the scan again later never changes the entry.
    */
-  confirmScan(scanId: string, entryId: string | null, entry: { year: number; month: number | null; categoryId: string; cents: number; receipt: ScannedReceipt; businessId?: string | null }): Promise<string>;
+  confirmScan(scanId: string, entryId: string | null, entry: ConfirmedEntry): Promise<string>;
   /** Takes a confirmed scan off its entry: the entry keeps its total and month, and loses the receipt's details. */
   unconfirmScan(scanId: string): Promise<void>;
   /** Changes the month and category a scan was filed under. */
   refileScan(scanId: string, hint: ScanHint | null): Promise<void>;
+  /** Sets how far a scan's file turns to be upright (degrees clockwise): how it's shown, and sent when read again. */
+  turnScan(scanId: string, rotation: 0 | 90 | 180 | 270): Promise<void>;
   /** Deletes a scan and its file (an entry it was confirmed onto keeps what was confirmed). */
   deleteScan(scanId: string): Promise<void>;
   /** A link to view a scan's file, or null where there is none. */

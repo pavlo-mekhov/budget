@@ -218,7 +218,7 @@ describe('createFirestoreStore: the receipt log shows its own writes at once', (
     let latest: string[] = [];
     store.watchReceiptLog((entries) => (latest = entries.map((e) => `${e.id}:${e.cents}`)));
     mockSnapshot!({
-      docs: [doc('a', { year: 2026, categoryId: 'gas', cents: 100, createdAt: 1 }), doc('bad', { year: 2026, categoryId: 'gas', cents: -5, createdAt: 2 })],
+      docs: [doc('a', { year: 2026, categoryId: 'gas', cents: 100, createdAt: 1 }), doc('bad', { year: 2026, categoryId: 'gas', cents: 0, createdAt: 2 })],
     });
     expect(latest).toEqual(['a:100']);
     mockNextWrite = () => new Promise<void>(() => {});

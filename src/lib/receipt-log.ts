@@ -22,7 +22,7 @@ export interface ReceiptLogEntry {
   id: string;
   year: number;
   categoryId: string;
-  /** Positive integer cents. */
+  /** Integer cents: positive for a purchase, negative for a refund (which takes it off the totals). */
   cents: number;
   /**
    * The business it's for. Unset or null: not assigned yet, so it's there for whichever business turns out to need it
@@ -36,6 +36,8 @@ export interface ReceiptLogEntry {
   /** The scan confirmed onto it (receipt-scan.ts), and what the person confirmed from it. */
   scanId?: string | null;
   receipt?: ScannedReceipt | null;
+  /** A refund's: the logged sale it refunds (its entry's ID). */
+  refundOf?: string | null;
   /** Epoch ms; orders the log. */
   createdAt: number;
 }
@@ -171,8 +173,9 @@ export function amountToCents(amount: string): number | null {
 /** firestore.rules rejects a longer note. */
 export const MAX_RECEIPT_NOTE = 200;
 
-export function isValidEntry(e: Pick<ReceiptLogEntry, 'year' | 'categoryId' | 'cents' | 'businessId' | 'month' | 'note' | 'scanId'>): boolean {
+export function isValidEntry(e: Pick<ReceiptLogEntry, 'year' | 'categoryId' | 'cents' | 'businessId' | 'month' | 'note' | 'scanId'> & { refundOf?: string | null }): boolean {
   return (
+    (e.refundOf == null || (typeof e.refundOf === 'string' && e.refundOf.length > 0 && e.refundOf.length <= 128 && e.cents < 0)) &&
     (e.month == null || (Number.isInteger(e.month) && e.month >= 1 && e.month <= 12)) &&
     (e.note == null || (typeof e.note === 'string' && e.note.length <= MAX_RECEIPT_NOTE)) &&
     (e.scanId == null || (typeof e.scanId === 'string' && /^[0-9a-f]{64}$/.test(e.scanId))) &&
@@ -183,8 +186,8 @@ export function isValidEntry(e: Pick<ReceiptLogEntry, 'year' | 'categoryId' | 'c
     typeof e.categoryId === 'string' &&
     e.categoryId.length > 0 &&
     Number.isInteger(e.cents) &&
-    e.cents > 0 &&
-    e.cents <= MAX_RECEIPT_CENTS
+    e.cents !== 0 &&
+    Math.abs(e.cents) <= MAX_RECEIPT_CENTS
   );
 }
 

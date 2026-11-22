@@ -5,7 +5,8 @@ import { monthName, PAYMENT_LABELS, type Pairing, type ReceiptScan, type Scanned
  * The receipt ledger: the receipt log with what was confirmed from each receipt's scan, filtered, totalled and
  * exported for an accountant (CSV, and a printable page the browser saves as a PDF). The GST/HST here is what the
  * receipts on file show. It isn't added to the GST/HST return: a receipt paid by a card whose statement is imported
- * is already a bank row there, so adding these would count it twice.
+ * is already a bank row there, so adding these would count it twice. A refund is a row of its own with negative
+ * amounts, linked to the sale it refunds, so the totals are net of it.
  */
 
 /** confirmed: a scan was confirmed onto it; needs_review: a scan is paired with it, waiting; no_receipt: neither. */
@@ -19,17 +20,32 @@ export interface LedgerRow {
   receipt: ScannedReceipt | null;
   /** Its confirmed scan, or the one paired with it waiting for review. */
   scanId: string | null;
+  /** A refund's sale, when it's linked to one still in the log. */
+  original: ReceiptLogEntry | null;
 }
 
 export function ledgerRows(entries: ReceiptLogEntry[], pairing: Pairing): LedgerRow[] {
   const proposed = new Map<string, string>();
   for (const [scanId, o] of pairing.pairs) proposed.set(o.entryId, scanId);
   for (const [scanId, options] of pairing.unsure) for (const o of options) if (!proposed.has(o.entryId)) proposed.set(o.entryId, scanId);
+  const byId = new Map(entries.map((e) => [e.id, e]));
   return entries.map((entry) => {
-    if (entry.scanId && entry.receipt) return { entry, status: 'confirmed', receipt: entry.receipt, scanId: entry.scanId };
+    const original = entry.refundOf ? (byId.get(entry.refundOf) ?? null) : null;
+    if (entry.scanId && entry.receipt) return { entry, status: 'confirmed', receipt: entry.receipt, scanId: entry.scanId, original };
     const scanId = proposed.get(entry.id) ?? null;
-    return { entry, status: scanId ? 'needs_review' : 'no_receipt', receipt: null, scanId };
+    return { entry, status: scanId ? 'needs_review' : 'no_receipt', receipt: null, scanId, original };
   });
+}
+
+const isRefund = (row: Pick<LedgerRow, 'entry'>) => row.entry.cents < 0;
+
+/**
+ * A sale as a refund names it: "2026-10-26 · Rona · $75.89 · no. 0028 82641 25". `receipt`: what its receipt says,
+ * when that's not confirmed onto it yet (read from its paired scan).
+ */
+export function saleLabel(sale: ReceiptLogEntry, labels: Pick<LedgerLabels, 'category'>, receipt: ScannedReceipt | null = sale.receipt ?? null): string {
+  const r = receipt;
+  return [r?.date ?? periodOf(sale), r?.vendorName ?? labels.category(sale.categoryId), money(r?.totalCents ?? sale.cents), r?.documentNumber ? `no. ${r.documentNumber}` : null].filter(Boolean).join(' · ');
 }
 
 export interface LedgerFilter {
@@ -85,6 +101,8 @@ export interface LedgerTotals {
   withoutReceipt: { count: number; totalCents: number };
   /** Confirmed receipts in another currency, left out of the CAD totals. */
   otherCurrency: number;
+  /** Refunds among the rows (in the totals above, as negative amounts). */
+  refunds: { count: number; totalCents: number };
 }
 
 export function ledgerTotals(rows: LedgerRow[]): LedgerTotals {
@@ -94,6 +112,7 @@ export function ledgerTotals(rows: LedgerRow[]): LedgerTotals {
     receipts: { count: 0, subtotalCents: 0, taxCents: 0, otherTaxCents: 0, tipCents: 0, totalCents: 0 },
     withoutReceipt: { count: 0, totalCents: 0 },
     otherCurrency: 0,
+    refunds: { count: 0, totalCents: 0 },
   };
   for (const { entry, receipt } of rows) {
     if (receipt && receipt.currency && receipt.currency !== 'CAD') {
@@ -102,6 +121,10 @@ export function ledgerTotals(rows: LedgerRow[]): LedgerTotals {
     }
     t.count++;
     t.totalCents += entry.cents;
+    if (entry.cents < 0) {
+      t.refunds.count++;
+      t.refunds.totalCents += entry.cents;
+    }
     if (!receipt) {
       t.withoutReceipt.count++;
       t.withoutReceipt.totalCents += entry.cents;
@@ -126,8 +149,9 @@ export interface LedgerLabels {
 
 const csvCell = (v: string | number | null) => {
   const s = v == null ? '' : String(v);
-  // Quote what CSV needs quoted, and stop a spreadsheet reading text as a formula.
-  const safe = typeof v === 'string' && /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+  // Quote what CSV needs quoted, and stop a spreadsheet reading text as a formula. A plain negative number (a
+  // refund's amount) stays a number.
+  const safe = typeof v === 'string' && /^[=+\-@\t\r]/.test(s) && !/^-\d+(\.\d+)?$/.test(s) ? `'${s}` : s;
   return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 };
 const receiptCount = (n: number) => `${n} receipt${n === 1 ? '' : 's'}`;
@@ -136,6 +160,7 @@ export const periodOf = (e: Pick<ReceiptLogEntry, 'year' | 'month'>) => (e.month
 
 export const LEDGER_COLUMNS = [
   'Date',
+  'Type',
   'Month',
   'Category',
   'Business',
@@ -143,6 +168,8 @@ export const LEDGER_COLUMNS = [
   'Vendor address',
   'Vendor GST/HST number',
   'Description',
+  'Receipt number',
+  'Refund of',
   'Subtotal',
   'GST/HST',
   'Other tax',
@@ -163,10 +190,12 @@ export const LEDGER_COLUMNS = [
  */
 export function ledgerCsv(rows: LedgerRow[], labels: LedgerLabels): string {
   const lines: (string | number | null)[][] = [LEDGER_COLUMNS];
-  for (const { entry, receipt: r, status, scanId } of sortLedger(rows)) {
+  for (const row of sortLedger(rows)) {
+    const { entry, receipt: r, status, scanId, original } = row;
     const payment = r?.paymentMethod ? [PAYMENT_LABELS[r.paymentMethod], r.cardType, r.cardLast4 ? `…${r.cardLast4}` : null].filter(Boolean).join(' ') : '';
     lines.push([
       r?.date ?? '',
+      isRefund(row) ? 'Refund' : 'Purchase',
       periodOf(entry),
       labels.category(entry.categoryId),
       entry.businessId ? labels.business(entry.businessId) : '',
@@ -174,6 +203,8 @@ export function ledgerCsv(rows: LedgerRow[], labels: LedgerLabels): string {
       r?.vendorAddress ?? '',
       r?.gstNumber ?? '',
       r?.description ?? '',
+      r?.documentNumber ?? '',
+      original ? saleLabel(original, labels) : (r?.originalReference ?? ''),
       amount(r ? subtotalOf(r) : null),
       amount(r?.taxCents),
       amount(r?.otherTaxCents),
@@ -190,8 +221,11 @@ export function ledgerCsv(rows: LedgerRow[], labels: LedgerLabels): string {
   }
   const t = ledgerTotals(rows);
   lines.push([]);
-  lines.push(['Totals (CAD)', '', '', '', '', '', '', `${receiptCount(t.receipts.count)} on file`, amount(t.receipts.subtotalCents), amount(t.receipts.taxCents), amount(t.receipts.otherTaxCents), amount(t.receipts.tipCents), amount(t.receipts.totalCents)]);
-  if (t.withoutReceipt.count) lines.push(['No receipt on file', '', '', '', '', '', '', `${t.withoutReceipt.count} logged`, '', '', '', '', amount(t.withoutReceipt.totalCents)]);
+  // The label, then blanks to the Description column, where the counts go.
+  const pad = ['', '', '', '', '', '', ''];
+  lines.push(['Totals (CAD)', ...pad, `${receiptCount(t.receipts.count)} on file`, '', '', amount(t.receipts.subtotalCents), amount(t.receipts.taxCents), amount(t.receipts.otherTaxCents), amount(t.receipts.tipCents), amount(t.receipts.totalCents)]);
+  if (t.withoutReceipt.count) lines.push(['No receipt on file', ...pad, `${t.withoutReceipt.count} logged`, '', '', '', '', '', '', amount(t.withoutReceipt.totalCents)]);
+  if (t.refunds.count) lines.push([`Refunds (in the totals above)`, ...pad, `${t.refunds.count} refund${t.refunds.count === 1 ? '' : 's'}`, '', '', '', '', '', '', amount(t.refunds.totalCents)]);
   if (t.otherCurrency) lines.push([`${t.otherCurrency} receipts in another currency are listed above but not in these totals.`]);
   return lines.map((l) => l.map(csvCell).join(',')).join('\r\n') + '\r\n';
 }
@@ -202,7 +236,8 @@ const html = (s: string | number | null | undefined) =>
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
-const money = (c: number | null | undefined) => (c == null ? '' : `$${(c / 100).toLocaleString('en-CA', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
+const money = (c: number | null | undefined) =>
+  c == null ? '' : `${c < 0 ? '−' : ''}$${(Math.abs(c) / 100).toLocaleString('en-CA', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 /** What the filter shows, in words: "March 2026 · Gas · Confirmed". */
 export function filterTitle(f: LedgerFilter, labels: Pick<LedgerLabels, 'category' | 'business'>): string {
@@ -217,14 +252,16 @@ export function filterTitle(f: LedgerFilter, labels: Pick<LedgerLabels, 'categor
  * The ledger as a page to print or save as a PDF: the table and its totals, then each confirmed receipt's image on a
  * page of its own (`images`: scan ID → a link to its file; PDFs are listed by name, as a page can't show them).
  */
-export function ledgerHtml(rows: LedgerRow[], title: string, labels: LedgerLabels, images: Map<string, { url: string; pdf: boolean }>, printedOn: string): string {
+export function ledgerHtml(rows: LedgerRow[], title: string, labels: LedgerLabels, images: Map<string, { url: string; pdf: boolean; rotation?: number }>, printedOn: string): string {
   const sorted = sortLedger(rows);
   const t = ledgerTotals(rows);
   const body = sorted
-    .map(({ entry, receipt: r, status }) => {
+    .map((row) => {
+      const { entry, receipt: r, status, original } = row;
+      const refundOf = original ? saleLabel(original, labels) : r?.originalReference;
       const cells = [
         r?.date ?? periodOf(entry),
-        `${html(r?.vendorName ?? '')}${r?.vendorName ? '<br>' : ''}<span class="muted">${html(labels.category(entry.categoryId))}${entry.businessId ? ` · ${html(labels.business(entry.businessId))}` : ''}${entry.note ? ` · ${html(entry.note)}` : ''}</span>`,
+        `${isRefund(row) ? '<strong>Refund</strong> ' : ''}${html(r?.vendorName ?? '')}${r?.vendorName || isRefund(row) ? '<br>' : ''}<span class="muted">${html(labels.category(entry.categoryId))}${entry.businessId ? ` · ${html(labels.business(entry.businessId))}` : ''}${entry.note ? ` · ${html(entry.note)}` : ''}</span>${isRefund(row) && refundOf ? `<br><span class="muted">Refund of ${html(refundOf)}</span>` : ''}`,
         html(r?.gstNumber ?? ''),
         `<span class="num">${money(r ? subtotalOf(r) : null)}</span>`,
         `<span class="num">${money(r?.taxCents)}</span>`,
@@ -241,7 +278,10 @@ export function ledgerHtml(rows: LedgerRow[], title: string, labels: LedgerLabel
       const caption = `${html(r?.date ?? periodOf(entry))} · ${html(r?.vendorName ?? labels.category(entry.categoryId))} · ${money(r?.totalCents ?? entry.cents)}`;
       return image.pdf
         ? `<section class="receipt"><p>${caption}</p><p class="muted">PDF receipt: ${html(labels.fileName(scanId!) ?? '')} (kept in the app)</p></section>`
-        : `<section class="receipt"><p>${caption}</p><img src="${html(image.url)}" alt="Receipt: ${caption}"></section>`;
+        : image.rotation
+          ? // Turned as in Review (the photo was taken sideways): a sideways image fills the page's height.
+            `<section class="receipt"><p>${caption}</p><div class="turned"><img class="r${image.rotation}" src="${html(image.url)}" alt="Receipt: ${caption}"></div></section>`
+          : `<section class="receipt"><p>${caption}</p><img src="${html(image.url)}" alt="Receipt: ${caption}"></section>`;
     })
     .join('\n');
   return `<!doctype html>
@@ -254,6 +294,9 @@ export function ledgerHtml(rows: LedgerRow[], title: string, labels: LedgerLabel
   th { font-weight: 600; border-bottom: 2px solid #111; } .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
   tfoot td { font-weight: 600; border-top: 2px solid #111; border-bottom: none; }
   .receipt { page-break-before: always; } .receipt img { max-width: 100%; max-height: 90vh; }
+  .turned { height: 90vh; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+  .turned img.r180 { transform: rotate(180deg); }
+  .turned img.r90, .turned img.r270 { max-width: 88vh; max-height: 90vw; } .turned img.r90 { transform: rotate(90deg); } .turned img.r270 { transform: rotate(270deg); }
   @media print { body { margin: 0; } }
 </style></head><body>
 <h1>Receipts · ${html(title)}</h1>
@@ -266,6 +309,7 @@ ${body}
 <tfoot>
 <tr><td colspan="3">${receiptCount(t.receipts.count)} on file (CAD)</td><td class="num">${money(t.receipts.subtotalCents)}</td><td class="num">${money(t.receipts.taxCents)}</td><td class="num">${money(t.receipts.totalCents)}</td><td></td></tr>
 ${t.withoutReceipt.count ? `<tr><td colspan="5">${t.withoutReceipt.count} logged with no receipt on file</td><td class="num">${money(t.withoutReceipt.totalCents)}</td><td></td></tr>` : ''}
+${t.refunds.count ? `<tr><td colspan="5">Of which ${t.refunds.count} refund${t.refunds.count === 1 ? '' : 's'}</td><td class="num">${money(t.refunds.totalCents)}</td><td></td></tr>` : ''}
 </tfoot>
 </table>
 ${t.otherCurrency ? `<p class="muted">${t.otherCurrency} receipts in another currency are listed but not in the totals.</p>` : ''}

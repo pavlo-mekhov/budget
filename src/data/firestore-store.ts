@@ -378,6 +378,7 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       ...(e.note?.trim() ? { note: e.note.trim() } : {}),
       ...(e.scanId ? { scanId: e.scanId } : {}),
       ...(e.receipt ? { receipt: e.receipt } : {}),
+      ...(e.refundOf ? { refundOf: e.refundOf } : {}),
       createdAt: e.createdAt,
     };
   }
@@ -787,6 +788,7 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
         note: data.note ?? deleteField(),
         scanId: data.scanId ?? deleteField(),
         receipt: data.receipt ?? deleteField(),
+        refundOf: data.refundOf ?? deleteField(),
       };
       trackLog(id, { id, ...data }, updateDoc(doc(col('receiptLog'), id), fields), 'save the receipt');
     },
@@ -907,6 +909,9 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
     },
     async refileScan(scanId, hint) {
       inBackground(updateDoc(doc(col('receiptScans'), scanId), { hint: hint ?? null }), 'refile the scan');
+    },
+    async turnScan(scanId, rotation) {
+      inBackground(updateDoc(doc(col('receiptScans'), scanId), { rotation }), 'turn the receipt');
     },
     async deleteScan(scanId) {
       if (!app) return;

@@ -20,8 +20,12 @@ export const PAYMENT_LABELS: Record<PaymentMethod, string> = {
   other: 'Other',
 };
 
-/** What a scan's receipt says, as confirmed onto a log entry. Amounts in integer cents. */
+export type ReceiptKind = 'purchase' | 'refund';
+
+/** What a scan's receipt says, as confirmed onto a log entry. Amounts in integer cents; a refund's are negative. */
 export interface ScannedReceipt {
+  /** A refund, return or credit note, or a purchase (the default for receipts confirmed before refunds were read). */
+  kind: ReceiptKind;
   date: string | null;
   vendorName: string | null;
   vendorAddress: string | null;
@@ -40,12 +44,21 @@ export interface ScannedReceipt {
   cardType: string | null;
   cardLast4: string | null;
   currency: string | null;
+  /** This receipt's own number (invoice, transaction, refund), as printed. */
+  documentNumber: string | null;
+  /** A refund's: what it says about the sale it refunds (its number, store, register), and that sale's date. */
+  originalReference: string | null;
+  originalDate: string | null;
 }
 
-/** A model's reading (functions/src/scan/schema.ts): the receipt plus how sure it was. */
+/** A model's reading (functions/src/scan/schema.ts): the receipt plus how sure it was, and what isn't confirmed. */
 export interface ScanReading extends ScannedReceipt {
   confidence: 'high' | 'medium' | 'low';
   confidenceNote: string | null;
+  /** The date as printed ("06/11/26"). */
+  dateText: string | null;
+  /** Anything handwritten on it, never read as an amount. */
+  handwriting: string | null;
 }
 
 export interface ScanFlag {
@@ -53,6 +66,8 @@ export interface ScanFlag {
   message: string;
   /** possible_duplicate: the other scan. */
   scanId?: string;
+  /** date_ambiguous: the other way the printed date can be read. */
+  date?: string;
 }
 
 export interface ScanCall {
@@ -92,6 +107,8 @@ export interface ReceiptScan {
   review: 'needs_review' | 'confirmed';
   /** The log entry it was confirmed onto. */
   entryId: string | null;
+  /** Degrees clockwise to turn the file upright: from its reading, or the person's turn. */
+  rotation: 0 | 90 | 180 | 270;
   createdAt: number;
 }
 
@@ -104,15 +121,21 @@ export const MODEL_LABELS: Record<string, string> = {
 const str = (v: unknown, max: number) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null);
 const int = (v: unknown) => (typeof v === 'number' && Number.isSafeInteger(v) ? v : null);
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const dateOrNull = (v: unknown) => {
+  const d = str(v, 10);
+  return d && DATE.test(d) ? d : null;
+};
+export const ROTATIONS = [0, 90, 180, 270] as const;
+export const rotationOf = (v: unknown): 0 | 90 | 180 | 270 => (ROTATIONS.includes(v as 0) ? (v as 0 | 90 | 180 | 270) : 0);
 const PAYMENT = Object.keys(PAYMENT_LABELS) as PaymentMethod[];
 
 /** A receipt's fields from stored data: anything malformed is null. */
 export function parseScannedReceipt(v: unknown): ScannedReceipt | null {
   if (!v || typeof v !== 'object') return null;
   const r = v as Record<string, unknown>;
-  const date = str(r.date, 10);
   return {
-    date: date && DATE.test(date) ? date : null,
+    kind: r.kind === 'refund' ? 'refund' : 'purchase',
+    date: dateOrNull(r.date),
     vendorName: str(r.vendorName, 120),
     vendorAddress: str(r.vendorAddress, 200),
     description: str(r.description, 200),
@@ -127,6 +150,9 @@ export function parseScannedReceipt(v: unknown): ScannedReceipt | null {
     cardType: str(r.cardType, 30),
     cardLast4: str(r.cardLast4, 4),
     currency: str(r.currency, 3),
+    documentNumber: str(r.documentNumber, 80),
+    originalReference: str(r.originalReference, 120),
+    originalDate: dateOrNull(r.originalDate),
   };
 }
 
@@ -155,7 +181,8 @@ export function parseScan(id: string, data: unknown): ReceiptScan | null {
         const code = str((f as Record<string, unknown>)?.code, 40);
         const message = str((f as Record<string, unknown>)?.message, 400);
         const scanId = str((f as Record<string, unknown>)?.scanId, 64);
-        return code && message ? [{ code, message, ...(scanId ? { scanId } : {}) }] : [];
+        const date = dateOrNull((f as Record<string, unknown>)?.date);
+        return code && message ? [{ code, message, ...(scanId ? { scanId } : {}), ...(date ? { date } : {}) }] : [];
       })
     : [];
   const calls = Array.isArray(d.calls)
@@ -175,13 +202,14 @@ export function parseScan(id: string, data: unknown): ReceiptScan | null {
     status,
     error: str(d.error, 300),
     hint: parseHint(d.hint),
-    extracted: extracted ? { ...extracted, confidence, confidenceNote: str(x.confidenceNote, 300) } : null,
+    extracted: extracted ? { ...extracted, confidence, confidenceNote: str(x.confidenceNote, 300), dateText: str(x.dateText, 40), handwriting: str(x.handwriting, 200) } : null,
     flags,
     model: str(d.model, 60),
     calls,
     costMicros: typeof d.costMicros === 'number' ? d.costMicros : calls.reduce((s, c) => s + c.costMicros, 0),
     review: d.review === 'confirmed' ? 'confirmed' : 'needs_review',
     entryId: str(d.entryId, 128),
+    rotation: rotationOf(d.rotation),
     createdAt: int(d.createdAt) ?? 0,
   };
 }
@@ -220,7 +248,8 @@ function words(s: string | null | undefined): Set<string> {
 
 /**
  * How well a logged receipt fits a scan, or null when it can't be that receipt: its total must be the scan's total
- * (or, flagged, its subtotal: the two were mixed up somewhere), in the scan's month (or, flagged, the month either
+ * (or, flagged, its subtotal: the two were mixed up somewhere), the sign included, so a refund pairs only with a
+ * refund logged as one (never with the sale it refunds, which a full refund matches in amount), in the scan's month (or, flagged, the month either
  * side: a receipt from the 31st logged with the next month), and in the category the scan was uploaded under.
  */
 export function pairOption(entry: Pick<ReceiptLogEntry, 'id' | 'year' | 'month' | 'categoryId' | 'cents' | 'note'>, scan: Pick<ReceiptScan, 'extracted' | 'hint'>): PairOption | null {
@@ -303,31 +332,60 @@ export function pairScans(entries: ReceiptLogEntry[], scans: ReceiptScan[]): Pai
   return { pairs, unsure, unmatched, missing };
 }
 
+const AMOUNTS = ['subtotalCents', 'taxCents', 'otherTaxCents', 'tipCents', 'totalCents'] as const;
+
+/** A receipt's amounts with the sign its kind says: a refund's negative, a purchase's positive, however they were typed. */
+export function signed(r: ScannedReceipt): ScannedReceipt {
+  const out = { ...r };
+  for (const k of AMOUNTS) if (out[k] != null) out[k] = r.kind === 'refund' ? -Math.abs(out[k]!) : Math.abs(out[k]!);
+  return out;
+}
+
+export interface ConfirmedEntry {
+  year: number;
+  month: number | null;
+  categoryId: string;
+  cents: number;
+  receipt: ScannedReceipt;
+  scanId: string;
+  businessId?: string | null;
+  refundOf?: string | null;
+}
+
 /**
  * The writes that confirm a scan onto a log entry, from the fields as the person left them: the entry takes the
- * receipt's details, its total and (when the receipt has a date) its month; the scan is marked confirmed. `entry`
- * null adds the receipt to the log, filed under the given category, or the one it was uploaded under.
+ * receipt's details, its total (negative for a refund) and (when the receipt has a date) its month; the scan is marked
+ * confirmed. `entry` null adds the receipt to the log, filed under the given category, or the one it was uploaded
+ * under; a refund added so goes under its original's category and business. `original`: the logged sale a refund
+ * refunds, linked from it.
  */
 export function confirmation(
   scan: Pick<ReceiptScan, 'id' | 'hint'>,
-  fields: ScannedReceipt,
+  typed: ScannedReceipt,
   entry: Pick<ReceiptLogEntry, 'year' | 'month' | 'categoryId' | 'businessId'> | null,
-  fallback: { categoryId: string; businessId?: string | null }
-): { entry: { year: number; month: number | null; categoryId: string; cents: number; receipt: ScannedReceipt; scanId: string; businessId?: string | null } } | string {
-  if (fields.totalCents == null || fields.totalCents <= 0) return 'Type the receipt’s total before confirming.';
+  fallback: { categoryId: string; businessId?: string | null },
+  original: Pick<ReceiptLogEntry, 'id' | 'categoryId' | 'businessId'> | null = null
+): { entry: ConfirmedEntry } | string {
+  const fields = signed(typed);
+  if (fields.totalCents == null || fields.totalCents === 0) return 'Type the receipt’s total before confirming.';
   if (fields.date && !DATE.test(fields.date)) return 'Type the date as YYYY-MM-DD.';
+  if (fields.originalDate && !DATE.test(fields.originalDate)) return 'Type the original sale’s date as YYYY-MM-DD.';
   const year = fields.date ? Number(fields.date.slice(0, 4)) : (entry?.year ?? scan.hint?.year ?? null);
   const month = fields.date ? Number(fields.date.slice(5, 7)) : (entry?.month ?? scan.hint?.month ?? null);
   if (year == null) return 'Type the receipt’s date before confirming.';
-  const categoryId = entry?.categoryId ?? scan.hint?.categoryId ?? fallback.categoryId;
-  const businessId = entry ? entry.businessId : fallback.businessId;
-  return { entry: { year, month, categoryId, cents: fields.totalCents, receipt: fields, scanId: scan.id, ...(businessId ? { businessId } : {}) } };
+  const refundOf = fields.kind === 'refund' ? (original?.id ?? null) : null;
+  const like = entry ?? (refundOf ? original : null);
+  const categoryId = like?.categoryId ?? scan.hint?.categoryId ?? fallback.categoryId;
+  const businessId = like ? like.businessId : fallback.businessId;
+  const receipt = fields.kind === 'refund' ? fields : { ...fields, originalReference: null, originalDate: null };
+  return { entry: { year, month, categoryId, cents: fields.totalCents, receipt, scanId: scan.id, ...(businessId ? { businessId } : {}), refundOf } };
 }
 
 /** The confirmable fields of a scan's reading: what the review form starts from. */
 export function fieldsOf(reading: ScanReading | null): ScannedReceipt {
   const r = reading ?? ({} as Partial<ScanReading>);
   return {
+    kind: r.kind ?? 'purchase',
     date: r.date ?? null,
     vendorName: r.vendorName ?? null,
     vendorAddress: r.vendorAddress ?? null,
@@ -343,7 +401,105 @@ export function fieldsOf(reading: ScanReading | null): ScannedReceipt {
     cardType: r.cardType ?? null,
     cardLast4: r.cardLast4 ?? null,
     currency: r.currency ?? 'CAD',
+    documentNumber: r.documentNumber ?? null,
+    originalReference: r.originalReference ?? null,
+    originalDate: r.originalDate ?? null,
   };
+}
+
+// ——— Refunds and their sales ———
+
+/**
+ * A vendor's name for comparing: lowercase letters and digits only, without store numbers and legal suffixes. A copy
+ * of functions/src/scan/validate.ts's: change both together.
+ */
+export function vendorKey(name: string | null): string {
+  return (name ?? '')
+    .toLowerCase()
+    .replace(/#\s*\d+/g, ' ')
+    .replace(/\b(inc|ltd|llc|corp|co|the|store)\b\.?/g, ' ')
+    .replace(/[^a-z0-9]+/g, '');
+}
+
+/** Same vendor when one name holds the other once cleaned up ("RONA+ N.W. London" and "RONA Inc."). */
+export function sameVendor(a: string | null, b: string | null): boolean {
+  const x = vendorKey(a);
+  const y = vendorKey(b);
+  if (!x || !y) return false;
+  return x === y || (Math.min(x.length, y.length) >= 4 && (x.includes(y) || y.includes(x)));
+}
+
+/** The numbers in a reference, without leading zeros ("Orig Str 82641 Trx 0028" → 82641, 28); single digits say too little. */
+function numbersIn(s: string | null): Set<string> {
+  return new Set((s ?? '').match(/\d+/g)?.map((n) => n.replace(/^0+/, '')).filter((n) => n.length >= 2) ?? []);
+}
+
+export interface RefundOption {
+  entryId: string;
+  score: number;
+  /** What made it fit, in words, for the person to judge. */
+  why: string[];
+}
+
+/** A refund this close to its sale's match counts as linked; below it, the person picks. */
+export const REFUND_LINK_SCORE = 50;
+
+/**
+ * The logged sales a refund could be for, best first: from the same vendor, not after the refund, for at least the
+ * refund's amount. The refund's own word decides: the sale's date it prints (strong), the sale's receipt or invoice
+ * numbers it prints found in the sale's number (strongest), and the same card. `sales`: each logged entry with what
+ * its receipt says (confirmed, or read from its paired scan).
+ */
+export function refundOptions(refund: ScannedReceipt, sales: { entry: ReceiptLogEntry; receipt: ScannedReceipt }[]): RefundOption[] {
+  if (refund.kind !== 'refund') return [];
+  const wanted = numbersIn(refund.originalReference);
+  const out: RefundOption[] = [];
+  for (const { entry, receipt: sale } of sales) {
+    if (sale.kind === 'refund' || entry.cents < 0 || !sameVendor(sale.vendorName, refund.vendorName)) continue;
+    if (sale.date && refund.date && sale.date > refund.date) continue;
+    if (refund.totalCents != null && sale.totalCents != null && Math.abs(refund.totalCents) > sale.totalCents + PAIR_TOLERANCE_CENTS) continue;
+    let score = 10;
+    const why = ['same vendor'];
+    if (refund.originalDate && sale.date === refund.originalDate) {
+      score += 50;
+      why.push(`the sale’s date, ${sale.date}`);
+    }
+    const found = [...numbersIn(sale.documentNumber)].filter((n) => wanted.has(n));
+    if (found.length) {
+      score += Math.min(80, found.length * 40);
+      why.push(`its number${found.length > 1 ? 's' : ''} ${found.join(', ')}`);
+    }
+    if (refund.cardLast4 && sale.cardLast4 === refund.cardLast4) {
+      score += 10;
+      why.push(`the same card …${sale.cardLast4}`);
+    }
+    out.push({ entryId: entry.id, score, why });
+  }
+  return out.sort((a, b) => b.score - a.score || (a.entryId < b.entryId ? -1 : 1));
+}
+
+/** The sale a refund is for when one fits clearly (REFUND_LINK_SCORE, and no rival within UNSURE_MARGIN), else null. */
+export function refundLink(options: RefundOption[]): RefundOption | null {
+  const [best, next] = options;
+  if (!best || best.score < REFUND_LINK_SCORE) return null;
+  return next && best.score - next.score < UNSURE_MARGIN ? null : best;
+}
+
+/**
+ * Every logged sale with what its receipt says: confirmed onto it, or read from the scan paired with it (so a refund
+ * can be linked before its sale is confirmed).
+ */
+export function salesOf(entries: ReceiptLogEntry[], scans: ReceiptScan[], pairing: Pairing): { entry: ReceiptLogEntry; receipt: ScannedReceipt }[] {
+  const byId = new Map(scans.map((s) => [s.id, s]));
+  const proposed = new Map<string, ScannedReceipt>();
+  for (const [scanId, o] of pairing.pairs) {
+    const read = byId.get(scanId)?.extracted;
+    if (read) proposed.set(o.entryId, read);
+  }
+  return entries.flatMap((entry) => {
+    const receipt = entry.receipt ?? proposed.get(entry.id);
+    return receipt ? [{ entry, receipt }] : [];
+  });
 }
 
 // ——— Cost ———
