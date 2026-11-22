@@ -936,7 +936,7 @@ service cloud.firestore {
 
     function isValidGroupSettlement(d) {
       return d.keys().hasAll(['date', 'cents', 'from', 'to', 'note', 'createdBy', 'createdAt'])
-        && d.keys().hasOnly(['date', 'cents', 'from', 'to', 'note', 'bankLinks', 'createdBy', 'createdAt', 'updatedBy', 'updatedAt'])
+        && d.keys().hasOnly(['date', 'cents', 'from', 'to', 'note', 'bankLinks', 'covers', 'createdBy', 'createdAt', 'updatedBy', 'updatedAt'])
         && isDate(d.date)
         && isGroupCents(d.cents)
         && d.from is string && d.from.size() >= 1 && d.from.size() <= 40
@@ -944,6 +944,8 @@ service cloud.firestore {
         && d.from != d.to
         && d.note is string && d.note.size() <= 500
         && isGroupBankLinks(d)
+        // A repayment's recorded payments it took in, by ID (Settlement.covers): MAX_COVERS at most.
+        && (d.get('covers', null) == null || (d.covers is list && d.covers.size() <= 50))
         && isGroupStamp(d);
     }
 

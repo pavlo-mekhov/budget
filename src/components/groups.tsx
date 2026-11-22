@@ -37,6 +37,7 @@ import {
   partiesOf,
   partiesOn,
   sharesOf,
+  shownSplit,
   splitOn,
   splitParties,
   splitProblem,
@@ -125,9 +126,12 @@ export function SplitEditor({
   const [texts, setTexts] = useState(() => partsText(value));
   const included = splitParties(value);
   const shares = cents ? sharesOf(value, cents) : null;
+  // A part of someone not shown (moved out of a group with a usual split) is dropped where it would count unseen.
+  const shown = parties.map((p) => p.id);
 
   function setMode(mode: SplitMode) {
-    const rule = startRule(mode, included.length ? included : parties.map((p) => p.id), cents);
+    const ids = splitParties(shownSplit({ mode, parts: value.parts }, shown));
+    const rule = startRule(mode, ids.length ? ids : shown, cents);
     setTexts(partsText(rule));
     onChange(rule);
   }
@@ -144,7 +148,7 @@ export function SplitEditor({
     else if (value.mode === 'percent') n = text.trim() ? Math.round(Number(text.replace(',', '.')) * 100) : 0;
     else n = text.trim() ? Number(text) : 0;
     const ok = n != null && Number.isInteger(n) && n >= 0 && n <= (value.mode === 'shares' ? MAX_SHARES : value.mode === 'percent' ? BASIS_POINTS : MAX_GROUP_CENTS);
-    onChange({ mode: value.mode, parts: { ...value.parts, [id]: ok ? n! : -1 } });
+    onChange({ mode: value.mode, parts: { ...shownSplit(value, shown).parts, [id]: ok ? n! : -1 } });
   }
 
   const suffix = value.mode === 'percent' ? '%' : value.mode === 'shares' ? 'shares' : '';
@@ -1058,7 +1062,10 @@ function RepayForm({ data, business, onClose }: { data: GroupData; business: Par
     if (!store || saving.current) return;
     if (!payments.length) return setError(counted.length ? 'The payments recorded already cover it: there’s nothing left to record.' : 'Enter what the business can pay back now.');
     const now = stamp();
-    const docs: Settlement[] = payments.map((d) => ({ id: newGroupDocId(), date, cents: d.cents, from: business, to: d.to, note: 'Loan repayment', createdBy: uid ?? '', createdAt: now }));
+    // Each says which recorded payments it took in, so a later repayment doesn't take them in again; on each, so
+    // deleting one of them still leaves it said.
+    const covers = counted.length ? { covers: counted.map((s) => s.id) } : {};
+    const docs: Settlement[] = payments.map((d) => ({ id: newGroupDocId(), date, cents: d.cents, from: business, to: d.to, note: 'Loan repayment', ...covers, createdBy: uid ?? '', createdAt: now }));
     saving.current = true;
     setBusy(true);
     try {

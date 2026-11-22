@@ -117,6 +117,11 @@ export interface Settlement {
   note: string;
   /** The bank row it went out of or came into, by the member's uid. */
   bankLinks?: Record<string, BankLink>;
+  /**
+   * A business's repayment (RepayForm): the payments a lender recorded already that it took in as part of it, by ID,
+   * so a later repayment doesn't take them in again (recordedRepayments).
+   */
+  covers?: string[];
   createdBy: string;
   createdAt: number;
   updatedBy?: string;
@@ -171,6 +176,8 @@ export const MAX_GROUP_CATEGORY = 60;
 export const MAX_GROUP_CENTS = 100_000_000 - 1;
 export const BASIS_POINTS = 10_000;
 export const MAX_SHARES = 1000;
+/** Recorded payments one repayment can take in (Settlement.covers). */
+export const MAX_COVERS = 50;
 /** How long a join link works. */
 export const JOIN_LINK_DAYS = 14;
 
@@ -246,6 +253,17 @@ export function splitProblem(rule: SplitRule, cents: number, parties: Record<Par
   if (rule.mode === 'percent' && sum !== BASIS_POINTS) return `The percentages add up to ${trimNumber(sum / 100)}%, not 100%.`;
   if (rule.mode === 'exact' && sum !== cents) return `The amounts add up to ${(sum / 100).toFixed(2)}, not ${(cents / 100).toFixed(2)}.`;
   return null;
+}
+
+/**
+ * `rule` as a split editor showing only `shown` changes it (a group's usual split, without anyone moved out).
+ * Percentages and exact amounts must add up among those it shows, so a hidden party's part is dropped. Equal and
+ * shares keep theirs: weights the shown ones' don't depend on, that still charge them for the days of the month they
+ * moved out (proratedSplit) and that new costs leave out (splitOn).
+ */
+export function shownSplit(rule: SplitRule, shown: PartyId[]): SplitRule {
+  if (rule.mode === 'equal' || rule.mode === 'shares' || Object.keys(rule.parts).every((id) => shown.includes(id))) return rule;
+  return { mode: rule.mode, parts: Object.fromEntries(Object.entries(rule.parts).filter(([id]) => shown.includes(id))) };
 }
 
 const trimNumber = (n: number) => String(Math.round(n * 100) / 100);
@@ -670,6 +688,7 @@ export function isValidSettlement(s: Omit<Settlement, 'id'>): boolean {
     s.from !== s.to &&
     isText(s.note, MAX_GROUP_TEXT) &&
     isValidBankLinks(s.bankLinks) &&
+    (s.covers == null || (Array.isArray(s.covers) && s.covers.length <= MAX_COVERS && s.covers.every((id) => typeof id === 'string' && id.length >= 1 && id.length <= 128))) &&
     typeof s.createdBy === 'string' &&
     Number.isInteger(s.createdAt)
   );

@@ -24,6 +24,7 @@ import {
   settleUp,
   settleUpPlan,
   sharesOf,
+  shownSplit,
   splitLabel,
   splitOn,
   splitProblem,
@@ -279,6 +280,21 @@ describe('bills', () => {
     // Anyone already on it stays, a business left out among them.
     expect(ids('2026-11-22', ['sam', 'biz'])).toEqual(['rm', 'me', 'sam', 'biz']);
   });
+
+  it('drops a moved-out person’s part where the usual split’s editor would count it unseen', () => {
+    // Me 60% / Alex 40%; Alex moved out, Bea came: the editor shows Me and Bea.
+    const usual = { mode: 'percent' as const, parts: { me: 6000, alex: 4000 } };
+    const edited = { mode: 'percent' as const, parts: { ...shownSplit(usual, ['me', 'bea']).parts, me: 5000, bea: 5000 } };
+    expect(edited.parts).toEqual({ me: 5000, bea: 5000 });
+    expect(splitProblem(edited, 0, { me: parties.me, bea: { name: 'Bea', kind: 'person', uid: null } })).toBeNull();
+    expect(shownSplit({ mode: 'exact', parts: { me: 100, alex: 50 } }, ['me'])).toEqual({ mode: 'exact', parts: { me: 100 } });
+    // Equal and shares keep it: it charges them for their last month's days, and new costs leave them out.
+    const shares = { mode: 'shares' as const, parts: { me: 1, alex: 1 } };
+    expect(shownSplit(shares, ['me', 'bea'])).toBe(shares);
+    expect(shownSplit(equalSplit(['me', 'alex']), ['me'])).toEqual(equalSplit(['me', 'alex']));
+    // Everyone shown: as it is.
+    expect(shownSplit(usual, ['me', 'alex', 'bea'])).toBe(usual);
+  });
 });
 
 describe('who the user is', () => {
@@ -296,12 +312,14 @@ describe('validation', () => {
     expect(isValidGroup(group)).toBe(true);
     expect(isValidExpense(expense())).toBe(true);
     expect(isValidSettlement(settlement())).toBe(true);
+    expect(isValidSettlement(settlement({ covers: ['s1'] }))).toBe(true);
   });
 
   it('refuses a split naming someone not in the group, or payments that don’t add up', () => {
     expect(isValidGroup({ ...group, defaultSplit: equalSplit(['ghost']) })).toBe(false);
     expect(isValidExpense(expense({ paidBy: { me: 100 } }))).toBe(false);
     expect(isValidSettlement(settlement({ from: 'me', to: 'me' }))).toBe(false);
+    expect(isValidSettlement(settlement({ covers: [''] }))).toBe(false);
     expect(isValidBill({ name: 'Rent', cents: 1, day: 32, payer: 'me', split: null, category: '', from: '2026-01', until: null, createdBy: 'u1', createdAt: 1 })).toBe(false);
   });
 

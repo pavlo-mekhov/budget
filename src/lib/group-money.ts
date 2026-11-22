@@ -359,11 +359,12 @@ export function paymentMatches(settlements: readonly Settlement[], p: Pick<Settl
 /**
  * Payments from `business` within LINK_DAYS of `date` that someone other than the user (`uid`, paying back for it)
  * recorded: a lender, say, from their side of the e-Transfer it sent them. A repayment the business makes now may
- * take them in (repaymentLeft). Oldest first.
+ * take them in (repaymentLeft), unless an earlier repayment took them in already (Settlement.covers). Oldest first.
  */
 export function recordedRepayments(settlements: readonly Settlement[], business: PartyId, date: string, uid: string): Settlement[] {
+  const covered = new Set(settlements.flatMap((s) => s.covers ?? []));
   return settlements
-    .filter((s) => s.from === business && s.createdBy !== uid && Math.abs(daysBetween(date, s.date)) <= LINK_DAYS)
+    .filter((s) => s.from === business && s.createdBy !== uid && !covered.has(s.id) && Math.abs(daysBetween(date, s.date)) <= LINK_DAYS)
     .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.id < b.id ? -1 : 1));
 }
 

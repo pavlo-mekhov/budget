@@ -278,6 +278,12 @@ describe('what’s in it', () => {
     await assertFails(setDoc(doc(db(MAKER), `groups/${G}/expenses/e1`), { ...expense, bankLinks: 'nope' }));
   });
 
+  it('keeps the recorded payments a repayment took in, a short list', async () => {
+    await assertSucceeds(setDoc(doc(db(ROOMIE), `groups/${G}/settlements/s2`), { ...settlement, covers: ['s1'] }));
+    await assertFails(setDoc(doc(db(ROOMIE), `groups/${G}/settlements/s3`), { ...settlement, covers: 's1' }));
+    await assertFails(setDoc(doc(db(ROOMIE), `groups/${G}/settlements/s3`), { ...settlement, covers: Array.from({ length: 51 }, (_, i) => `s${i}`) }));
+  });
+
   it('takes a save that writes only the saver’s own link, and a member’s link taken away with them', async () => {
     const link = { txId: 't1', before: { categoryId: 'housing', businessId: null, noOtherSide: false } };
     await env.withSecurityRulesDisabled((ctx) => setDoc(doc(ctx.firestore() as unknown as Firestore, `groups/${G}/expenses/e1`), { ...expense, bankLinks: { [MAKER]: link } }));

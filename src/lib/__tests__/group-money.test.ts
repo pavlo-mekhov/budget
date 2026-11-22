@@ -399,6 +399,42 @@ describe('finding rows', () => {
         { from: 'biz', to: 'sam', cents: 50000 },
       ]);
     });
+
+    // What RepayForm writes: the rest, each payment saying which recorded ones it took in.
+    const payBack = (all: Settlement[], cents: number, date: string, id: string): Settlement[] => {
+      const { payments, counted } = repaymentLeft(cents, 'biz', loans, all, recordedRepayments(all, 'biz', date, 'u1'));
+      const covers = counted.length ? { covers: counted.map((s) => s.id) } : {};
+      return [...all, ...payments.map((d, i) => ({ ...d, id: `${id}-${i}`, date, note: 'Loan repayment', ...covers, createdBy: 'u1', createdAt: 2 }))];
+    };
+
+    it('takes in a recorded payment once, however many repayments follow it', () => {
+      const sam200 = { ...sams, cents: 20000 };
+      const first = payBack([sam200], 60000, '2026-11-21', 'a');
+      expect(first.slice(1).map((s) => [s.to, s.cents, s.covers])).toEqual([
+        ['me', 30000, ['s1']],
+        ['sam', 10000, ['s1']],
+      ]);
+      // A second one inside the window: Sam's $200 is part of the first, not this one.
+      expect(recordedRepayments(first, 'biz', '2026-11-22', 'u1')).toEqual([]);
+      const second = payBack(first, 30000, '2026-11-22', 'b');
+      // $900 repaid in all: $550 still owed to each.
+      expect(pairwiseDebts(loans, second)).toEqual([
+        { from: 'biz', to: 'me', cents: 55000 },
+        { from: 'biz', to: 'sam', cents: 55000 },
+      ]);
+      // Undoing the first frees it again.
+      expect(recordedRepayments([sam200], 'biz', '2026-11-22', 'u1').map((s) => s.id)).toEqual(['s1']);
+    });
+
+    it('takes in what a lender records after a repayment, in the next one', () => {
+      const first = payBack([{ ...sams, cents: 20000 }], 60000, '2026-11-21', 'a');
+      const later: Settlement = { ...sams, id: 's9', date: '2026-11-22', cents: 10000, createdAt: 3 };
+      expect(recordedRepayments([...first, later], 'biz', '2026-11-23', 'u1').map((s) => s.id)).toEqual(['s9']);
+      const next = payBack([...first, later], 30000, '2026-11-23', 'b');
+      expect(next.slice(first.length + 1).every((s) => s.covers?.join() === 's9')).toBe(true);
+      // $900 repaid in all, Sam's $100 once.
+      expect(pairwiseDebts(loans, next).reduce((sum, d) => sum + d.cents, 0)).toBe(110000);
+    });
   });
 });
 
