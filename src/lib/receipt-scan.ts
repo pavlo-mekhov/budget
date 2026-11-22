@@ -1,0 +1,761 @@
+import { formatMoney } from './money';
+import { hasConfirmedReceipt, type ReceiptLogEntry } from './receipt-log';
+
+/**
+ * Scanned receipts (docs/receipt-scanning.md). The receipt log is the ledger: a receipt is logged with its month,
+ * category and total, and later its scan, read by a model on the server (functions/src/scan), is paired with it here
+ * and confirmed by the person. Pairing is code, not a model: a scan pairs with a logged receipt of the same total
+ * (within 2 cents) in the month of the scan's date, the closest first; two that fit equally are left for the person.
+ *
+ * Firestore: users/{uid}/receiptScans/{sha256 of the file}. What the person confirms is copied onto their entry
+ * (ReceiptLogEntry.receipt), so reading the scan again never changes it.
+ */
+
+export type PaymentMethod = 'card' | 'debit' | 'cash' | 'e_transfer' | 'cheque' | 'other';
+export const PAYMENT_LABELS: Record<PaymentMethod, string> = {
+  card: 'Credit card',
+  debit: 'Debit',
+  cash: 'Cash',
+  e_transfer: 'e-Transfer',
+  cheque: 'Cheque',
+  other: 'Other',
+};
+
+export type ReceiptKind = 'purchase' | 'refund';
+
+/** What a scan's receipt says, as confirmed onto a log entry. Amounts in integer cents; a refund's are negative. */
+export interface ScannedReceipt {
+  /** A refund, return or credit note, or a purchase (the default for receipts confirmed before refunds were read). */
+  kind: ReceiptKind;
+  date: string | null;
+  vendorName: string | null;
+  vendorAddress: string | null;
+  description: string | null;
+  subtotalCents: number | null;
+  /** GST/HST only: what an input tax credit can claim. */
+  taxCents: number | null;
+  /** PST, QST. */
+  otherTaxCents: number | null;
+  tipCents: number | null;
+  totalCents: number | null;
+  gstNumber: string | null;
+  /** The buyer's name, if printed: CRA wants it on receipts of $500 or more. */
+  recipientName: string | null;
+  paymentMethod: PaymentMethod | null;
+  cardType: string | null;
+  cardLast4: string | null;
+  currency: string | null;
+  /** This receipt's own number (invoice, transaction, refund), as printed. */
+  documentNumber: string | null;
+  /** A refund's: what it says about the sale it refunds (its number, store, register), and that sale's date. */
+  originalReference: string | null;
+  originalDate: string | null;
+}
+
+/** The longest each text field of a confirmed receipt can be: firestore.rules isValidScannedReceipt refuses longer. */
+export const RECEIPT_TEXT_LIMITS = {
+  vendorName: 120,
+  vendorAddress: 200,
+  description: 200,
+  gstNumber: 40,
+  recipientName: 120,
+  cardType: 30,
+  cardLast4: 4,
+  currency: 3,
+  documentNumber: 80,
+  originalReference: 120,
+} as const satisfies Partial<Record<keyof ScannedReceipt, number>>;
+
+const TEXT_LABELS: Record<keyof typeof RECEIPT_TEXT_LIMITS, string> = {
+  vendorName: 'The vendor',
+  vendorAddress: 'The vendor’s address',
+  description: 'What was bought',
+  gstNumber: 'The GST/HST number',
+  recipientName: 'Your name on it',
+  cardType: 'The card',
+  cardLast4: 'The card’s last 4',
+  currency: 'The currency',
+  documentNumber: 'The receipt or invoice no.',
+  originalReference: 'The original receipt or invoice no.',
+};
+
+/** The first text field of a receipt longer than the rules allow, or null when none is. */
+export function overlongField(r: ScannedReceipt): keyof typeof RECEIPT_TEXT_LIMITS | null {
+  return (Object.keys(RECEIPT_TEXT_LIMITS) as (keyof typeof RECEIPT_TEXT_LIMITS)[]).find((k) => (r[k]?.length ?? 0) > RECEIPT_TEXT_LIMITS[k]) ?? null;
+}
+
+/** A model's reading (functions/src/scan/schema.ts): the receipt plus how sure it was, and what isn't confirmed. */
+export interface ScanReading extends ScannedReceipt {
+  confidence: 'high' | 'medium' | 'low';
+  confidenceNote: string | null;
+  /** The date as printed ("06/11/26"). */
+  dateText: string | null;
+  /** Anything handwritten on it, never read as an amount. */
+  handwriting: string | null;
+}
+
+export interface ScanFlag {
+  code: string;
+  message: string;
+  /** possible_duplicate: the other scan. */
+  scanId?: string;
+  /** date_ambiguous: the other way the printed date can be read. */
+  date?: string;
+}
+
+export interface ScanCall {
+  model: string;
+  batch: boolean;
+  inputTokens: number;
+  outputTokens: number;
+  costMicros: number;
+  at: number;
+}
+
+export interface ScanHint {
+  year: number;
+  month: number | null;
+  categoryId: string | null;
+}
+
+export type ScanModelChoice = 'auto' | 'haiku' | 'sonnet';
+export type ScanMode = 'live' | 'batch';
+
+export interface ReceiptScan {
+  id: string;
+  fileName: string;
+  path: string;
+  contentType: string;
+  bytes: number;
+  /** 'uploaded' until claimed; 'reading' (live) or 'queued' (in a batch); then 'read' or 'failed'. */
+  status: 'uploaded' | 'reading' | 'queued' | 'read' | 'failed';
+  error: string | null;
+  hint: ScanHint | null;
+  extracted: ScanReading | null;
+  flags: ScanFlag[];
+  /** The model whose reading this is. */
+  model: string | null;
+  calls: ScanCall[];
+  costMicros: number;
+  review: 'needs_review' | 'confirmed';
+  /** The log entry it was confirmed onto. */
+  entryId: string | null;
+  /** Degrees clockwise to turn the file upright: from its reading, or the person's turn. */
+  rotation: 0 | 90 | 180 | 270;
+  createdAt: number;
+  /** When the server last claimed it for reading, and the batch it was sent in: for telling a read that was cut off. */
+  claimedAt: number | null;
+  batchId: string | null;
+}
+
+/** As the server's (functions/src/scan/process.ts claimable): a read cut off this long ago can be claimed again. */
+const READING_STALE_MS = 10 * 60 * 1000;
+const QUEUED_STALE_MS = 25 * 60 * 60 * 1000;
+
+/**
+ * Whether a scan is waiting on nothing: uploaded but never claimed (the read was refused, over the day's allowance
+ * say, or the app closed first), or claimed by a read or batch that was cut off. Nothing on the server picks those
+ * up, so Review offers to read them now, and scanReceipts claims them (process.ts claimable agrees).
+ */
+export function isStuck(scan: Pick<ReceiptScan, 'status' | 'claimedAt' | 'batchId'>, now: number): boolean {
+  if (scan.status === 'uploaded') return true;
+  if (scan.status === 'reading') return now - (scan.claimedAt ?? 0) > READING_STALE_MS;
+  if (scan.status === 'queued') return now - (scan.claimedAt ?? 0) > (scan.batchId ? QUEUED_STALE_MS : READING_STALE_MS);
+  return false;
+}
+
+/** The scans a logged receipt names: the confirmed ones (scanStanding). */
+export function namedScans(entries: Pick<ReceiptLogEntry, 'scanId'>[]): Set<string> {
+  return new Set(entries.flatMap((e) => (e.scanId ? [e.scanId] : [])));
+}
+
+/**
+ * Where a scan stands. Confirmed when a logged receipt names it (`named`, namedScans): the log says, not the scan's
+ * `review`, which a confirm writes after the log and nothing resets when the receipt is deleted. So a scan whose
+ * receipt was deleted, or no longer names it, is back in Review however it was confirmed, read or typed by hand.
+ * Otherwise 'read' waits to be paired (pairScans), 'failed' and 'unread' (isStuck) wait in Review in sections of
+ * their own, and 'reading' isn't in Review until its read ends.
+ */
+export function scanStanding(
+  scan: Pick<ReceiptScan, 'id' | 'status' | 'extracted' | 'claimedAt' | 'batchId'>,
+  named: ReadonlySet<string>,
+  now = Date.now()
+): 'confirmed' | 'read' | 'failed' | 'unread' | 'reading' {
+  if (named.has(scan.id)) return 'confirmed';
+  if (scan.status === 'read') return scan.extracted ? 'read' : 'failed';
+  if (scan.status === 'failed') return 'failed';
+  return isStuck(scan, now) ? 'unread' : 'reading';
+}
+
+export const MODEL_LABELS: Record<string, string> = {
+  'claude-haiku-5-5': 'Haiku 5.5',
+  'claude-sonnet-5-5': 'Sonnet 5.5',
+  'claude-sonnet-5': 'Sonnet 5',
+};
+
+const str = (v: unknown, max: number) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null);
+const int = (v: unknown) => (typeof v === 'number' && Number.isSafeInteger(v) ? v : null);
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const dateOrNull = (v: unknown) => {
+  const d = str(v, 10);
+  return d && DATE.test(d) ? d : null;
+};
+export const ROTATIONS = [0, 90, 180, 270] as const;
+export const rotationOf = (v: unknown): 0 | 90 | 180 | 270 => (ROTATIONS.includes(v as 0) ? (v as 0 | 90 | 180 | 270) : 0);
+const PAYMENT = Object.keys(PAYMENT_LABELS) as PaymentMethod[];
+
+/** A receipt's fields from stored data: anything malformed is null. */
+export function parseScannedReceipt(v: unknown): ScannedReceipt | null {
+  if (!v || typeof v !== 'object') return null;
+  const r = v as Record<string, unknown>;
+  return {
+    kind: r.kind === 'refund' ? 'refund' : 'purchase',
+    date: dateOrNull(r.date),
+    vendorName: str(r.vendorName, RECEIPT_TEXT_LIMITS.vendorName),
+    vendorAddress: str(r.vendorAddress, RECEIPT_TEXT_LIMITS.vendorAddress),
+    description: str(r.description, RECEIPT_TEXT_LIMITS.description),
+    subtotalCents: int(r.subtotalCents),
+    taxCents: int(r.taxCents),
+    otherTaxCents: int(r.otherTaxCents),
+    tipCents: int(r.tipCents),
+    totalCents: int(r.totalCents),
+    gstNumber: str(r.gstNumber, RECEIPT_TEXT_LIMITS.gstNumber),
+    recipientName: str(r.recipientName, RECEIPT_TEXT_LIMITS.recipientName),
+    paymentMethod: PAYMENT.includes(r.paymentMethod as PaymentMethod) ? (r.paymentMethod as PaymentMethod) : null,
+    cardType: str(r.cardType, RECEIPT_TEXT_LIMITS.cardType),
+    cardLast4: str(r.cardLast4, RECEIPT_TEXT_LIMITS.cardLast4),
+    currency: str(r.currency, RECEIPT_TEXT_LIMITS.currency),
+    documentNumber: str(r.documentNumber, RECEIPT_TEXT_LIMITS.documentNumber),
+    originalReference: str(r.originalReference, RECEIPT_TEXT_LIMITS.originalReference),
+    originalDate: dateOrNull(r.originalDate),
+  };
+}
+
+function parseHint(v: unknown): ScanHint | null {
+  if (!v || typeof v !== 'object') return null;
+  const h = v as Record<string, unknown>;
+  const year = int(h.year);
+  if (year == null) return null;
+  const month = int(h.month);
+  return { year, month: month && month >= 1 && month <= 12 ? month : null, categoryId: str(h.categoryId, 40) };
+}
+
+const STATUSES = ['uploaded', 'reading', 'queued', 'read', 'failed'] as const;
+
+/** A scan's document as the app uses it, or null when it isn't one. */
+export function parseScan(id: string, data: unknown): ReceiptScan | null {
+  if (!data || typeof data !== 'object' || !/^[0-9a-f]{64}$/.test(id)) return null;
+  const d = data as Record<string, unknown>;
+  const status = STATUSES.find((s) => s === d.status);
+  if (!status) return null;
+  const extracted = parseScannedReceipt(d.extracted);
+  const x = (d.extracted ?? {}) as Record<string, unknown>;
+  const confidence = x.confidence === 'high' || x.confidence === 'medium' || x.confidence === 'low' ? x.confidence : 'low';
+  const flags = Array.isArray(d.flags)
+    ? d.flags.flatMap((f): ScanFlag[] => {
+        const code = str((f as Record<string, unknown>)?.code, 40);
+        const message = str((f as Record<string, unknown>)?.message, 400);
+        const scanId = str((f as Record<string, unknown>)?.scanId, 64);
+        const date = dateOrNull((f as Record<string, unknown>)?.date);
+        return code && message ? [{ code, message, ...(scanId ? { scanId } : {}), ...(date ? { date } : {}) }] : [];
+      })
+    : [];
+  const calls = Array.isArray(d.calls)
+    ? d.calls.flatMap((c): ScanCall[] => {
+        const r = (c ?? {}) as Record<string, unknown>;
+        return typeof r.model === 'string' && typeof r.costMicros === 'number'
+          ? [{ model: r.model, batch: r.batch === true, inputTokens: Number(r.inputTokens) || 0, outputTokens: Number(r.outputTokens) || 0, costMicros: r.costMicros, at: Number(r.at) || 0 }]
+          : [];
+      })
+    : [];
+  return {
+    id,
+    fileName: str(d.fileName, 200) ?? 'receipt',
+    path: typeof d.path === 'string' ? d.path : '',
+    contentType: typeof d.contentType === 'string' ? d.contentType : '',
+    bytes: int(d.bytes) ?? 0,
+    status,
+    error: str(d.error, 300),
+    hint: parseHint(d.hint),
+    extracted: extracted ? { ...extracted, confidence, confidenceNote: str(x.confidenceNote, 300), dateText: str(x.dateText, 40), handwriting: str(x.handwriting, 200) } : null,
+    flags,
+    model: str(d.model, 60),
+    calls,
+    costMicros: typeof d.costMicros === 'number' ? d.costMicros : calls.reduce((s, c) => s + c.costMicros, 0),
+    review: d.review === 'confirmed' ? 'confirmed' : 'needs_review',
+    entryId: str(d.entryId, 128),
+    rotation: rotationOf(d.rotation),
+    createdAt: int(d.createdAt) ?? 0,
+    claimedAt: int(d.claimedAt),
+    batchId: str(d.batchId, 200),
+  };
+}
+
+// ——— Pairing scans with logged receipts ———
+
+/** A logged total this close to a scan's counts as the same receipt (rounding). */
+export const PAIR_TOLERANCE_CENTS = 2;
+
+export interface PairOption {
+  entryId: string;
+  score: number;
+  /** What a person should look at before confirming this pair: it's still the likeliest. */
+  flags: ScanFlag[];
+}
+
+export interface Pairing {
+  /** Scan → the logged receipt it's paired with. */
+  pairs: Map<string, PairOption>;
+  /** Scans that fit two or more logged receipts equally well: the person picks. */
+  unsure: Map<string, PairOption[]>;
+  /** Read scans no logged receipt fits: confirming one adds it to the log. */
+  unmatched: string[];
+  /** Logged receipts with no scan confirmed or paired. */
+  missing: string[];
+  /** Scans a logged receipt names: the confirmed ones (scanStanding). */
+  confirmed: Set<string>;
+}
+
+const ym = (year: number, month: number) => year * 12 + (month - 1);
+const dollars = (c: number) => `$${(Math.abs(c) / 100).toFixed(2)}`;
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+export const monthName = (m: number) => MONTHS[m - 1] ?? '';
+
+function words(s: string | null | undefined): Set<string> {
+  return new Set((s ?? '').toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 3));
+}
+
+/**
+ * How well a logged receipt fits a scan, or null when it can't be that receipt: its total must be the scan's total
+ * (or, flagged, its subtotal: the two were mixed up somewhere), the sign included, so a refund pairs only with a
+ * refund logged as one (never with the sale it refunds, which a full refund matches in amount), in the scan's month (or, flagged, the month either
+ * side: a receipt from the 31st logged with the next month), and in the category the scan was uploaded under.
+ */
+export function pairOption(entry: Pick<ReceiptLogEntry, 'id' | 'year' | 'month' | 'categoryId' | 'cents' | 'note'>, scan: Pick<ReceiptScan, 'extracted' | 'hint'>): PairOption | null {
+  const e = scan.extracted;
+  if (!e) return null;
+  if (scan.hint?.categoryId && scan.hint.categoryId !== entry.categoryId) return null;
+  const flags: ScanFlag[] = [];
+  let score: number;
+  if (e.totalCents != null && Math.abs(entry.cents - e.totalCents) <= PAIR_TOLERANCE_CENTS) {
+    score = entry.cents === e.totalCents ? 100 : 95;
+  } else if (e.subtotalCents != null && e.totalCents != null && Math.abs(entry.cents - e.subtotalCents) <= PAIR_TOLERANCE_CENTS) {
+    score = 60;
+    flags.push({ code: 'logged_subtotal', message: `You logged ${dollars(entry.cents)}, the receipt’s subtotal. Its total is ${dollars(e.totalCents)}: confirming logs the total.` });
+  } else return null;
+
+  if (e.date) {
+    const year = Number(e.date.slice(0, 4));
+    const month = Number(e.date.slice(5, 7));
+    if (entry.month) {
+      const gap = Math.abs(ym(year, month) - ym(entry.year, entry.month));
+      if (gap > 1) return null;
+      if (gap === 0) score += 30;
+      else {
+        score += 10;
+        flags.push({ code: 'logged_month', message: `Logged under ${monthName(entry.month)} ${entry.year}, but the receipt is dated ${e.date}.` });
+      }
+    } else if (year === entry.year) score += 5;
+    else return null;
+  }
+  if (scan.hint?.categoryId) score += 10;
+  const note = words(entry.note);
+  if (note.size) {
+    const seen = words(`${e.vendorName ?? ''} ${e.description ?? ''}`);
+    const common = [...note].filter((w) => seen.has(w)).length;
+    score += Math.min(20, common * 10);
+  }
+  return { entryId: entry.id, score, flags };
+}
+
+/**
+ * Every logged receipt the person can say a scan is, in Review: those pairOption fits, best first (the pairing's own
+ * choice leading), then any other open one of the receipt's month or either side (its year, with no month to go by),
+ * or within a year of it at the receipt's total, nearest first, with what differs flagged. Pairing stays strict; this is for what it can't see: a receipt in another
+ * currency logged in CAD, an amount mistyped, a scan uploaded under another category. Refunds are offered refunds
+ * only, purchases purchases, as pairing does. A scan with no reading (it failed, or was never read) goes by `typed`,
+ * the fields as the person types them (amounts signed), and the month it was filed under: its receipt is most likely
+ * logged already, and confirming it as a new one would count it twice.
+ */
+export function reviewOptions(entries: ReceiptLogEntry[], scan: Pick<ReceiptScan, 'id' | 'extracted' | 'hint'>, paired?: PairOption, typed?: ScannedReceipt): PairOption[] {
+  const open = entries.filter((e) => !hasConfirmedReceipt(e) || e.scanId === scan.id);
+  const fits = open.flatMap((e) => pairOption(e, scan) ?? []).sort((a, b) => b.score - a.score);
+  const scored = paired ? [paired, ...fits.filter((o) => o.entryId !== paired.entryId)] : fits;
+  const r = scan.extracted ?? typed ?? fieldsOf(null);
+  // A typed date counts once it's a whole one.
+  const date = r.date && DATE.test(r.date) ? r.date : null;
+  const when = date ? { year: Number(date.slice(0, 4)), month: Number(date.slice(5, 7)) } : scan.hint;
+  if (!when) return scored;
+  const listed = new Set(scored.map((o) => o.entryId));
+  const refund = r.kind === 'refund';
+  const foreign = (r.currency ?? 'CAD') !== 'CAD';
+  const near = open.flatMap((e) => {
+    if (listed.has(e.id) || (refund ? e.cents >= 0 : e.cents <= 0)) return [];
+    const gap = e.month && when.month ? Math.abs(ym(e.year, e.month) - ym(when.year, when.month)) : e.year === when.year ? 0 : Infinity;
+    // Further off, within a year, only one logged at the receipt's total: a shoebox logged under the month the Log
+    // was on, months after the receipts' dates.
+    if (gap > 1 && (gap > 12 || foreign || r.totalCents == null || Math.abs(e.cents - r.totalCents) > PAIR_TOLERANCE_CENTS)) return [];
+    const flags: ScanFlag[] = [];
+    if (foreign) {
+      const own = r.totalCents != null ? ` (${(Math.abs(r.totalCents) / 100).toFixed(2)} ${r.currency})` : '';
+      flags.push({ code: 'logged_cad', message: `You logged ${dollars(e.cents)} CAD; the receipt is in ${r.currency}${own}. Confirming logs the amount in CAD below.` });
+    } else if (r.totalCents == null || Math.abs(e.cents - r.totalCents) > PAIR_TOLERANCE_CENTS) {
+      flags.push({ code: 'logged_amount', message: `You logged ${dollars(e.cents)}${r.totalCents != null ? `, but the receipt’s total is ${dollars(r.totalCents)}` : ''}: confirming logs the receipt’s total.` });
+    }
+    if (gap >= 1 && date) flags.push({ code: 'logged_month', message: `Logged under ${monthName(e.month!)} ${e.year}, but the receipt is dated ${date}.` });
+    const otherCategory = !!scan.hint?.categoryId && scan.hint.categoryId !== e.categoryId;
+    if (otherCategory) flags.push({ code: 'logged_category', message: 'Logged under another category than the scan was uploaded under: confirming keeps the logged one.' });
+    return [{ option: { entryId: e.id, score: 0, flags }, gap, otherCategory, off: Math.abs(e.cents - (r.totalCents ?? 0)) }];
+  });
+  // Below every fit; among themselves the nearest month first, then the category it was uploaded under, then the amount.
+  near.sort((a, b) => a.gap - b.gap || Number(a.otherCategory) - Number(b.otherCategory) || a.off - b.off || (a.option.entryId < b.option.entryId ? -1 : 1));
+  return [...scored, ...near.map((x) => x.option)];
+}
+
+/** How close two options' scores may be before the person is asked to pick. */
+const UNSURE_MARGIN = 5;
+
+/**
+ * Pairs every read, unconfirmed scan with a logged receipt that has no scan yet. Strongest fits first, each receipt
+ * once. A scan whose best two fits are within UNSURE_MARGIN is left for the person, unless one of them is taken by
+ * a stronger pair. Pure: it runs again whenever the log or the scans change, so a receipt logged after its scan
+ * was read is paired then. A scan confirmed onto a receipt since deleted from the log is unconfirmed again here, so
+ * it's back in review; an Undo of the delete puts the receipt back, and the scan with it. So is one whose receipt no
+ * longer names it (put back from an older copy, or the scan taken off it). The log says what's confirmed, not the
+ * scan's `review` (scanStanding): a confirm shows in the log at once, while the scan's own write lands later, and a
+ * scan a receipt names counted as waiting until then would pair again with another. `entries` is the whole log.
+ */
+export function pairScans(entries: ReceiptLogEntry[], scans: ReceiptScan[]): Pairing {
+  const open = entries.filter((e) => !hasConfirmedReceipt(e));
+  const named = namedScans(entries);
+  const waiting = scans.filter((s) => scanStanding(s, named) === 'read');
+  const options = new Map<string, PairOption[]>();
+  for (const s of waiting) {
+    const list = open.flatMap((e) => pairOption(e, s) ?? []).sort((a, b) => b.score - a.score || (a.entryId < b.entryId ? -1 : 1));
+    options.set(s.id, list);
+  }
+  const all = [...options.entries()].flatMap(([scanId, list]) => list.map((o) => ({ scanId, ...o }))).sort((a, b) => b.score - a.score || (a.scanId < b.scanId ? -1 : 1));
+  // Two entries alike in everything pairing looks at are the same choice: either way round is right.
+  const byId = new Map(open.map((e) => [e.id, e]));
+  const alike = (a: string, b: string) => {
+    const x = byId.get(a);
+    const y = byId.get(b);
+    return !!x && !!y && x.year === y.year && x.month === y.month && x.categoryId === y.categoryId && x.cents === y.cents && (x.note ?? '') === (y.note ?? '') && (x.businessId ?? null) === (y.businessId ?? null);
+  };
+  const pairs = new Map<string, PairOption>();
+  const unsure = new Map<string, PairOption[]>();
+  const taken = new Set<string>();
+  for (const o of all) {
+    if (pairs.has(o.scanId) || unsure.has(o.scanId) || taken.has(o.entryId)) continue;
+    const rivals = (options.get(o.scanId) ?? []).filter((r) => !taken.has(r.entryId) && r.entryId !== o.entryId && !alike(r.entryId, o.entryId) && o.score - r.score < UNSURE_MARGIN);
+    if (rivals.length) {
+      unsure.set(o.scanId, [{ entryId: o.entryId, score: o.score, flags: o.flags }, ...rivals]);
+      continue;
+    }
+    pairs.set(o.scanId, { entryId: o.entryId, score: o.score, flags: o.flags });
+    taken.add(o.entryId);
+  }
+  const unmatched = waiting.filter((s) => !pairs.has(s.id) && !unsure.has(s.id)).map((s) => s.id);
+  const missing = open.filter((e) => !taken.has(e.id)).map((e) => e.id);
+  return { pairs, unsure, unmatched, missing, confirmed: named };
+}
+
+const AMOUNTS = ['subtotalCents', 'taxCents', 'otherTaxCents', 'tipCents', 'totalCents'] as const;
+
+/**
+ * A receipt's amounts with the sign its kind says: a refund's negative, a purchase's positive, however they were typed.
+ * A refund's 0 stays 0, not -0: Firestore writes -0 as a double, and the rules take only whole cents.
+ */
+export function signed(r: ScannedReceipt): ScannedReceipt {
+  const out = { ...r };
+  for (const k of AMOUNTS) if (out[k] != null) out[k] = r.kind === 'refund' ? -Math.abs(out[k]!) || 0 : Math.abs(out[k]!);
+  return out;
+}
+
+export interface ConfirmedEntry {
+  year: number;
+  month: number | null;
+  categoryId: string;
+  cents: number;
+  receipt: ScannedReceipt;
+  scanId: string;
+  businessId?: string | null;
+  refundOf?: string | null;
+}
+
+/**
+ * The writes that confirm a scan onto a log entry, from the fields as the person left them: the entry takes the
+ * receipt's details, its total (negative for a refund) and (when the receipt has a date) its month; the scan is marked
+ * confirmed. `entry` null adds the receipt to the log, filed under the given category (the person's pick, which starts
+ * at the one it was uploaded under); a refund added so goes under its original's category and business. `original`: the logged sale a refund
+ * refunds, linked from it. The log counts CAD, so a receipt in another currency is logged at `cadCents`, what it cost
+ * in CAD (the card's charge), or else at what was logged for it; its own amounts stay on the receipt, in its currency.
+ */
+export function confirmation(
+  scan: Pick<ReceiptScan, 'id' | 'hint'>,
+  typed: ScannedReceipt,
+  entry: Pick<ReceiptLogEntry, 'year' | 'month' | 'categoryId' | 'businessId' | 'cents' | 'scanId'> | null,
+  fallback: { categoryId: string; businessId?: string | null },
+  original: Pick<ReceiptLogEntry, 'id' | 'categoryId' | 'businessId'> | null = null,
+  cadCents: number | null = null
+): { entry: ConfirmedEntry } | string {
+  const fields = signed(typed);
+  // A refund never goes onto a logged sale, or a purchase onto a logged refund: it would turn the one logged around.
+  // The receipt already confirmed onto an entry can be put right, the entry with it.
+  if (entry && entry.scanId !== scan.id && (fields.kind === 'refund' ? entry.cents > 0 : entry.cents < 0)) {
+    return fields.kind === 'refund' ? 'That’s a purchase in the log: pick the refund logged for this, or add it as a new one.' : 'That’s a refund in the log: pick the purchase logged for this, or add it as a new one.';
+  }
+  if (fields.totalCents == null || fields.totalCents === 0) return 'Type the receipt’s total before confirming.';
+  const foreign = (fields.currency ?? 'CAD') !== 'CAD';
+  const cad = foreign ? (cadCents ?? entry?.cents ?? null) : fields.totalCents;
+  if (cad == null || cad === 0) return `Type what it cost in CAD before confirming: the log counts CAD, and this receipt is in ${fields.currency}.`;
+  if (fields.date && !DATE.test(fields.date)) return 'Type the date as YYYY-MM-DD.';
+  if (fields.originalDate && !DATE.test(fields.originalDate)) return 'Type the original sale’s date as YYYY-MM-DD.';
+  const receipt = fields.kind === 'refund' ? fields : { ...fields, originalReference: null, originalDate: null };
+  // Checked here so it shows on the form: the rules would refuse the write after the form has moved on.
+  const long = overlongField(receipt);
+  if (long) return `${TEXT_LABELS[long]} can be at most ${RECEIPT_TEXT_LIMITS[long]} characters.`;
+  // A year and its month from the same place: an entry logged with a year only takes the month it was uploaded
+  // under only when that's in the same year.
+  const hint = scan.hint && (!entry || scan.hint.year === entry.year) ? scan.hint : null;
+  const year = fields.date ? Number(fields.date.slice(0, 4)) : (entry?.year ?? hint?.year ?? null);
+  const month = fields.date ? Number(fields.date.slice(5, 7)) : (entry?.month ?? hint?.month ?? null);
+  if (year == null) return 'Type the receipt’s date before confirming.';
+  const refundOf = fields.kind === 'refund' ? (original?.id ?? null) : null;
+  const like = entry ?? (refundOf ? original : null);
+  const categoryId = like?.categoryId ?? fallback.categoryId;
+  const businessId = like ? like.businessId : fallback.businessId;
+  const cents = fields.kind === 'refund' ? -Math.abs(cad) : Math.abs(cad);
+  return { entry: { year, month, categoryId, cents, receipt, scanId: scan.id, ...(businessId ? { businessId } : {}), refundOf } };
+}
+
+/** The confirmable fields of a scan's reading: what the review form starts from. */
+export function fieldsOf(reading: ScanReading | null): ScannedReceipt {
+  const r = reading ?? ({} as Partial<ScanReading>);
+  return {
+    kind: r.kind ?? 'purchase',
+    date: r.date ?? null,
+    vendorName: r.vendorName ?? null,
+    vendorAddress: r.vendorAddress ?? null,
+    description: r.description ?? null,
+    subtotalCents: r.subtotalCents ?? null,
+    taxCents: r.taxCents ?? null,
+    otherTaxCents: r.otherTaxCents ?? null,
+    tipCents: r.tipCents ?? null,
+    totalCents: r.totalCents ?? null,
+    gstNumber: r.gstNumber ?? null,
+    recipientName: r.recipientName ?? null,
+    paymentMethod: r.paymentMethod ?? null,
+    cardType: r.cardType ?? null,
+    cardLast4: r.cardLast4 ?? null,
+    currency: r.currency ?? 'CAD',
+    documentNumber: r.documentNumber ?? null,
+    originalReference: r.originalReference ?? null,
+    originalDate: r.originalDate ?? null,
+  };
+}
+
+/**
+ * One of a receipt's own amounts, in its currency: CAD as the app shows money, USD as US$, any other with its code
+ * after ("45.00 EUR"). Its amounts stay in its currency while the log counts CAD, so one from away mustn't read as CAD.
+ */
+export function receiptMoney(cents: number, currency: string | null | undefined): string {
+  const code = (currency ?? 'CAD').toUpperCase();
+  if (code === 'CAD' || code === 'USD') return formatMoney(cents, { currency: code });
+  return `${(cents / 100).toLocaleString('en-CA', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${code}`;
+}
+
+// ——— Refunds and their sales ———
+
+/**
+ * A vendor's name for comparing: lowercase letters and digits only, without store numbers and legal suffixes. A copy
+ * of functions/src/scan/validate.ts's: change both together.
+ */
+export function vendorKey(name: string | null): string {
+  return (name ?? '')
+    .toLowerCase()
+    .replace(/#\s*\d+/g, ' ')
+    .replace(/\b(inc|ltd|llc|corp|co|the|store)\b\.?/g, ' ')
+    .replace(/[^a-z0-9]+/g, '');
+}
+
+/** Same vendor when one name holds the other once cleaned up ("RONA+ N.W. London" and "RONA Inc."). */
+export function sameVendor(a: string | null, b: string | null): boolean {
+  const x = vendorKey(a);
+  const y = vendorKey(b);
+  if (!x || !y) return false;
+  return x === y || (Math.min(x.length, y.length) >= 4 && (x.includes(y) || y.includes(x)));
+}
+
+/** The numbers in a reference, without leading zeros ("Orig Str 82641 Trx 0028" → 82641, 28); single digits say too little. */
+function numbersIn(s: string | null): Set<string> {
+  return new Set((s ?? '').match(/\d+/g)?.map((n) => n.replace(/^0+/, '')).filter((n) => n.length >= 2) ?? []);
+}
+
+export interface RefundOption {
+  entryId: string;
+  score: number;
+  /** What made it fit, in words, for the person to judge. */
+  why: string[];
+}
+
+/** A refund this close to its sale's match counts as linked; below it, the person picks. */
+export const REFUND_LINK_SCORE = 50;
+
+/**
+ * The logged sales a refund could be for, best first: from the same vendor, not after the refund, for at least the
+ * refund's amount. The refund's own word decides: the sale's date it prints (strong), the sale's receipt or invoice
+ * numbers it prints found in the sale's number (strongest), and the same card. `sales`: each logged entry with what
+ * its receipt says (confirmed, or read from its paired scan).
+ */
+export function refundOptions(refund: ScannedReceipt, sales: { entry: ReceiptLogEntry; receipt: ScannedReceipt }[]): RefundOption[] {
+  if (refund.kind !== 'refund') return [];
+  const wanted = numbersIn(refund.originalReference);
+  const out: RefundOption[] = [];
+  for (const { entry, receipt: sale } of sales) {
+    if (sale.kind === 'refund' || entry.cents < 0 || !sameVendor(sale.vendorName, refund.vendorName)) continue;
+    if (sale.date && refund.date && sale.date > refund.date) continue;
+    if (refund.totalCents != null && sale.totalCents != null && Math.abs(refund.totalCents) > sale.totalCents + PAIR_TOLERANCE_CENTS) continue;
+    let score = 10;
+    const why = ['same vendor'];
+    if (refund.originalDate && sale.date === refund.originalDate) {
+      score += 50;
+      why.push(`the sale’s date, ${sale.date}`);
+    }
+    const found = [...numbersIn(sale.documentNumber)].filter((n) => wanted.has(n));
+    if (found.length) {
+      score += Math.min(80, found.length * 40);
+      why.push(`its number${found.length > 1 ? 's' : ''} ${found.join(', ')}`);
+    }
+    if (refund.cardLast4 && sale.cardLast4 === refund.cardLast4) {
+      score += 10;
+      why.push(`the same card …${sale.cardLast4}`);
+    }
+    out.push({ entryId: entry.id, score, why });
+  }
+  return out.sort((a, b) => b.score - a.score || (a.entryId < b.entryId ? -1 : 1));
+}
+
+/** The sale a refund is for when one fits clearly (REFUND_LINK_SCORE, and no rival within UNSURE_MARGIN), else null. */
+export function refundLink(options: RefundOption[]): RefundOption | null {
+  const [best, next] = options;
+  if (!best || best.score < REFUND_LINK_SCORE) return null;
+  return next && best.score - next.score < UNSURE_MARGIN ? null : best;
+}
+
+/**
+ * Every logged sale with what its receipt says: confirmed onto it, or read from the scan paired with it (so a refund
+ * can be linked before its sale is confirmed).
+ */
+export function salesOf(entries: ReceiptLogEntry[], scans: ReceiptScan[], pairing: Pairing): { entry: ReceiptLogEntry; receipt: ScannedReceipt }[] {
+  const byId = new Map(scans.map((s) => [s.id, s]));
+  const proposed = new Map<string, ScannedReceipt>();
+  for (const [scanId, o] of pairing.pairs) {
+    const read = byId.get(scanId)?.extracted;
+    if (read) proposed.set(o.entryId, read);
+  }
+  return entries.flatMap((entry) => {
+    const receipt = entry.receipt ?? proposed.get(entry.id);
+    return receipt ? [{ entry, receipt }] : [];
+  });
+}
+
+// ——— Cost ———
+
+/**
+ * Dollars per million tokens, input and output; the Message Batches API bills half. A copy of
+ * functions/src/scan/pricing.ts, for estimates before anything is sent: change both together.
+ */
+export const SCAN_PRICES: Record<string, { input: number; output: number }> = {
+  'claude-haiku-5-5': { input: 0.1, output: 0.5 },
+  'claude-sonnet-5-5': { input: 2, output: 10 },
+};
+
+/**
+ * Tokens a receipt takes before there's any history to go by: a ~1600 px photo (or a strip's parts), the prompt,
+ * thinking and the answer. Measured on six real receipts with Haiku 5.5 (2026-11-21): 5,298 in, 1,524 out on average.
+ */
+export const DEFAULT_TOKENS = { input: 5300, output: 1500 };
+/** How often Auto reads again with Sonnet, before there's history to go by. */
+export const DEFAULT_ESCALATION = 0.15;
+
+/** Average input and output tokens per call of a model, from the scans so far (at least 3 calls), else the default. */
+export function averageTokens(scans: ReceiptScan[], model: string): { input: number; output: number; calls: number } {
+  const calls = scans.flatMap((s) => s.calls).filter((c) => c.model === model);
+  if (calls.length < 3) return { ...DEFAULT_TOKENS, calls: calls.length };
+  return {
+    input: Math.round(calls.reduce((s, c) => s + c.inputTokens, 0) / calls.length),
+    output: Math.round(calls.reduce((s, c) => s + c.outputTokens, 0) / calls.length),
+    calls: calls.length,
+  };
+}
+
+function callMicros(model: string, tokens: { input: number; output: number }, batch: boolean): number {
+  const p = SCAN_PRICES[model] ?? SCAN_PRICES['claude-sonnet-5-5'];
+  const micros = tokens.input * p.input + tokens.output * p.output;
+  return batch ? micros / 2 : micros;
+}
+
+/** What scanning `count` receipts should cost, in µ$, by what earlier scans took. */
+export function estimateMicros(count: number, choice: ScanModelChoice, mode: ScanMode, history: ReceiptScan[]): number {
+  const batch = mode === 'batch';
+  const haiku = callMicros('claude-haiku-5-5', averageTokens(history, 'claude-haiku-5-5'), batch);
+  const sonnet = callMicros('claude-sonnet-5-5', averageTokens(history, 'claude-sonnet-5-5'), batch);
+  if (choice === 'haiku') return count * haiku;
+  if (choice === 'sonnet') return count * sonnet;
+  const auto = history.filter((s) => s.calls.some((c) => c.model === 'claude-haiku-5-5'));
+  const rate = auto.length >= 5 ? auto.filter((s) => s.calls.some((c) => c.model.startsWith('claude-sonnet'))).length / auto.length : DEFAULT_ESCALATION;
+  return count * (haiku + rate * sonnet);
+}
+
+/** A cost in µ$ as dollars, with enough places to show a fraction of a cent. */
+export function formatMicros(micros: number): string {
+  const d = micros / 1_000_000;
+  if (d === 0) return '$0.00';
+  if (d < 0.01) return `$${d.toFixed(4)}`;
+  if (d < 1) return `$${d.toFixed(3)}`;
+  return `$${d.toFixed(2)}`;
+}
+
+/** What scanning has cost so far: in all, per receipt read, and per model. */
+export function scanCosts(scans: ReceiptScan[]): { totalMicros: number; read: number; perReceiptMicros: number; byModel: { model: string; calls: number; inputTokens: number; outputTokens: number; micros: number }[] } {
+  const byModel = new Map<string, { model: string; calls: number; inputTokens: number; outputTokens: number; micros: number }>();
+  for (const c of scans.flatMap((s) => s.calls)) {
+    const m = byModel.get(c.model) ?? { model: c.model, calls: 0, inputTokens: 0, outputTokens: 0, micros: 0 };
+    m.calls += 1;
+    m.inputTokens += c.inputTokens;
+    m.outputTokens += c.outputTokens;
+    m.micros += c.costMicros;
+    byModel.set(c.model, m);
+  }
+  const totalMicros = scans.reduce((s, x) => s + x.costMicros, 0);
+  const read = scans.filter((s) => s.calls.length > 0).length;
+  return { totalMicros, read, perReceiptMicros: read ? totalMicros / read : 0, byModel: [...byModel.values()] };
+}
+
+// ——— Files ———
+
+/** A file's SHA-256 as hex: the scan's ID, so the same file uploaded twice is one scan. */
+export async function sha256Hex(bytes: ArrayBuffer): Promise<string> {
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export const SCAN_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'] as const;
+
+/**
+ * How much to shrink a photo before it's uploaded: the server's rule (functions/src/scan/prepare.ts scanScale, which
+ * a test pins this to), so a long receipt strip keeps the width the server needs to read it in parts. By the short
+ * and long sides: a strip photographed sideways is still a strip.
+ */
+const SCAN_MAX_EDGE = 1600;
+const STRIP_RATIO = 2.2;
+const STRIP_WIDTH = 900;
+const MAX_STRIP_LENGTH = 4 * (SCAN_MAX_EDGE - 128) + 128;
+export function scanScale(width: number, height: number): number {
+  const long = Math.max(width, height);
+  const short = Math.min(width, height);
+  if (short <= 0) return 1;
+  if (long / short < STRIP_RATIO) return Math.min(1, SCAN_MAX_EDGE / long);
+  return Math.min(1, STRIP_WIDTH / short, MAX_STRIP_LENGTH / long);
+}

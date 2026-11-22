@@ -14,6 +14,7 @@ import { paidByAccounts } from '@/lib/mirrors';
 import { detectRecurring, upcomingCharges } from '@/lib/recurring';
 import { ownAccounts as ownAccountsOf, ownerNamesUpdate, ownRows, withFormerMembers } from '@/lib/members';
 import { receiptCategoriesOf, type ReceiptLogCategory, type ReceiptLogEntry } from '@/lib/receipt-log';
+import type { ReceiptScan } from '@/lib/receipt-scan';
 import { revenueBasisOf } from '@/lib/revenue-basis';
 import { reuse } from '@/lib/stable';
 import { findRecurring, recurringTotals, unlinkedTransfers } from '@/lib/subscriptions';
@@ -856,6 +857,37 @@ export function useInvoiceReview(businessId: string | undefined) {
  * The receipt log, oldest first, and its categories (the profile's, else the defaults). entries is null while
  * loading; error says watching failed.
  */
+/**
+ * The user's scanned receipts (receipt-scan.ts), newest first; null while loading. `canScan`: whether this account
+ * may scan (the owner lists it in receiptReaders), null until known.
+ */
+export function useReceiptScans(): { scans: ReceiptScan[] | null; canScan: boolean | null; error: string | null } {
+  const { store } = useFinance();
+  const [result, setResult] = useState<{ store: FinanceStore; scans: ReceiptScan[] } | null>(null);
+  const [failed, setFailed] = useState<{ store: FinanceStore; message: string } | null>(null);
+  const [allowed, setAllowed] = useState<{ store: FinanceStore; can: boolean } | null>(null);
+  useEffect(
+    () =>
+      store.watchReceiptScans(
+        (scans) => setResult({ store, scans }),
+        (message) => setFailed({ store, message })
+      ),
+    [store]
+  );
+  useEffect(() => {
+    let live = true;
+    store.canReadReceipts().then((can) => live && setAllowed({ store, can }));
+    return () => {
+      live = false;
+    };
+  }, [store]);
+  return {
+    scans: result?.store === store ? result.scans : null,
+    canScan: allowed?.store === store ? allowed.can : null,
+    error: failed?.store === store ? failed.message : null,
+  };
+}
+
 export function useReceiptLog(): { entries: ReceiptLogEntry[] | null; categories: ReceiptLogCategory[]; error: string | null } {
   const { store, profile } = useFinance();
   // Tagged with the store, so signing in again shows "loading" rather than the last user's rows.

@@ -1,0 +1,537 @@
+import { scanScale as serverScanScale } from '../../../functions/src/scan/prepare';
+import type { ReceiptLogEntry } from '../receipt-log';
+import {
+  confirmation,
+  estimateMicros,
+  fieldsOf,
+  formatMicros,
+  isStuck,
+  pairOption,
+  pairScans,
+  parseScan,
+  receiptMoney,
+  refundLink,
+  refundOptions,
+  reviewOptions,
+  salesOf,
+  scanCosts,
+  scanScale,
+  scanStanding,
+  signed,
+  type ReceiptScan,
+  type ScannedReceipt,
+  type ScanReading,
+} from '../receipt-scan';
+
+const reading = (over: Partial<ScanReading> = {}): ScanReading => ({
+  kind: 'purchase',
+  date: '2026-03-14',
+  dateText: null,
+  vendorName: 'Northway Fuels',
+  vendorAddress: null,
+  description: 'Regular gas 41.2 L',
+  subtotalCents: 4000,
+  taxCents: 520,
+  otherTaxCents: null,
+  tipCents: null,
+  totalCents: 4520,
+  gstNumber: null,
+  recipientName: null,
+  paymentMethod: 'debit',
+  cardType: 'Interac',
+  cardLast4: null,
+  currency: 'CAD',
+  documentNumber: null,
+  originalReference: null,
+  originalDate: null,
+  handwriting: null,
+  confidence: 'high',
+  confidenceNote: null,
+  ...over,
+});
+
+let n = 0;
+const scan = (over: Partial<ReceiptScan> = {}): ReceiptScan => ({
+  id: (++n).toString(16).padStart(64, '0'),
+  fileName: 'IMG.jpg',
+  path: '',
+  contentType: 'image/jpeg',
+  bytes: 1,
+  status: 'read',
+  error: null,
+  hint: null,
+  extracted: reading(),
+  flags: [],
+  model: 'claude-haiku-5-5',
+  calls: [],
+  costMicros: 0,
+  review: 'needs_review',
+  entryId: null,
+  rotation: 0,
+  createdAt: 0,
+  claimedAt: null,
+  batchId: null,
+  ...over,
+});
+
+const entry = (id: string, over: Partial<ReceiptLogEntry> = {}): ReceiptLogEntry => ({ id, year: 2026, month: 3, categoryId: 'gas', cents: 4520, createdAt: 0, ...over });
+
+describe('pairOption', () => {
+  it('fits a logged receipt with the same total in the same month best', () => {
+    expect(pairOption(entry('a'), scan())).toMatchObject({ entryId: 'a', score: 130, flags: [] });
+  });
+
+  it('allows two cents either way', () => {
+    expect(pairOption(entry('a', { cents: 4522 }), scan())?.score).toBe(125);
+    expect(pairOption(entry('a', { cents: 4523 }), scan())).toBeNull();
+  });
+
+  it('fits a total logged as the subtotal, flagged', () => {
+    const option = pairOption(entry('a', { cents: 4000 }), scan());
+    expect(option?.flags.map((f) => f.code)).toEqual(['logged_subtotal']);
+    expect(option?.flags[0].message).toContain('$45.20');
+  });
+
+  it('fits the month either side, flagged, but nothing further', () => {
+    expect(pairOption(entry('a', { month: 4 }), scan())?.flags.map((f) => f.code)).toEqual(['logged_month']);
+    expect(pairOption(entry('a', { month: 2 }), scan())?.flags.map((f) => f.code)).toEqual(['logged_month']);
+    expect(pairOption(entry('a', { month: 5 }), scan())).toBeNull();
+    // Across a new year too.
+    expect(pairOption(entry('a', { year: 2025, month: 12 }), scan({ extracted: reading({ date: '2026-01-02' }) }))?.flags[0].code).toBe('logged_month');
+  });
+
+  it('fits an entry logged by year alone in that year', () => {
+    expect(pairOption(entry('a', { month: null }), scan())?.score).toBe(105);
+    expect(pairOption(entry('a', { month: null, year: 2025 }), scan())).toBeNull();
+  });
+
+  it('only fits the category the scan was uploaded under', () => {
+    expect(pairOption(entry('a'), scan({ hint: { year: 2026, month: 3, categoryId: 'gas' } }))?.score).toBe(140);
+    expect(pairOption(entry('a', { categoryId: 'food' }), scan({ hint: { year: 2026, month: 3, categoryId: 'gas' } }))).toBeNull();
+  });
+
+  it('fits better when the note names the vendor or what was bought', () => {
+    expect(pairOption(entry('a', { note: 'northway gas' }), scan())?.score).toBe(150);
+  });
+});
+
+describe('reviewOptions', () => {
+  it('offers a foreign receipt the entry logged for it in CAD, which pairing can’t see, and confirming keeps the CAD', () => {
+    const usd = scan({ extracted: reading({ date: '2026-10-09', currency: 'USD', subtotalCents: 5000, taxCents: 0, totalCents: 5000 }), hint: { year: 2026, month: 10, categoryId: 'materials' } });
+    const logged = entry('cad', { year: 2026, month: 10, categoryId: 'materials', cents: 6850 });
+    expect(pairOption(logged, usd)).toBeNull();
+    const [option] = reviewOptions([logged], usd);
+    expect(option).toMatchObject({ entryId: 'cad', flags: [{ code: 'logged_cad' }] });
+    expect(option.flags[0].message).toContain('$68.50 CAD');
+    const result = confirmation(usd, fieldsOf(usd.extracted), logged, { categoryId: 'gas' });
+    expect(typeof result !== 'string' && result.entry).toMatchObject({ cents: 6850, receipt: { currency: 'USD', totalCents: 5000 } });
+  });
+
+  it('lists the fits first, then others near the receipt’s date, nearest first, flagged with what differs', () => {
+    const s = scan({ hint: { year: 2026, month: 3, categoryId: 'gas' } });
+    const options = reviewOptions(
+      [
+        entry('fit'),
+        entry('april', { month: 4, cents: 4400 }),
+        entry('typo', { cents: 4800 }),
+        entry('food', { categoryId: 'food', cents: 4520 }),
+        entry('june', { month: 6, cents: 4400 }),
+        entry('lastYear', { year: 2025, cents: 4400 }),
+        entry('refund', { cents: -4520 }),
+        entry('done', { cents: 4400, scanId: 'other' }),
+      ],
+      s
+    );
+    expect(options.map((o) => o.entryId)).toEqual(['fit', 'typo', 'food', 'april']);
+    expect(options[1].flags.map((f) => f.code)).toEqual(['logged_amount']);
+    expect(options[1].flags[0].message).toBe('You logged $48.00, but the receipt’s total is $45.20: confirming logs the receipt’s total.');
+    expect(options[2].flags.map((f) => f.code)).toEqual(['logged_category']);
+    expect(options[3].flags.map((f) => f.code)).toEqual(['logged_amount', 'logged_month']);
+  });
+
+  it('offers one logged months off, within a year, only at the receipt’s total, flagged', () => {
+    // Last year's shoebox logged in January under December; the receipt is from March.
+    const logged = [entry('dec', { month: 12 }), entry('decOther', { month: 12, cents: 4400 }), entry('lastYear', { year: 2025, month: 2 })];
+    expect(pairOption(logged[0], scan())).toBeNull();
+    const options = reviewOptions(logged, scan());
+    expect(options.map((o) => o.entryId)).toEqual(['dec']);
+    expect(options[0].flags.map((f) => f.code)).toEqual(['logged_month']);
+    expect(options[0].flags[0].message).toBe('Logged under December 2026, but the receipt is dated 2026-03-14.');
+    // Up to a year off, across a new year too, nearest first.
+    expect(reviewOptions(logged, scan({ extracted: reading({ date: '2026-02-10' }) })).map((o) => o.entryId)).toEqual(['dec', 'lastYear']);
+    // A receipt in another currency can't be told by its amount.
+    expect(reviewOptions(logged, scan({ extracted: reading({ currency: 'USD' }) }))).toEqual([]);
+  });
+
+  it('keeps the pairing’s own choice first, and offers a refund only refunds', () => {
+    const s = scan();
+    const paired = { entryId: 'b', score: 130, flags: [] };
+    expect(reviewOptions([entry('a'), entry('b')], s, paired).map((o) => o.entryId)).toEqual(['b', 'a']);
+    const refund = scan({ extracted: reading({ kind: 'refund', subtotalCents: -4000, taxCents: -520, totalCents: -4520 }) });
+    expect(reviewOptions([entry('sale'), entry('back', { cents: -1000 })], refund).map((o) => o.entryId)).toEqual(['back']);
+  });
+
+  it('offers a scan that couldn’t be read the receipts logged near the month it was filed under, so it can be confirmed onto one', () => {
+    const failed = scan({ status: 'failed', extracted: null, hint: { year: 2026, month: 3, categoryId: 'gas' } });
+    const logged = [entry('gas', { cents: 4500 }), entry('food', { categoryId: 'food', cents: 4500 }), entry('may', { month: 5, cents: 4500 }), entry('done', { scanId: 'other' })];
+    // Before anything is typed: the month it was filed under, its category first.
+    expect(reviewOptions(logged, failed).map((o) => o.entryId)).toEqual(['gas', 'food']);
+    // As typed: a total that matches what's logged isn't flagged, one that doesn't is, as for a reading.
+    const typed = { ...fieldsOf(null), date: '2026-03-14', totalCents: 4500 };
+    const [option] = reviewOptions(logged, failed, undefined, typed);
+    expect(option).toEqual({ entryId: 'gas', score: 0, flags: [] });
+    expect(reviewOptions(logged, failed, undefined, { ...typed, totalCents: 4700 })[0].flags.map((f) => f.code)).toEqual(['logged_amount']);
+    // A typed date moves it; half a date doesn't.
+    // (Those of March still listed, after it: logged at the typed total.)
+    expect(reviewOptions(logged, failed, undefined, { ...typed, date: '2026-05-02' }).map((o) => o.entryId)).toEqual(['may', 'gas', 'food']);
+    expect(reviewOptions(logged, failed, undefined, { ...typed, date: '2026-0' }).map((o) => o.entryId)).toEqual(['gas', 'food', 'may']);
+    // Confirmed onto the logged receipt, not added as a second one.
+    const result = confirmation(failed, typed, logged[0], { categoryId: 'personal' });
+    expect(typeof result !== 'string' && result.entry).toMatchObject({ year: 2026, month: 3, categoryId: 'gas', cents: 4500, scanId: failed.id });
+    // A refund typed by hand is offered refunds; one in another currency keeps what's logged in CAD.
+    expect(reviewOptions([...logged, entry('back', { cents: -4500 })], failed, undefined, { ...typed, kind: 'refund', totalCents: -4500 }).map((o) => o.entryId)).toEqual(['back']);
+    const usd = { ...typed, currency: 'USD', totalCents: 3300 };
+    expect(reviewOptions(logged, failed, undefined, usd)[0].flags.map((f) => f.code)).toEqual(['logged_cad']);
+    expect(confirmation(failed, usd, logged[0], { categoryId: 'personal' })).toMatchObject({ entry: { cents: 4500, receipt: { currency: 'USD', totalCents: 3300 } } });
+    // With nothing to go by, nothing is offered.
+    expect(reviewOptions(logged, { ...failed, hint: null })).toEqual([]);
+  });
+});
+
+describe('pairScans', () => {
+  it('pairs each scan with its logged receipt, and lists what’s left on both sides', () => {
+    const fuel = scan();
+    const lumber = scan({ extracted: reading({ vendorName: 'Lakeshore Building Supply', totalCents: 11300, subtotalCents: 10000, taxCents: 1300 }) });
+    const stray = scan({ extracted: reading({ totalCents: 999, subtotalCents: null, taxCents: null }) });
+    const result = pairScans([entry('fuel'), entry('lumber', { cents: 11300, categoryId: 'materials' }), entry('lunch', { cents: 2100 })], [fuel, lumber, stray]);
+    expect(result.pairs.get(fuel.id)?.entryId).toBe('fuel');
+    expect(result.pairs.get(lumber.id)?.entryId).toBe('lumber');
+    expect(result.unmatched).toEqual([stray.id]);
+    expect(result.missing).toEqual(['lunch']);
+  });
+
+  it('asks when a scan fits two logged receipts equally well', () => {
+    const fuel = scan();
+    const result = pairScans([entry('a', { note: 'van' }), entry('b', { note: 'truck' })], [fuel]);
+    expect(result.pairs.size).toBe(0);
+    expect(result.unsure.get(fuel.id)?.map((o) => o.entryId)).toEqual(['a', 'b']);
+    expect(result.missing).toEqual(['a', 'b']);
+  });
+
+  it('pairs two identical receipts with two identical entries without asking twice', () => {
+    // Two $45.20 fill-ups in March, logged twice: either way round is the same.
+    const [one, two] = [scan(), scan()];
+    const result = pairScans([entry('a'), entry('b')], [one, two]);
+    expect(result.unsure.size).toBe(0);
+    expect(new Set([...result.pairs.values()].map((o) => o.entryId))).toEqual(new Set(['a', 'b']));
+  });
+
+  it('lets a note settle which of two receipts it is', () => {
+    const fuel = scan();
+    const result = pairScans([entry('a', { note: 'northway' }), entry('b', { note: 'costco' })], [fuel]);
+    expect(result.pairs.get(fuel.id)?.entryId).toBe('a');
+  });
+
+  it('pairs the closer month first', () => {
+    const fuel = scan();
+    const result = pairScans([entry('april', { month: 4 }), entry('march')], [fuel]);
+    expect(result.pairs.get(fuel.id)?.entryId).toBe('march');
+  });
+
+  it('leaves confirmed scans, unread scans and entries with a scan out of it', () => {
+    const done = scan({ review: 'confirmed', entryId: 'done' });
+    const result = pairScans(
+      [entry('done', { scanId: done.id }), entry('taken', { scanId: 'f'.repeat(64) }), entry('open')],
+      [done, scan({ status: 'queued', extracted: null }), scan({ status: 'failed', extracted: null })]
+    );
+    expect(result.pairs.size + result.unsure.size + result.unmatched.length).toBe(0);
+    expect(result.missing).toEqual(['open']);
+  });
+
+  it('puts a confirmed scan back in when its receipt no longer names it', () => {
+    // The entry written back from an older copy (a stale tab, an older ledger imported): its scan and receipt gone.
+    const fuel = scan({ review: 'confirmed', entryId: 'gas' });
+    expect(pairScans([entry('gas')], [fuel]).pairs.get(fuel.id)?.entryId).toBe('gas');
+    // Another scan confirmed onto it since: this one has nothing to pair with, so it's in review unmatched.
+    expect(pairScans([entry('gas', { scanId: 'f'.repeat(64) })], [fuel]).unmatched).toEqual([fuel.id]);
+  });
+
+  it('leaves out a scan just confirmed, before its own review comes back', () => {
+    // Two $45.20 fill-ups, one scan confirmed onto `a`: the log names it at once, the scan still says needs_review.
+    const [one, two] = [scan(), scan()];
+    const result = pairScans([entry('a', { scanId: one.id, receipt: reading() }), entry('b')], [one, two]);
+    expect(result.pairs.has(one.id)).toBe(false);
+    expect(result.pairs.get(two.id)?.entryId).toBe('b');
+    expect(result.unmatched).toEqual([]);
+  });
+
+  it('puts a confirmed scan whose receipt was deleted from the log back in, to pair again', () => {
+    // Gas logged twice by mistake, the scan confirmed onto one copy, and that copy deleted.
+    const fuel = scan({ review: 'confirmed', entryId: 'deleted' });
+    const result = pairScans([entry('copy')], [fuel]);
+    expect(result.pairs.get(fuel.id)?.entryId).toBe('copy');
+    // The delete undone: it's confirmed onto that receipt again.
+    expect(pairScans([entry('copy'), entry('deleted', { scanId: fuel.id, receipt: reading() })], [fuel]).pairs.size).toBe(0);
+  });
+
+  it('leaves out an entry that kept its confirmed receipt when the scan was deleted', () => {
+    const fuel = scan();
+    const result = pairScans([entry('kept', { scanId: null, receipt: reading() })], [fuel]);
+    expect(result.pairs.size + result.unsure.size).toBe(0);
+    expect(result.unmatched).toEqual([fuel.id]);
+  });
+});
+
+describe('scanStanding', () => {
+  it('is confirmed only while a logged receipt names it, whatever the scan says', () => {
+    const none = new Set<string>();
+    for (const [over, waiting] of [
+      [{}, 'read'],
+      [{ status: 'failed', extracted: null }, 'failed'],
+      [{ status: 'uploaded', extracted: null }, 'unread'],
+    ] as const) {
+      const s = scan({ ...over, review: 'confirmed', entryId: 'deleted' });
+      expect(scanStanding(s, new Set([s.id]))).toBe('confirmed');
+      expect(scanStanding(s, none)).toBe(waiting);
+    }
+    expect(scanStanding(scan({ status: 'reading', extracted: null, claimedAt: 1000 }), none, 2000)).toBe('reading');
+  });
+});
+
+describe('confirmation', () => {
+  const s = scan({ hint: { year: 2026, month: 3, categoryId: 'gas' } });
+
+  it('logs the receipt’s total and month onto the entry', () => {
+    const result = confirmation(s, fieldsOf(reading({ date: '2026-02-28' })), entry('a', { cents: 4000 }), { categoryId: 'personal' });
+    expect(result).toMatchObject({ entry: { year: 2026, month: 2, cents: 4520, categoryId: 'gas', scanId: s.id } });
+  });
+
+  it('adds a new entry under the category picked, which Review starts at the one it was uploaded with', () => {
+    expect(confirmation(s, fieldsOf(reading()), null, { categoryId: 'gas' })).toMatchObject({ entry: { categoryId: 'gas', month: 3 } });
+    // Picked over the one it was uploaded with: a lunch in a batch uploaded as gas.
+    expect(confirmation(s, fieldsOf(reading()), null, { categoryId: 'meals' })).toMatchObject({ entry: { categoryId: 'meals', month: 3 } });
+    expect(confirmation(scan(), fieldsOf(reading()), null, { categoryId: 'personal', businessId: 'studio' })).toMatchObject({ entry: { categoryId: 'personal', businessId: 'studio' } });
+  });
+
+  it('needs a total, and a date or a month to file it under', () => {
+    expect(confirmation(s, fieldsOf(reading({ totalCents: null })), null, { categoryId: 'gas' })).toMatch(/total/);
+    expect(confirmation(scan(), fieldsOf(reading({ date: null })), null, { categoryId: 'gas' })).toMatch(/date/);
+    expect(confirmation(s, fieldsOf(reading({ date: null })), null, { categoryId: 'gas' })).toMatchObject({ entry: { year: 2026, month: 3 } });
+  });
+
+  it('gives a dateless receipt on a year-only entry the month it was uploaded under only in that year', () => {
+    const dateless = fieldsOf(reading({ date: null }));
+    expect(confirmation(s, dateless, entry('tt-1', { year: 2024, month: null }), { categoryId: 'gas' })).toMatchObject({ entry: { year: 2024, month: null } });
+    expect(confirmation(s, dateless, entry('tt-2', { year: 2026, month: null }), { categoryId: 'gas' })).toMatchObject({ entry: { year: 2026, month: 3 } });
+  });
+
+  it('refuses a detail longer than the rules take, before anything is written', () => {
+    const clipped = 'x'.repeat(200);
+    expect(confirmation(s, fieldsOf(reading({ description: clipped })), null, { categoryId: 'gas' })).toMatchObject({ entry: { receipt: { description: clipped } } });
+    expect(confirmation(s, fieldsOf(reading({ description: `${clipped} (for the Smith deck)` })), null, { categoryId: 'gas' })).toMatch(/What was bought can be at most 200/);
+    expect(confirmation(s, fieldsOf(reading({ vendorName: 'v'.repeat(121) })), null, { categoryId: 'gas' })).toMatch(/vendor/);
+    // A purchase drops what it says about an original sale, so that can't stop it.
+    expect(confirmation(s, fieldsOf(reading({ originalReference: 'r'.repeat(121) })), null, { categoryId: 'gas' })).toMatchObject({ entry: { receipt: { originalReference: null } } });
+  });
+});
+
+describe('receiptMoney', () => {
+  it('shows an amount in the receipt’s own currency, never one from away as CAD', () => {
+    expect(receiptMoney(4520, 'CAD')).toBe('$45.20');
+    expect(receiptMoney(4520, null)).toBe('$45.20');
+    expect(receiptMoney(4520, 'USD')).toBe('US$45.20');
+    expect(receiptMoney(123456, 'eur')).toBe('1,234.56 EUR');
+    expect(receiptMoney(-4520, 'GBP')).toBe('-45.20 GBP');
+  });
+});
+
+describe('isStuck', () => {
+  const now = 100 * 60 * 60 * 1000;
+  const minutes = (m: number) => now - m * 60 * 1000;
+
+  it('is a scan nothing is reading: never claimed, or a read or batch cut off', () => {
+    expect(isStuck({ status: 'uploaded', claimedAt: null, batchId: null }, now)).toBe(true);
+    expect(isStuck({ status: 'reading', claimedAt: minutes(2), batchId: null }, now)).toBe(false);
+    expect(isStuck({ status: 'reading', claimedAt: minutes(11), batchId: null }, now)).toBe(true);
+    expect(isStuck({ status: 'queued', claimedAt: minutes(11), batchId: null }, now)).toBe(true);
+    expect(isStuck({ status: 'queued', claimedAt: minutes(11), batchId: 'msgbatch_1' }, now)).toBe(false);
+    expect(isStuck({ status: 'queued', claimedAt: minutes(26 * 60), batchId: 'msgbatch_1' }, now)).toBe(true);
+    expect(isStuck({ status: 'read', claimedAt: minutes(26 * 60), batchId: null }, now)).toBe(false);
+    expect(isStuck({ status: 'failed', claimedAt: null, batchId: null }, now)).toBe(false);
+  });
+
+  it('reads when and in what batch the server claimed it', () => {
+    expect(parseScan('a'.repeat(64), { status: 'queued', claimedAt: 5, batchId: 'msgbatch_1' })).toMatchObject({ claimedAt: 5, batchId: 'msgbatch_1' });
+    expect(parseScan('a'.repeat(64), { status: 'uploaded' })).toMatchObject({ claimedAt: null, batchId: null });
+  });
+});
+
+describe('refunds', () => {
+  // The test receipts' Rona pair: 7 bags of concrete and a form tube on 26 Oct, and 2 bags returned on 3 Nov, naming
+  // the sale by its store and transaction number and its date. (The buyer and cards are made up.)
+  const sale: ScannedReceipt = {
+    ...fieldsOf(reading()),
+    date: '2026-10-26',
+    vendorName: 'RONA+ N.W. London',
+    description: 'Tube form, concrete mix x7',
+    subtotalCents: 6716,
+    taxCents: 873,
+    totalCents: 7589,
+    documentNumber: '0028 82641 25',
+    paymentMethod: 'card',
+    cardType: 'Visa',
+    cardLast4: '1111',
+  };
+  const refund: ScannedReceipt = {
+    ...sale,
+    kind: 'refund',
+    date: '2026-11-03',
+    vendorName: 'RONA Inc.',
+    description: 'Return: concrete mix x2',
+    subtotalCents: -1326,
+    taxCents: -172,
+    totalCents: -1498,
+    documentNumber: null,
+    originalReference: 'Orig Str: 82641 Trx: 28',
+    originalDate: '2026-10-26',
+  };
+  const logged = (id: string, receipt: ScannedReceipt, over: Partial<ReceiptLogEntry> = {}) => ({
+    entry: entry(id, { year: 2026, month: Number(receipt.date!.slice(5, 7)), categoryId: 'materials', cents: receipt.totalCents!, receipt, ...over }),
+    receipt,
+  });
+
+  it('finds its sale by the date and the store and transaction numbers it prints', () => {
+    const options = refundOptions(refund, [logged('sale', sale), logged('other', { ...sale, date: '2026-10-20', documentNumber: '0003 82641 11' })]);
+    expect(options[0]).toMatchObject({ entryId: 'sale', score: 10 + 50 + 80 + 10 });
+    expect(options[0].why.join(', ')).toBe('same vendor, the sale’s date, 2026-10-26, its numbers 28, 82641, the same card …1111');
+    expect(refundLink(options)?.entryId).toBe('sale');
+  });
+
+  it('links on the date alone when the sale’s number wasn’t read', () => {
+    expect(refundLink(refundOptions(refund, [logged('sale', { ...sale, documentNumber: null })]))?.entryId).toBe('sale');
+  });
+
+  it('never a sale from another vendor, after the refund, smaller than it, or itself a refund', () => {
+    expect(refundOptions(refund, [logged('a', { ...sale, vendorName: 'Northway Fuels' })])).toEqual([]);
+    expect(refundOptions(refund, [logged('b', { ...sale, date: '2026-11-05' })])).toEqual([]);
+    expect(refundOptions(refund, [logged('c', { ...sale, totalCents: 1000 })])).toEqual([]);
+    expect(refundOptions(refund, [logged('d', refund)])).toEqual([]);
+    expect(refundOptions(sale, [logged('e', sale)])).toEqual([]);
+  });
+
+  it('leaves it to the person when nothing it prints fits, or two sales fit alike', () => {
+    const vague = { ...refund, originalReference: null, originalDate: null, cardLast4: null };
+    expect(refundLink(refundOptions(vague, [logged('sale', sale)]))).toBeNull();
+    const twins = refundOptions(refund, [logged('x', sale), logged('y', sale)]);
+    expect(twins).toHaveLength(2);
+    expect(refundLink(twins)).toBeNull();
+  });
+
+  it('reads a sale’s receipt from its paired scan before it’s confirmed', () => {
+    const s = scan({ extracted: { ...reading(), ...sale } });
+    const e = entry('sale', { year: 2026, month: 10, cents: 7589 });
+    const pairing = pairScans([e], [s]);
+    expect(salesOf([e], [s], pairing)).toEqual([{ entry: e, receipt: expect.objectContaining({ documentNumber: '0028 82641 25' }) }]);
+  });
+
+  it('signs amounts by the kind, however they were typed', () => {
+    expect(signed({ ...refund, subtotalCents: 1326, totalCents: 1498 })).toMatchObject({ subtotalCents: -1326, taxCents: -172, totalCents: -1498 });
+    expect(signed({ ...sale, totalCents: -7589 }).totalCents).toBe(7589);
+    // A refund's HST 0.00 is 0, not -0, which Firestore would write as a double the rules refuse.
+    expect(Object.is(signed({ ...refund, taxCents: 0, tipCents: -0 }).taxCents, 0)).toBe(true);
+    expect(Object.is(signed({ ...refund, taxCents: 0, tipCents: -0 }).tipCents, 0)).toBe(true);
+  });
+
+  it('confirms a refund as a negative entry under its sale’s category and business, linked to it', () => {
+    const original = entry('sale', { categoryId: 'materials', businessId: 'reno', cents: 7589 });
+    const result = confirmation(scan(), { ...refund, totalCents: 1498 }, null, { categoryId: 'personal' }, original);
+    expect(result).toMatchObject({ entry: { cents: -1498, categoryId: 'materials', businessId: 'reno', refundOf: 'sale', month: 11, receipt: { kind: 'refund', totalCents: -1498 } } });
+    // Unlinked, it's filed as picked.
+    expect(confirmation(scan(), refund, null, { categoryId: 'personal' })).toMatchObject({ entry: { cents: -1498, categoryId: 'personal', refundOf: null } });
+    // A purchase never refunds anything, and keeps no original's details.
+    expect(confirmation(scan(), sale, null, { categoryId: 'personal' }, original)).toMatchObject({ entry: { cents: 7589, refundOf: null, receipt: { originalReference: null } } });
+  });
+
+  it('never confirms a refund onto a logged sale, or a purchase onto a logged refund', () => {
+    const logged = entry('sale', { year: 2026, month: 11, cents: 1498 });
+    expect(confirmation(scan(), refund, logged, { categoryId: 'personal' })).toMatch(/purchase in the log/);
+    expect(confirmation(scan(), { ...sale, date: '2026-11-03' }, entry('back', { year: 2026, month: 11, cents: -7589 }), { categoryId: 'personal' })).toMatch(/refund in the log/);
+    // The receipt already on it can be put right.
+    const confirmed = scan();
+    expect(confirmation(confirmed, refund, { ...logged, scanId: confirmed.id }, { categoryId: 'personal' })).toMatchObject({ entry: { cents: -1498 } });
+  });
+
+  it('logs a receipt in another currency at what it cost in CAD, never its own amount', () => {
+    const usd = { ...sale, currency: 'USD', subtotalCents: 5000, taxCents: 0, totalCents: 5000 };
+    // Onto a receipt logged at the card's C$68.50: that stays.
+    const logged = entry('usd', { year: 2026, month: 10, categoryId: 'materials', cents: 6850 });
+    expect(confirmation(scan(), usd, logged, { categoryId: 'personal' })).toMatchObject({ entry: { cents: 6850, receipt: { currency: 'USD', totalCents: 5000 } } });
+    expect(confirmation(scan(), usd, logged, { categoryId: 'personal' }, null, 6900)).toMatchObject({ entry: { cents: 6900 } });
+    // Added to the log, it needs the CAD amount typed.
+    expect(confirmation(scan(), usd, null, { categoryId: 'personal' })).toMatch(/cost in CAD/);
+    expect(confirmation(scan(), usd, null, { categoryId: 'personal' }, null, 6850)).toMatchObject({ entry: { cents: 6850 } });
+    expect(confirmation(scan(), { ...usd, kind: 'refund' }, null, { categoryId: 'personal' }, null, 6850)).toMatchObject({ entry: { cents: -6850, receipt: { totalCents: -5000 } } });
+  });
+
+  it('pairs a refund with a refund logged as one, never with its sale', () => {
+    const s = scan({ extracted: { ...reading(), ...refund } });
+    expect(pairOption(entry('r', { year: 2026, month: 11, categoryId: 'materials', cents: -1498 }), s)?.score).toBe(130);
+    // A full refund matches its sale's amount: still not a pair.
+    const full = scan({ extracted: { ...reading(), ...refund, totalCents: -7589 } });
+    expect(pairOption(entry('sale', { year: 2026, month: 11, cents: 7589 }), full)).toBeNull();
+  });
+});
+
+describe('cost', () => {
+  const call = (model: string, inputTokens: number, outputTokens: number, costMicros: number) => ({ model, batch: false, inputTokens, outputTokens, costMicros, at: 0 });
+
+  it('estimates from defaults until there’s history, halved in a batch', () => {
+    // Haiku 5.5 at $0.10 / $0.50 per million: 5300 in + 1500 out = 530 + 750 µ$ (as measured on real receipts).
+    expect(estimateMicros(10, 'haiku', 'live', [])).toBe(12800);
+    expect(estimateMicros(10, 'haiku', 'batch', [])).toBe(6400);
+    // Auto adds Sonnet for 15% of receipts: 5300 × 2 + 1500 × 10 = 25600 µ$ each.
+    expect(estimateMicros(10, 'auto', 'live', [])).toBeCloseTo(12800 + 0.15 * 10 * 25600);
+  });
+
+  it('estimates from the tokens earlier scans took', () => {
+    const history = [1, 2, 3].map(() => scan({ calls: [call('claude-haiku-5-5', 1000, 200, 200)] }));
+    expect(estimateMicros(1, 'haiku', 'live', history)).toBe(1000 * 0.1 + 200 * 0.5);
+  });
+
+  it('adds up what scanning has cost', () => {
+    const scans = [scan({ calls: [call('claude-haiku-5-5', 2000, 500, 450)], costMicros: 450 }), scan({ calls: [call('claude-haiku-5-5', 2000, 500, 450), call('claude-sonnet-5-5', 2000, 600, 10000)], costMicros: 10450 }), scan()];
+    const costs = scanCosts(scans);
+    expect(costs).toMatchObject({ totalMicros: 10900, read: 2, perReceiptMicros: 5450 });
+    expect(costs.byModel.find((m) => m.model === 'claude-sonnet-5-5')).toMatchObject({ calls: 1, outputTokens: 600 });
+  });
+
+  it('shows fractions of a cent', () => {
+    expect(formatMicros(580)).toBe('$0.0006');
+    expect(formatMicros(58_000)).toBe('$0.058');
+    expect(formatMicros(1_234_000)).toBe('$1.23');
+  });
+});
+
+describe('parseScan', () => {
+  it('reads a stored scan, and refuses what isn’t one', () => {
+    const id = 'a'.repeat(64);
+    const parsed = parseScan(id, { fileName: 'r.jpg', status: 'read', extracted: reading(), flags: [{ code: 'tax_rate', message: 'x' }, { bad: 1 }], calls: [{ model: 'claude-haiku-5-5', costMicros: 5, inputTokens: 1, outputTokens: 1 }], costMicros: 5, review: 'needs_review', createdAt: 1 });
+    expect(parsed).toMatchObject({ id, status: 'read', flags: [{ code: 'tax_rate' }], costMicros: 5, extracted: { totalCents: 4520, confidence: 'high' } });
+    expect(parseScan('short', { status: 'read' })).toBeNull();
+    expect(parseScan(id, { status: 'lost' })).toBeNull();
+  });
+});
+
+describe('scanScale', () => {
+  it('sizes an upload as the server sizes it for the model', () => {
+    const sizes: [number, number][] = [[4000, 3000], [800, 600], [1600, 1600], [3139, 512], [512, 3139], [1800, 6000], [800, 20000], [20000, 800], [3000, 1360], [0, 0]];
+    for (const [w, h] of sizes) expect(scanScale(w, h)).toBe(serverScanScale(w, h));
+  });
+
+  it('keeps a long strip legible, either way round', () => {
+    expect(scanScale(3139, 512)).toBe(1);
+    expect(scanScale(512, 3139)).toBe(1);
+    expect(Math.round(1800 * scanScale(1800, 6000))).toBe(900);
+    expect(Math.round(4000 * scanScale(4000, 3000))).toBe(1600);
+  });
+});

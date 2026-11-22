@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Linking, Platform, Share, StyleSheet, View } from 'react-native';
 
 import { BankLinkField, linkPayment, ROWS_LOADING, useGroupBank } from '@/components/group-bank';
-import { prepareReceiptFile } from '@/components/receipt';
+import { prepare as prepareReceiptFile } from '@/components/receipt';
 import { ThemedText } from '@/components/themed-text';
 import { Button, ChipGroup, DateField, Divider, InlineError, Sheet, TextField } from '@/components/ui';
 import { useSheetConfirm } from '@/components/confirm';

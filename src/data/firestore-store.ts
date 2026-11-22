@@ -30,6 +30,7 @@ import { webhookUrl } from '@/lib/invoice-sync';
 import { isMirror } from '@/lib/mirrors';
 import { PROJECT_VALIDATORS, normalizeProjectDoc, projectDocData, type ProjectDocs, type ProjectKind } from '@/lib/projects';
 import { isValidEntry, sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
+import { isStuck, overlongField, parseScan } from '@/lib/receipt-scan';
 import { parseReceiptResult, parseSavedReceipt, receiptErrorMessage } from '@/lib/receipts';
 import { assertRowId } from '@/lib/splits';
 import { freePartners, partnerIdsOutside, SIDE_TAKEN } from '@/lib/transfers';
@@ -206,6 +207,7 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       | 'creditNotes'
       | 'webhookSecrets'
       | 'receiptLog'
+      | 'receiptScans'
       | ProjectKind
   ) =>
     collection(db, base, name);
@@ -367,8 +369,34 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
 
   function receiptLogData(e: Omit<ReceiptLogEntry, 'id'>) {
     if (!isValidEntry(e)) throw new Error('That receipt can’t be saved: check the year and the amount.');
-    // Not assigned is left unset, as on entries logged before receipts had a business.
-    return { year: e.year, categoryId: e.categoryId, cents: e.cents, ...(e.businessId ? { businessId: e.businessId } : {}), createdAt: e.createdAt };
+    if (e.receipt && overlongField(e.receipt)) throw new Error('That receipt can’t be saved: one of its details is too long.');
+    // Not assigned is left unset, as on entries logged before receipts had a business; so are a month, a note and
+    // a scan the entry doesn't have.
+    return {
+      year: e.year,
+      categoryId: e.categoryId,
+      cents: e.cents,
+      ...(e.businessId ? { businessId: e.businessId } : {}),
+      ...(e.month ? { month: e.month } : {}),
+      ...(e.note?.trim() ? { note: e.note.trim() } : {}),
+      ...(e.scanId ? { scanId: e.scanId } : {}),
+      ...(e.receipt ? { receipt: e.receipt } : {}),
+      ...(e.refundOf ? { refundOf: e.refundOf } : {}),
+      createdAt: e.createdAt,
+    };
+  }
+
+  /** Calls a scanning function; its errors as messages for people. */
+  async function callScan<T>(name: 'scanReceipts' | 'checkScanBatches', data: unknown): Promise<T> {
+    if (!app) throw new Error('Scanning receipts needs a signed-in account.');
+    try {
+      const { getFunctions, httpsCallable } = await loadFunctions();
+      // Longer than the function's own limit, so the app doesn't give up on a read that's still going.
+      const { data: result } = await httpsCallable(getFunctions(app, FUNCTIONS_REGION), name, { timeout: name === 'scanReceipts' ? 310_000 : 550_000 })(data);
+      return result as T;
+    } catch (e) {
+      throw new Error(receiptErrorMessage(e));
+    }
   }
 
   return {
@@ -753,8 +781,17 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       const current = currentLog().find((e) => e.id === id);
       if (!current) return;
       const data = receiptLogData({ ...current, ...patch });
-      // updateDoc: an entry deleted meanwhile (in another tab) stays deleted.
-      const fields = { year: data.year, categoryId: data.categoryId, cents: data.cents, businessId: data.businessId ?? deleteField() };
+      // updateDoc: an entry deleted meanwhile (in another tab) stays deleted. A month, note, scan, receipt or refund
+      // link only when the patch changes it: written back from this tab's copy, a stale one would wipe a receipt
+      // confirmed on another device.
+      const optional = ['month', 'note', 'scanId', 'receipt', 'refundOf'] as const;
+      const fields = {
+        year: data.year,
+        categoryId: data.categoryId,
+        cents: data.cents,
+        businessId: data.businessId ?? deleteField(),
+        ...Object.fromEntries(optional.filter((key) => key in patch).map((key) => [key, data[key] ?? deleteField()])),
+      };
       trackLog(id, { id, ...data }, updateDoc(doc(col('receiptLog'), id), fields), 'save the receipt');
     },
     async deleteReceiptLogEntry(id) {
@@ -780,6 +817,135 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
         void write.catch(() => undefined).finally(publishLog);
       }
       publishLog();
+    },
+
+    watchReceiptScans(cb, onError) {
+      if (!app) {
+        cb([]);
+        return () => undefined;
+      }
+      return onSnapshot(
+        col('receiptScans'),
+        (s) => cb(s.docs.flatMap((d) => parseScan(d.id, d.data()) ?? []).sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? -1 : 1))),
+        (e) => {
+          console.error('Watching scanned receipts failed', e);
+          onError?.('Couldn’t load your scanned receipts. Check your connection and reload.');
+        }
+      );
+    },
+    async uploadScan(file, hint, onProgress) {
+      if (!app) throw new Error('Scanning receipts needs a signed-in account.');
+      if (!/^[0-9a-f]{64}$/.test(file.sha256)) throw new Error('That file couldn’t be read.');
+      const scanDoc = doc(col('receiptScans'), file.sha256);
+      // From the server when it can be: a scan deleted on another device shouldn't count as already uploaded.
+      const onServer = () => getDocsFromServer(query(col('receiptScans'), where(documentId(), '==', file.sha256))).catch(() => null);
+      const existing = await onServer();
+      const found = existing ? existing.docs[0] : await getDoc(scanDoc);
+      if (found?.exists()) {
+        // Uploaded before but never read (or its read was cut off): its file is there, so picking it again reads it.
+        const scan = parseScan(found.id, found.data());
+        if (!scan || !isStuck(scan, Date.now())) return 'duplicate';
+        onProgress?.(1);
+        return 'uploaded';
+      }
+      const path = `users/${uid}/receiptScans/${file.sha256}`;
+      try {
+        const { deleteObject, getStorage, ref, uploadBytesResumable } = await loadStorage();
+        const fileRef = ref(getStorage(app), path);
+        await new Promise<void>((resolve, reject) => {
+          const task = uploadBytesResumable(fileRef, file.blob, { contentType: file.contentType });
+          task.on('state_changed', (snap) => onProgress?.(snap.totalBytes ? snap.bytesTransferred / snap.totalBytes : 0), reject, () => resolve());
+        });
+        // Awaited: the function reads it from the server. A file no document names is deleted here if it can be. One
+        // whose document is there after all was the same file uploaded at once (picked twice): that upload wrote first,
+        // its document names this file, so it stays and this one is a duplicate.
+        return await setDoc(scanDoc, {
+          fileName: file.name.slice(0, 200) || 'receipt',
+          path,
+          contentType: file.contentType,
+          bytes: file.blob.size,
+          status: 'uploaded',
+          review: 'needs_review',
+          createdAt: Date.now(),
+          ...(hint ? { hint } : {}),
+        }).then(
+          () => 'uploaded' as const,
+          async (e: unknown) => {
+            const now = await onServer();
+            if (now?.docs.length) return 'duplicate' as const;
+            if (now) await deleteObject(fileRef).catch(() => undefined);
+            throw e;
+          }
+        );
+      } catch (e) {
+        throw new Error(receiptErrorMessage(e));
+      }
+    },
+    async scanReceipts(scanIds, model, mode) {
+      if (mode === 'batch') {
+        await callScan('scanReceipts', { scanIds, model, mode });
+        return { costMicros: 0 };
+      }
+      let costMicros = 0;
+      for (const id of scanIds) {
+        const result = await callScan<{ results?: { costMicros?: number }[] }>('scanReceipts', { scanIds: [id], model, mode });
+        costMicros += result.results?.reduce((s, r) => s + (r.costMicros ?? 0), 0) ?? 0;
+      }
+      return { costMicros };
+    },
+    async checkScanBatches() {
+      await callScan('checkScanBatches', {});
+    },
+    async confirmScan(scanId, entryId, entry) {
+      const current = entryId ? currentLog().find((e) => e.id === entryId) : null;
+      if (entryId && !current) throw new Error('That receipt isn’t in the log any more.');
+      const id = entryId ?? doc(col('receiptLog')).id;
+      const createdAt = current?.createdAt ?? Math.max(Date.now(), lastCreatedAt + 1);
+      if (!current) lastCreatedAt = createdAt;
+      const data = receiptLogData({ ...(current ?? {}), ...entry, scanId, createdAt });
+      const batch = writeBatch(db);
+      batch.set(doc(col('receiptLog'), id), data);
+      batch.update(doc(col('receiptScans'), scanId), { review: 'confirmed', entryId: id });
+      // A scan confirmed onto this entry before goes back to the review queue; this scan comes off an entry it was on.
+      if (current?.scanId && current.scanId !== scanId) batch.update(doc(col('receiptScans'), current.scanId), { review: 'needs_review', entryId: null });
+      const earlier = currentLog().find((e) => e.scanId === scanId && e.id !== id);
+      if (earlier) batch.update(doc(col('receiptLog'), earlier.id), { scanId: deleteField(), receipt: deleteField() });
+      trackLog(id, { id, ...data }, batch.commit(), 'confirm the receipt');
+      return id;
+    },
+    async unconfirmScan(scanId) {
+      const entry = currentLog().find((e) => e.scanId === scanId);
+      const batch = writeBatch(db);
+      batch.update(doc(col('receiptScans'), scanId), { review: 'needs_review', entryId: null });
+      if (entry) {
+        batch.update(doc(col('receiptLog'), entry.id), { scanId: deleteField(), receipt: deleteField() });
+        const kept: ReceiptLogEntry = { ...entry, scanId: null, receipt: null };
+        trackLog(entry.id, kept, batch.commit(), 'take the scan off the receipt');
+      } else inBackground(batch.commit(), 'take the scan off the receipt');
+    },
+    async refileScan(scanId, hint) {
+      inBackground(updateDoc(doc(col('receiptScans'), scanId), { hint: hint ?? null }), 'refile the scan');
+    },
+    async turnScan(scanId, rotation) {
+      inBackground(updateDoc(doc(col('receiptScans'), scanId), { rotation }), 'turn the receipt');
+    },
+    async deleteScan(scanId) {
+      if (!app) return;
+      const entry = currentLog().find((e) => e.scanId === scanId);
+      // The entry keeps what was confirmed from it.
+      if (entry) trackLog(entry.id, { ...entry, scanId: null }, updateDoc(doc(col('receiptLog'), entry.id), { scanId: deleteField() }), 'save the receipt');
+      const { deleteObject, getStorage, ref } = await loadStorage();
+      await deleteObject(ref(getStorage(app), `users/${uid}/receiptScans/${scanId}`)).catch(() => undefined);
+      inBackground(deleteDoc(doc(col('receiptScans'), scanId)), 'delete the scan');
+    },
+    async scanUrl(scanId) {
+      if (!app) return null;
+      try {
+        const { getDownloadURL, getStorage, ref } = await loadStorage();
+        return await getDownloadURL(ref(getStorage(app), `users/${uid}/receiptScans/${scanId}`));
+      } catch {
+        return null;
+      }
     },
 
     watchProjectDocs<K extends ProjectKind>(kind: K, cb: (rows: ProjectDocs[K][]) => void, onError?: (message: string) => void) {

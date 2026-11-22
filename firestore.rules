@@ -374,12 +374,75 @@ service cloud.firestore {
     // business it's for (unset: not assigned yet).
     function isValidReceiptLogEntry(d) {
       return d.keys().hasAll(['year', 'categoryId', 'cents', 'createdAt'])
-        && d.keys().hasOnly(['year', 'categoryId', 'cents', 'createdAt', 'businessId'])
+        && d.keys().hasOnly(['year', 'categoryId', 'cents', 'createdAt', 'businessId', 'month', 'note', 'scanId', 'receipt', 'refundOf'])
         && isIdOrNull(d.get('businessId', null))
         && d.year is int && d.year >= 1900 && d.year <= 2100
         && d.categoryId is string && d.categoryId.matches('^[a-z0-9-]{1,40}$')
-        && d.cents is int && d.cents > 0 && d.cents < 100000000
-        && d.createdAt is int;
+        // Negative for a refund, which may name the logged sale it refunds.
+        && d.cents is int && d.cents != 0 && d.cents > -100000000 && d.cents < 100000000
+        && isIdOrNull(d.get('refundOf', null)) && (d.get('refundOf', null) == null || d.cents < 0)
+        && d.createdAt is int
+        && (d.get('month', null) == null || (d.month is int && d.month >= 1 && d.month <= 12))
+        && isTextOrNull(d.get('note', null), 200)
+        && (d.get('scanId', null) == null || isScanId(d.scanId))
+        && (d.get('receipt', null) == null || isValidScannedReceipt(d.receipt));
+    }
+
+    function isTextOrNull(v, max) {
+      return v == null || (v is string && v.size() <= max);
+    }
+
+    function isCentsOrNull(v) {
+      return v == null || (v is int && v > -100000000000 && v < 100000000000);
+    }
+
+    // A scan is named by the SHA-256 of the file as picked (receipt-scan.ts), so the same file is one scan.
+    function isScanId(v) {
+      return v is string && v.matches('^[0-9a-f]{64}$');
+    }
+
+    // What the user confirmed from a scan, kept on their receipt log entry (receipt-scan.ts ScannedReceipt).
+    function isValidScannedReceipt(r) {
+      return r is map
+        && r.keys().hasOnly(['date', 'vendorName', 'vendorAddress', 'description', 'subtotalCents', 'taxCents', 'otherTaxCents',
+          'tipCents', 'totalCents', 'gstNumber', 'recipientName', 'paymentMethod', 'cardType', 'cardLast4', 'currency',
+          'kind', 'documentNumber', 'originalReference', 'originalDate'])
+        && (r.get('date', null) == null || isDate(r.date))
+        && (r.get('kind', null) == null || r.kind in ['purchase', 'refund'])
+        && isTextOrNull(r.get('documentNumber', null), 80) && isTextOrNull(r.get('originalReference', null), 120)
+        && (r.get('originalDate', null) == null || isDate(r.originalDate))
+        && isTextOrNull(r.get('vendorName', null), 120) && isTextOrNull(r.get('vendorAddress', null), 200)
+        && isTextOrNull(r.get('description', null), 200) && isTextOrNull(r.get('gstNumber', null), 40)
+        && isTextOrNull(r.get('recipientName', null), 120) && isTextOrNull(r.get('cardType', null), 30)
+        && isTextOrNull(r.get('cardLast4', null), 4) && isTextOrNull(r.get('currency', null), 3)
+        && (r.get('paymentMethod', null) == null || r.paymentMethod in ['card', 'debit', 'cash', 'e_transfer', 'cheque', 'other'])
+        && isCentsOrNull(r.get('subtotalCents', null)) && isCentsOrNull(r.get('taxCents', null))
+        && isCentsOrNull(r.get('otherTaxCents', null)) && isCentsOrNull(r.get('tipCents', null))
+        && isCentsOrNull(r.get('totalCents', null));
+    }
+
+    // The month and category a batch of scans was filed under (picked at upload, or the backlog's folders).
+    function isValidScanHint(h) {
+      return h == null || (h is map
+        && h.keys().hasAll(['year']) && h.keys().hasOnly(['year', 'month', 'categoryId'])
+        && h.year is int && h.year >= 1900 && h.year <= 2100
+        && (h.get('month', null) == null || (h.month is int && h.month >= 1 && h.month <= 12))
+        && (h.get('categoryId', null) == null || (h.categoryId is string && h.categoryId.matches('^[a-z0-9-]{1,40}$'))));
+    }
+
+    // A scan as the app creates it: uploaded, waiting to be read. Everything a reading writes is the scanReceipts
+    // function's, with admin rights.
+    function isValidNewScan(d, uid, scanId) {
+      return isScanId(scanId)
+        && d.keys().hasAll(['fileName', 'path', 'contentType', 'bytes', 'status', 'review', 'createdAt'])
+        && d.keys().hasOnly(['fileName', 'path', 'contentType', 'bytes', 'status', 'review', 'createdAt', 'hint'])
+        && d.fileName is string && d.fileName.size() >= 1 && d.fileName.size() <= 200
+        && d.path == 'users/' + uid + '/receiptScans/' + scanId
+        && d.contentType in ['image/jpeg', 'image/png', 'image/webp', 'application/pdf']
+        && d.bytes is int && d.bytes > 0 && d.bytes < 10 * 1024 * 1024
+        && d.status == 'uploaded' && d.review == 'needs_review'
+        && d.createdAt is int
+        && isValidScanHint(d.get('hint', null));
     }
 
     // The account fields an import changed, as they were or as it wrote them (null: unset).
@@ -550,6 +613,27 @@ service cloud.firestore {
       match /receiptLog/{entryId} {
         allow read, delete: if isOwner(uid);
         allow create, update: if isOwner(uid) && isValidReceiptLogEntry(request.resource.data);
+      }
+
+      // Scanned receipts (docs/receipt-scanning.md): the app creates one per file uploaded, and confirms or unpairs it
+      // (review, entryId), changes what it was filed under (hint) or turns it upright (rotation); a reading's fields are
+      // the functions' only.
+      // Creating one needs the user's receiptReaders document, as uploading its file does.
+      match /receiptScans/{scanId} {
+        allow read, delete: if isOwner(uid);
+        allow create: if isOwner(uid) && isValidNewScan(request.resource.data, uid, scanId)
+          && exists(/databases/$(database)/documents/receiptReaders/$(uid));
+        allow update: if isOwner(uid)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['review', 'entryId', 'hint', 'rotation'])
+          && request.resource.data.review in ['needs_review', 'confirmed']
+          && request.resource.data.get('rotation', 0) in [0, 90, 180, 270]
+          && isIdOrNull(request.resource.data.get('entryId', null))
+          && isValidScanHint(request.resource.data.get('hint', null));
+      }
+
+      // The Message Batches the user's scans are waiting on: written by the functions, read to show them.
+      match /scanBatches/{batchId} {
+        allow read: if isOwner(uid);
       }
 
       // Projects, their time and typed-in costs: the user's own, like the receipt log, whichever business they're for.

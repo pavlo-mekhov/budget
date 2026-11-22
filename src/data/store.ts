@@ -1,6 +1,7 @@
 import type { ReceiptTaxes } from '@/lib/hst';
 import type { ProjectDocs, ProjectKind, ProjectWrite } from '@/lib/projects';
 import type { NewReceiptLogEntry, ReceiptLogEntry } from '@/lib/receipt-log';
+import type { ConfirmedEntry, ReceiptScan, ScanHint, ScanMode, ScanModelChoice } from '@/lib/receipt-scan';
 import type { ReceiptResult, SavedReceipt } from '@/lib/receipts';
 import type { Account, BusinessDoc, Category, CreditNote, DateRange, ImportBatch, Invite, Invoice, InvoicePayment, NewImportBatch, NewTransaction, Profile, Role, Rule, RuleSide, Transaction } from '@/lib/types';
 
@@ -163,6 +164,40 @@ export interface FinanceStore {
    * Like the other writes, resolves once applied locally and syncs in the background.
    */
   putReceiptLogEntries(entries: ReceiptLogEntry[]): Promise<void>;
+
+  /**
+   * Scanned receipts (receipt-scan.ts), newest first: what each was read as, its flags and what it cost. Needs a
+   * signed-in account; empty in the demo. onError runs if watching fails.
+   */
+  watchReceiptScans(cb: (scans: ReceiptScan[]) => void, onError?: (message: string) => void): Unsubscribe;
+  /**
+   * Uploads a scan (a JPEG/PNG/WebP image or a PDF, already shrunk) named by `sha256`, the hash of the file as picked,
+   * and files it under `hint`. 'duplicate' when that file was uploaded before: nothing is uploaded again. A file
+   * uploaded before but never read (isStuck) is 'uploaded' without uploading it again, so it gets read this time.
+   */
+  uploadScan(file: { blob: Blob; contentType: string; name: string; sha256: string }, hint: ScanHint | null, onProgress?: (fraction: number) => void): Promise<'uploaded' | 'duplicate'>;
+  /**
+   * Has the server read scans: 'live' one at a time, now (resolves once it's read); 'batch' all at once at half price
+   * (resolves once sent; the readings land within the hour, usually minutes).
+   */
+  scanReceipts(scanIds: string[], model: ScanModelChoice, mode: ScanMode): Promise<{ costMicros: number }>;
+  /** Saves the readings of any batches that have ended (the server also does this every 10 minutes). */
+  checkScanBatches(): Promise<void>;
+  /**
+   * Confirms a scan onto a receipt log entry (`entryId`), or onto a new one (null), with the receipt's fields as the
+   * person left them. Returns the entry's ID. Reading the scan again later never changes the entry.
+   */
+  confirmScan(scanId: string, entryId: string | null, entry: ConfirmedEntry): Promise<string>;
+  /** Takes a confirmed scan off its entry: the entry keeps its total and month, and loses the receipt's details. */
+  unconfirmScan(scanId: string): Promise<void>;
+  /** Changes the month and category a scan was filed under. */
+  refileScan(scanId: string, hint: ScanHint | null): Promise<void>;
+  /** Sets how far a scan's file turns to be upright (degrees clockwise): how it's shown, and sent when read again. */
+  turnScan(scanId: string, rotation: 0 | 90 | 180 | 270): Promise<void>;
+  /** Deletes a scan and its file (an entry it was confirmed onto keeps what was confirmed). */
+  deleteScan(scanId: string): Promise<void>;
+  /** A link to view a scan's file, or null where there is none. */
+  scanUrl(scanId: string): Promise<string | null>;
 
   /**
    * One of the projects' collections (projects.ts): the projects, their time entries or their typed-in costs, in no

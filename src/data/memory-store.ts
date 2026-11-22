@@ -4,6 +4,7 @@ import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
 import { PROJECT_VALIDATORS, normalizeProjectDoc, type ProjectDocs, type ProjectKind } from '@/lib/projects';
 import { sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
+import type { ReceiptScan } from '@/lib/receipt-scan';
 import { accountRestore, goesWithImport, importRecord, sidesTakenOver, statementRowsToClear } from '@/lib/imports';
 import { isMirror } from '@/lib/mirrors';
 import { assertRowId } from '@/lib/splits';
@@ -39,6 +40,8 @@ interface State {
   /** The businesses (businesses/{id}), by ID. */
   businesses: Record<string, BusinessDoc>;
   receiptLog?: ReceiptLogEntry[];
+  /** The demo's scanned receipts, as if read already (demo-data.ts). */
+  receiptScans?: ReceiptScan[];
   /** The projects, their time and their typed-in costs (projects.ts). */
   projectDocs?: { [K in ProjectKind]?: ProjectDocs[K][] };
 }
@@ -53,13 +56,14 @@ export interface SeedBusiness {
 }
 
 /** What a new demo user starts with: their own space's data, the receipt log, and any businesses. */
-export type Seed = Omit<SpaceState, 'imports'> & { receiptLog?: ReceiptLogEntry[]; businesses?: SeedBusiness[]; projectDocs?: State['projectDocs'] };
+export type Seed = Omit<SpaceState, 'imports'> & { receiptLog?: ReceiptLogEntry[]; receiptScans?: ReceiptScan[]; businesses?: SeedBusiness[]; projectDocs?: State['projectDocs'] };
 
 /** v2: spaces. Demo data saved before shared businesses is left behind, and the demo starts afresh. */
 const STORAGE_KEY = 'budget-demo-v2';
 
 /** A collection with nothing in it yet: one array, so a watch of it answers the same rows each time. */
 const NO_DOCS: never[] = [];
+const NO_SCANS: ReceiptScan[] = [];
 
 /** The demo's pretend accountant, a member of its business: there's no one to sign in as them. */
 const DEMO_ACCOUNTANT = 'demo-accountant';
@@ -398,7 +402,7 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo', groups: GroupSt
 
     async ensureSetup(displayName) {
       if (state.profile) return;
-      const { receiptLog, businesses = [], projectDocs, ...own } = seed();
+      const { receiptLog, receiptScans, businesses = [], projectDocs, ...own } = seed();
       const now = Date.now();
       const spaces: Record<SpaceKey, SpaceState> = { [PERSONAL]: { ...own, imports: [], categories: own.categories.length ? own.categories : defaultCategories() } };
       const docs: Record<string, BusinessDoc> = {};
@@ -415,6 +419,7 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo', groups: GroupSt
         spaces,
         businesses: withCovers(docs),
         receiptLog,
+        receiptScans,
         projectDocs,
       });
     },
@@ -435,11 +440,8 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo', groups: GroupSt
       return id;
     },
     async updateReceiptLogEntry(id, patch) {
-      // A business taken off (null) is left unset, as Firestore's store does.
-      const merge = (e: ReceiptLogEntry) => {
-        const { businessId, ...rest } = { ...e, ...patch };
-        return businessId ? { ...rest, businessId } : rest;
-      };
+      // A field taken off (null) is left unset, as Firestore's store does.
+      const merge = (e: ReceiptLogEntry) => Object.fromEntries(Object.entries({ ...e, ...patch }).filter(([, v]) => v != null)) as unknown as ReceiptLogEntry;
       commit({ ...state, receiptLog: (state.receiptLog ?? []).map((e) => (e.id === id ? merge(e) : e)) });
     },
     async deleteReceiptLogEntry(id) {
@@ -449,6 +451,56 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo', groups: GroupSt
       const byId = new Map((state.receiptLog ?? []).map((e) => [e.id, e]));
       for (const e of entries) byId.set(e.id, e);
       commit({ ...state, receiptLog: [...byId.values()] });
+    },
+
+    // Scanning reads on the server, so the demo can't upload or read; its sample scans can be confirmed.
+    watchReceiptScans: (cb) => watch(() => state.receiptScans ?? NO_SCANS, cb),
+    async uploadScan() {
+      throw new Error('Scanning receipts needs a signed-in account.');
+    },
+    async scanReceipts() {
+      throw new Error('Scanning receipts needs a signed-in account.');
+    },
+    async checkScanBatches() {},
+    async confirmScan(scanId, entryId, entry) {
+      const log = state.receiptLog ?? [];
+      const current = entryId ? log.find((e) => e.id === entryId) : undefined;
+      if (entryId && !current) throw new Error('That receipt isn’t in the log any more.');
+      const id = entryId ?? randomId();
+      if (!current) lastCreatedAt = Math.max(Date.now(), lastCreatedAt + 1);
+      const next = { ...(current ?? { createdAt: lastCreatedAt }), ...entry, id, scanId } as ReceiptLogEntry;
+      const others = log.filter((e) => e.id !== id).map((e) => (e.scanId === scanId ? { ...e, scanId: null, receipt: null } : e));
+      commit({
+        ...state,
+        receiptLog: [...others, next],
+        receiptScans: (state.receiptScans ?? []).map((s) =>
+          s.id === scanId ? { ...s, review: 'confirmed', entryId: id } : s.id === current?.scanId ? { ...s, review: 'needs_review', entryId: null } : s
+        ),
+      });
+      return id;
+    },
+    async unconfirmScan(scanId) {
+      commit({
+        ...state,
+        receiptLog: (state.receiptLog ?? []).map((e) => (e.scanId === scanId ? { ...e, scanId: null, receipt: null } : e)),
+        receiptScans: (state.receiptScans ?? []).map((s) => (s.id === scanId ? { ...s, review: 'needs_review', entryId: null } : s)),
+      });
+    },
+    async refileScan(scanId, hint) {
+      commit({ ...state, receiptScans: (state.receiptScans ?? []).map((s) => (s.id === scanId ? { ...s, hint } : s)) });
+    },
+    async turnScan(scanId, rotation) {
+      commit({ ...state, receiptScans: (state.receiptScans ?? []).map((s) => (s.id === scanId ? { ...s, rotation } : s)) });
+    },
+    async deleteScan(scanId) {
+      commit({
+        ...state,
+        receiptLog: (state.receiptLog ?? []).map((e) => (e.scanId === scanId ? { ...e, scanId: null } : e)),
+        receiptScans: (state.receiptScans ?? []).filter((s) => s.id !== scanId),
+      });
+    },
+    async scanUrl() {
+      return null;
     },
 
     watchProjectDocs: (kind, cb) => watch(() => (state.projectDocs?.[kind] ?? NO_DOCS) as never, cb),

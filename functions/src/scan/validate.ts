@@ -1,0 +1,315 @@
+import type { Extraction } from './schema';
+
+/**
+ * The checks every scan's reading goes through on the server before it's stored (docs/receipt-scanning.md). Each
+ * finds something for a person to look at; none rejects a receipt. A scan with any flag waits in the review queue
+ * with the reasons shown. Pure, so they're tested on fixed readings (scan/__tests__).
+ *
+ * Checks that need a logged receipt (its total, its month) run in the app once a scan is paired with one
+ * (src/lib/receipt-scan.ts): a batch of scans is read before anything knows which logged receipt each is.
+ */
+
+export type FlagCode =
+  | 'low_confidence'
+  | 'missing_total'
+  | 'missing_date'
+  | 'math'
+  | 'tax_rate'
+  | 'date_outside_month'
+  | 'possible_duplicate'
+  | 'no_gst_number'
+  | 'gst_number_format'
+  | 'gst_number_check'
+  | 'date_ambiguous'
+  | 'refund_dates'
+  | 'large_purchase_details'
+  | 'foreign_currency';
+
+export interface Flag {
+  code: FlagCode;
+  message: string;
+  /** possible_duplicate: the other scan. */
+  scanId?: string;
+  /** date_ambiguous: the other way the date can be read, YYYY-MM-DD. */
+  date?: string;
+}
+
+/** How far apart sums may be and still agree: a rounding cent either way, as the spec allows. */
+export const MATH_TOLERANCE_CENTS = 2;
+
+/** Ontario's HST, and GST alone (a GST-only supply, or a province with PST on top). */
+export const HST_RATE = 0.13;
+export const GST_RATE = 0.05;
+
+/** CRA's tiers for an input tax credit's paperwork (SOR/91-45 s. 3): from $100, the vendor's GST/HST number; from $500, also the buyer's name, terms and a description. */
+export const GST_NUMBER_FROM_CENTS = 100_00;
+export const BUYER_DETAILS_FROM_CENTS = 500_00;
+
+const dollars = (c: number) => `${c < 0 ? '-' : ''}$${(Math.abs(c) / 100).toFixed(2)}`;
+
+/** subtotal + GST/HST + other tax + tip ≈ total. Unchecked when there's no subtotal (a total-only receipt). */
+export function checkMath(e: Pick<Extraction, 'subtotalCents' | 'taxCents' | 'otherTaxCents' | 'tipCents' | 'totalCents'>): Flag[] {
+  if (e.totalCents == null) return [{ code: 'missing_total', message: 'No total was read. Type it in from the receipt.' }];
+  if (e.subtotalCents == null) return [];
+  const parts = e.subtotalCents + (e.taxCents ?? 0) + (e.otherTaxCents ?? 0) + (e.tipCents ?? 0);
+  if (Math.abs(parts - e.totalCents) <= MATH_TOLERANCE_CENTS) return [];
+  const pieces = [`subtotal ${dollars(e.subtotalCents)}`];
+  if (e.taxCents) pieces.push(`GST/HST ${dollars(e.taxCents)}`);
+  if (e.otherTaxCents) pieces.push(`other tax ${dollars(e.otherTaxCents)}`);
+  if (e.tipCents) pieces.push(`tip ${dollars(e.tipCents)}`);
+  return [{ code: 'math', message: `${pieces.join(' + ')} = ${dollars(parts)}, but the total read is ${dollars(e.totalCents)}.` }];
+}
+
+/**
+ * GST/HST should be 13% (HST), 5% (GST only) or nothing (exempt, zero-rated, or not registered) of the subtotal.
+ * Anything else is flagged, not rejected: a receipt mixing taxable and exempt items lands in between. With no
+ * subtotal printed (a gas station's "HST included"), it's the total less the taxes and tip. A refund's are negative.
+ */
+export function checkTaxRate(e: Pick<Extraction, 'subtotalCents' | 'taxCents'> & Partial<Pick<Extraction, 'otherTaxCents' | 'tipCents' | 'totalCents'>>): Flag[] {
+  if (e.taxCents == null || e.taxCents === 0) return [];
+  const printed = e.subtotalCents ?? (e.totalCents == null ? null : e.totalCents - e.taxCents - (e.otherTaxCents ?? 0) - (e.tipCents ?? 0));
+  if (printed == null) return [];
+  const subtotal = Math.abs(printed);
+  const tax = Math.abs(e.taxCents);
+  if (subtotal === 0) return [];
+  // Tax is rounded per line on some receipts, so allow a little more than a cent on big ones.
+  const tolerance = Math.max(MATH_TOLERANCE_CENTS, Math.round(subtotal * 0.002));
+  if ([HST_RATE, GST_RATE].some((rate) => Math.abs(tax - Math.round(subtotal * rate)) <= tolerance)) return [];
+  const rate = ((tax / subtotal) * 100).toFixed(1);
+  return [{ code: 'tax_rate', message: `GST/HST is ${rate}% of the subtotal, not 13% or 5%. Some items may be exempt or zero-rated: check before claiming it.` }];
+}
+
+/** The receipt's date should be in the month it was filed under (its folder, or the month picked at upload). */
+export function checkMonth(date: string | null, month: { year: number; month: number } | null): Flag[] {
+  if (!month) return [];
+  if (!date) return [{ code: 'missing_date', message: 'No date was read. Type it in from the receipt.' }];
+  const filed = `${month.year}-${String(month.month).padStart(2, '0')}`;
+  if (date.slice(0, 7) === filed) return [];
+  return [{ code: 'date_outside_month', message: `The receipt is dated ${date}, but it was filed under ${filed}.` }];
+}
+
+/**
+ * Whether 9 digits pass a business number's check digit (the Luhn algorithm, as CRA's numbers are made): one digit
+ * read wrong always fails it, so a number that fails was misread (or misprinted).
+ */
+export function businessNumberChecks(digits: string): boolean {
+  if (!/^\d{9}$/.test(digits)) return false;
+  let sum = 0;
+  for (let i = 0; i < 9; i++) {
+    let d = Number(digits[8 - i]);
+    if (i % 2 === 1) d = d * 2 > 9 ? d * 2 - 9 : d * 2;
+    sum += d;
+  }
+  return sum % 10 === 0;
+}
+
+/**
+ * What CRA asks to see before it allows the GST/HST paid as an input tax credit, by the receipt's total. The number
+ * may be the full one (123456789 RT0001) or the business number alone; either is checked against its check digit.
+ */
+export function checkCraDocuments(e: Pick<Extraction, 'kind' | 'totalCents' | 'taxCents' | 'gstNumber' | 'recipientName' | 'currency'>): Flag[] {
+  const flags: Flag[] = [];
+  if (e.gstNumber) {
+    if (!/^\d{9}( RT\d{4})?$/.test(e.gstNumber)) {
+      flags.push({ code: 'gst_number_format', message: `“${e.gstNumber}” doesn’t look like a GST/HST number (9 digits, then RT and 4 digits). Check it on the receipt.` });
+    } else if (!businessNumberChecks(e.gstNumber.slice(0, 9))) {
+      flags.push({ code: 'gst_number_check', message: `GST/HST number ${e.gstNumber} fails its check digit: a digit was probably misread. Check it on the receipt.` });
+    }
+  }
+  // Only a claim needs them: a refund, a receipt with no GST/HST on it, or one in another currency has none to claim.
+  if (e.kind === 'refund' || e.currency !== 'CAD' || !e.taxCents || e.taxCents <= 0 || e.totalCents == null) return flags;
+  if (e.totalCents >= GST_NUMBER_FROM_CENTS && !e.gstNumber) {
+    flags.push({ code: 'no_gst_number', message: 'No GST/HST number was read. CRA needs the vendor’s number to allow the HST on a purchase of $100 or more as a credit.' });
+  }
+  if (e.totalCents >= BUYER_DETAILS_FROM_CENTS && !e.recipientName) {
+    flags.push({ code: 'large_purchase_details', message: 'For $500 or more, CRA also needs your name or business name on the receipt, the payment terms and a description of what was bought.' });
+  }
+  return flags;
+}
+
+export interface OtherScan {
+  id: string;
+  vendorName: string | null;
+  date: string | null;
+  totalCents: number | null;
+}
+
+/** A vendor's name for comparing: lowercase letters and digits only, without store numbers and legal suffixes. */
+export function vendorKey(name: string | null): string {
+  return (name ?? '')
+    .toLowerCase()
+    .replace(/#\s*\d+/g, ' ')
+    .replace(/\b(inc|ltd|llc|corp|co|the|store)\b\.?/g, ' ')
+    .replace(/[^a-z0-9]+/g, '');
+}
+
+/** Same vendor when one name holds the other once cleaned up ("HOME DEPOT #7012" and "The Home Depot"). */
+export function sameVendor(a: string | null, b: string | null): boolean {
+  const x = vendorKey(a);
+  const y = vendorKey(b);
+  if (!x || !y) return false;
+  return x === y || (Math.min(x.length, y.length) >= 4 && (x.includes(y) || y.includes(x)));
+}
+
+/** Another scan (not this file: an exact copy is skipped before reading) with the same vendor, date and total. */
+export function checkDuplicates(e: Pick<Extraction, 'vendorName' | 'date' | 'totalCents'>, others: OtherScan[], selfId: string): Flag[] {
+  if (!e.date || e.totalCents == null) return [];
+  return others
+    .filter((o) => o.id !== selfId && o.date === e.date && o.totalCents === e.totalCents && sameVendor(o.vendorName, e.vendorName))
+    .slice(0, 3)
+    .map((o) => ({ code: 'possible_duplicate' as const, scanId: o.id, message: `Looks like a receipt already scanned: same vendor, date and total (${dollars(e.totalCents!)}).` }));
+}
+
+type YearMonth = { year: number; month: number };
+
+const realDay = (y: number, m: number, d: number) => {
+  const iso = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+  const t = new Date(`${iso}T00:00:00Z`);
+  return !Number.isNaN(t.getTime()) && t.toISOString().slice(0, 10) === iso ? iso : null;
+};
+
+/** The ways a printed date like "06/11/26" can be read: day first and month first (the same day when they agree). */
+export function readingsOf(dateText: string | null): { dmy: string | null; mdy: string | null } | null {
+  const m = /^\s*(\d{1,2})[/.-](\d{1,2})[/.-](\d{2}|\d{4})(?!\d)/.exec(dateText ?? '');
+  if (!m) return null;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  const year = m[3].length === 2 ? 2000 + Number(m[3]) : Number(m[3]);
+  return { dmy: realDay(year, b, a), mdy: realDay(year, a, b) };
+}
+
+/** A printed date read year first, as Moneris and other card terminals print it ("26/11/10" is 10 November 2026). */
+export function yearFirstOf(dateText: string | null): string | null {
+  const m = /^\s*(\d{2}|\d{4})[/.-](\d{1,2})[/.-](\d{1,2})(?!\d)/.exec(dateText ?? '');
+  if (!m) return null;
+  return realDay(m[1].length === 2 ? 2000 + Number(m[1]) : Number(m[1]), Number(m[2]), Number(m[3]));
+}
+
+/** Whether the receipt prints its date year first: the model says so, or isn't sure and gave the printed one read that way. */
+const isYearFirst = (e: Pick<Extraction, 'date' | 'dateText' | 'dateOrder'>) => {
+  const ymd = yearFirstOf(e.dateText);
+  return ymd != null && (e.dateOrder === 'ymd' || (e.dateOrder === 'unclear' && e.date === ymd));
+};
+
+const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const longDate = (iso: string) => {
+  const [y, m, d] = iso.split('-').map(Number);
+  return `${d} ${MONTHS_SHORT[m - 1]} ${y}`;
+};
+
+/**
+ * Settles a date printed with day and month both 12 or under ("06/11/26": 6 November or June 11?). Canadian receipts
+ * use both orders. What this receipt shows wins (the model's dateOrder: another date on it, or a month in words);
+ * else the reading in the month it was filed under; else the latest one that isn't after it was scanned (a receipt
+ * is scanned after it's printed, usually soon after), flagged with the other one for the person to pick. A date
+ * printed year first ("26/11/10") is read that way: neither of the others applies.
+ */
+export function settleDate(e: Extraction, context: { month: YearMonth | null; scannedAt: number }): { extraction: Extraction; flags: Flag[] } {
+  if (isYearFirst(e)) return { extraction: { ...e, date: yearFirstOf(e.dateText) }, flags: [] };
+  const ways = readingsOf(e.dateText);
+  if (!ways) return { extraction: e, flags: [] };
+  const options = [...new Set([ways.dmy, ways.mdy].filter((d): d is string => d != null))];
+  if (!options.length) return { extraction: e, flags: [] };
+  const pick = (date: string, flags: Flag[] = []) => ({ extraction: { ...e, date }, flags });
+  if (options.length === 1) return pick(options[0]);
+  if (e.dateOrder === 'dmy' && ways.dmy) return pick(ways.dmy);
+  if (e.dateOrder === 'mdy' && ways.mdy) return pick(ways.mdy);
+  if (context.month) {
+    const filed = `${context.month.year}-${String(context.month.month).padStart(2, '0')}`;
+    const inMonth = options.filter((d) => d.startsWith(filed));
+    if (inMonth.length === 1) return pick(inMonth[0]);
+  }
+  const scanned = new Date(context.scannedAt).toISOString().slice(0, 10);
+  const past = options.filter((d) => d <= scanned).sort();
+  const chosen = past.length ? past[past.length - 1] : [...options].sort()[0];
+  const other = options.find((d) => d !== chosen)!;
+  return pick(chosen, [{ code: 'date_ambiguous', date: other, message: `“${e.dateText}” could be ${longDate(chosen)} or ${longDate(other)}. Read as ${longDate(chosen)}: check it.` }]);
+}
+
+/** A printed date read the receipt's way: its order, else the latest reading not after `latest` (YYYY-MM-DD), else the earliest. */
+function readPrinted(text: string, order: Extraction['dateOrder'], latest: string): string | null {
+  if (order === 'ymd' && yearFirstOf(text)) return yearFirstOf(text);
+  const ways = readingsOf(text);
+  if (!ways) {
+    const iso = /(\d{4})-(\d{2})-(\d{2})/.exec(text);
+    return iso ? realDay(Number(iso[1]), Number(iso[2]), Number(iso[3])) : null;
+  }
+  if (order === 'dmy' && ways.dmy) return ways.dmy;
+  if (order === 'mdy' && ways.mdy) return ways.mdy;
+  const options = [ways.dmy, ways.mdy].filter((d): d is string => d != null).sort();
+  return options.filter((d) => d <= latest).pop() ?? options[0] ?? null;
+}
+
+/**
+ * A refund comes after the sale it refunds, so its own date is the latest transaction date it prints (not after it
+ * was scanned). A model reading "Orig Str 82641 Trx 28 10/26/2026" as the refund's date, when the refund's own is in a
+ * transaction line ("11/03/26 18:55"), is put right here: the later date is the refund's, the earlier the sale's.
+ */
+export function settleRefundDates(e: Extraction, scannedAt: number): { extraction: Extraction; flags: Flag[] } {
+  if (e.kind !== 'refund' || !e.date) return { extraction: e, flags: [] };
+  const latest = new Date(scannedAt).toISOString().slice(0, 10);
+  const order = isYearFirst(e) ? 'ymd' : e.dateOrder;
+  const printed = (e.otherDates ?? '')
+    .split(';')
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .map((t) => readPrinted(t, order, latest))
+    .filter((d): d is string => d != null && d <= latest);
+  const refundDate = [e.date, ...printed].sort().pop()!;
+  if (refundDate === e.date) return { extraction: e, flags: [] };
+  const originalDate = e.originalDate ?? e.date;
+  return {
+    extraction: { ...e, date: refundDate, originalDate },
+    flags: [{ code: 'refund_dates', message: `Read the refund as dated ${longDate(refundDate)} and its sale ${longDate(originalDate)}: a refund comes after its sale. Check both.` }],
+  };
+}
+
+/** Every check that needs nothing but the reading, its filing month, and the user's other scans. */
+export function validateExtraction(
+  e: Extraction,
+  context: { month: { year: number; month: number } | null; others: OtherScan[]; selfId: string }
+): Flag[] {
+  const flags: Flag[] = [];
+  if (e.confidence === 'low') flags.push({ code: 'low_confidence', message: e.confidenceNote ? `Hard to read: ${e.confidenceNote}` : 'Parts of this receipt were hard to read. Check every field.' });
+  flags.push(...checkMath(e));
+  if (!e.date && !context.month) flags.push({ code: 'missing_date', message: 'No date was read. Type it in from the receipt.' });
+  flags.push(...checkMonth(e.date, context.month));
+  flags.push(...checkTaxRate(e));
+  flags.push(...checkCraDocuments(e));
+  flags.push(...checkDuplicates(e, context.others, context.selfId));
+  if (e.currency !== 'CAD') flags.push({ code: 'foreign_currency', message: `Amounts are in ${e.currency}. The ledger’s totals count CAD only.` });
+  return flags;
+}
+
+/**
+ * The reading with its dates settled (settleDate, settleRefundDates), and what was flagged doing it: the date stored
+ * on the scan, so the one to look its other scans up by (checkDuplicates).
+ */
+export function settleDates(e: Extraction, context: { month: YearMonth | null; scannedAt: number }): { extraction: Extraction; flags: Flag[] } {
+  const settled = settleDate(e, context);
+  const refund = settleRefundDates(settled.extraction, context.scannedAt);
+  return { extraction: refund.extraction, flags: [...settled.flags, ...refund.flags] };
+}
+
+/**
+ * The reading with its date settled (settleDates), and every flag on it: what's stored on the scan. `scannedAt`: when
+ * the file was uploaded, which a receipt can't postdate. `others`: the user's other scans like it, by the settled date.
+ */
+export function checkReading(
+  e: Extraction,
+  context: { month: YearMonth | null; others: OtherScan[]; selfId: string; scannedAt: number }
+): { extraction: Extraction; flags: Flag[] } {
+  const settled = settleDates(e, context);
+  return { extraction: settled.extraction, flags: [...settled.flags, ...validateExtraction(settled.extraction, context)] };
+}
+
+/**
+ * Whether the reading itself looks wrong, so 'auto' reads it again with the stronger model: the model wasn't sure,
+ * the numbers don't add up, the total or date is missing, or the GST/HST number has the wrong shape or fails its check
+ * digit (a digit misread: "10309624RT0001" for 103039624 RT0001). A tax rate, month, duplicate or date-order flag is usually a true reading of an unusual receipt, which
+ * another model would read the same, so those go straight to review.
+ */
+const MISREAD: FlagCode[] = ['low_confidence', 'math', 'missing_total', 'missing_date', 'gst_number_check', 'gst_number_format'];
+export function needsEscalation(flags: Flag[]): boolean {
+  return flags.some((f) => MISREAD.includes(f.code));
+}

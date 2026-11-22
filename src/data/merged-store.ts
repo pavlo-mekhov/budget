@@ -650,6 +650,17 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
     deleteReceiptLogEntry: (id) => personal.deleteReceiptLogEntry(id),
     putReceiptLogEntries: (entries) => personal.putReceiptLogEntries(entries),
 
+    watchReceiptScans: (cb, onError) => personal.watchReceiptScans(cb, onError),
+    uploadScan: (file, hint, onProgress) => personal.uploadScan(file, hint, onProgress),
+    scanReceipts: (ids, model, mode) => personal.scanReceipts(ids, model, mode),
+    checkScanBatches: () => personal.checkScanBatches(),
+    confirmScan: (scanId, entryId, entry) => personal.confirmScan(scanId, entryId, entry),
+    unconfirmScan: (scanId) => personal.unconfirmScan(scanId),
+    refileScan: (scanId, hint) => personal.refileScan(scanId, hint),
+    turnScan: (scanId, rotation) => personal.turnScan(scanId, rotation),
+    deleteScan: (scanId) => personal.deleteScan(scanId),
+    scanUrl: (scanId) => personal.scanUrl(scanId),
+
     watchProjectDocs: (kind, cb, onError) => personal.watchProjectDocs(kind, cb, onError),
     writeProjectDocs: (writes) => personal.writeProjectDocs(writes),
 

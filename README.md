@@ -61,6 +61,8 @@ Sign-up is open and every read is a paid call on your API key, so only users wit
 
 **Receipts are deleted with their transaction.** A Firestore trigger, `cleanUpReceipts`, runs when a transaction is deleted (on its own, with its account, or by undoing its import) and deletes its receipts' documents and files, except one another row still links. A daily `sweepReceipts` (04:00 Toronto time) deletes, once they're a day old, receipt documents whose transaction is gone (the trigger failed, or the transaction was deleted before the trigger was deployed or during a read) with their files, and files under `users/{uid}/receipts/` that no document names (an upload whose document couldn't be written; the app deletes those itself when it can). A read that finishes after its transaction was deleted still returns what it read to the app and saves it on the receipt (linked to nothing), until the receipt goes the way of its transaction. Both deploy with the other functions (`firebase deploy --only functions`); the first deploy of a Firestore trigger may ask to enable Eventarc, and the schedule needs Cloud Scheduler, which the CLI turns on.
 
+**Scanning receipts** (Receipts → Review and Ledger) reads paper receipts logged in the receipt log: `scanReceipts` reads each scan with Claude Haiku 5.5 (Sonnet 5.5 when the reading looks wrong), live or through the Message Batches API at half price, checks it (math, tax rate, month, duplicates, CRA's paperwork), and the app pairs it with the receipt you logged for you to confirm. The same `receiptReaders` list and API key; see [docs/receipt-scanning.md](docs/receipt-scanning.md) for the pipeline, setup, trying it on real receipts, and the one-time backlog import.
+
 ### Your data (download and delete)
 
 Settings → Your data has **Download all my data (JSON)** and **Delete my account and data**, through two callable functions (`functions/src/index.ts`, in `northamerica-northeast2`):
@@ -286,12 +288,13 @@ Every page is served with a `Content-Security-Policy-Report-Only` header (`fireb
 
 | Directive | Allows | For |
 |---|---|---|
-| `script-src` | the site; `apis.google.com`; reCAPTCHA on `www.google.com` and `www.gstatic.com` | the app and its lazily loaded chunks (pdf.js); Google sign-in; App Check |
-| `style-src` | the site, `'unsafe-inline'` | React Native Web writes its styles into `<style>` elements as it renders, and `index.html` has the inline reset. Scripts need no `'unsafe-inline'` or `'unsafe-eval'`: the export has no inline scripts, and pdf.js runs without `eval` |
+| `script-src` | the site; `'wasm-unsafe-eval'`; `apis.google.com`; reCAPTCHA on `www.google.com` and `www.gstatic.com` | the app and its lazily loaded chunks (pdf.js, the HEIC decoder); compiling WebAssembly (the HEIC decoder's libheif; it allows no JavaScript `eval`); Google sign-in; App Check |
+| `style-src` | the site, `'unsafe-inline'` | React Native Web writes its styles into `<style>` elements as it renders, and `index.html` has the inline reset. Scripts need no `'unsafe-inline'` or `'unsafe-eval'`: the export has no inline scripts, and pdf.js and the HEIC decoder (its `csp` build) run without `eval` |
 | `connect-src` | the site, `blob:`, `data:`, `*.googleapis.com`, `*.cloudfunctions.net`, reCAPTCHA | Firestore, Auth, Storage, App Check, `readReceipt`; reading a picked file |
 | `img-src` | the site, `data:`, `blob:`, `firebasestorage.googleapis.com` | receipt previews and stored receipts |
 | `frame-src` | the site, `mekhov-budget.firebaseapp.com`, `accounts.google.com`, reCAPTCHA | the Auth iframe and Google sign-in; App Check |
-| `worker-src`, `manifest-src` | the site | the service worker and the manifest |
+| `worker-src` | the site, `blob:` | the service worker; the HEIC decoder's worker, which it starts from a `blob:` URL |
+| `manifest-src` | the site | the manifest |
 | `object-src`, `frame-ancestors` | nothing | no plugins; no other site may frame the app |
 
 Checked by serving the web export with the policy enforced and using the app in demo mode (every tab, the service worker, importing a Neo PDF): nothing was blocked. Firebase itself (sign-in, Firestore, receipts, App Check) can only be checked live, which is what the report-only week is for.

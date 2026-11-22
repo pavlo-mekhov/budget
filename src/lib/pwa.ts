@@ -83,6 +83,24 @@ export function receiptTypeOf(file: { name: string; type: string }): string | nu
 }
 
 /**
+ * Whether a file is HEIC/HEIF (an iPhone's photos), by its first 12 bytes: the brand in its `ftyp` box. By content,
+ * not name or type, since Chrome on Windows often gives a .heic file no type and a renamed one keeps its brand.
+ */
+export function isHeic(head: Uint8Array): boolean {
+  if (head.length < 12) return false;
+  const box = String.fromCharCode(...head.slice(4, 8));
+  const brand = String.fromCharCode(...head.slice(8, 12));
+  return box === 'ftyp' && ['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'mif1', 'msf1'].includes(brand);
+}
+
+/**
+ * What the receipt pickers offer. On the web the file dialog filters by this, and Windows doesn't count .heic as
+ * image/* unless the HEIF extension is installed, so the extensions are named too. Native pickers take MIME types only.
+ */
+export const RECEIPT_PICK_TYPES: string[] = ['image/*', 'application/pdf'];
+export const RECEIPT_PICK_TYPES_WEB: string[] = ['image/*', '.heic', '.heif', 'application/pdf'];
+
+/**
  * Which of the shared files to open: the first one the app can use (the import screen and a receipt
  * take one file at a time). `extra` counts the other usable files, `unsupported` names the rest.
  */
