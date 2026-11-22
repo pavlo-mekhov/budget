@@ -27,7 +27,8 @@ import type { Category, Split, Transaction } from './types';
  * ("Others' share of shared costs", a transfer: neither spending nor income). Their share of a cost someone else
  * paid counts on its day (myShareParts: in the budget only, not a bank row), from the day they joined the group. Money between them and someone in the
  * group, either way, is settling up what's owed (the same transfer category): debts that cancel out need no money
- * to move, and each share still counts once.
+ * to move, and each share still counts once. What it settles of costs from before they joined counts when it's paid
+ * (settledFromBefore), as those shares didn't count when they were recorded.
  */
 
 export const SHARED_OTHERS_ID = 'shared-others';
@@ -130,7 +131,8 @@ export function costFiling(
 /**
  * How a payment between the user and someone in a group is filed: either way it settles what's owed, whose shares
  * counted when the costs were recorded, so it's neither spending nor income (SHARED_OTHERS_ID, with no other side to
- * look for: it's someone else's account). Null for a payment the user isn't in.
+ * look for: it's someone else's account). What it settles of costs before sharesFrom, whose shares didn't, the
+ * budget counts on its day (myShareParts). Null for a payment the user isn't in.
  */
 export function paymentFiling(s: Pick<Settlement, 'from' | 'to'>, me: PartyId): RowFiling | null {
   if (s.to === me || s.from === me) return { categoryId: SHARED_OTHERS_ID, businessId: null, splits: null, noOtherSide: true };
@@ -157,18 +159,20 @@ export function sharesFrom(group: Pick<Group, 'parties' | 'createdAt'>, me: Part
  * list to change, nor in anything that looks at charges or balances. A cost they paid any of is left out, as their
  * own bank row counts it; so are groups' businesses (only a person's share is theirs) and costs not loaded yet.
  * Only from the day the user joined (sharesFrom): what they paid toward the group's costs before then, an e-Transfer
- * to whoever paid, is in their bank as spending already.
+ * to whoever paid, is in their bank as spending already. What a payment they linked settles of those costs counts
+ * too (settledFromBefore), as it isn't in their bank as spending once it's filed as settling up.
  */
 export function myShareParts(
-  groups: readonly { group: Group; expenses: GroupExpense[] | null }[],
+  groups: readonly { group: Group; expenses: GroupExpense[] | null; settlements: Settlement[] | null }[],
   uid: string,
   categories: Pick<Category, 'id' | 'name' | 'group'>[]
 ): Transaction[] {
-  return groups.flatMap(({ group, expenses }) => {
+  return groups.flatMap(({ group, expenses, settlements }) => {
     const me = myParty(group, uid);
     if (!me || !expenses) return [];
     const from = sharesFrom(group, me);
-    return expenses.flatMap((e): Transaction[] => {
+    const settled = settlements ? settledFromBefore(group, expenses, settlements, me, uid, from) : [];
+    return [...expenses.flatMap((e): Transaction[] => {
       if (e.date < from || (e.paidBy[me] ?? 0) > 0) return [];
       const share = sharesOf(e.split, e.cents)?.[me] ?? 0;
       if (share <= 0) return [];
@@ -185,8 +189,45 @@ export function myShareParts(
           createdAt: e.createdAt,
         },
       ];
-    });
+    }), ...settled];
   });
+}
+
+/**
+ * The costs before sharesFrom count through the user's bank: an e-Transfer to whoever paid is spending, and a row
+ * they paid a cost with counts whole, the others' shares too, until they're paid back. A payment of theirs they've
+ * linked is settling up (paymentFiling), in neither, so what it settles of those costs is counted here, as parts like
+ * myShareParts' (on "Your share of shared costs", on the payment's day): money out as spending, money in taken off it.
+ * What's left of those costs: the user's balance from the costs before then they haven't linked a row to, and the
+ * payments before then they haven't linked. Each other payment of theirs, oldest first, settles it as far as it goes
+ * in its direction; one they haven't linked is in their bank as it was, so it settles it without counting here.
+ */
+function settledFromBefore(group: Group, expenses: GroupExpense[], settlements: Settlement[], me: PartyId, uid: string, from: string): Transaction[] {
+  const early = (d: GroupExpense | Settlement) => d.date < from && !d.bankLinks?.[uid];
+  const mine = settlements.filter((s) => s.from === me || s.to === me);
+  // Above 0: owed to the user; below: they owe.
+  let left = balances(group.parties, expenses.filter(early), mine.filter(early))[me] ?? 0;
+  const later = mine.filter((s) => !early(s)).sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.createdAt - b.createdAt));
+  const out: Transaction[] = [];
+  for (const s of later) {
+    const paying = s.from === me;
+    const settles = Math.min(s.cents, Math.max(paying ? -left : left, 0));
+    if (!settles) continue;
+    left += paying ? settles : -settles;
+    if (!s.bankLinks?.[uid]) continue;
+    out.push({
+      id: `${SHARE_PART_PREFIX}${group.id}/${s.id}/before`,
+      accountId: '',
+      date: s.date,
+      amountCents: paying ? -settles : settles,
+      description: s.note || group.name,
+      categoryId: SHARED_MINE_ID,
+      notes: '',
+      source: 'manual',
+      createdAt: s.createdAt,
+    });
+  }
+  return out;
 }
 
 /** Every bank row the user has linked to any group cost or payment, by its ID. */

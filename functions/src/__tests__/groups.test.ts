@@ -35,6 +35,14 @@ describe('joining', () => {
     expect(joinProblem(link({ status: 'used', usedBy: 'u2' }), joined, 'u3', NOW)).toEqual(expect.objectContaining({ code: 'failed-precondition' }));
   });
 
+  it('answers the same through another link for who they already are, so it doesn’t join them again', () => {
+    // Two people each sent Alex a link; Alex joined through the first, then opens the second.
+    const joined = group({ memberUids: ['u1', 'u2'], parties: { ...group().parties, rm: { name: 'Alex', kind: 'person', uid: 'u2', joinedAt: NOW - 1000 } } });
+    expect(joinProblem(link(), joined, 'u2', NOW)).toEqual({ again: true, partyId: 'rm' });
+    expect(joinProblem(link({ status: 'revoked' }), joined, 'u2', NOW)).toEqual({ again: true, partyId: 'rm' });
+    expect(joinProblem(link(), joined, 'u3', NOW)).toEqual(expect.objectContaining({ problem: 'Someone has already joined as Alex. Ask for a new link.' }));
+  });
+
   it('refuses one withdrawn, expired or gone', () => {
     expect(joinProblem(link({ status: 'revoked' }), group(), 'u2', NOW)).toEqual(expect.objectContaining({ code: 'failed-precondition' }));
     expect(joinProblem(link({ expiresAt: NOW }), group(), 'u2', NOW)).toEqual(expect.objectContaining({ problem: 'That link has expired. Ask for a new one.' }));

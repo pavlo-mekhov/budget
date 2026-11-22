@@ -31,7 +31,8 @@ export interface Party {
   until?: string | null;
   /**
    * When they last joined through a link (epoch ms; the joinGroup function sets it). Their share of others' costs
-   * counts in their budget from that day (myShareParts). None for the group's maker, and for anyone who joined before
+   * counts in their budget from that day (myShareParts; what they owed or were owed from before counts as it's paid
+   * through a payment they link). None for the group's maker, and for anyone who joined before
    * it was recorded: the group's createdAt stands in.
    */
   joinedAt?: number;

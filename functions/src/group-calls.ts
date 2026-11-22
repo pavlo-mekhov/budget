@@ -64,7 +64,8 @@ export const createGroupLink = onCall(OPTIONS, async (request) => {
 /**
  * Whoever opens a link joins the group as the person it was made for: their uid goes on that party (with when they
  * joined, joinedFields) and into memberUids, and the link is used up, in one transaction with the group, so two people can't both take the place.
- * Joining again through the link already used answers the same.
+ * Any other link for that person still open is withdrawn. Joining again, through that link or another for the same
+ * person, answers the same and changes nothing.
  */
 export const joinGroup = onCall(OPTIONS, async (request) => {
   const uid = signedIn(request);
@@ -82,9 +83,12 @@ export const joinGroup = onCall(OPTIONS, async (request) => {
     const parties = (data!.parties ?? {}) as Record<string, { name?: unknown }>;
     const answer = { groupId, groupName: String(data!.name ?? ''), partyName: String(parties[check.partyId]?.name ?? '') };
     if (check.again) return answer;
+    // Any other link still waiting for this person is withdrawn: they're in.
+    const others = await tx.get(db.collection(`groups/${groupId}/joinLinks`).where('partyId', '==', check.partyId));
     const now = Date.now();
     tx.update(groupRef, { ...joinedFields(check.partyId, uid, now), memberUids: FieldValue.arrayUnion(uid) });
     tx.update(linkRef, { status: 'used', usedBy: uid, usedAt: now });
+    for (const d of others.docs) if (d.id !== token && d.get('status') === 'open') tx.update(d.ref, { status: 'revoked' });
     return answer;
   });
 });

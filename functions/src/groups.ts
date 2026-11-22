@@ -68,14 +68,16 @@ export function linkProblem(group: StoredGroup | undefined, uid: string, partyId
 }
 
 /**
- * Why `uid` can't join through this link, as a sentence; or `again` when they already have (a second tap, a retry),
- * which answers the same. A link lets one person in, as the person it was made for, once.
+ * Why `uid` can't join through this link, as a sentence; or `again` when they're already in as its person (a second
+ * tap, a retry, another link made for them), which answers the same. A link lets one person in, as the person it was
+ * made for, once.
  */
 export function joinProblem(link: StoredLink | undefined, group: StoredGroup | undefined, uid: string, now: number): Problem | { again: boolean; partyId: string } {
   if (!link || !isPartyId(link.partyId)) return { problem: 'That link isn’t there any more. Ask for a new one.', code: 'not-found' };
   const partyId = link.partyId;
   const party = partiesOf(group)[partyId];
-  if (link.status === 'used' && link.usedBy === uid && party?.uid === uid && membersOf(group).includes(uid)) return { again: true, partyId };
+  // Already in as this person, through this link or another made for them: nothing to change (their joinedAt stays).
+  if (party?.uid === uid && membersOf(group).includes(uid)) return { again: true, partyId };
   if (link.status !== 'open') return { problem: 'That link was withdrawn or already used. Ask for a new one.', code: 'failed-precondition' };
   if (typeof link.expiresAt !== 'number' || link.expiresAt <= now) return { problem: 'That link has expired. Ask for a new one.', code: 'failed-precondition' };
   if (!group) return { problem: 'That group isn’t there any more.', code: 'not-found' };
@@ -98,7 +100,8 @@ export function joinProblem(link: StoredLink | undefined, group: StoredGroup | u
 /**
  * The fields of the group joining sets on the person (with memberUids, which joinGroup adds to): who they are, and
  * when they joined, the latest time if they come back. The app counts their share of others' costs only from that day
- * (myShareParts in src/lib/group-money.ts): what they paid before is in their bank as it was.
+ * (myShareParts in src/lib/group-money.ts): what they paid before is in their bank as it was, and what they owed from
+ * before counts as they pay it.
  */
 export function joinedFields(partyId: string, uid: string, now: number): Record<string, unknown> {
   return { [`parties.${partyId}.uid`]: uid, [`parties.${partyId}.joinedAt`]: now };
