@@ -313,15 +313,16 @@ export function rowIds(mapped: MappedRow[], accountId: string, lossy?: MappedRow
 
 /**
  * The IDs the file's declined rows got when declined rows were imported, to find those still stored and offer
- * to delete them. Not one that shares its day, amount and description with a charge that went through (a
- * retry after a decline): identical rows are told apart only by their order in the file, so its stored row
- * may be the real charge, imported from an export that listed them in another order.
+ * to delete them. `matchesCharge` marks one that shares its day, amount and description with a charge that
+ * went through (a retry after a decline): identical rows are told apart only by their order in the file, so
+ * its stored row may be the real charge, imported from an export that listed them in another order. Those are
+ * still listed, so the extra copies aren't missed, but left to be sorted out by hand.
  */
-export function declinedRowIds(mapped: MappedRow[], accountId: string, lossy?: MappedRow[] | null): string[] {
+export function declinedRowIds(mapped: MappedRow[], accountId: string, lossy?: MappedRow[] | null): { id: string; matchesCharge: boolean }[] {
   const key = (row: MappedRow) => `${row.date}|${row.amountCents}|${row.description.toUpperCase()}`;
   const charged = new Set(mapped.filter((row) => !row.error).map(key));
   const ids = rowIds(mapped, accountId, lossy);
-  return ids.filter((id, i): id is string => !!id && !!mapped[i].notCharged && !charged.has(key(mapped[i])));
+  return ids.flatMap((id, i) => (id && mapped[i].notCharged ? [{ id, matchesCharge: charged.has(key(mapped[i])) }] : []));
 }
 
 /**
