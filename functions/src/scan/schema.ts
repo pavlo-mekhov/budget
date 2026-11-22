@@ -35,7 +35,7 @@ Amounts are integer cents: $12.34 is 1234. Use null for anything not printed (an
 - currency: the ISO code (CAD, USD...). Null if nothing on the receipt says.
 - rotation: how far the photo must be turned clockwise for the text to be upright: 0, 90, 180 or 270.
 - handwriting: marks made by hand in pen or pencil (circles, ticks, notes), transcribed in a few words; not printed text, even in an italic or script font. Empty if none.
-- confidence: high if every amount and the date are clear; medium if something was hard to read but you're fairly sure; low if an amount or the date is unreadable, cut off or ambiguous, or this isn't a receipt.
+- confidence: high if every amount and the date are clear; medium if something was hard to read but you're fairly sure; low if an amount or the date is unreadable or cut off, or this isn't a receipt. A date printed clearly whose day and month could be either way round (11/06/2026) is not a reason for medium or low: give it, with dateOrder unclear, which is checked separately.
 - confidenceNote: one short sentence on what was hard to read, or null.`;
 
 const nullable = (type: 'string' | 'integer') => ({ anyOf: [{ type }, { type: 'null' }] });
