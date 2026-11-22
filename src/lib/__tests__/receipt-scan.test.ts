@@ -155,6 +155,31 @@ describe('reviewOptions', () => {
     const refund = scan({ extracted: reading({ kind: 'refund', subtotalCents: -4000, taxCents: -520, totalCents: -4520 }) });
     expect(reviewOptions([entry('sale'), entry('back', { cents: -1000 })], refund).map((o) => o.entryId)).toEqual(['back']);
   });
+
+  it('offers a scan that couldn’t be read the receipts logged near the month it was filed under, so it can be confirmed onto one', () => {
+    const failed = scan({ status: 'failed', extracted: null, hint: { year: 2026, month: 3, categoryId: 'gas' } });
+    const logged = [entry('gas', { cents: 4500 }), entry('food', { categoryId: 'food', cents: 4500 }), entry('may', { month: 5, cents: 4500 }), entry('done', { scanId: 'other' })];
+    // Before anything is typed: the month it was filed under, its category first.
+    expect(reviewOptions(logged, failed).map((o) => o.entryId)).toEqual(['gas', 'food']);
+    // As typed: a total that matches what's logged isn't flagged, one that doesn't is, as for a reading.
+    const typed = { ...fieldsOf(null), date: '2026-03-14', totalCents: 4500 };
+    const [option] = reviewOptions(logged, failed, undefined, typed);
+    expect(option).toEqual({ entryId: 'gas', score: 0, flags: [] });
+    expect(reviewOptions(logged, failed, undefined, { ...typed, totalCents: 4700 })[0].flags.map((f) => f.code)).toEqual(['logged_amount']);
+    // A typed date moves it; half a date doesn't.
+    expect(reviewOptions(logged, failed, undefined, { ...typed, date: '2026-05-02' }).map((o) => o.entryId)).toEqual(['may']);
+    expect(reviewOptions(logged, failed, undefined, { ...typed, date: '2026-0' }).map((o) => o.entryId)).toEqual(['gas', 'food']);
+    // Confirmed onto the logged receipt, not added as a second one.
+    const result = confirmation(failed, typed, logged[0], { categoryId: 'personal' });
+    expect(typeof result !== 'string' && result.entry).toMatchObject({ year: 2026, month: 3, categoryId: 'gas', cents: 4500, scanId: failed.id });
+    // A refund typed by hand is offered refunds; one in another currency keeps what's logged in CAD.
+    expect(reviewOptions([...logged, entry('back', { cents: -4500 })], failed, undefined, { ...typed, kind: 'refund', totalCents: -4500 }).map((o) => o.entryId)).toEqual(['back']);
+    const usd = { ...typed, currency: 'USD', totalCents: 3300 };
+    expect(reviewOptions(logged, failed, undefined, usd)[0].flags.map((f) => f.code)).toEqual(['logged_cad']);
+    expect(confirmation(failed, usd, logged[0], { categoryId: 'personal' })).toMatchObject({ entry: { cents: 4500, receipt: { currency: 'USD', totalCents: 3300 } } });
+    // With nothing to go by, nothing is offered.
+    expect(reviewOptions(logged, { ...failed, hint: null })).toEqual([]);
+  });
 });
 
 describe('pairScans', () => {

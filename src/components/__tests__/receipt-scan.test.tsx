@@ -5,7 +5,7 @@ import { pairScans, type ReceiptScan, type ScanReading } from '@/lib/receipt-sca
 
 import { LedgerPanel, ReviewPanel } from '../receipt-scan';
 
-const mockFinance = { store: { scanUrl: () => Promise.resolve(null), scanReceipts: jest.fn() }, businesses: [] };
+const mockFinance = { store: { scanUrl: () => Promise.resolve(null), scanReceipts: jest.fn(), confirmScan: jest.fn(() => Promise.resolve('gas-1')) }, businesses: [] };
 jest.mock('@/data/finance', () => ({ useFinance: () => mockFinance }));
 jest.mock('../receipt', () => ({ PICK_TYPES: [], prepare: jest.fn() }));
 jest.mock('../save-csv', () => ({ saveCsv: jest.fn() }));
@@ -82,7 +82,8 @@ describe('reviewing a scan that is read again', () => {
   it('shows a stuck scan’s first reading, paired with the logged receipt, once it is read', async () => {
     const r = await render(scan({ status: 'uploaded', extracted: null, model: null }));
     expect(field(r, 'Total').props.value).toBe('');
-    expect(choice(r, 'This is')).toBe('__new__');
+    // Unread, it's most likely logged already: the person picks.
+    expect(choice(r, 'This is')).toBe('');
     await act(async () => r.update(panel(scan())));
     expect(field(r, 'Total').props.value).toBe('45.00');
     expect(choice(r, 'This is')).toBe('gas-1');
@@ -115,6 +116,19 @@ describe('reviewing a scan that is read again', () => {
     await act(async () => r.update(view({ ...confirmed, model: 'claude-sonnet-5-5', extracted: reading({ totalCents: 5400 }) })));
     expect(field(r, 'Vendor').props.value).toBe('Northway Fuels #12');
     expect(field(r, 'Total').props.value).toBe('45.00');
+  });
+});
+
+describe('a scan that couldn’t be read', () => {
+  it('is confirmed onto the receipt logged for it, typed by hand, not added to the log again', async () => {
+    const r = await render(scan({ status: 'failed', extracted: null, model: null, error: 'It couldn’t be read.' }));
+    const options = r.root.findAll((n) => n.props.label === 'This is' && typeof n.props.onChange === 'function')[0].props.options as { value: string }[];
+    expect(options.map((o) => o.value)).toEqual(['gas-1', '__new__']);
+    await act(async () => field(r, 'Date').props.onChangeText('2026-03-14'));
+    await act(async () => field(r, 'Total').props.onChangeText('45.00'));
+    await act(async () => r.root.findAll((n) => n.props.label === 'This is' && typeof n.props.onChange === 'function')[0].props.onChange('gas-1'));
+    await act(async () => r.root.findAll((n) => n.props.label === 'Confirm' && typeof n.props.onPress === 'function')[0].props.onPress());
+    expect(mockFinance.store.confirmScan).toHaveBeenCalledWith('a'.repeat(64), 'gas-1', expect.objectContaining({ year: 2026, month: 3, categoryId: 'gas', cents: 4500 }));
   });
 });
 

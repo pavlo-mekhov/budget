@@ -348,15 +348,19 @@ export function pairOption(entry: Pick<ReceiptLogEntry, 'id' | 'year' | 'month' 
  * choice leading), then any other open one of the receipt's month or either side (its year, with no month to go by),
  * nearest first, with what differs flagged. Pairing stays strict; this is for what it can't see: a receipt in another
  * currency logged in CAD, an amount mistyped, a scan uploaded under another category. Refunds are offered refunds
- * only, purchases purchases, as pairing does.
+ * only, purchases purchases, as pairing does. A scan with no reading (it failed, or was never read) goes by `typed`,
+ * the fields as the person types them (amounts signed), and the month it was filed under: its receipt is most likely
+ * logged already, and confirming it as a new one would count it twice.
  */
-export function reviewOptions(entries: ReceiptLogEntry[], scan: Pick<ReceiptScan, 'id' | 'extracted' | 'hint'>, paired?: PairOption): PairOption[] {
+export function reviewOptions(entries: ReceiptLogEntry[], scan: Pick<ReceiptScan, 'id' | 'extracted' | 'hint'>, paired?: PairOption, typed?: ScannedReceipt): PairOption[] {
   const open = entries.filter((e) => !hasConfirmedReceipt(e) || e.scanId === scan.id);
   const fits = open.flatMap((e) => pairOption(e, scan) ?? []).sort((a, b) => b.score - a.score);
   const scored = paired ? [paired, ...fits.filter((o) => o.entryId !== paired.entryId)] : fits;
-  const r = scan.extracted;
-  const when = r?.date ? { year: Number(r.date.slice(0, 4)), month: Number(r.date.slice(5, 7)) } : scan.hint;
-  if (!r || !when) return scored;
+  const r = scan.extracted ?? typed ?? fieldsOf(null);
+  // A typed date counts once it's a whole one.
+  const date = r.date && DATE.test(r.date) ? r.date : null;
+  const when = date ? { year: Number(date.slice(0, 4)), month: Number(date.slice(5, 7)) } : scan.hint;
+  if (!when) return scored;
   const listed = new Set(scored.map((o) => o.entryId));
   const refund = r.kind === 'refund';
   const foreign = (r.currency ?? 'CAD') !== 'CAD';
@@ -371,7 +375,7 @@ export function reviewOptions(entries: ReceiptLogEntry[], scan: Pick<ReceiptScan
     } else if (r.totalCents == null || Math.abs(e.cents - r.totalCents) > PAIR_TOLERANCE_CENTS) {
       flags.push({ code: 'logged_amount', message: `You logged ${dollars(e.cents)}${r.totalCents != null ? `, but the receipt’s total is ${dollars(r.totalCents)}` : ''}: confirming logs the receipt’s total.` });
     }
-    if (gap === 1 && r.date) flags.push({ code: 'logged_month', message: `Logged under ${monthName(e.month!)} ${e.year}, but the receipt is dated ${r.date}.` });
+    if (gap === 1 && date) flags.push({ code: 'logged_month', message: `Logged under ${monthName(e.month!)} ${e.year}, but the receipt is dated ${date}.` });
     const otherCategory = !!scan.hint?.categoryId && scan.hint.categoryId !== e.categoryId;
     if (otherCategory) flags.push({ code: 'logged_category', message: 'Logged under another category than the scan was uploaded under: confirming keeps the logged one.' });
     return [{ option: { entryId: e.id, score: 0, flags }, gap, otherCategory, off: Math.abs(e.cents - (r.totalCents ?? 0)) }];

@@ -703,10 +703,14 @@ function ScanReview({
   const labelOf = useMemo(() => categoryLabeler(categories), [categories]);
 
   // Every logged receipt this scan could be, best first: the pairing's own choice leads, then others near its date.
-  const options = useMemo(() => reviewOptions(entries, scan, pairing.pairs.get(scan.id)), [entries, scan, pairing]);
-  // What the person picked; until they pick, what the pairing says now, which can change with the form open.
+  // With no reading, those near what's typed and the month it was filed under.
+  const typed = useMemo(() => (scan.extracted ? undefined : signedReceipt(receiptOf(form))), [scan.extracted, form]);
+  const options = useMemo(() => reviewOptions(entries, scan, pairing.pairs.get(scan.id), typed), [entries, scan, pairing, typed]);
+  // What the person picked; until they pick, what the pairing says now, which can change with the form open. One with
+  // no reading is picked by the person when anything logged could be it: it's most likely logged already.
   const [picked, setTarget] = useState<string | null>(null);
-  const target = picked ?? confirmedOn?.id ?? (kind === 'paired' ? (options[0]?.entryId ?? NEW_ENTRY) : kind === 'unsure' ? '' : NEW_ENTRY);
+  const unread = (kind === 'failed' || kind === 'unread') && !scan.extracted;
+  const target = picked ?? confirmedOn?.id ?? (kind === 'paired' ? (options[0]?.entryId ?? NEW_ENTRY) : kind === 'unsure' || (unread && options.length) ? '' : NEW_ENTRY);
   const [newCategory, setNewCategory] = useState(scan.hint?.categoryId ?? categories[0]?.id ?? '');
   const [newBusiness, setNewBusiness] = useState('');
   // A refund's sale: the one the person picked, else the one that fits clearly ('' for none).
@@ -853,9 +857,10 @@ function ScanReview({
             <ChipGroup<string>
               label="This is"
               options={[
-                ...options.map((o) => {
-                  const e = entries.find((x) => x.id === o.entryId)!;
-                  return { value: o.entryId, label: `${labelOf(e.categoryId)} · ${entryPeriod(e)} · ${formatMoney(e.cents)}${e.note ? ` · ${e.note}` : ''}` };
+                // The one picked stays listed when what's typed since moves it out of the options.
+                ...[...options.map((o) => o.entryId), ...(chosen && !options.some((o) => o.entryId === chosen.id) ? [chosen.id] : [])].map((id) => {
+                  const e = entries.find((x) => x.id === id)!;
+                  return { value: id, label: `${labelOf(e.categoryId)} · ${entryPeriod(e)} · ${formatMoney(e.cents)}${e.note ? ` · ${e.note}` : ''}` };
                 }),
                 { value: NEW_ENTRY, label: 'A receipt not in the log' },
               ]}
