@@ -2,6 +2,7 @@ import { StyleSheet, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AppShell } from '@/components/app-shell';
+import { SharedCategories } from '@/components/group-bank';
 import { Icon } from '@/components/icon';
 import { ThemedText } from '@/components/themed-text';
 import { Button, InlineError, Loading, Skeleton, SkeletonCard } from '@/components/ui';
@@ -10,6 +11,7 @@ import { APP_NAME } from '@/constants/app';
 import { Radius, Spacing } from '@/constants/theme';
 import { useAuth } from '@/data/auth';
 import { FinanceProvider, useFinance } from '@/data/finance';
+import { GroupsProvider } from '@/data/groups';
 import { ProjectsProvider } from '@/data/projects';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
@@ -44,7 +46,10 @@ function ReadyGate() {
   return (
     <UndoProvider>
       <ProjectsProvider>
-        <AppShell />
+        <GroupsProvider>
+          <SharedCategories />
+          <AppShell />
+        </GroupsProvider>
       </ProjectsProvider>
     </UndoProvider>
   );

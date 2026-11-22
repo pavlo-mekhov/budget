@@ -39,6 +39,7 @@ const ICONS = {
   receipt: ['doc.plaintext', 'receipt'],
   clock: ['clock', 'schedule'],
   project: ['folder', 'folder'],
+  people: ['person.2', 'group'],
   rotate: ['rotate.right', 'rotate_right'],
 } as const satisfies Record<string, readonly [SFSymbol, AndroidSymbol]>;
 

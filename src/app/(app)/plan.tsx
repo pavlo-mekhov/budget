@@ -287,7 +287,7 @@ function ForecastCard({
         {everyday ? (
           <Line
             label="Everyday spending"
-            caption={`About ${money(everyday.perDayCents)} a day: your average of needs and wants that aren’t monthly bills, over up to the last ${everyday.days} days each account has imported`}
+            caption={`About ${money(everyday.perDayCents)} a day: your average of needs and wants that aren’t monthly bills, and of what you covered for others in shared costs less what was paid back, over up to the last ${everyday.days} days each account has imported`}
             cents={-forecast.everydayTotalCents}
           />
         ) : null}

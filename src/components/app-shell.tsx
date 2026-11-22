@@ -69,6 +69,10 @@ export function AppShell() {
             {/* On phones, Projects is reached from the Overview (and the clock pill while one runs), to keep the bar to six items. */}
             <NavItem variant={variant} icon="clock" label="Projects" shortLabel="Projects" hiddenInBar />
           </TabTrigger>
+          <TabTrigger name="shared" href="/shared" asChild>
+            {/* On phones, Shared is reached from the Overview, to keep the bar to six items. */}
+            <NavItem variant={variant} icon="people" label="Shared" shortLabel="Shared" hiddenInBar />
+          </TabTrigger>
           <TabTrigger name="business" href="/business" asChild>
             {/* Only for someone who runs a business: six items still fit a phone's bar. */}
             <NavItem variant={variant} icon="business" label="Business" shortLabel="Business" hidden={!hasBusiness} />

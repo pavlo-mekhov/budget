@@ -7,7 +7,7 @@ import { resolve } from 'path';
 
 import { assertFails, assertSucceeds, initializeTestEnvironment, type RulesTestEnvironment } from '@firebase/rules-unit-testing';
 import { doc, setDoc } from 'firebase/firestore';
-import { deleteObject, getBytes, ref, uploadBytes, type FirebaseStorage } from 'firebase/storage';
+import { deleteObject, getBytes, listAll, ref, uploadBytes, type FirebaseStorage } from 'firebase/storage';
 
 let env: RulesTestEnvironment;
 
@@ -96,4 +96,26 @@ test('nobody else reads, writes or deletes a user’s receipts, nor anything out
   await assertFails(uploadBytes(receipt(other, UID, 'r2'), JPEG, { contentType: 'image/jpeg' }));
   await assertFails(getBytes(receipt(env.unauthenticatedContext().storage())));
   await assertFails(uploadBytes(ref(env.authenticatedContext(UID).storage(), `users/${UID}/other/x`), JPEG, { contentType: 'image/jpeg' }));
+});
+
+test('a shared group’s members add, read and delete its costs’ receipts; nobody else can', async () => {
+  await allowReceipts(UID);
+  await allowReceipts(OTHER);
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await setDoc(doc(ctx.firestore(), 'groups/house'), { memberUids: [UID, 'roomie'] });
+  });
+  const groupReceipt = (storage: FirebaseStorage) => ref(storage, 'groups/house/receipts/e1');
+  const mine = env.authenticatedContext(UID).storage();
+  await assertSucceeds(uploadBytes(groupReceipt(mine), JPEG, { contentType: 'image/jpeg' }));
+  await assertSucceeds(getBytes(groupReceipt(env.authenticatedContext('roomie').storage())));
+  // A member not on the reader list reads but can't add; someone not in the group can't even read.
+  await assertFails(uploadBytes(groupReceipt(env.authenticatedContext('roomie').storage()), JPEG, { contentType: 'image/jpeg' }));
+  await assertFails(getBytes(groupReceipt(env.authenticatedContext(OTHER).storage())));
+  await assertFails(uploadBytes(groupReceipt(env.authenticatedContext(OTHER).storage()), JPEG, { contentType: 'image/jpeg' }));
+  await assertFails(uploadBytes(groupReceipt(mine), JPEG, { contentType: 'text/html' }));
+  // Deleting the group lists every file in its folder, a deleted cost's too: its members can, nobody else.
+  const folder = (storage: FirebaseStorage) => ref(storage, 'groups/house/receipts');
+  expect((await assertSucceeds(listAll(folder(env.authenticatedContext('roomie').storage())))).items.map((i) => i.name)).toEqual(['e1']);
+  await assertFails(listAll(folder(env.authenticatedContext(OTHER).storage())));
+  await assertSucceeds(deleteObject(groupReceipt(mine)));
 });

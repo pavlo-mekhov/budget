@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
 import { CategorySpendRow, groupColor, MonthSwitcher } from '@/components/finance';
+import { SharedRemindersCard } from '@/components/group-bank';
 import { ThemedText } from '@/components/themed-text';
 import { Button, Card, Divider, EmptyState, Loading, Meter, Screen, SkeletonCard, StatusIcon } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
@@ -32,9 +33,10 @@ const INCOME_LABEL: Record<MonthSummary['incomeBasis'], string> = {
 export default function OverviewScreen() {
   const { accounts, profile } = useFinance();
   const { isWide, hasSidebar } = useBreakpoint();
-  // On phones Settings and Projects aren't in the tab bar: they're here, on the first screen.
+  // On phones Settings, Projects and Shared aren't in the tab bar: they're here, on the first screen.
   const settings = hasSidebar ? null : (
     <View style={{ flexDirection: 'row', gap: Spacing.one }}>
+      <Button size="sm" variant="ghost" icon="people" accessibilityLabel="Shared" onPress={() => router.navigate('/shared')} />
       <Button size="sm" variant="ghost" icon="clock" accessibilityLabel="Projects" onPress={() => router.navigate('/projects')} />
       <Button size="sm" variant="ghost" icon="settings" accessibilityLabel="Settings" onPress={() => router.navigate('/settings')} />
     </View>
@@ -72,6 +74,7 @@ export default function OverviewScreen() {
 
   const right = overview ? (
     <View style={styles.column}>
+      {isCurrent ? <SharedRemindersCard /> : null}
       <InsightsCard insights={overview.insights} month={overview.summary.month} />
       {isCurrent ? <UpcomingCard upcoming={overview.upcoming} /> : null}
       <PlanCard />

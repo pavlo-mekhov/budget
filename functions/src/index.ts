@@ -25,6 +25,7 @@ import { syncRow } from './mirror-sync';
 import { removedMembers } from './members';
 import { mediaTypeOf, RECEIPT_PROMPT, RECEIPT_SCHEMA } from './receipt';
 import { anthropicKey, enforceAppCheck } from './params';
+import { groupAfterAccountDeleted, leftGroup, type StoredGroup } from './groups';
 import { revokeReceiptLinks, roleIn, spaceReceiptFileOf, webhookTarget } from './spaces';
 import { exportFields, oldEnough, receiptLeftBehind, signedInRecently } from './user-data';
 
@@ -47,6 +48,8 @@ export {
   setMemberRole,
   transferOwnership,
 } from './sharing';
+// Shared groups (README, "Shared groups"): a link to invite someone to one, and joining through it.
+export { createGroupLink, joinGroup } from './group-calls';
 // Mirrors (README, "Mirrors"): a business's read-only copy of a personal-card business expense.
 export { mirrorAccountChange, mirrorPersonalTransaction, syncMirrors } from './mirror-sync';
 // Receipt scanning (docs/receipt-scanning.md): scanned receipts read by a model, live or in a Message Batch.
@@ -425,8 +428,16 @@ export const cleanUpBusinessReceipts = onDocumentDeleted({ document: 'businesses
 export const revokeLeaversReceiptLinks = onDocumentUpdated({ document: 'businesses/{businessId}', region: REGION, retry: true, timeoutSeconds: 540, maxInstances: 3 }, async (event) => {
   const gone = removedMembers(event.data?.before.data(), event.data?.after.data());
   if (!gone.length) return;
-  const files = await revokeReceiptLinks(getStorage().bucket(), event.params.businessId);
+  const files = await revokeReceiptLinks(getStorage().bucket(), `businesses/${event.params.businessId}`);
   logger.info('Receipt links revoked after a member left', { businessId: event.params.businessId, members: gone.length, files });
+});
+
+/** The same for a shared group's receipts, when someone leaves it, is taken out, or deletes their account. */
+export const revokeGroupLeaversReceiptLinks = onDocumentUpdated({ document: 'groups/{groupId}', region: REGION, retry: true, timeoutSeconds: 540, maxInstances: 3 }, async (event) => {
+  const gone = leftGroup(event.data?.before.data(), event.data?.after.data());
+  if (!gone.length) return;
+  const files = await revokeReceiptLinks(getStorage().bucket(), `groups/${event.params.groupId}`);
+  logger.info('Receipt links revoked after someone left a group', { groupId: event.params.groupId, members: gone.length, files });
 });
 
 /**
@@ -478,7 +489,8 @@ const MAX_EXPORT_BYTES = 30 * 1024 * 1024;
  * collection under it, found by listing them, so a collection added later is in it without a change here (the
  * app keeps nothing deeper than that), and the names and sizes of their files in Storage (the files themselves
  * are viewed in the app). With them, each business the user owns (shared businesses): its document, its
- * collections and its files, the same way. An invoice sync secret is left out (exportFields, and a business's
+ * collections and its files, the same way. And each shared group they're in, with its costs, payments and bills (not
+ * its join links: whoever has one can join). An invoice sync secret is left out (exportFields, and a business's
  * `secrets`). An export holds a user's data in memory, so an instance makes 2 at a time.
  */
 export const exportMyData = onCall({ region: REGION, memory: '512MiB', timeoutSeconds: 120, maxInstances: 2, concurrency: 2, enforceAppCheck }, async (request) => {
@@ -509,6 +521,10 @@ export const exportMyData = onCall({ region: REGION, memory: '512MiB', timeoutSe
     const [inside, [bizFiles]] = await Promise.all([b.ref.listCollections(), getStorage().bucket().getFiles({ prefix: `businesses/${b.id}/` })]);
     businesses.push({ id: b.id, business: exportFields('business', b.data()), collections: await collectionsOf(inside, ['secrets']), files: fileList(bizFiles) });
   }
+  const groups = [];
+  for (const g of (await db.collection('groups').where('memberUids', 'array-contains', uid).get()).docs) {
+    groups.push({ id: g.id, group: exportFields('group', g.data()), collections: await collectionsOf(await g.ref.listCollections(), ['joinLinks']) });
+  }
   const result = {
     exportedAt: new Date().toISOString(),
     uid,
@@ -516,6 +532,7 @@ export const exportMyData = onCall({ region: REGION, memory: '512MiB', timeoutSe
     collections: await collectionsOf(collections),
     files: fileList(files),
     businesses,
+    groups,
   };
   if (Buffer.byteLength(JSON.stringify(result)) > MAX_EXPORT_BYTES) {
     throw new HttpsError('resource-exhausted', 'Your data is too big to download in one go. Ask the app’s owner for a copy.');
@@ -528,7 +545,8 @@ export const exportMyData = onCall({ region: REGION, memory: '512MiB', timeoutSe
  * file under users/{uid}/ in Storage, every business they own (businesses/{b}, its documents and files: anyone it's
  * shared with loses it too, so to keep one going the owner hands it on first), their place in every business shared
  * with them (members.{uid}, with their name and address, and memberUids, as leaving does: the business is its
- * owner's, and stays), their receiptReaders entry, and last the sign-in itself, so a failure part way leaves an
+ * owner's, and stays), their place in every shared group (a group only they're in is deleted, with its receipts), their
+ * receiptReaders entry, and last the sign-in itself, so a failure part way leaves an
  * account that can try again (what's already gone stays gone). Only right after signing in again (signedInRecently),
  * so a session left open somewhere can't do it. It can't be undone: the app has it typed out.
  */
@@ -546,6 +564,31 @@ export const deleteMyData = onCall({ region: REGION, memory: '512MiB', timeoutSe
     for (const b of (await db.collection('businesses').where('memberUids', 'array-contains', uid).get()).docs) {
       if (roleIn(b, uid) === 'owner') continue;
       await b.ref.update({ [`members.${uid}`]: FieldValue.delete(), memberUids: FieldValue.arrayRemove(uid) });
+    }
+    // Shared groups (groupAfterAccountDeleted): one only they were in goes, with its receipts; from the rest they're
+    // taken out (in a transaction, as someone may be joining), and their bank links come off its costs and payments.
+    for (const g of (await db.collection('groups').where('memberUids', 'array-contains', uid).get()).docs) {
+      const change = await db.runTransaction(async (tx) => {
+        const now = await tx.get(g.ref);
+        if (!now.exists) return null;
+        const next = groupAfterAccountDeleted(now.data() as StoredGroup, uid);
+        if (next !== 'delete') tx.update(g.ref, next);
+        return next;
+      });
+      if (change === 'delete') {
+        await getStorage().bucket().deleteFiles({ prefix: `groups/${g.id}/` });
+        await db.recursiveDelete(g.ref);
+        continue;
+      }
+      const links = new FieldPath('bankLinks', uid);
+      for (const kind of ['expenses', 'settlements']) {
+        const linked = (await g.ref.collection(kind).get()).docs.filter((d) => d.get(links) !== undefined);
+        for (let i = 0; i < linked.length; i += 400) {
+          const batch = db.batch();
+          linked.slice(i, i + 400).forEach((d) => batch.update(d.ref, links, FieldValue.delete()));
+          await batch.commit();
+        }
+      }
     }
     await db.recursiveDelete(db.doc(`users/${uid}`));
     await getStorage().bucket().deleteFiles({ prefix: `users/${uid}/` });

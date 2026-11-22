@@ -38,6 +38,7 @@ import { MAX_NAME_LENGTH, type Account, type Category, type DateRange, type Impo
 import { rejectedWriteMessage } from '@/lib/write-errors';
 
 import { loadFunctions, loadStorage } from './firebase-lazy';
+import { createFirestoreGroups } from './firestore-groups';
 import { createFirestoreSharing } from './sharing';
 import { PERSONAL, spaceBase, type CrossSpaceWrites, type PersonalStore, type SpaceKey, type SpaceStore } from './space-store';
 import type { FinanceRoot } from './store';
@@ -133,6 +134,7 @@ export function createFirestoreRoot(db: Firestore, uid: string, notices: WriteNo
     },
     across: crossSpaceWrites(db, uid, notices),
     sharing: createFirestoreSharing(db, uid, notices, app),
+    groups: createFirestoreGroups(db, uid, notices, app),
   };
 }
 

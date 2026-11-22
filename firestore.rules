@@ -812,6 +812,285 @@ service cloud.firestore {
       }
     }
 
+    // ---- Shared groups (src/lib/groups.ts; README, "Shared groups") ----
+    // A group, groups/{g}, is open to the app users in its memberUids, and every one of them may add to it and change
+    // what's in it: a household or a few founders, who all keep its books. Nobody is added here: only the joinGroup
+    // function puts someone in memberUids, from a join link. A member may take themselves out; its maker may take out
+    // anyone but themselves, and delete it. The documents' shapes are checked, not who's named in them (but for who each
+    // party is: groupPartiesOk): what a member writes into their own group only shows to that group.
+    function groupData(g) {
+      return get(/databases/$(database)/documents/groups/$(g)).data;
+    }
+    function inGroup(g) {
+      return request.auth != null && request.auth.uid in groupData(g).memberUids;
+    }
+
+    // How a cost is split (SplitRule): a mode, and a part for each of at most 12 parties (MAX_PARTIES).
+    function isGroupSplit(v) {
+      return v is map && v.keys().hasAll(['mode', 'parts']) && v.keys().hasOnly(['mode', 'parts'])
+        && v.mode in ['equal', 'percent', 'shares', 'exact']
+        && v.parts is map && v.parts.size() >= 1 && v.parts.size() <= 12;
+    }
+
+    function isValidGroupDoc(d) {
+      return d.keys().hasAll(['name', 'createdBy', 'createdAt', 'memberUids', 'parties', 'defaultSplit'])
+        && d.keys().hasOnly(['name', 'createdBy', 'createdAt', 'memberUids', 'parties', 'defaultSplit', 'archived', 'formerMembers'])
+        && isName(d.name) && d.name.size() >= 1
+        && d.createdBy is string
+        && d.createdAt is int
+        && d.memberUids is list && d.memberUids.size() >= 1 && d.memberUids.size() <= 12
+        && d.parties is map && d.parties.size() >= 1 && d.parties.size() <= 12
+        && isGroupSplit(d.defaultSplit)
+        && d.get('archived', false) is bool
+        && d.get('formerMembers', {}) is map;
+    }
+
+    // A party (Party), in shape: every member's app reads every one of them, so one out of shape would break it for all.
+    function isGroupParty(id, p) {
+      return id.matches('^[A-Za-z0-9_-]{1,40}$')
+        && p is map
+        && p.keys().hasAll(['name', 'kind', 'uid'])
+        && p.keys().hasOnly(['name', 'kind', 'uid', 'actingUid', 'businessId', 'inactive', 'until', 'joinedAt'])
+        && isName(p.name) && p.name.trim().size() >= 1
+        && p.kind in ['person', 'business']
+        && (p.uid == null || isId(p.uid))
+        && isIdOrNull(p.get('actingUid', null))
+        && isIdOrNull(p.get('businessId', null))
+        && p.get('inactive', false) is bool
+        && (p.get('until', null) == null || isDate(p.until))
+        && p.get('joinedAt', 0) is int;
+    }
+
+    // A party as written, against what's stored. Who a person is (uid, joinedAt) is set only by joinGroup, with admin
+    // rights, or on the maker's own person as they make the group (groupPartiesMadeOk); it's only taken off them as they
+    // leave or are taken out (they're not in memberUids after). Who acts for a business is its adder, and stays. Only
+    // its name, and moving out (inactive, until), change.
+    function groupPartyOk(d, was, id) {
+      let p = d.parties[id];
+      let b = was.parties.get(id, null);
+      return isGroupParty(id, p) && (b == null
+        ? p.uid == null
+          && (p.get('actingUid', null) == null || p.actingUid == request.auth.uid)
+          && !('joinedAt' in p)
+        : p.diff(b).affectedKeys().hasOnly(['name', 'inactive', 'until', 'uid'])
+          && (p.uid == b.get('uid', null) || (p.uid == null && !(b.get('uid', null) in d.memberUids))));
+    }
+
+    // Every party the write adds or changes (at most 12: rules can't loop), and none taken away: costs and balances
+    // name them. Only those: a request may evaluate at most 1,000 expressions, and all 12 in full would pass that.
+    function groupPartiesOk(d, was) {
+      let ids = d.parties.keys();
+      let n = ids.size();
+      let diff = d.parties.diff(was.parties);
+      let changed = diff.affectedKeys();
+      return diff.removedKeys().size() == 0
+        && (n <= 0 || !(ids[0] in changed) || groupPartyOk(d, was, ids[0]))
+        && (n <= 1 || !(ids[1] in changed) || groupPartyOk(d, was, ids[1]))
+        && (n <= 2 || !(ids[2] in changed) || groupPartyOk(d, was, ids[2]))
+        && (n <= 3 || !(ids[3] in changed) || groupPartyOk(d, was, ids[3]))
+        && (n <= 4 || !(ids[4] in changed) || groupPartyOk(d, was, ids[4]))
+        && (n <= 5 || !(ids[5] in changed) || groupPartyOk(d, was, ids[5]))
+        && (n <= 6 || !(ids[6] in changed) || groupPartyOk(d, was, ids[6]))
+        && (n <= 7 || !(ids[7] in changed) || groupPartyOk(d, was, ids[7]))
+        && (n <= 8 || !(ids[8] in changed) || groupPartyOk(d, was, ids[8]))
+        && (n <= 9 || !(ids[9] in changed) || groupPartyOk(d, was, ids[9]))
+        && (n <= 10 || !(ids[10] in changed) || groupPartyOk(d, was, ids[10]))
+        && (n <= 11 || !(ids[11] in changed) || groupPartyOk(d, was, ids[11]));
+    }
+
+    // A new group's parties (at most 12), as the app makes them: the maker's own person, people not in the app yet, and
+    // the maker's businesses, which they act for. Each is checked whole, as cheaply as rules allow, as groupPartyOk's
+    // checks on all 12 would pass the 1,000 expressions: a person is its three fields (name, kind, uid: reading one that
+    // isn't there refuses the write), a business is compared with what it may be. Their IDs all at once: joined by '/',
+    // each in shape, and none with a '/' in it (it would split in two).
+    function groupPartiesMadeOk(ps) {
+      let ids = ps.keys().join('/');
+      let vs = ps.values();
+      let n = vs.size();
+      let uids = [null, request.auth.uid];
+      return ids.matches('^[A-Za-z0-9_-]{1,40}(/[A-Za-z0-9_-]{1,40})*$') && ids.split('/').size() == n
+        && (n <= 0 || isMadeGroupParty(vs[0], uids)) && (n <= 1 || isMadeGroupParty(vs[1], uids))
+        && (n <= 2 || isMadeGroupParty(vs[2], uids)) && (n <= 3 || isMadeGroupParty(vs[3], uids))
+        && (n <= 4 || isMadeGroupParty(vs[4], uids)) && (n <= 5 || isMadeGroupParty(vs[5], uids))
+        && (n <= 6 || isMadeGroupParty(vs[6], uids)) && (n <= 7 || isMadeGroupParty(vs[7], uids))
+        && (n <= 8 || isMadeGroupParty(vs[8], uids)) && (n <= 9 || isMadeGroupParty(vs[9], uids))
+        && (n <= 10 || isMadeGroupParty(vs[10], uids)) && (n <= 11 || isMadeGroupParty(vs[11], uids));
+    }
+    function isMadeGroupParty(p, uids) {
+      return (p.size() == 3
+          ? p.kind == 'person' && p.uid in uids
+          : p == {'name': p.name, 'kind': 'business', 'uid': null, 'actingUid': request.auth.uid, 'businessId': p.businessId}
+            && p.businessId.matches('.{1,128}'))
+        && p.name.size() <= 100 && p.name.trim() != '';
+    }
+
+    // A change to who's in it: nobody added (only joinGroup adds), its maker never taken out, and only themselves
+    // unless it's its maker taking someone out.
+    function groupMembersChangeOk() {
+      let before = resource.data.memberUids.toSet();
+      let after = request.resource.data.memberUids.toSet();
+      let gone = before.difference(after);
+      return after.difference(before).size() == 0
+        && !(resource.data.createdBy in gone)
+        && (gone == [request.auth.uid].toSet() || resource.data.createdBy == request.auth.uid);
+    }
+
+    // Who has left or been taken out (formerMembers, uid → the party they were), for joinGroup to let them back only
+    // as that person: written as they go, one at a time, as the party that was theirs, and never changed or taken away,
+    // so nobody leaves without it or writes one for someone still in it (or never in it).
+    function groupFormerChangeOk() {
+      let before = resource.data.get('formerMembers', {});
+      let after = request.resource.data.get('formerMembers', {});
+      let gone = resource.data.memberUids.removeAll(request.resource.data.memberUids);
+      let touched = after.diff(before);
+      return gone.size() <= 1
+        && touched.removedKeys().size() == 0 && touched.changedKeys().size() == 0
+        && touched.addedKeys().hasOnly(gone)
+        && (gone.size() == 0 || (after.get(gone[0], null) is string
+          && resource.data.parties.get(after[gone[0]], {}).get('uid', null) == gone[0]));
+    }
+
+    // Who wrote a document and when: written by the app, not checked against the caller (Undo puts back one another
+    // member wrote, as they wrote it).
+    function isGroupStamp(d) {
+      return d.createdBy is string && d.createdBy.size() <= 128 && d.createdAt is int
+        && (d.get('updatedBy', null) == null || (d.updatedBy is string && d.updatedBy.size() <= 128))
+        && (d.get('updatedAt', null) == null || d.updatedAt is int);
+    }
+
+    function isGroupCents(v) {
+      return v is int && v > 0 && v < 100000000;
+    }
+
+    function isValidGroupExpense(d) {
+      return d.keys().hasAll(['date', 'cents', 'description', 'category', 'paidBy', 'split', 'createdBy', 'createdAt'])
+        && d.keys().hasOnly(['date', 'cents', 'description', 'category', 'paidBy', 'split', 'billId', 'billMonth', 'bankLinks', 'receipt', 'createdBy', 'createdAt', 'updatedBy', 'updatedAt'])
+        && isDate(d.date)
+        && isGroupCents(d.cents)
+        && d.description is string && d.description.size() <= 500
+        && d.category is string && d.category.size() <= 60
+        && d.paidBy is map && d.paidBy.size() >= 1 && d.paidBy.size() <= 12
+        && isGroupSplit(d.split)
+        && isIdOrNull(d.get('billId', null))
+        && (d.get('billMonth', null) == null || (d.billMonth is string && d.billMonth.matches('^[0-9]{4}-[0-9]{2}$')))
+        && isGroupBankLinks(d)
+        && (d.get('receipt', null) == null || (d.receipt is map
+          && d.receipt.keys().hasOnly(['contentType', 'addedBy', 'addedAt'])
+          && d.receipt.contentType in ['image/jpeg', 'image/png', 'image/webp', 'application/pdf']
+          && d.receipt.addedBy is string && d.receipt.addedAt is int))
+        && isGroupStamp(d);
+    }
+
+    // The bank rows members paid it with or got it into (BankLink), by their uid: at most one each.
+    function isGroupBankLinks(d) {
+      return d.get('bankLinks', null) == null || (d.bankLinks is map && d.bankLinks.size() <= 12);
+    }
+
+    // A member's app puts their own rows back as their link says, so a link is its member's alone to add or change:
+    // another member may only take one away (removeMember, while taking them out). Checked on a write of a cost or a
+    // payment, against what's stored (nothing, for a new one).
+    function groupBankLinksChangeOk() {
+      let stored = resource == null ? null : resource.data.get('bankLinks', null);
+      let sent = request.resource.data.get('bankLinks', null);
+      let diff = (sent == null ? {} : sent).diff(stored == null ? {} : stored);
+      let mine = diff.addedKeys().union(diff.changedKeys());
+      return mine.hasOnly([request.auth.uid])
+        && (mine.size() == 0 || isOwnBankLink(sent[request.auth.uid]));
+    }
+    // Another member's linked row was filed on the money as stored, and only their own phone can file it anew: while
+    // anyone still in the group but the caller has a link on it, its money (`fields`) stays as it is. What the app
+    // checks first (moneyChangeProblem, components/groups.tsx), here too for a write from an out-of-date copy: one
+    // queued offline, or a bill marked paid twice.
+    function groupMoneyChangeOk(g, fields) {
+      let stored = resource == null ? null : resource.data.get('bankLinks', null);
+      return stored == null
+        || !groupData(g).memberUids.removeAll([request.auth.uid]).hasAny(stored.keys())
+        || !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+    function isOwnBankLink(l) {
+      return l is map && l.keys().hasAll(['txId', 'before']) && l.keys().hasOnly(['txId', 'before'])
+        && l.txId is string && l.txId.size() >= 1 && l.txId.size() <= 128
+        && l.before is map
+        && l.before.keys().hasAll(['categoryId', 'businessId', 'noOtherSide'])
+        && l.before.keys().hasOnly(['categoryId', 'businessId', 'noOtherSide'])
+        && (l.before.categoryId == null || l.before.categoryId is string)
+        && (l.before.businessId == null || l.before.businessId is string)
+        && l.before.noOtherSide is bool;
+    }
+
+    function isValidGroupSettlement(d) {
+      return d.keys().hasAll(['date', 'cents', 'from', 'to', 'note', 'createdBy', 'createdAt'])
+        && d.keys().hasOnly(['date', 'cents', 'from', 'to', 'note', 'bankLinks', 'covers', 'createdBy', 'createdAt', 'updatedBy', 'updatedAt'])
+        && isDate(d.date)
+        && isGroupCents(d.cents)
+        && d.from is string && d.from.size() >= 1 && d.from.size() <= 40
+        && d.to is string && d.to.size() >= 1 && d.to.size() <= 40
+        && d.from != d.to
+        && d.note is string && d.note.size() <= 500
+        && isGroupBankLinks(d)
+        // A repayment's recorded payments it took in, by ID (Settlement.covers): MAX_COVERS at most.
+        && (d.get('covers', null) == null || (d.covers is list && d.covers.size() <= 50))
+        && isGroupStamp(d);
+    }
+
+    function isValidGroupBill(d) {
+      return d.keys().hasAll(['name', 'cents', 'day', 'payer', 'split', 'category', 'from', 'until', 'createdBy', 'createdAt'])
+        && d.keys().hasOnly(['name', 'cents', 'day', 'payer', 'split', 'category', 'from', 'until', 'createdBy', 'createdAt'])
+        && isName(d.name) && d.name.size() >= 1
+        && isGroupCents(d.cents)
+        && d.day is int && d.day >= 1 && d.day <= 31
+        && d.payer is string && d.payer.size() >= 1 && d.payer.size() <= 40
+        && (d.split == null || isGroupSplit(d.split))
+        && d.category is string && d.category.size() <= 60
+        && d.from is string && d.from.matches('^[0-9]{4}-[0-9]{2}$')
+        && (d.until == null || (d.until is string && d.until.matches('^[0-9]{4}-[0-9]{2}$') && d.until >= d.from))
+        && isGroupStamp(d);
+    }
+
+    match /groups/{g} {
+      // A member reads it; listing needs the query to ask only for theirs (where memberUids array-contains uid).
+      allow get, list: if request.auth != null && request.auth.uid in resource.data.memberUids;
+      allow create: if request.auth != null
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.memberUids == [request.auth.uid]
+        && isValidGroupDoc(request.resource.data)
+        && groupPartiesMadeOk(request.resource.data.parties);
+      allow update: if request.auth != null && request.auth.uid in resource.data.memberUids
+        && changedKeys().hasOnly(['name', 'parties', 'defaultSplit', 'archived', 'memberUids', 'formerMembers'])
+        && isValidGroupDoc(request.resource.data)
+        && (!('parties' in changedKeys()) || groupPartiesOk(request.resource.data, resource.data))
+        && (!('memberUids' in changedKeys()) || groupMembersChangeOk())
+        && groupFormerChangeOk();
+      allow delete: if request.auth != null && resource.data.createdBy == request.auth.uid;
+
+      match /expenses/{e} {
+        allow read, delete: if inGroup(g);
+        allow create, update: if inGroup(g) && isValidGroupExpense(request.resource.data) && groupBankLinksChangeOk()
+          && groupMoneyChangeOk(g, ['cents', 'paidBy', 'split']);
+      }
+
+      match /settlements/{s} {
+        allow read, delete: if inGroup(g);
+        allow create, update: if inGroup(g) && isValidGroupSettlement(request.resource.data) && groupBankLinksChangeOk()
+          && groupMoneyChangeOk(g, ['cents', 'from', 'to']);
+      }
+
+      match /bills/{b} {
+        allow read, delete: if inGroup(g);
+        allow create, update: if inGroup(g) && isValidGroupBill(request.resource.data);
+      }
+
+      // Join links: the createGroupLink function writes them, with a secret token as the ID, and joinGroup uses one
+      // up. Whoever has the token may read it (the join screen shows what it's for); a member lists them, withdraws
+      // one still open, and deletes them with the group.
+      match /joinLinks/{t} {
+        allow get: if request.auth != null;
+        allow list, delete: if inGroup(g);
+        allow update: if inGroup(g) && resource.data.status == 'open'
+          && changedKeys().hasOnly(['status']) && request.resource.data.status == 'revoked';
+      }
+    }
+
     // An invitation is readable by the person it's for: signed in with the address it was sent to, confirmed
     // (email_verified), so a stranger's sign-up with someone else's address sees nothing. Invitations store the
     // address lowercased; the token's is compared lowercased too. For the "Invitations for you" list (a

@@ -79,13 +79,14 @@ export async function copyFile(bucket: Bucket, from: string, to: string): Promis
 }
 
 /**
- * Gives every receipt file of a business a new download token, which ends every link handed out before
- * (getDownloadURL): a link is the token, so it would otherwise keep opening the file for whoever has it, even after
- * they're taken out of the business. The app asks for a link each time a receipt is opened, so members still in it
- * notice nothing. A few at a time: a business can have thousands. Returns how many files it went through.
+ * Gives every receipt file of a business or a shared group (`folder`: businesses/{b} or groups/{g}) a new download
+ * token, which ends every link handed out before (getDownloadURL): a link is the token, so it would otherwise keep
+ * opening the file for whoever has it, even after they're taken out. The app asks for a link each time a receipt is
+ * opened, so members still in it notice nothing. A few at a time: a business can have thousands. Returns how many
+ * files it went through.
  */
-export async function revokeReceiptLinks(bucket: Bucket, businessId: string): Promise<number> {
-  const [files] = await bucket.getFiles({ prefix: `businesses/${businessId}/receipts/` });
+export async function revokeReceiptLinks(bucket: Bucket, folder: string): Promise<number> {
+  const [files] = await bucket.getFiles({ prefix: `${folder}/receipts/` });
   for (let i = 0; i < files.length; i += 20) {
     await Promise.all(files.slice(i, i + 20).map((f) => f.setMetadata({ metadata: { firebaseStorageDownloadTokens: randomUUID() } })));
   }

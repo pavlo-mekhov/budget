@@ -1,5 +1,6 @@
 import { merchantKey } from './categorize';
 import { addDays, addMonths, daysBetween, monthKey } from './dates';
+import { SHARED_OTHERS_ID } from './group-money';
 import { dayIn, isCounted, type RecurringItem } from './subscriptions';
 import type { TaxReserveItem } from './tax-reserve';
 import type { Account, AccountType, Category, Transaction } from './types';
@@ -24,7 +25,8 @@ import type { Account, AccountType, Category, Transaction } from './types';
  *   the tax savings account covers (it pays the earliest first). One still under way counts what it is so
  *   far, so it's low: it grows until its period ends.
  * - Everyday spending: optionally, the household's average a day of needs and wants that aren't recurring,
- *   over each account's last 90 days of imports (everydaySpending), taken off every day.
+ *   and of what they covered for others in shared costs less what was paid back, over each account's last
+ *   90 days of imports (everydaySpending), taken off every day.
  *
  * Left out: spending that isn't monthly or everyday (a trip, a repair, a yearly renewal), anything paid
  * every two weeks or yearly (detectRecurring only finds a monthly rhythm, so pay every two weeks isn't
@@ -204,6 +206,11 @@ export const MIN_EVERYDAY_DAYS = 28;
  * merchants in `recurringKeys` (the personal charges the forecast counts already, and the ones that look
  * cancelled) and linked transfers are left out, and so are accounts outside `accountIds`. Null when no
  * account is averaged.
+ *
+ * Shared costs (group-money.ts) count as the bank has them: what the user covered of others' shares, less what
+ * was paid back to them (or plus what they paid back), all on SHARED_OTHERS_ID. Only their own share is their
+ * spending, but the rest leaves the account until it's paid back. A payback that comes monthly (in
+ * `depositKeys`) is a deposit the forecast counts already.
  */
 export function everydaySpending(input: {
   parts: Transaction[];
@@ -211,6 +218,8 @@ export function everydaySpending(input: {
   categories: Pick<Category, 'id' | 'group'>[];
   accountIds: Set<string>;
   recurringKeys: Set<string>;
+  /** The personal deposits the forecast counts already (recurringKeysToSkip, 'in'): a payback that comes monthly. */
+  depositKeys?: Set<string>;
   today: string;
 }): EverydaySpending | null {
   const spans = new Map<string, { from: string; to: string }>();
@@ -239,8 +248,10 @@ export function everydaySpending(input: {
     const window = windows.get(t.accountId);
     if (!window || t.date < window.from || t.date > window.to || t.transferId) continue;
     const group = t.categoryId ? groups.get(t.categoryId) : undefined;
-    if (group !== 'needs' && group !== 'wants') continue;
-    if (input.recurringKeys.has(merchantKey(t.description))) continue;
+    const shared = t.categoryId === SHARED_OTHERS_ID;
+    if (group !== 'needs' && group !== 'wants' && !shared) continue;
+    const key = merchantKey(t.description);
+    if (input.recurringKeys.has(key) || (shared && input.depositKeys?.has(key))) continue;
     spent.set(t.accountId, (spent.get(t.accountId) ?? 0) - t.amountCents);
   }
   // A refund can land on another card than the purchase: only the total is kept from going below zero.
@@ -252,7 +263,10 @@ export function everydaySpending(input: {
   };
 }
 
-/** The merchants everydaySpending leaves out: personal charges counted already, or looking cancelled (they've stopped). */
-export function recurringKeysToSkip(items: Pick<RecurringItem, 'key' | 'owner' | 'direction' | 'dismissed'>[]): Set<string> {
-  return new Set(items.filter((r) => r.owner === null && r.direction === 'out' && !r.dismissed).map((r) => r.key));
+/**
+ * The merchants everydaySpending leaves out: personal charges counted already, or looking cancelled (they've stopped).
+ * With 'in', the personal deposits the same way, for its depositKeys.
+ */
+export function recurringKeysToSkip(items: Pick<RecurringItem, 'key' | 'owner' | 'direction' | 'dismissed'>[], direction: 'out' | 'in' = 'out'): Set<string> {
+  return new Set(items.filter((r) => r.owner === null && r.direction === direction && !r.dismissed).map((r) => r.key));
 }
