@@ -1,4 +1,4 @@
-import { addDays, daysBetween, formatMonth, monthKey, monthRange, todayISO } from './dates';
+import { addDays, daysBetween, formatMonth, monthKey, monthRange } from './dates';
 import {
   allocate,
   balances,
@@ -25,10 +25,10 @@ import type { Category, Split, Transaction } from './types';
  *
  * A cost counts when it's recorded: one they paid counts their share when it's paid, the rest is money owed to them
  * ("Others' share of shared costs", a transfer: neither spending nor income). Their share of a cost someone else
- * paid counts on its day (myShareParts: in the budget only, not a bank row), from the day they joined the group. Money between them and someone in the
- * group, either way, is settling up what's owed (the same transfer category): debts that cancel out need no money
- * to move, and each share still counts once. What it settles of costs from before they joined counts when it's paid
- * (settledFromBefore), as those shares didn't count when they were recorded.
+ * paid counts on its day (myShareParts: in the budget only, not a bank row), whenever they joined or the group was
+ * made. Money between them and someone in the group, either way, is settling up what's owed (the same transfer
+ * category): debts that cancel out need no money to move, and each share still counts once. So the budget always
+ * counts their share of every cost, as the balances do.
  */
 
 export const SHARED_OTHERS_ID = 'shared-others';
@@ -131,8 +131,7 @@ export function costFiling(
 /**
  * How a payment between the user and someone in a group is filed: either way it settles what's owed, whose shares
  * counted when the costs were recorded, so it's neither spending nor income (SHARED_OTHERS_ID, with no other side to
- * look for: it's someone else's account). What it settles of costs before sharesFrom, whose shares didn't, the
- * budget counts on its day (myShareParts). Null for a payment the user isn't in.
+ * look for: it's someone else's account). Null for a payment the user isn't in.
  */
 export function paymentFiling(s: Pick<Settlement, 'from' | 'to'>, me: PartyId): RowFiling | null {
   if (s.to === me || s.from === me) return { categoryId: SHARED_OTHERS_ID, businessId: null, splits: null, noOtherSide: true };
@@ -146,34 +145,23 @@ const SHARE_PART_PREFIX = 'group-share/';
 export const isSharePartId = (id: string) => id.startsWith(SHARE_PART_PREFIX);
 
 /**
- * The day ("YYYY-MM-DD", on this device's clock) the user's shares of the group's costs count from: the day they last
- * joined it, or for its maker (and anyone who joined before that was recorded) the day it was made.
- */
-export function sharesFrom(group: Pick<Group, 'parties' | 'createdAt'>, me: PartyId): string {
-  return todayISO(new Date(group.parties[me]?.joinedAt ?? group.createdAt));
-}
-
-/**
  * The user's share of each cost someone else paid, as parts for the household budget's category totals: money out on
  * the cost's day, on their own category for its label (else SHARED_MINE_ID). Not bank rows: no account, never in a
  * list to change, nor in anything that looks at charges or balances. A cost they paid any of is left out, as their
  * own bank row counts it; so are groups' businesses (only a person's share is theirs) and costs not loaded yet.
- * Only from the day the user joined (sharesFrom): what they paid toward the group's costs before then, an e-Transfer
- * to whoever paid, is in their bank as spending already. What a payment they linked settles of those costs counts
- * too (settledFromBefore), as it isn't in their bank as spending once it's filed as settling up.
+ * Every cost, whenever the user joined or the group was made: an e-Transfer they sent toward one before they joined
+ * counts as spending too until they record it as a payment (paybackSuggestions offers it), which files it as settling up.
  */
 export function myShareParts(
-  groups: readonly { group: Group; expenses: GroupExpense[] | null; settlements: Settlement[] | null }[],
+  groups: readonly { group: Group; expenses: GroupExpense[] | null }[],
   uid: string,
   categories: Pick<Category, 'id' | 'name' | 'group'>[]
 ): Transaction[] {
-  return groups.flatMap(({ group, expenses, settlements }) => {
+  return groups.flatMap(({ group, expenses }) => {
     const me = myParty(group, uid);
     if (!me || !expenses) return [];
-    const from = sharesFrom(group, me);
-    const settled = settlements ? settledFromBefore(group, expenses, settlements, me, uid, from) : [];
-    return [...expenses.flatMap((e): Transaction[] => {
-      if (e.date < from || (e.paidBy[me] ?? 0) > 0) return [];
+    return expenses.flatMap((e): Transaction[] => {
+      if ((e.paidBy[me] ?? 0) > 0) return [];
       const share = sharesOf(e.split, e.cents)?.[me] ?? 0;
       if (share <= 0) return [];
       return [
@@ -189,45 +177,8 @@ export function myShareParts(
           createdAt: e.createdAt,
         },
       ];
-    }), ...settled];
-  });
-}
-
-/**
- * The costs before sharesFrom count through the user's bank: an e-Transfer to whoever paid is spending, and a row
- * they paid a cost with counts whole, the others' shares too, until they're paid back. A payment of theirs they've
- * linked is settling up (paymentFiling), in neither, so what it settles of those costs is counted here, as parts like
- * myShareParts' (on "Your share of shared costs", on the payment's day): money out as spending, money in taken off it.
- * What's left of those costs: the user's balance from the costs before then they haven't linked a row to, and the
- * payments before then they haven't linked. Each other payment of theirs, oldest first, settles it as far as it goes
- * in its direction; one they haven't linked is in their bank as it was, so it settles it without counting here.
- */
-function settledFromBefore(group: Group, expenses: GroupExpense[], settlements: Settlement[], me: PartyId, uid: string, from: string): Transaction[] {
-  const early = (d: GroupExpense | Settlement) => d.date < from && !d.bankLinks?.[uid];
-  const mine = settlements.filter((s) => s.from === me || s.to === me);
-  // Above 0: owed to the user; below: they owe.
-  let left = balances(group.parties, expenses.filter(early), mine.filter(early))[me] ?? 0;
-  const later = mine.filter((s) => !early(s)).sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.createdAt - b.createdAt));
-  const out: Transaction[] = [];
-  for (const s of later) {
-    const paying = s.from === me;
-    const settles = Math.min(s.cents, Math.max(paying ? -left : left, 0));
-    if (!settles) continue;
-    left += paying ? settles : -settles;
-    if (!s.bankLinks?.[uid]) continue;
-    out.push({
-      id: `${SHARE_PART_PREFIX}${group.id}/${s.id}/before`,
-      accountId: '',
-      date: s.date,
-      amountCents: paying ? -settles : settles,
-      description: s.note || group.name,
-      categoryId: SHARED_MINE_ID,
-      notes: '',
-      source: 'manual',
-      createdAt: s.createdAt,
     });
-  }
-  return out;
+  });
 }
 
 /** Every bank row the user has linked to any group cost or payment, by its ID. */
@@ -299,18 +250,16 @@ export interface CostLinkSuggestion {
 }
 
 /**
- * Costs the user paid all of, since they joined (sharesFrom), with no bank row of theirs linked yet, each with the
- * closest row that may be it (rowMatches): until it's linked, that row counts whole in their budget, others' shares
- * too. Not a cost that's all theirs (linking changes nothing). Each row for one cost at most; newest first. `rows`:
- * linkableRows.
+ * Costs the user paid all of, whenever, with no bank row of theirs linked yet, each with the closest row that may be
+ * it (rowMatches): until it's linked, that row counts whole in their budget, others' shares too. Not a cost that's
+ * all theirs (linking changes nothing). Each row for one cost at most; newest first. `rows`: linkableRows.
  */
-export function costLinkSuggestions(expenses: readonly GroupExpense[], group: Pick<Group, 'parties' | 'createdAt'>, me: PartyId, uid: string, rows: readonly Transaction[]): CostLinkSuggestion[] {
-  const from = sharesFrom(group, me);
+export function costLinkSuggestions(expenses: readonly GroupExpense[], me: PartyId, uid: string, rows: readonly Transaction[]): CostLinkSuggestion[] {
   const taken = new Set<string>();
   const out: CostLinkSuggestion[] = [];
   for (const expense of [...expenses].sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0))) {
     const payers = Object.keys(expense.paidBy);
-    if (expense.date < from || expense.bankLinks?.[uid] || payers.length !== 1 || payers[0] !== me) continue;
+    if (expense.bankLinks?.[uid] || payers.length !== 1 || payers[0] !== me) continue;
     const shares = sharesOf(expense.split, expense.cents);
     if (!shares || (shares[me] ?? 0) >= expense.cents) continue;
     const row = rowMatches(expense.cents, expense.date, 'out', rows).find((t) => !taken.has(t.id));
@@ -333,20 +282,31 @@ export interface PaybackSuggestion {
   to: PartyId;
 }
 
+/** How far back paybackSuggestions looks at least: a payment for a cost not recorded yet. */
+export const PAYBACK_DAYS = 45;
+
 /**
- * Bank rows that look like a payment between the user and someone in the group: an e-Transfer from the last
- * `days` whose description names them (a word of their name, three letters or more), money in from them or out to
- * them. Most recent first; each row once, for the first person it names. `rows`: linkableRows.
+ * The day paybackSuggestions looks from: the earliest cost or payment in the user's groups (`docs`: those loaded), so
+ * an e-Transfer toward any of their history is offered (one sent before the user joined counts as spending until it's
+ * recorded as a payment, as their share of that cost counts too), or PAYBACK_DAYS before `today` if that's earlier.
  */
-export function paybackSuggestions(rows: readonly Transaction[], group: Pick<Group, 'parties'>, me: PartyId, today: string, days = 45): PaybackSuggestion[] {
-  const from = addDays(today, -days);
+export function paybackSince(docs: readonly { date: string }[], today: string): string {
+  return docs.reduce((min, d) => (d.date < min ? d.date : min), addDays(today, -PAYBACK_DAYS));
+}
+
+/**
+ * Bank rows that look like a payment between the user and someone in the group: an e-Transfer from `since`
+ * (paybackSince) to `today` whose description names them (a word of their name, three letters or more), money in
+ * from them or out to them. Most recent first; each row once, for the first person it names. `rows`: linkableRows.
+ */
+export function paybackSuggestions(rows: readonly Transaction[], group: Pick<Group, 'parties'>, me: PartyId, today: string, since: string): PaybackSuggestion[] {
   const people = partiesOf(group)
     .filter((p) => p.kind === 'person' && p.id !== me)
     .map((p) => ({ id: p.id, words: p.name.toLowerCase().split(/[^a-zÀ-ɏ]+/).filter((w) => w.length >= 3) }))
     .filter((p) => p.words.length);
   const out: PaybackSuggestion[] = [];
   for (const row of rows) {
-    if (row.date < from || row.date > today || !row.amountCents || !PERSON_PAYMENT.test(row.description)) continue;
+    if (row.date < since || row.date > today || !row.amountCents || !PERSON_PAYMENT.test(row.description)) continue;
     const words = new Set(row.description.toLowerCase().split(/[^a-zÀ-ɏ]+/));
     const person = people.find((p) => p.words.some((w) => words.has(w)));
     if (!person) continue;

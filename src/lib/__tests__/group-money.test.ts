@@ -15,18 +15,18 @@ import {
   myCategoryFor,
   myShareParts,
   otherLinkers,
+  paybackSince,
   paybackSuggestions,
   paymentFiling,
   rowMatches,
   SHARED_MINE_ID,
   SHARED_OTHERS_ID,
-  sharesFrom,
   strandedFiling,
   strandedRows,
   unlinkedFiling,
   type RowFiling,
 } from '../group-money';
-import { billExpense, daysPresent, equalSplit, proratedSplit, sharesOf, splitOn, type Bill, type Group, type GroupExpense, type Settlement } from '../groups';
+import { balances, billExpense, daysPresent, equalSplit, proratedSplit, sharesOf, splitOn, type Bill, type Group, type GroupExpense, type Settlement } from '../groups';
 import { assertRowId, expandSplits, partOf } from '../splits';
 import type { Category, Transaction } from '../types';
 
@@ -122,12 +122,14 @@ describe('my share of costs someone else paid', () => {
     { id: 'housing', name: 'Rent', group: 'needs', monthlyLimitCents: null, order: 0 },
     { id: SHARED_OTHERS_ID, name: 'Others’ share of shared costs', group: 'transfer', monthlyLimitCents: null, order: 1 },
     { id: SHARED_MINE_ID, name: 'Your share of shared costs', group: 'needs', monthlyLimitCents: null, order: 2 },
+    { id: 'utilities', name: 'Utilities', group: 'needs', monthlyLimitCents: null, order: 3 },
   ];
   const profile = { monthlyIncomeCents: null, targets: { needs: 50, wants: 30, savings: 20 } };
   const filed = (t: Transaction, f: RowFiling | null): Transaction => ({ ...t, categoryId: f!.categoryId, businessId: f!.businessId, splits: f!.splits ?? undefined, noOtherSide: f!.noOtherSide });
+  const at = (iso: string) => new Date(`${iso}T12:00:00`).getTime();
   /** What the budget counts as needs over these months: my rows (as parts) and my shares of the others' costs. */
-  const needs = (rows: Transaction[], expenses: GroupExpense[], months: string[], settlements: Settlement[] = [], g: Group = group) => {
-    const parts = [...expandSplits(rows), ...myShareParts([{ group: g, expenses, settlements }], 'u1', cats)];
+  const needs = (rows: Transaction[], expenses: GroupExpense[], months: string[], g: Group = group) => {
+    const parts = [...expandSplits(rows), ...myShareParts([{ group: g, expenses }], 'u1', cats)];
     return months.reduce((s, m) => s + summarizeMonth(parts, cats, profile, m).groups.needs.spentCents, 0);
   };
 
@@ -147,89 +149,64 @@ describe('my share of costs someone else paid', () => {
   it('is on my category for the label, on its day; never a cost I paid any of, nor a row to write', () => {
     const groceries = expense({ id: 'g1', date: '2026-11-04', cents: 9000, category: 'Groceries', description: 'Costco', paidBy: { rm: 9000 } });
     const mixed = expense({ id: 'm1', cents: 9000, paidBy: { rm: 4000, me: 5000 } });
-    const parts = myShareParts([{ group, expenses: [expense({ paidBy: { rm: 240000 } }), groceries, mixed], settlements: [] }, { group: { ...group, id: 'g2' }, expenses: null, settlements: null }], 'u1', cats);
+    const parts = myShareParts([{ group, expenses: [expense({ paidBy: { rm: 240000 } }), groceries, mixed] }, { group: { ...group, id: 'g2' }, expenses: null }], 'u1', cats);
     expect(parts.map((p) => [p.date, p.amountCents, p.categoryId, p.description])).toEqual([
       ['2026-11-01', -120000, 'housing', 'Rent'],
       ['2026-11-04', -4500, SHARED_MINE_ID, 'Costco'],
     ]);
     expect(parts.every((p) => isSharePartId(p.id) && p.accountId === '' && !partOf(p.id))).toBe(true);
     expect(() => assertRowId(parts[0].id)).toThrow(/share of a shared group/);
-    expect(myShareParts([{ group, expenses: [groceries], settlements: [] }], 'someone-else', cats)).toEqual([]);
+    expect(myShareParts([{ group, expenses: [groceries] }], 'someone-else', cats)).toEqual([]);
   });
 
-  it('counts only from the day I joined, or the group was made: what I paid before is in my bank already', () => {
-    const at = (iso: string) => new Date(`${iso}T12:00:00`).getTime();
+  it('counts a cost from before I joined on its own day', () => {
     const sep = expense({ id: 'sep', date: '2026-09-01', paidBy: { rm: 240000 } });
     const oct = expense({ id: 'oct', date: '2026-10-01', paidBy: { rm: 240000 } });
-    const joined: Group = { ...group, createdAt: at('2026-08-01'), parties: { ...group.parties, me: { ...group.parties.me, joinedAt: at('2026-10-01') } } };
-    expect(myShareParts([{ group: joined, expenses: [sep, oct], settlements: [] }], 'u1', cats).map((p) => p.date)).toEqual(['2026-10-01']);
-    // Its maker (or someone who joined before it was recorded): from the day it was made.
-    const made: Group = { ...group, createdAt: at('2026-09-15') };
-    expect(myShareParts([{ group: made, expenses: [sep, oct], settlements: [] }], 'u1', cats).map((p) => p.date)).toEqual(['2026-10-01']);
-    expect(sharesFrom(joined, 'me')).toBe('2026-10-01');
-    expect(sharesFrom(made, 'me')).toBe('2026-09-15');
+    const joined: Group = { ...group, createdAt: at('2026-08-01'), parties: { ...group.parties, me: { ...group.parties.me, joinedAt: at('2026-10-15') } } };
+    expect(myShareParts([{ group: joined, expenses: [sep, oct] }], 'u1', cats).map((p) => [p.date, p.amountCents])).toEqual([
+      ['2026-09-01', -120000],
+      ['2026-10-01', -120000],
+    ]);
+    expect(needs([], [sep, oct], ['2026-09'], joined)).toBe(120000);
   });
 
-  describe('a cost from before then, settled by a payment I linked', () => {
-    const at = (iso: string) => new Date(`${iso}T12:00:00`).getTime();
-    const made: Group = { ...group, createdAt: at('2026-11-21') };
-    const joined: Group = { ...group, createdAt: at('2026-08-01'), parties: { ...group.parties, me: { ...group.parties.me, joinedAt: at('2026-11-21') } } };
-    const theirRent = expense({ id: 'rent', date: '2026-11-01', paidBy: { rm: 240000 } });
-    const linkTo = (txId: string) => ({ u1: { txId, before: { categoryId: null, businessId: null, noOtherSide: false } } });
-    const payment = (patch: Partial<Settlement> = {}): Settlement => ({ id: 'p1', date: '2026-11-24', cents: 120000, from: 'me', to: 'rm', note: '', bankLinks: linkTo('etransfer'), createdBy: 'u1', createdAt: 1, ...patch });
-    const etransfer = row({ id: 'etransfer', date: '2026-11-24', amountCents: -120000, description: 'E-TRANSFER ALEX', categoryId: 'housing' });
-
-    it('counts what I paid toward it, whether I made the group after it or joined after it', () => {
-      for (const g of [made, joined]) {
-        const parts = myShareParts([{ group: g, expenses: [theirRent], settlements: [payment()] }], 'u1', cats);
-        expect(parts.map((p) => [p.date, p.amountCents, p.categoryId])).toEqual([['2026-11-24', -120000, SHARED_MINE_ID]]);
-        expect(parts.every((p) => isSharePartId(p.id))).toBe(true);
-        expect(needs([filed(etransfer, paymentFiling(payment(), 'me'))], [theirRent], ['2026-11'], [payment()], g)).toBe(120000);
-        // Not linked: the e-Transfer counts as it is in the bank, and nothing more.
-        expect(needs([etransfer], [theirRent], ['2026-11'], [payment({ bankLinks: undefined })], g)).toBe(120000);
-      }
-    });
-
-    it('takes what I was paid back for one I paid off my spending', () => {
-      const myRent = expense({ id: 'rent', date: '2026-11-01' });
-      const back = payment({ from: 'rm', to: 'me' });
-      const deposit = row({ id: 'etransfer', date: '2026-11-24', amountCents: 120000, description: 'E-TRANSFER ALEX', categoryId: null });
-      expect(needs([row(), filed(deposit, paymentFiling(back, 'me'))], [myRent], ['2026-11'], [back], made)).toBe(120000);
-    });
-
-    it('counts nothing more once what I owed from before is paid, linked or not', () => {
-      // Paid off by an e-Transfer I didn't link, then a later cost of theirs I paid back through a linked one.
-      const later = expense({ id: 'dec', date: '2026-11-25', paidBy: { rm: 240000 } });
-      const first = payment({ id: 'p1', date: '2026-11-22', bankLinks: undefined });
-      const second = payment({ id: 'p2', date: '2026-11-28', bankLinks: linkTo('etransfer2') });
-      const rows = [row({ ...etransfer, date: '2026-11-22' }), filed(row({ id: 'etransfer2', date: '2026-11-28', amountCents: -120000 }), paymentFiling(second, 'me'))];
-      expect(needs(rows, [theirRent, later], ['2026-11'], [first, second], joined)).toBe(240000);
-      // A payment for more than I owed from before counts only what I owed.
-      const big = payment({ cents: 360000 });
-      expect(myShareParts([{ group: joined, expenses: [theirRent, later], settlements: [big] }], 'u1', cats).map((p) => p.amountCents)).toEqual([-120000, -120000]);
-    });
+  it('counts the maker’s share of costs from before the group was made, and a payback for them is settling up', () => {
+    // Made today; last week I paid $200 of hydro (linked), Alex $100 of groceries, and Alex paid me back the $50 net.
+    const made: Group = { ...group, createdAt: at('2026-11-22') };
+    const hydro = expense({ id: 'hydro', date: '2026-11-15', cents: 20000, description: 'Hydro', category: 'Utilities', paidBy: { me: 20000 } });
+    const food = expense({ id: 'food', date: '2026-11-14', cents: 10000, description: 'Groceries', category: 'Food', paidBy: { rm: 10000 } });
+    const back: Settlement = { id: 'p1', date: '2026-11-20', cents: 5000, from: 'rm', to: 'me', note: '', createdBy: 'u1', createdAt: 1 };
+    const hydroRow = row({ id: 'hydro-row', date: '2026-11-15', amountCents: -20000, description: 'TORONTO HYDRO', categoryId: 'utilities' });
+    const linked = filed(hydroRow, costFiling(hydroRow, hydro, 'me', made, 'utilities', new Set()));
+    const deposit = filed(row({ id: 'deposit', date: '2026-11-20', amountCents: 5000, description: 'E-TRANSFER ALEX', categoryId: null }), paymentFiling(back, 'me'));
+    expect(deposit).toMatchObject({ categoryId: SHARED_OTHERS_ID, noOtherSide: true });
+    const parts = [...expandSplits([linked, deposit]), ...myShareParts([{ group: made, expenses: [hydro, food] }], 'u1', cats)];
+    const onCategory = (id: string) => parts.filter((p) => p.categoryId === id).reduce((s, p) => s + p.amountCents, 0);
+    expect(onCategory('utilities')).toBe(-10000);
+    expect(onCategory(SHARED_MINE_ID)).toBe(-5000);
+    expect(needs([linked, deposit], [hydro, food], ['2026-11'], made)).toBe(15000);
+    // It agrees with the balances: all square once Alex has paid.
+    expect(balances(made.parties, [hydro, food], [back]).me).toBe(0);
   });
 });
 
 describe('costs I paid with no bank row linked', () => {
-  const at = (iso: string) => new Date(`${iso}T12:00:00`).getTime();
   const costco = expense({ id: 'costco', date: '2026-11-10', cents: 10000, description: 'Costco', paidBy: { me: 10000 } });
   const bank = row({ id: 'b1', date: '2026-11-12', amountCents: -10000, description: 'COSTCO' });
 
   it('are offered with the row that may be each, one row per cost', () => {
     const twin = expense({ id: 'twin', date: '2026-11-09', cents: 10000, paidBy: { me: 10000 } });
-    expect(costLinkSuggestions([twin, costco], group, 'me', 'u1', [bank]).map((s) => [s.expense.id, s.row.id])).toEqual([['costco', 'b1']]);
+    expect(costLinkSuggestions([twin, costco], 'me', 'u1', [bank]).map((s) => [s.expense.id, s.row.id])).toEqual([['costco', 'b1']]);
   });
 
-  it('leave out what’s linked already, paid by someone else or together, all mine, or from before I joined', () => {
+  it('leave out what’s linked already, paid by someone else or together, or all mine', () => {
     const cases = [
       expense({ ...costco, bankLinks: { u1: linkOf(bank) } }),
       expense({ ...costco, paidBy: { rm: 10000 } }),
       expense({ ...costco, paidBy: { me: 5000, rm: 5000 } }),
       expense({ ...costco, split: equalSplit(['me']) }),
     ];
-    for (const e of cases) expect(costLinkSuggestions([e], group, 'me', 'u1', [bank])).toEqual([]);
-    expect(costLinkSuggestions([costco], { ...group, createdAt: at('2026-11-11') }, 'me', 'u1', [bank])).toEqual([]);
+    for (const e of cases) expect(costLinkSuggestions([e], 'me', 'u1', [bank])).toEqual([]);
   });
 
   it('linked, counts only my share, and the payback for the rest is settling up', () => {
@@ -237,7 +214,7 @@ describe('costs I paid with no bank row linked', () => {
       { id: 'groceries', name: 'Groceries', group: 'needs', monthlyLimitCents: null, order: 0 },
       { id: SHARED_OTHERS_ID, name: 'Others’ share of shared costs', group: 'transfer', monthlyLimitCents: null, order: 1 },
     ];
-    const [s] = costLinkSuggestions([costco], group, 'me', 'u1', [{ ...bank, categoryId: 'groceries' }]);
+    const [s] = costLinkSuggestions([costco], 'me', 'u1', [{ ...bank, categoryId: 'groceries' }]);
     const filing = costFiling(s.row, s.expense, 'me', group, myCategoryFor(s.row, undefined, s.expense.category, cats), new Set())!;
     expect(filing.splits).toEqual([
       { amountCents: -5000, categoryId: 'groceries' },
@@ -281,22 +258,28 @@ describe('finding rows', () => {
     expect(otherLinkers(undefined, 'u1', { memberUids: ['u1'] })).toEqual([]);
   });
 
+  const etransfers = [
+    row({ id: 'in', amountCents: 120000, date: '2026-11-04', description: 'INTERAC E-TRANSFER FROM ALEX M' }),
+    row({ id: 'out', amountCents: -4500, date: '2026-11-05', description: 'E-TRANSFER SENT MOREAU' }),
+    row({ id: 'shop', amountCents: -4500, date: '2026-11-05', description: 'ALEX HARDWARE' }),
+    row({ id: 'old', amountCents: 5000, date: '2026-08-01', description: 'E-TRANSFER ALEX' }),
+  ];
+
   it('spots an e-Transfer naming someone in the group', () => {
-    const found = paybackSuggestions(
-      [
-        row({ id: 'in', amountCents: 120000, date: '2026-11-04', description: 'INTERAC E-TRANSFER FROM ALEX M' }),
-        row({ id: 'out', amountCents: -4500, date: '2026-11-05', description: 'E-TRANSFER SENT MOREAU' }),
-        row({ id: 'shop', amountCents: -4500, date: '2026-11-05', description: 'ALEX HARDWARE' }),
-        row({ id: 'old', amountCents: 5000, date: '2026-08-01', description: 'E-TRANSFER ALEX' }),
-      ],
-      group,
-      'me',
-      '2026-11-10'
-    );
+    // No history yet: the last 45 days.
+    const found = paybackSuggestions(etransfers, group, 'me', '2026-11-10', paybackSince([], '2026-11-10'));
     expect(found.map((s) => [s.row.id, s.from, s.to])).toEqual([
       ['out', 'me', 'rm'],
       ['in', 'rm', 'me'],
     ]);
+  });
+
+  it('looks back as far as my groups’ costs and payments go, for payments from before I joined', () => {
+    const since = paybackSince([expense({ date: '2026-07-20' }), { date: '2026-10-01' }], '2026-11-10');
+    expect(since).toBe('2026-07-20');
+    expect(paybackSuggestions(etransfers, group, 'me', '2026-11-10', since).map((s) => s.row.id)).toEqual(['out', 'in', 'old']);
+    // Never less than the last 45 days.
+    expect(paybackSince([{ date: '2026-11-01' }], '2026-11-10')).toBe('2026-09-26');
   });
 });
 

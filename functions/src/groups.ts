@@ -102,9 +102,8 @@ export function joinProblem(link: StoredLink | undefined, group: StoredGroup | u
 
 /**
  * The fields of the group joining sets on the person (with memberUids, which joinGroup adds to): who they are, and
- * when they joined, the latest time if they come back. The app counts their share of others' costs only from that day
- * (myShareParts in src/lib/group-money.ts): what they paid before is in their bank as it was, and what they owed from
- * before counts as they pay it.
+ * when they joined, the latest time if they come back (a record only: the app counts their share of every cost, from
+ * before they joined too; myShareParts in src/lib/group-money.ts).
  */
 export function joinedFields(partyId: string, uid: string, now: number): Record<string, unknown> {
   return { [`parties.${partyId}.uid`]: uid, [`parties.${partyId}.joinedAt`]: now };

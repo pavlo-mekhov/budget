@@ -30,10 +30,9 @@ export interface Party {
   /** "YYYY-MM-DD": the last day they lived there (moved out). A bill for that month counts only their days. */
   until?: string | null;
   /**
-   * When they last joined through a link (epoch ms; the joinGroup function sets it). Their share of others' costs
-   * counts in their budget from that day (myShareParts; what they owed or were owed from before counts as it's paid
-   * through a payment they link). None for the group's maker, and for anyone who joined before
-   * it was recorded: the group's createdAt stands in.
+   * When they last joined through a link (epoch ms; the joinGroup function sets it). A record only: their share of
+   * every cost counts in their budget, from before they joined too (myShareParts). None for the group's maker, and
+   * for anyone who joined before it was recorded.
    */
   joinedAt?: number;
 }

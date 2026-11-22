@@ -20,6 +20,7 @@ import {
   linkOf,
   missingSharedCategories,
   myCategoryFor,
+  paybackSince,
   paybackSuggestions,
   paymentFiling,
   rowMatches,
@@ -235,8 +236,8 @@ export function LinkCostsCard({ data }: { data: GroupData }) {
   const me = uid ? myParty(data.group, uid) : null;
   const key = (s: CostLinkSuggestion) => `${s.expense.id}/${s.row.id}`;
   const found = useMemo(
-    () => (rows && me && uid && data.expenses ? costLinkSuggestions(data.expenses, data.group, me, uid, rows).filter((s) => !dismissed.includes(key(s))).slice(0, 5) : []),
-    [rows, me, uid, data.expenses, data.group, dismissed]
+    () => (rows && me && uid && data.expenses ? costLinkSuggestions(data.expenses, me, uid, rows).filter((s) => !dismissed.includes(key(s))).slice(0, 5) : []),
+    [rows, me, uid, data.expenses, dismissed]
   );
 
   async function link({ expense, row }: CostLinkSuggestion) {
@@ -289,16 +290,21 @@ export function LinkCostsCard({ data }: { data: GroupData }) {
 
 /**
  * e-Transfers in the user's bank that name someone in the group: one tap records the payment and links the row, so
- * it's settling up (paymentFiling), out of both their spending and their income.
+ * it's settling up (paymentFiling), out of both their spending and their income. From as far back as the user's
+ * groups go (paybackSince): one sent toward a cost from before they joined counts twice until it's recorded.
  */
 export function PaybacksCard({ data }: { data: GroupData }) {
   const { finance, uid, rows, ownCategories } = useGroupBank();
   const undo = useUndo();
-  const { store } = useGroups();
+  const { store, groups } = useGroups();
   const [dismissed, setDismissed] = useState(readDismissed);
   const [error, setError] = useState<string | null>(null);
   const me = uid ? myParty(data.group, uid) : null;
-  const found = useMemo(() => (rows && me ? paybackSuggestions(rows, data.group, me, todayISO()).filter((s) => !dismissed.includes(s.row.id)).slice(0, 5) : []), [rows, me, data.group, dismissed]);
+  const since = useMemo(() => paybackSince((groups ?? [data]).flatMap((g) => [...(g.expenses ?? []), ...(g.settlements ?? [])]), todayISO()), [groups, data]);
+  const found = useMemo(
+    () => (rows && me ? paybackSuggestions(rows, data.group, me, todayISO(), since).filter((s) => !dismissed.includes(s.row.id)).slice(0, 5) : []),
+    [rows, me, data.group, since, dismissed]
+  );
   const name = (id: PartyId) => (id === me ? 'you' : (data.group.parties[id]?.name ?? 'Someone'));
 
   async function record(s: PaybackSuggestion) {
@@ -326,7 +332,7 @@ export function PaybacksCard({ data }: { data: GroupData }) {
   return (
     <Card title="From your bank">
       <ThemedText type="small" themeColor="textSecondary">
-        These look like payments between you and someone here. Record one, and it’s kept out of your spending and income: your shares count with the costs instead (yours of what others paid, from the day you joined). Link the costs you paid to your bank too, so only your share of those counts.
+        These look like payments between you and someone here. Record one, and it’s kept out of your spending and income: your share of each cost counts with the cost instead, from before you joined too. Link the costs you paid to your bank too, so only your share of those counts.
       </ThemedText>
       {found.map((s, i) => (
         <View key={s.row.id}>
