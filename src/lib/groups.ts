@@ -423,14 +423,15 @@ export function daysPresent(party: Pick<Party, 'until'> | undefined, month: stri
 
 /**
  * A bill's split for `month`, for those who lived there only part of it (moved out: Party.until): each one's part
- * weighted by the days they were there, as exact amounts of `cents`. Unchanged when everyone was there all month.
- * Someone gone the whole month is left out; null when no one in the split was there.
+ * weighted by the days they were there, as exact amounts of `cents`. Exact amounts are scaled the same way to a month
+ * that came to more or less than the bill's usual amount. Unchanged when everyone was there all month (and exact
+ * amounts add up to `cents`). Someone gone the whole month is left out; null when no one in the split was there.
  */
 export function proratedSplit(rule: SplitRule, cents: number, parties: Record<PartyId, Party>, month: string): SplitRule | null {
   const ids = splitParties(rule);
   const full = daysInMonth(month);
   const days = Object.fromEntries(ids.map((id) => [id, daysPresent(parties[id], month)]));
-  if (ids.every((id) => days[id] === full)) return rule;
+  if (ids.every((id) => days[id] === full) && (rule.mode !== 'exact' || ids.reduce((s, id) => s + rule.parts[id], 0) === cents)) return rule;
   // Exact amounts are weights as they are: they add up to the bill's usual amount, not to this.
   const base = rule.mode === 'exact' ? rule.parts : sharesOf(rule, BASIS_POINTS * full);
   if (!base) return null;
@@ -441,7 +442,7 @@ export function proratedSplit(rule: SplitRule, cents: number, parties: Record<Pa
 
 /**
  * The cost a bill's month comes to, ready to save: its payer, its split (prorated for anyone who moved out that
- * month: proratedSplit), its amount (or the one given).
+ * month, and exact amounts scaled to the month's: proratedSplit), its amount (or the one given).
  */
 export function billExpense(bill: Bill, month: string, group: Pick<Group, 'defaultSplit'> & Partial<Pick<Group, 'parties'>>, by: string, now: number, cents = bill.cents): GroupExpense {
   const rule = bill.split ?? group.defaultSplit;
@@ -452,7 +453,7 @@ export function billExpense(bill: Bill, month: string, group: Pick<Group, 'defau
     description: bill.name,
     category: bill.category,
     paidBy: { [bill.payer]: cents },
-    split: (group.parties && proratedSplit(rule, cents, group.parties, month)) || rule,
+    split: proratedSplit(rule, cents, group.parties ?? {}, month) || rule,
     billId: bill.id,
     billMonth: month,
     createdBy: by,

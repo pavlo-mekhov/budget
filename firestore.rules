@@ -777,37 +777,67 @@ service cloud.firestore {
         && p.get('joinedAt', 0) is int;
     }
 
-    // A party as written, against what's stored (`was`: null for a new group). Who a person is (uid, joinedAt) is set
-    // only by joinGroup, with admin rights, or on the maker's own person as they make it; it's only taken off them as
-    // they leave or are taken out (they're not in memberUids after). Who acts for a business is its adder, and stays.
-    // Only its name, and moving out (inactive, until), change.
+    // A party as written, against what's stored. Who a person is (uid, joinedAt) is set only by joinGroup, with admin
+    // rights, or on the maker's own person as they make the group (groupPartiesMadeOk); it's only taken off them as they
+    // leave or are taken out (they're not in memberUids after). Who acts for a business is its adder, and stays. Only
+    // its name, and moving out (inactive, until), change.
     function groupPartyOk(d, was, id) {
       let p = d.parties[id];
-      let b = was == null ? null : was.parties.get(id, null);
-      return (was != null && id in was.parties && p == b) || (isGroupParty(id, p) && (b == null
-        ? (p.uid == null || (was == null && p.uid == request.auth.uid))
+      let b = was.parties.get(id, null);
+      return isGroupParty(id, p) && (b == null
+        ? p.uid == null
           && (p.get('actingUid', null) == null || p.actingUid == request.auth.uid)
           && !('joinedAt' in p)
         : p.diff(b).affectedKeys().hasOnly(['name', 'inactive', 'until', 'uid'])
-          && (p.uid == b.get('uid', null) || (p.uid == null && !(b.get('uid', null) in d.memberUids)))));
+          && (p.uid == b.get('uid', null) || (p.uid == null && !(b.get('uid', null) in d.memberUids))));
     }
 
-    // Every party (at most 12: rules can't loop), and none taken away: costs and balances name them.
+    // Every party the write adds or changes (at most 12: rules can't loop), and none taken away: costs and balances
+    // name them. Only those: a request may evaluate at most 1,000 expressions, and all 12 in full would pass that.
     function groupPartiesOk(d, was) {
       let ids = d.parties.keys();
-      return (was == null || d.parties.diff(was.parties).removedKeys().size() == 0)
-        && (ids.size() < 1 || groupPartyOk(d, was, ids[0]))
-        && (ids.size() < 2 || groupPartyOk(d, was, ids[1]))
-        && (ids.size() < 3 || groupPartyOk(d, was, ids[2]))
-        && (ids.size() < 4 || groupPartyOk(d, was, ids[3]))
-        && (ids.size() < 5 || groupPartyOk(d, was, ids[4]))
-        && (ids.size() < 6 || groupPartyOk(d, was, ids[5]))
-        && (ids.size() < 7 || groupPartyOk(d, was, ids[6]))
-        && (ids.size() < 8 || groupPartyOk(d, was, ids[7]))
-        && (ids.size() < 9 || groupPartyOk(d, was, ids[8]))
-        && (ids.size() < 10 || groupPartyOk(d, was, ids[9]))
-        && (ids.size() < 11 || groupPartyOk(d, was, ids[10]))
-        && (ids.size() < 12 || groupPartyOk(d, was, ids[11]));
+      let n = ids.size();
+      let diff = d.parties.diff(was.parties);
+      let changed = diff.affectedKeys();
+      return diff.removedKeys().size() == 0
+        && (n <= 0 || !(ids[0] in changed) || groupPartyOk(d, was, ids[0]))
+        && (n <= 1 || !(ids[1] in changed) || groupPartyOk(d, was, ids[1]))
+        && (n <= 2 || !(ids[2] in changed) || groupPartyOk(d, was, ids[2]))
+        && (n <= 3 || !(ids[3] in changed) || groupPartyOk(d, was, ids[3]))
+        && (n <= 4 || !(ids[4] in changed) || groupPartyOk(d, was, ids[4]))
+        && (n <= 5 || !(ids[5] in changed) || groupPartyOk(d, was, ids[5]))
+        && (n <= 6 || !(ids[6] in changed) || groupPartyOk(d, was, ids[6]))
+        && (n <= 7 || !(ids[7] in changed) || groupPartyOk(d, was, ids[7]))
+        && (n <= 8 || !(ids[8] in changed) || groupPartyOk(d, was, ids[8]))
+        && (n <= 9 || !(ids[9] in changed) || groupPartyOk(d, was, ids[9]))
+        && (n <= 10 || !(ids[10] in changed) || groupPartyOk(d, was, ids[10]))
+        && (n <= 11 || !(ids[11] in changed) || groupPartyOk(d, was, ids[11]));
+    }
+
+    // A new group's parties (at most 12), as the app makes them: the maker's own person, people not in the app yet, and
+    // the maker's businesses, which they act for. Each is checked whole, as cheaply as rules allow, as groupPartyOk's
+    // checks on all 12 would pass the 1,000 expressions: a person is its three fields (name, kind, uid: reading one that
+    // isn't there refuses the write), a business is compared with what it may be. Their IDs all at once: joined by '/',
+    // each in shape, and none with a '/' in it (it would split in two).
+    function groupPartiesMadeOk(ps) {
+      let ids = ps.keys().join('/');
+      let vs = ps.values();
+      let n = vs.size();
+      let uids = [null, request.auth.uid];
+      return ids.matches('^[A-Za-z0-9_-]{1,40}(/[A-Za-z0-9_-]{1,40})*$') && ids.split('/').size() == n
+        && (n <= 0 || isMadeGroupParty(vs[0], uids)) && (n <= 1 || isMadeGroupParty(vs[1], uids))
+        && (n <= 2 || isMadeGroupParty(vs[2], uids)) && (n <= 3 || isMadeGroupParty(vs[3], uids))
+        && (n <= 4 || isMadeGroupParty(vs[4], uids)) && (n <= 5 || isMadeGroupParty(vs[5], uids))
+        && (n <= 6 || isMadeGroupParty(vs[6], uids)) && (n <= 7 || isMadeGroupParty(vs[7], uids))
+        && (n <= 8 || isMadeGroupParty(vs[8], uids)) && (n <= 9 || isMadeGroupParty(vs[9], uids))
+        && (n <= 10 || isMadeGroupParty(vs[10], uids)) && (n <= 11 || isMadeGroupParty(vs[11], uids));
+    }
+    function isMadeGroupParty(p, uids) {
+      return (p.size() == 3
+          ? p.kind == 'person' && p.uid in uids
+          : p == {'name': p.name, 'kind': 'business', 'uid': null, 'actingUid': request.auth.uid, 'businessId': p.businessId}
+            && p.businessId.matches('.{1,128}'))
+        && p.name.size() <= 100 && p.name.trim() != '';
     }
 
     // A change to who's in it: nobody added (only joinGroup adds), its maker never taken out, and only themselves
@@ -928,7 +958,7 @@ service cloud.firestore {
         && request.resource.data.createdBy == request.auth.uid
         && request.resource.data.memberUids == [request.auth.uid]
         && isValidGroupDoc(request.resource.data)
-        && groupPartiesOk(request.resource.data, null);
+        && groupPartiesMadeOk(request.resource.data.parties);
       allow update: if request.auth != null && request.auth.uid in resource.data.memberUids
         && changedKeys().hasOnly(['name', 'parties', 'defaultSplit', 'archived', 'memberUids', 'formerMembers'])
         && isValidGroupDoc(request.resource.data)

@@ -116,12 +116,21 @@ export function createFirestoreGroups(db: Firestore, uid: string, notices: Write
       const linked = (await Promise.all((['expenses', 'settlements'] as const).map((kind) => getDocsFromServer(collection(db, 'groups', group.id, kind))))).flatMap((s) =>
         s.docs.filter((d) => d.get(new FieldPath('bankLinks', member)) != null)
       );
-      for (let i = 0; i < linked.length; i += BATCH_LIMIT) {
-        const unlink = writeBatch(db);
-        linked.slice(i, i + BATCH_LIMIT).forEach((d) => unlink.update(d.ref, new FieldPath('bankLinks', member), deleteField()));
-        await unlink.commit();
+      // Someone taken out mustn't walk back in through a link still open (one for their own place, made before they
+      // joined through another): every open link is withdrawn with them. Links are quick to make again. Someone who
+      // leaves may come back as themselves, so the links others are waiting on stay.
+      const open = member !== uid ? (await getDocsFromServer(query(collection(db, 'groups', group.id, 'joinLinks'), where('status', '==', 'open')))).docs : [];
+      // The links go in the same batch as the member, so a refused write takes neither (the rules read the group as it
+      // was before the batch, the member still in it); only links beyond one batch's room go first, on their own.
+      const unlink = (b: ReturnType<typeof writeBatch>, d: (typeof linked)[number]) => b.update(d.ref, new FieldPath('bankLinks', member), deleteField());
+      const early = linked.slice(0, Math.max(0, linked.length - Math.max(0, BATCH_LIMIT - 1 - open.length)));
+      for (let i = 0; i < early.length; i += BATCH_LIMIT) {
+        const first = writeBatch(db);
+        early.slice(i, i + BATCH_LIMIT).forEach((d) => unlink(first, d));
+        await first.commit();
       }
       const batch = writeBatch(db);
+      linked.slice(early.length).forEach((d) => unlink(batch, d));
       // Who they were stays on the group (formerMembers; the rules insist): joinGroup lets them back only as that
       // person, never through a link for someone else they saw while they were in it.
       const was = myParty(group, member);
@@ -130,13 +139,7 @@ export function createFirestoreGroups(db: Firestore, uid: string, notices: Write
         ...Object.fromEntries(partyIds.map((id) => [`parties.${id}.uid`, null])),
         ...(was ? { [`formerMembers.${member}`]: was } : {}),
       });
-      // Someone taken out mustn't walk back in through a link still open (one for their own place, made before they
-      // joined through another): every open link is withdrawn with them. Links are quick to make again. Someone who
-      // leaves may come back as themselves, so the links others are waiting on stay.
-      if (member !== uid) {
-        const open = await getDocsFromServer(query(collection(db, 'groups', group.id, 'joinLinks'), where('status', '==', 'open')));
-        open.docs.forEach((d) => batch.update(d.ref, { status: 'revoked' }));
-      }
+      open.forEach((d) => batch.update(d.ref, { status: 'revoked' }));
       // Awaited: leaving takes the group off the user's list, and the screen goes back once the server agrees.
       await batch.commit();
     },

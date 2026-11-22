@@ -4,7 +4,7 @@
  * delete it; a join link is read by whoever has its token.
  */
 import { assertFails, assertSucceeds, initializeTestEnvironment, type RulesTestEnvironment } from '@firebase/rules-unit-testing';
-import { arrayRemove, arrayUnion, collection, deleteDoc, deleteField, doc, FieldPath, getDoc, getDocs, query, setDoc, updateDoc, where, type Firestore } from 'firebase/firestore';
+import { arrayRemove, arrayUnion, collection, deleteDoc, deleteField, doc, FieldPath, getDoc, getDocs, query, setDoc, updateDoc, where, writeBatch, type Firestore } from 'firebase/firestore';
 import { readFileSync } from 'fs';
 
 let env: RulesTestEnvironment;
@@ -151,6 +151,101 @@ describe('a group', () => {
     );
     await assertFails(updateDoc(g, { 'parties.biz.actingUid': ROOMIE }));
     await assertSucceeds(updateDoc(g, { 'parties.biz.name': 'Studio Inc.' }));
+  });
+
+  it('is made with up to 12 people and businesses, each as the app makes them', async () => {
+    const people = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`person-${i}-abcdefgh`, { name: `Person ${i}`, kind: 'person', uid: null }]));
+    const firms = Object.fromEntries(Array.from({ length: 3 }, (_, i) => [`business-${i}-abcdefgh`, { name: `Studio ${i}`, kind: 'business', uid: null, actingUid: STRANGER, businessId: `biz-${i}-xxxxxxxxxxxxxxxx` }]));
+    const parties = { me: { name: 'Me', kind: 'person', uid: STRANGER }, ...people, ...firms };
+    const mine = { ...group, createdBy: STRANGER, memberUids: [STRANGER], parties, defaultSplit: { mode: 'equal', parts: Object.fromEntries(Object.keys(parties).map((k) => [k, 1])) } };
+    expect(Object.keys(parties)).toHaveLength(12);
+    await assertSucceeds(setDoc(doc(db(STRANGER), 'groups/big'), mine));
+    // Only the app's shapes, still: anyone else in the app, another's business, more or less than a party is, and
+    // IDs out of shape.
+    const p = 'person-7-abcdefgh';
+    const b = 'business-2-abcdefgh';
+    const made = (id: string, changes: Record<string, unknown>) => setDoc(doc(db(STRANGER), `groups/${id}`), { ...mine, parties: { ...parties, ...changes } });
+    await assertFails(made('bad1', { [p]: { name: 'Alex', kind: 'person', uid: ROOMIE } }));
+    await assertFails(made('bad2', { [p]: { name: 'Alex', kind: 'person', uid: null, joinedAt: 5 } }));
+    await assertFails(made('bad3', { [p]: { name: 'Alex', kind: 'person', joinedAt: 5 } }));
+    await assertFails(made('bad4', { [p]: { name: 'Alex', kind: 'robot', uid: null } }));
+    await assertFails(made('bad5', { [p]: { name: '  ', kind: 'person', uid: null } }));
+    await assertFails(made('bad6', { [p]: { name: 'x'.repeat(101), kind: 'person', uid: null } }));
+    await assertFails(made('bad7', { [p]: { name: 7, kind: 'person', uid: null } }));
+    await assertFails(made('bad8', { [p]: null }));
+    await assertFails(made('bad9', { [b]: { ...firms[b], actingUid: MAKER } }));
+    await assertFails(made('bad10', { [b]: { ...firms[b], uid: STRANGER } }));
+    await assertFails(made('bad11', { [b]: { ...firms[b], businessId: '' } }));
+    await assertFails(made('bad12', { [b]: { ...firms[b], businessId: null } }));
+    await assertFails(made('bad13', { [b]: { ...firms[b], kind: 'person' } }));
+    await assertFails(made('bad14', { [b]: { name: 'Studio', kind: 'business', uid: null, actingUid: STRANGER, extra: 1 } }));
+    await assertFails(setDoc(doc(db(STRANGER), 'groups/bad15'), { ...mine, parties: { ...people, ...firms, 'me/you': parties.me } }));
+    await assertFails(setDoc(doc(db(STRANGER), 'groups/bad16'), { ...mine, parties: { ...people, ...firms, 'me.too': parties.me } }));
+  });
+
+  it('takes every change the app makes to a group of 12', async () => {
+    const MEMBERS = Array.from({ length: 6 }, (_, i) => (i === 0 ? MAKER : `member-${i}-uid`));
+    const ids = Array.from({ length: 12 }, (_, i) => `party-${i}-abcdefgh`);
+    const big = (n: number) => {
+      const parties = Object.fromEntries(
+        ids.slice(0, n).map((id, i) => [id, i === 11 ? { name: 'Studio', kind: 'business', uid: null, actingUid: MAKER, businessId: 'b1' } : { name: `Person ${i}`, kind: 'person', uid: MEMBERS[i] ?? null, ...(i > 0 && i < MEMBERS.length ? { joinedAt: 5 } : {}) }])
+      );
+      return { ...group, memberUids: MEMBERS, parties, defaultSplit: { mode: 'equal', parts: Object.fromEntries(ids.slice(0, n).map((id) => [id, 1])) } };
+    };
+    const reset = (n = 12) => env.withSecurityRulesDisabled((ctx) => setDoc(doc(ctx.firestore() as unknown as Firestore, `groups/${G}`), big(n)));
+    const g = (uid: string) => doc(db(uid), `groups/${G}`);
+    const leaver = MEMBERS[5];
+    await reset(11);
+    await assertSucceeds(updateDoc(g(MEMBERS[1]), { [`parties.${ids[11]}`]: { name: 'Kim', kind: 'person', uid: null } }));
+    await reset();
+    await assertSucceeds(updateDoc(g(MEMBERS[1]), { [`parties.${ids[7]}.name`]: 'Samantha' }));
+    await assertSucceeds(updateDoc(g(MEMBERS[1]), { [`parties.${ids[7]}.name`]: 'Samantha', [`parties.${ids[7]}.inactive`]: true, [`parties.${ids[7]}.until`]: '2026-11-15' }));
+    await assertSucceeds(updateDoc(g(MEMBERS[1]), { [`parties.${ids[11]}.name`]: 'Studio Inc.', [`parties.${ids[11]}.inactive`]: true, [`parties.${ids[11]}.until`]: null }));
+    await assertSucceeds(updateDoc(g(leaver), { memberUids: arrayRemove(leaver), [`parties.${ids[5]}.uid`]: null, [`formerMembers.${leaver}`]: ids[5] }));
+    await reset();
+    await assertSucceeds(updateDoc(g(MAKER), { memberUids: arrayRemove(leaver), [`parties.${ids[5]}.uid`]: null, [`formerMembers.${leaver}`]: ids[5] }));
+    await reset();
+    await assertSucceeds(updateDoc(g(MEMBERS[1]), { archived: true }));
+    await assertSucceeds(updateDoc(g(MEMBERS[1]), { name: 'Our house', defaultSplit: { mode: 'shares', parts: { [ids[0]]: 2, [ids[1]]: 1 } } }));
+  });
+
+  it('refuses a forbidden change to any party of 12, beside an allowed one or with the rest written as they were', async () => {
+    const ids = Array.from({ length: 12 }, (_, i) => `party-${i}-abcdefgh`);
+    const parties: Record<string, Record<string, unknown>> = Object.fromEntries(ids.map((id, i) => [id, { name: `Person ${i}`, kind: 'person', uid: i === 0 ? MAKER : i === 1 ? ROOMIE : null }]));
+    parties[ids[11]] = { name: 'Studio', kind: 'business', uid: null, actingUid: MAKER };
+    await env.withSecurityRulesDisabled((ctx) => setDoc(doc(ctx.firestore() as unknown as Firestore, `groups/${G}`), { ...group, parties, defaultSplit: { mode: 'equal', parts: { [ids[0]]: 1 } } }));
+    const g = doc(db(ROOMIE), `groups/${G}`);
+    const rename = { [`parties.${ids[3]}.name`]: 'Kim' };
+    await assertFails(updateDoc(g, { ...rename, [`parties.${ids[9]}.uid`]: ROOMIE }));
+    await assertFails(updateDoc(g, { ...rename, [`parties.${ids[0]}.uid`]: null }));
+    await assertFails(updateDoc(g, { ...rename, [`parties.${ids[10]}.kind`]: 'business' }));
+    await assertFails(updateDoc(g, { ...rename, [`parties.${ids[10]}.joinedAt`]: 5 }));
+    await assertFails(updateDoc(g, { ...rename, [`parties.${ids[11]}.actingUid`]: ROOMIE }));
+    await assertFails(updateDoc(g, { ...rename, [`parties.${ids[11]}.businessId`]: 'b2' }));
+    await assertFails(updateDoc(g, { ...rename, [`parties.${ids[8]}`]: deleteField() }));
+    await assertFails(updateDoc(g, { ...rename, [`parties.${ids[8]}.name`]: '' }));
+    // The whole map written back, every party as stored but one.
+    await assertFails(updateDoc(g, { parties: { ...parties, [ids[6]]: { ...parties[ids[6]], uid: ROOMIE } } }));
+    await assertSucceeds(updateDoc(g, { parties: { ...parties, [ids[6]]: { ...parties[ids[6]], name: 'Kim' } } }));
+    await assertSucceeds(updateDoc(g, rename));
+  });
+
+  it('takes a member out in one batch with their bank links, as removeMember writes it', async () => {
+    const link = { txId: 't1', before: { categoryId: 'housing', businessId: null, noOtherSide: false } };
+    for (const by of [ROOMIE, MAKER]) {
+      await env.withSecurityRulesDisabled(async (ctx) => {
+        await setDoc(doc(ctx.firestore() as unknown as Firestore, `groups/${G}`), group);
+        await setDoc(doc(ctx.firestore() as unknown as Firestore, `groups/${G}/expenses/e1`), { ...expense, bankLinks: { [ROOMIE]: link } });
+      });
+      const fs = db(by);
+      const batch = writeBatch(fs);
+      batch.update(doc(fs, `groups/${G}/expenses/e1`), new FieldPath('bankLinks', ROOMIE), deleteField());
+      batch.update(doc(fs, `groups/${G}`), { memberUids: arrayRemove(ROOMIE), 'parties.rm.uid': null, [`formerMembers.${ROOMIE}`]: 'rm' });
+      await assertSucceeds(batch.commit());
+      await env.withSecurityRulesDisabled(async (ctx) => {
+        expect((await getDoc(doc(ctx.firestore() as unknown as Firestore, `groups/${G}/expenses/e1`))).get('bankLinks')).toEqual({});
+      });
+    }
   });
 
   it('is deleted only by its maker', async () => {

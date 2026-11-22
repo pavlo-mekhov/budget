@@ -167,6 +167,22 @@ describe('bills', () => {
     expect(e).toEqual(expect.objectContaining({ id: 'bill-rent-2026-11', cents: 210000, paidBy: { me: 210000 }, split: group.defaultSplit, billMonth: '2026-11', createdBy: 'u2' }));
     expect(isValidExpense(e)).toBe(true);
   });
+
+  it('scales a split in exact amounts to a month that came to more or less than usual', () => {
+    const internet: Bill = { ...bill, id: 'net', name: 'Internet', cents: 9000, split: { mode: 'exact', parts: { me: 5000, rm: 4000 } } };
+    const withParties = { ...group, parties };
+    // $95.00 this month: $50 : $40, largest remainder.
+    const more = billExpense(internet, '2026-11', withParties, 'u1', 1, 9500);
+    expect(more.split).toEqual({ mode: 'exact', parts: { me: 5278, rm: 4222 } });
+    expect(splitProblem(more.split, 9500, parties)).toBeNull();
+    expect(sharesOf(more.split, 9500)).toEqual({ me: 5278, rm: 4222 });
+    const less = billExpense(internet, '2026-11', group, 'u1', 1, 8000);
+    expect(less.split).toEqual({ mode: 'exact', parts: { me: 4444, rm: 3556 } });
+    expect(isValidExpense(less)).toBe(true);
+    // Its usual amount: the split as it is.
+    expect(billExpense(internet, '2026-11', withParties, 'u1', 1).split).toBe(internet.split);
+    expect(billExpense(internet, '2026-11', withParties, 'u1', 1, 9000).split).toBe(internet.split);
+  });
 });
 
 describe('who the user is', () => {
