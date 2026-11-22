@@ -7,6 +7,7 @@ import { Platform, StyleSheet, View } from 'react-native';
 import { useConfirm } from '@/components/confirm';
 import { AccountEditor, groupColor } from '@/components/finance';
 import { ThemedText } from '@/components/themed-text';
+import { useUndo } from '@/components/undo-toast';
 import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
 import { runningAccountJob, startAccountJob, useFinance, useImports, useOwnNames, useRulesOf } from '@/data/finance';
@@ -56,6 +57,7 @@ export default function ImportScreen() {
   const profileNames = useOwnNames();
   const imports = useImports();
   const [confirmDialog, confirm] = useConfirm();
+  const undo = useUndo();
   const [selectedAccountId, setAccountId] = useState<string | null>(params.account ?? accounts[0]?.id ?? null);
   const [creatingAccount, setCreatingAccount] = useState(false);
   const [fileName, setFileName] = useState<string | null>(null);
@@ -393,22 +395,49 @@ export default function ImportScreen() {
     return ids.filter((id, i): id is string => !!id && !!mapped[i].notCharged);
   }, [mapped, accountId, lossyMapped, fromOfx, fromPdf]);
   // Those still in the account, to list for deleting. Read again on coming back, so the ones deleted since drop off.
+  // Only the latest read lands: an older one (another file, or before a delete) is stale.
   const [declinedStored, setDeclinedStored] = useState<Transaction[]>([]);
-  useFocusEffect(
-    useCallback(() => {
-      let live = true;
-      if (!declinedIds.length) setDeclinedStored([]);
-      else {
-        store.getTransactionsById(declinedIds).then(
-          (rows) => live && setDeclinedStored(rows.filter((t) => t.accountId === accountId && t.source === 'csv')),
-          () => live && setDeclinedStored([])
-        );
-      }
-      return () => {
-        live = false;
-      };
-    }, [declinedIds, store, accountId])
-  );
+  const declinedRead = useRef(0);
+  const readDeclined = useCallback(() => {
+    const seq = ++declinedRead.current;
+    if (!declinedIds.length) return setDeclinedStored([]);
+    store.getTransactionsById(declinedIds).then(
+      (rows) => seq === declinedRead.current && setDeclinedStored(rows.filter((t) => t.accountId === accountId && t.source === 'csv')),
+      () => seq === declinedRead.current && setDeclinedStored([])
+    );
+  }, [declinedIds, store, accountId]);
+  useFocusEffect(readDeclined);
+  // Deleted here in one go: the ones with nothing else hanging off them. A receipt would be deleted with its row,
+  // and a transfer link or splits need the editor's handling, so those are left for Transactions.
+  const declinedDeletable = declinedStored.filter((t) => !t.receiptId && !t.transferId && !t.splits?.length && rowEditable(t, accountsById, roleOf));
+  const [deletingDeclined, setDeletingDeclined] = useState(false);
+  const [declinedError, setDeclinedError] = useState<string | null>(null);
+  async function deleteDeclined() {
+    const rows = declinedDeletable;
+    if (!rows.length || !accountId || deletingDeclined) return;
+    const running = runningAccountJob(accountId);
+    if (running) return setDeclinedError(`${running === 'delete' ? 'This account is being deleted' : 'An import or undo in this account is still running'}. Try again once it finishes.`);
+    setDeclinedError(null);
+    setDeletingDeclined(true);
+    try {
+      for (const t of rows) await store.deleteTransaction(t.id);
+      const gone = new Set(rows.map((t) => t.id));
+      declinedRead.current++;
+      setDeclinedStored((s) => s.filter((t) => !gone.has(t.id)));
+      undo({
+        message: `Deleted ${plural(rows.length, 'declined charge')}`,
+        undo: async () => {
+          for (const t of rows) await store.restoreTransaction(t);
+          readDeclined();
+        },
+      });
+    } catch (e) {
+      setDeclinedError(e instanceof Error ? e.message : 'Couldn’t delete them.');
+      readDeclined();
+    } finally {
+      setDeletingDeclined(false);
+    }
+  }
   const built = fromOfx ? fromOfx.transactions : (fromPdf ?? fromCsv);
   // A business account's rows go on its T2125 lines: dining becomes meals, groceries is left to decide. A
   // personal account's keep off them (a safety net: neither its rules nor the built-in keywords pick one).
@@ -837,15 +866,35 @@ export default function ImportScreen() {
                 label={`${declinedStored.length === 1 ? '1 declined charge was' : `${declinedStored.length} declined charges were`} imported before, as if paid`}
               />
               <ThemedText type="small" themeColor="textSecondary">
-                The bank never charged {declinedStored.length === 1 ? 'it' : 'them'}, so delete {declinedStored.length === 1 ? 'it' : 'them'} in
-                Transactions:
+                The bank never charged {declinedStored.length === 1 ? 'it' : 'them'}, so {declinedStored.length === 1 ? 'it' : 'they'} can go:
               </ThemedText>
               {declinedStored.map((t) => (
                 <ThemedText key={t.id} type="small" themeColor="textSecondary" tabular numberOfLines={1}>
                   {formatDay(t.date)} · {t.description} · {formatMoney(t.amountCents, { currency: account?.currency })}
                 </ThemedText>
               ))}
-              <Button size="sm" variant="ghost" icon="transactions" label="Open transactions" onPress={() => router.navigate('/transactions')} style={{ alignSelf: 'flex-start', paddingHorizontal: 8 }} />
+              {declinedStored.length > declinedDeletable.length ? (
+                <ThemedText type="small" themeColor="textSecondary">
+                  {declinedStored.length - declinedDeletable.length === 1 ? 'One has' : `${declinedStored.length - declinedDeletable.length} have`} a receipt,
+                  a transfer link or splits, or can’t be changed here: delete {declinedStored.length - declinedDeletable.length === 1 ? 'it' : 'those'} in
+                  Transactions.
+                </ThemedText>
+              ) : null}
+              <View style={styles.fileRow}>
+                {declinedDeletable.length ? (
+                  <Button
+                    size="sm"
+                    icon="delete"
+                    label={declinedDeletable.length === declinedStored.length ? `Delete ${declinedDeletable.length === 1 ? 'it' : `all ${declinedDeletable.length}`}` : `Delete the other ${declinedDeletable.length}`}
+                    onPress={() => void deleteDeclined()}
+                    disabled={deletingDeclined || importing}
+                  />
+                ) : null}
+                {declinedStored.length > declinedDeletable.length ? (
+                  <Button size="sm" variant="ghost" icon="transactions" label="Open transactions" onPress={() => router.navigate('/transactions')} />
+                ) : null}
+              </View>
+              <InlineError message={declinedError} />
             </View>
           ) : null}
 
