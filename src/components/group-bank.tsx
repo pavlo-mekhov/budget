@@ -294,7 +294,7 @@ export function LinkCostsCard({ data }: { data: GroupData }) {
  * groups go (paybackSince): one sent toward a cost from before they joined counts twice until it's recorded.
  */
 export function PaybacksCard({ data }: { data: GroupData }) {
-  const { finance, uid, rows, ownCategories } = useGroupBank();
+  const { finance, uid, rows, owned, ownCategories } = useGroupBank();
   const undo = useUndo();
   const { store, groups } = useGroups();
   const [dismissed, setDismissed] = useState(readDismissed);
@@ -302,8 +302,8 @@ export function PaybacksCard({ data }: { data: GroupData }) {
   const me = uid ? myParty(data.group, uid) : null;
   const since = useMemo(() => paybackSince((groups ?? [data]).flatMap((g) => [...(g.expenses ?? []), ...(g.settlements ?? [])]), todayISO()), [groups, data]);
   const found = useMemo(
-    () => (rows && me ? paybackSuggestions(rows, data.group, me, todayISO(), since).filter((s) => !dismissed.includes(s.row.id)).slice(0, 5) : []),
-    [rows, me, data.group, since, dismissed]
+    () => (rows && me && uid ? paybackSuggestions(rows, data.group, me, todayISO(), since, uid, owned).filter((s) => !dismissed.includes(s.row.id)).slice(0, 5) : []),
+    [rows, me, uid, data.group, since, owned, dismissed]
   );
   const name = (id: PartyId) => (id === me ? 'you' : (data.group.parties[id]?.name ?? 'Someone'));
 

@@ -13,6 +13,7 @@ import {
   type Debt,
   type Group,
   type GroupExpense,
+  type Party,
   type PartyId,
   type Settlement,
 } from './groups';
@@ -136,6 +137,16 @@ export function costFiling(
 export function paymentFiling(s: Pick<Settlement, 'from' | 'to'>, me: PartyId): RowFiling | null {
   if (s.to === me || s.from === me) return { categoryId: SHARED_OTHERS_ID, businessId: null, splits: null, noOtherSide: true };
   return null;
+}
+
+/**
+ * Whether money between the user and this party moves through their own bank as settling up (paymentFiling): a
+ * person, or a business someone else runs. Not a business the user acts for or owns: that money is between their own
+ * books (its own), not a payment to someone else.
+ */
+export function settlesWith(party: Pick<Party, 'kind' | 'actingUid' | 'businessId'> | undefined, uid: string, ownedBusinesses: ReadonlySet<string>): boolean {
+  if (!party) return false;
+  return party.kind === 'person' || (party.actingUid !== uid && !(party.businessId && ownedBusinesses.has(party.businessId)));
 }
 
 /** What a share part's ID starts with: a '/', which no stored row's ID has (Firestore's can't), nor a split part's. */
@@ -297,11 +308,20 @@ export function paybackSince(docs: readonly { date: string }[], today: string): 
 /**
  * Bank rows that look like a payment between the user and someone in the group: an e-Transfer from `since`
  * (paybackSince) to `today` whose description names them (a word of their name, three letters or more), money in
- * from them or out to them. Most recent first; each row once, for the first person it names. `rows`: linkableRows.
+ * from them or out to them: a person, or a business someone else runs (settlesWith). Most recent first; each row
+ * once, for the first one it names. `rows`: linkableRows.
  */
-export function paybackSuggestions(rows: readonly Transaction[], group: Pick<Group, 'parties'>, me: PartyId, today: string, since: string): PaybackSuggestion[] {
+export function paybackSuggestions(
+  rows: readonly Transaction[],
+  group: Pick<Group, 'parties'>,
+  me: PartyId,
+  today: string,
+  since: string,
+  uid: string,
+  ownedBusinesses: ReadonlySet<string>
+): PaybackSuggestion[] {
   const people = partiesOf(group)
-    .filter((p) => p.kind === 'person' && p.id !== me)
+    .filter((p) => p.id !== me && settlesWith(p, uid, ownedBusinesses))
     .map((p) => ({ id: p.id, words: p.name.toLowerCase().split(/[^a-zÀ-ɏ]+/).filter((w) => w.length >= 3) }))
     .filter((p) => p.words.length);
   const out: PaybackSuggestion[] = [];

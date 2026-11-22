@@ -15,7 +15,7 @@ import { deleteGroupDocs, putGroupDocs, withRows, type RowChange } from '@/data/
 import type { GroupData } from '@/data/groups';
 import { useGroups } from '@/data/groups';
 import { addMonths, formatMonth, monthKey, todayISO } from '@/lib/dates';
-import { costFiling, linkOf, myCategoryFor, otherLinkers, paymentFiling, unlinkedFiling } from '@/lib/group-money';
+import { costFiling, linkOf, myCategoryFor, otherLinkers, paymentFiling, settlesWith, unlinkedFiling } from '@/lib/group-money';
 import type { Transaction } from '@/lib/types';
 import {
   allocate,
@@ -643,9 +643,10 @@ function SettleForm({ data, settlement, suggested, onClose }: { data: GroupData;
   const [opened] = useState(draft);
   const cents = parseUserMoney(amount);
   const name = (p: PartyId | null) => (p ? (group.parties[p]?.name ?? 'Someone') : '…');
-  // A payment between the user and another person: theirs to find in their bank (a business's is its own books').
+  // A payment between the user and another person, or a business someone else runs: theirs to find in their bank (one
+  // with a business they run or own is between its books and theirs).
   const other = from === me ? to : to === me ? from : null;
-  const linkable = !!me && !!other && group.parties[other]?.kind === 'person';
+  const linkable = !!me && !!uid && !!other && settlesWith(group.parties[other], uid, bank.owned);
 
   async function save() {
     if (!store) return;

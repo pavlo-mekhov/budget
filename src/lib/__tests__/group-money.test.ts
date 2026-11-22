@@ -19,6 +19,7 @@ import {
   paybackSuggestions,
   paymentFiling,
   rowMatches,
+  settlesWith,
   SHARED_MINE_ID,
   SHARED_OTHERS_ID,
   strandedFiling,
@@ -267,7 +268,7 @@ describe('finding rows', () => {
 
   it('spots an e-Transfer naming someone in the group', () => {
     // No history yet: the last 45 days.
-    const found = paybackSuggestions(etransfers, group, 'me', '2026-11-10', paybackSince([], '2026-11-10'));
+    const found = paybackSuggestions(etransfers, group, 'me', '2026-11-10', paybackSince([], '2026-11-10'), 'u1', new Set(['b1']));
     expect(found.map((s) => [s.row.id, s.from, s.to])).toEqual([
       ['out', 'me', 'rm'],
       ['in', 'rm', 'me'],
@@ -277,9 +278,40 @@ describe('finding rows', () => {
   it('looks back as far as my groups’ costs and payments go, for payments from before I joined', () => {
     const since = paybackSince([expense({ date: '2026-07-20' }), { date: '2026-10-01' }], '2026-11-10');
     expect(since).toBe('2026-07-20');
-    expect(paybackSuggestions(etransfers, group, 'me', '2026-11-10', since).map((s) => s.row.id)).toEqual(['out', 'in', 'old']);
+    expect(paybackSuggestions(etransfers, group, 'me', '2026-11-10', since, 'u1', new Set(['b1'])).map((s) => s.row.id)).toEqual(['out', 'in', 'old']);
     // Never less than the last 45 days.
     expect(paybackSince([{ date: '2026-11-01' }], '2026-11-10')).toBe('2026-09-26');
+  });
+
+  // Studio, run by Pavlo (u1), seen by Sam (u2): money between Sam and Studio is Sam's own, settling up.
+  const studio: Group = {
+    ...group,
+    memberUids: ['u1', 'u2'],
+    parties: { me: group.parties.me, sam: { name: 'Sam', kind: 'person', uid: 'u2' }, biz: group.parties.biz },
+  };
+  const studioRows = [
+    row({ id: 'repaid', amountCents: 200000, date: '2026-11-06', description: 'E-TRANSFER FROM STUDIO INC' }),
+    row({ id: 'share', amountCents: -10000, date: '2026-11-07', description: 'INTERAC E-TRANSFER STUDIO' }),
+  ];
+
+  it('settles up with a business someone else runs, not one I run or own', () => {
+    expect(settlesWith(studio.parties.biz, 'u2', new Set())).toBe(true);
+    expect(settlesWith(studio.parties.sam, 'u1', new Set(['b1']))).toBe(true);
+    expect(settlesWith(studio.parties.biz, 'u1', new Set(['b1']))).toBe(false);
+    // One I own that nobody acts for any more (I was removed and came back) is still my own books.
+    expect(settlesWith({ ...studio.parties.biz, actingUid: null }, 'u1', new Set(['b1']))).toBe(false);
+    expect(settlesWith(undefined, 'u2', new Set())).toBe(false);
+  });
+
+  it('offers an e-Transfer with a business someone else runs, and it’s settling up', () => {
+    const found = paybackSuggestions(studioRows, studio, 'sam', '2026-11-10', paybackSince([], '2026-11-10'), 'u2', new Set());
+    expect(found.map((s) => [s.row.id, s.from, s.to])).toEqual([
+      ['share', 'sam', 'biz'],
+      ['repaid', 'biz', 'sam'],
+    ]);
+    for (const s of found) expect(paymentFiling(s, 'sam')).toMatchObject({ categoryId: SHARED_OTHERS_ID, noOtherSide: true });
+    // Not to the one running it: that's between its books and theirs.
+    expect(paybackSuggestions(studioRows, studio, 'me', '2026-11-10', paybackSince([], '2026-11-10'), 'u1', new Set(['b1']))).toEqual([]);
   });
 });
 
