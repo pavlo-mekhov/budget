@@ -73,6 +73,8 @@ A scan pairs with a logged receipt that has no scan yet when:
 
 A note that names the vendor or the item makes a pair stronger. The strongest pairs are made first, and each logged receipt pairs only once. A scan that fits two logged receipts equally well is left for you to pick, unless the two are identical, in which case either is right. Pairing runs again whenever the log or the scans change, so a receipt logged after its scan was read gets paired then.
 
+Pairing is strict, so Review's **This is** also lists, below the fits, every other logged receipt with no scan yet from the receipt's month or either side (`reviewOptions`), each flagged with what differs. That's how a receipt in another currency finds the entry logged for it in CAD, and how a mistyped amount or a scan uploaded under another category finds its entry. Confirming onto one logs the receipt's total, or for a foreign receipt the cost in CAD.
+
 A scan that's waiting on nothing (`isStuck`: uploaded but its read was refused, over the day's 300 say, or the app closed before asking; or a read or batch cut off, 10 minutes or 25 hours on) is listed in Review as **not read yet**, with **Read it now** and **Delete scan**.
 
 **Confirm** copies the fields, as you left them, onto the log entry (`receipt`, `scanId`), along with the receipt's total and month. Reading the scan again later, for example with Sonnet, only updates the scan. **What you confirmed is never overwritten.** "Confirm N with nothing to check" confirms every clean pair at once, with Undo.

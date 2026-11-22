@@ -15,7 +15,7 @@ import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 import { formatMoney, parseUserMoney } from '@/lib/money';
 import { receiptTypeOf } from '@/lib/pwa';
-import { businessLabeler, categoryLabeler, hasConfirmedReceipt, type ReceiptLogCategory, type ReceiptLogEntry } from '@/lib/receipt-log';
+import { businessLabeler, categoryLabeler, type ReceiptLogCategory, type ReceiptLogEntry } from '@/lib/receipt-log';
 import {
   ANY,
   fileNamer,
@@ -43,10 +43,10 @@ import {
   MODEL_LABELS,
   monthName,
   PAYMENT_LABELS,
-  pairOption,
   RECEIPT_TEXT_LIMITS as LIMITS,
   refundLink,
   refundOptions,
+  reviewOptions,
   salesOf,
   scanCosts,
   SCAN_TYPES,
@@ -420,6 +420,7 @@ const FLAG_FIELDS: Record<string, (keyof Form)[]> = {
   live_math: ['subtotal', 'tax', 'otherTax', 'tip', 'total'],
   missing_total: ['total'],
   logged_subtotal: ['total'],
+  logged_amount: ['total'],
   tax_rate: ['tax'],
   missing_date: ['date'],
   date_outside_month: ['date'],
@@ -697,13 +698,8 @@ function ScanReview({
   const [rereading, setRereading] = useState(false);
   const labelOf = useMemo(() => categoryLabeler(categories), [categories]);
 
-  // Every logged receipt this scan could be, best first: the pairing's own choice leads.
-  const options = useMemo(() => {
-    const open = entries.filter((e) => !hasConfirmedReceipt(e) || e.scanId === scan.id);
-    const list = open.flatMap((e) => pairOption(e, scan) ?? []).sort((a, b) => b.score - a.score);
-    const paired = pairing.pairs.get(scan.id);
-    return paired ? [paired, ...list.filter((o) => o.entryId !== paired.entryId)] : list;
-  }, [entries, scan, pairing]);
+  // Every logged receipt this scan could be, best first: the pairing's own choice leads, then others near its date.
+  const options = useMemo(() => reviewOptions(entries, scan, pairing.pairs.get(scan.id)), [entries, scan, pairing]);
   const [target, setTarget] = useState<string>(() => confirmedOn?.id ?? (kind === 'paired' ? (options[0]?.entryId ?? NEW_ENTRY) : kind === 'unsure' ? '' : NEW_ENTRY));
   const [newCategory, setNewCategory] = useState(scan.hint?.categoryId ?? categories[0]?.id ?? '');
   const [newBusiness, setNewBusiness] = useState('');

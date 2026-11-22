@@ -10,6 +10,7 @@ import {
   parseScan,
   refundLink,
   refundOptions,
+  reviewOptions,
   salesOf,
   scanCosts,
   signed,
@@ -107,6 +108,49 @@ describe('pairOption', () => {
 
   it('fits better when the note names the vendor or what was bought', () => {
     expect(pairOption(entry('a', { note: 'northway gas' }), scan())?.score).toBe(150);
+  });
+});
+
+describe('reviewOptions', () => {
+  it('offers a foreign receipt the entry logged for it in CAD, which pairing can’t see, and confirming keeps the CAD', () => {
+    const usd = scan({ extracted: reading({ date: '2026-10-09', currency: 'USD', subtotalCents: 5000, taxCents: 0, totalCents: 5000 }), hint: { year: 2026, month: 10, categoryId: 'materials' } });
+    const logged = entry('cad', { year: 2026, month: 10, categoryId: 'materials', cents: 6850 });
+    expect(pairOption(logged, usd)).toBeNull();
+    const [option] = reviewOptions([logged], usd);
+    expect(option).toMatchObject({ entryId: 'cad', flags: [{ code: 'logged_cad' }] });
+    expect(option.flags[0].message).toContain('$68.50 CAD');
+    const result = confirmation(usd, fieldsOf(usd.extracted), logged, { categoryId: 'gas' });
+    expect(typeof result !== 'string' && result.entry).toMatchObject({ cents: 6850, receipt: { currency: 'USD', totalCents: 5000 } });
+  });
+
+  it('lists the fits first, then others near the receipt’s date, nearest first, flagged with what differs', () => {
+    const s = scan({ hint: { year: 2026, month: 3, categoryId: 'gas' } });
+    const options = reviewOptions(
+      [
+        entry('fit'),
+        entry('april', { month: 4, cents: 4400 }),
+        entry('typo', { cents: 4800 }),
+        entry('food', { categoryId: 'food', cents: 4520 }),
+        entry('june', { month: 6, cents: 4400 }),
+        entry('lastYear', { year: 2025, cents: 4400 }),
+        entry('refund', { cents: -4520 }),
+        entry('done', { cents: 4400, scanId: 'other' }),
+      ],
+      s
+    );
+    expect(options.map((o) => o.entryId)).toEqual(['fit', 'typo', 'food', 'april']);
+    expect(options[1].flags.map((f) => f.code)).toEqual(['logged_amount']);
+    expect(options[1].flags[0].message).toBe('You logged $48.00, but the receipt’s total is $45.20: confirming logs the receipt’s total.');
+    expect(options[2].flags.map((f) => f.code)).toEqual(['logged_category']);
+    expect(options[3].flags.map((f) => f.code)).toEqual(['logged_amount', 'logged_month']);
+  });
+
+  it('keeps the pairing’s own choice first, and offers a refund only refunds', () => {
+    const s = scan();
+    const paired = { entryId: 'b', score: 130, flags: [] };
+    expect(reviewOptions([entry('a'), entry('b')], s, paired).map((o) => o.entryId)).toEqual(['b', 'a']);
+    const refund = scan({ extracted: reading({ kind: 'refund', subtotalCents: -4000, taxCents: -520, totalCents: -4520 }) });
+    expect(reviewOptions([entry('sale'), entry('back', { cents: -1000 })], refund).map((o) => o.entryId)).toEqual(['back']);
   });
 });
 

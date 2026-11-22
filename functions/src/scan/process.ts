@@ -231,12 +231,18 @@ export async function submitBatch(
   const flush = async () => {
     if (!requests.length) return;
     const batch = await client.messages.batches.create({ requests });
-    const scanIdsInBatch = requests.map((r) => r.custom_id);
-    const writer = db.batch();
-    writer.set(db.doc(`users/${uid}/scanBatches/${batch.id}`), { uid, scanIds: scanIdsInBatch, model, choice, done: false, createdAt: Date.now() } satisfies BatchDoc);
-    for (const id of scanIdsInBatch) writer.update(scanRef(db, uid, id), { batchId: batch.id });
-    await writer.commit();
     logger.info('Receipt scan batch sent', { batchId: batch.id, model, requests: requests.length });
+    const scanIdsInBatch = requests.map((r) => r.custom_id);
+    // Every request in it is paid for now, so the batch is recorded first and on its own: collecting finds batches
+    // only through this document. A scan deleted since it was prepared mustn't stop that, or the others joining it.
+    await db.doc(`users/${uid}/scanBatches/${batch.id}`).set({ uid, scanIds: scanIdsInBatch, model, choice, done: false, createdAt: Date.now() } satisfies BatchDoc);
+    for (let i = 0; i < scanIdsInBatch.length; i += 100) {
+      const refs = scanIdsInBatch.slice(i, i + 100).map((id) => scanRef(db, uid, id));
+      await db.runTransaction(async (tx) => {
+        const snaps = await tx.getAll(...refs);
+        for (const s of snaps) if (s.exists && s.get('status') === 'queued') tx.update(s.ref, { batchId: batch.id });
+      });
+    }
     ids.push(batch.id);
     requests = [];
     size = 0;

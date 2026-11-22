@@ -342,6 +342,44 @@ export function pairOption(entry: Pick<ReceiptLogEntry, 'id' | 'year' | 'month' 
   return { entryId: entry.id, score, flags };
 }
 
+/**
+ * Every logged receipt the person can say a scan is, in Review: those pairOption fits, best first (the pairing's own
+ * choice leading), then any other open one of the receipt's month or either side (its year, with no month to go by),
+ * nearest first, with what differs flagged. Pairing stays strict; this is for what it can't see: a receipt in another
+ * currency logged in CAD, an amount mistyped, a scan uploaded under another category. Refunds are offered refunds
+ * only, purchases purchases, as pairing does.
+ */
+export function reviewOptions(entries: ReceiptLogEntry[], scan: Pick<ReceiptScan, 'id' | 'extracted' | 'hint'>, paired?: PairOption): PairOption[] {
+  const open = entries.filter((e) => !hasConfirmedReceipt(e) || e.scanId === scan.id);
+  const fits = open.flatMap((e) => pairOption(e, scan) ?? []).sort((a, b) => b.score - a.score);
+  const scored = paired ? [paired, ...fits.filter((o) => o.entryId !== paired.entryId)] : fits;
+  const r = scan.extracted;
+  const when = r?.date ? { year: Number(r.date.slice(0, 4)), month: Number(r.date.slice(5, 7)) } : scan.hint;
+  if (!r || !when) return scored;
+  const listed = new Set(scored.map((o) => o.entryId));
+  const refund = r.kind === 'refund';
+  const foreign = (r.currency ?? 'CAD') !== 'CAD';
+  const near = open.flatMap((e) => {
+    if (listed.has(e.id) || (refund ? e.cents >= 0 : e.cents <= 0)) return [];
+    const gap = e.month && when.month ? Math.abs(ym(e.year, e.month) - ym(when.year, when.month)) : e.year === when.year ? 0 : 2;
+    if (gap > 1) return [];
+    const flags: ScanFlag[] = [];
+    if (foreign) {
+      const own = r.totalCents != null ? ` (${(Math.abs(r.totalCents) / 100).toFixed(2)} ${r.currency})` : '';
+      flags.push({ code: 'logged_cad', message: `You logged ${dollars(e.cents)} CAD; the receipt is in ${r.currency}${own}. Confirming logs the amount in CAD below.` });
+    } else if (r.totalCents == null || Math.abs(e.cents - r.totalCents) > PAIR_TOLERANCE_CENTS) {
+      flags.push({ code: 'logged_amount', message: `You logged ${dollars(e.cents)}${r.totalCents != null ? `, but the receipt’s total is ${dollars(r.totalCents)}` : ''}: confirming logs the receipt’s total.` });
+    }
+    if (gap === 1 && r.date) flags.push({ code: 'logged_month', message: `Logged under ${monthName(e.month!)} ${e.year}, but the receipt is dated ${r.date}.` });
+    const otherCategory = !!scan.hint?.categoryId && scan.hint.categoryId !== e.categoryId;
+    if (otherCategory) flags.push({ code: 'logged_category', message: 'Logged under another category than the scan was uploaded under: confirming keeps the logged one.' });
+    return [{ option: { entryId: e.id, score: 0, flags }, gap, otherCategory, off: Math.abs(e.cents - (r.totalCents ?? 0)) }];
+  });
+  // Below every fit; among themselves the nearest month first, then the category it was uploaded under, then the amount.
+  near.sort((a, b) => a.gap - b.gap || Number(a.otherCategory) - Number(b.otherCategory) || a.off - b.off || (a.option.entryId < b.option.entryId ? -1 : 1));
+  return [...scored, ...near.map((x) => x.option)];
+}
+
 /** How close two options' scores may be before the person is asked to pick. */
 const UNSURE_MARGIN = 5;
 
