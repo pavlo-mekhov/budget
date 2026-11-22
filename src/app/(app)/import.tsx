@@ -7,6 +7,7 @@ import { Platform, StyleSheet, View } from 'react-native';
 import { useConfirm } from '@/components/confirm';
 import { AccountEditor, groupColor } from '@/components/finance';
 import { ThemedText } from '@/components/themed-text';
+import { useUndo } from '@/components/undo-toast';
 import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
 import { runningAccountJob, startAccountJob, useFinance, useImports, useOwnNames, useRulesOf } from '@/data/finance';
@@ -14,7 +15,18 @@ import { discardSharedReceipt, keepSharedReceipt, takeSharedFiles, useSharedRece
 import { autoTransfersAfterImport, type AutoTransferResult } from '@/data/transfer-actions';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
-import { applyMapping, buildTransactions, chooseMapping, columnLabels, detectInvertAmounts, findRemappedRows, importSignature, type CsvMapping, type ParsedCsv } from '@/lib/csv';
+import {
+  applyMapping,
+  buildTransactions,
+  chooseMapping,
+  columnLabels,
+  declinedRowIds,
+  detectInvertAmounts,
+  findRemappedRows,
+  importSignature,
+  type CsvMapping,
+  type ParsedCsv,
+} from '@/lib/csv';
 import { anchorPatch, storedBalanceCents } from '@/lib/balances';
 import { businessOf, rulesFor, toBusinessCategories, toPersonalCategories } from '@/lib/business';
 import { detectDateFormat, formatDay, type DateFormat } from '@/lib/dates';
@@ -26,7 +38,7 @@ import { accountFor, accountLast4, buildOfxTransactions, decodeBankFile, looksLi
 import { readPdfText } from '@/lib/pdf-text';
 import { pickSharedFile, receiptTypeOf } from '@/lib/pwa';
 import { MAX_TRANSFER_DAYS } from '@/lib/transfers';
-import { importProfileFits, type BalanceAnchor, type ImportBatch } from '@/lib/types';
+import { importProfileFits, type BalanceAnchor, type ImportBatch, type Transaction } from '@/lib/types';
 
 const MAX_BYTES = 5 * 1024 * 1024;
 const HISTORY_SHOWN = 5;
@@ -45,6 +57,7 @@ export default function ImportScreen() {
   const profileNames = useOwnNames();
   const imports = useImports();
   const [confirmDialog, confirm] = useConfirm();
+  const undo = useUndo();
   const [selectedAccountId, setAccountId] = useState<string | null>(params.account ?? accounts[0]?.id ?? null);
   const [creatingAccount, setCreatingAccount] = useState(false);
   const [fileName, setFileName] = useState<string | null>(null);
@@ -375,6 +388,72 @@ export default function ImportScreen() {
     () => (accountId && !fromOfx && !fromPdf ? buildTransactions(mapped, accountId, sideRules, validCategoryIds, lossyMapped, ownNames) : []),
     [mapped, accountId, sideRules, validCategoryIds, fromOfx, fromPdf, lossyMapped, ownNames]
   );
+  // The IDs the file's declined rows got when they were imported, before declined rows were skipped.
+  const declinedIds = useMemo(
+    () => (accountId && !fromOfx && !fromPdf ? declinedRowIds(mapped, accountId, lossyMapped) : []),
+    [mapped, accountId, lossyMapped, fromOfx, fromPdf]
+  );
+  // Those still in the account, to list for deleting. Read again on coming back, so the ones deleted since drop off.
+  // Only the latest read lands: an older one (another file, or before a delete) is stale.
+  const [declinedStored, setDeclinedStored] = useState<Transaction[]>([]);
+  const declinedRead = useRef(0);
+  const readDeclined = useCallback(() => {
+    const seq = ++declinedRead.current;
+    if (!declinedIds.length) return setDeclinedStored([]);
+    store.getTransactionsById(declinedIds.map((d) => d.id)).then(
+      (rows) => seq === declinedRead.current && setDeclinedStored(rows.filter((t) => t.accountId === accountId && t.source === 'csv')),
+      () => seq === declinedRead.current && setDeclinedStored([])
+    );
+  }, [declinedIds, store, accountId]);
+  useFocusEffect(readDeclined);
+  // Undo and a failed delete read the list for the file shown then, which may not be the one Delete was tapped for.
+  const readDeclinedLatest = useRef(readDeclined);
+  useEffect(() => {
+    readDeclinedLatest.current = readDeclined;
+  });
+  // Identical to a charge that went through, so the stored row may be that charge (declinedRowIds).
+  const declinedLikeCharged = useMemo(() => new Set(declinedIds.filter((d) => d.matchesCharge).map((d) => d.id)), [declinedIds]);
+  // Deleted here in one go: the ones with nothing else hanging off them. A receipt would be deleted with its row,
+  // and a transfer link or splits need the editor's handling, so those are left for Transactions.
+  const canDeleteDeclined = (t: Transaction) =>
+    !declinedLikeCharged.has(t.id) && !t.receiptId && !t.transferId && !t.splits?.length && rowEditable(t, accountsById, roleOf);
+  const declinedDeletable = declinedStored.filter(canDeleteDeclined);
+  const declinedLikeChargedCount = declinedStored.filter((t) => declinedLikeCharged.has(t.id)).length;
+  const declinedOtherKept = declinedStored.length - declinedDeletable.length - declinedLikeChargedCount;
+  const [deletingDeclined, setDeletingDeclined] = useState(false);
+  const [declinedError, setDeclinedError] = useState<string | null>(null);
+  async function deleteDeclined() {
+    if (!declinedDeletable.length || !accountId || deletingDeclined) return;
+    const running = runningAccountJob(accountId);
+    if (running) return setDeclinedError(`${running === 'delete' ? 'This account is being deleted' : 'An import or undo in this account is still running'}. Try again once it finishes.`);
+    setDeclinedError(null);
+    setDeletingDeclined(true);
+    try {
+      // Read again first, as the editor's delete does: a receipt or link added since, or an edit on another
+      // device, keeps the row here, and Undo puts back the latest copy.
+      const fresh = await store.getTransactionsById(declinedDeletable.map((t) => t.id));
+      const rows = fresh.filter((t) => t.accountId === accountId && t.source === 'csv' && canDeleteDeclined(t));
+      for (const t of rows) await store.deleteTransaction(t.id);
+      const gone = new Set(rows.map((t) => t.id));
+      declinedRead.current++;
+      setDeclinedStored((s) => s.filter((t) => !gone.has(t.id)));
+      // Some changed since the list was read: show them as they are now.
+      if (rows.length < declinedDeletable.length) readDeclinedLatest.current();
+      if (!rows.length) return;
+      undo({
+        message: `Deleted ${plural(rows.length, 'declined charge')}`,
+        undo: async () => {
+          for (const t of rows) await store.restoreTransaction(t);
+          readDeclinedLatest.current();
+        },
+      });
+    } catch (e) {
+      setDeclinedError(e instanceof Error ? e.message : 'Couldn’t delete them.');
+      readDeclinedLatest.current();
+    } finally {
+      setDeletingDeclined(false);
+    }
+  }
   const built = fromOfx ? fromOfx.transactions : (fromPdf ?? fromCsv);
   // A business account's rows go on its T2125 lines: dining becomes meals, groceries is left to decide. A
   // personal account's keep off them (a safety net: neither its rules nor the built-in keywords pick one).
@@ -794,6 +873,49 @@ export default function ImportScreen() {
                   …and {errors.length - 3} more.{fromOfx ? '' : ' Summary or balance lines at the end of a file are normal.'}
                 </ThemedText>
               ) : null}
+            </View>
+          ) : null}
+          {declinedStored.length ? (
+            <View style={{ gap: 2 }}>
+              <Badge
+                status="warning"
+                label={`${declinedStored.length === 1 ? '1 declined charge was' : `${declinedStored.length} declined charges were`} imported before, as if paid`}
+              />
+              <ThemedText type="small" themeColor="textSecondary">
+                The bank never charged {declinedStored.length === 1 ? 'it' : 'them'}, so {declinedStored.length === 1 ? 'it' : 'they'} can go:
+              </ThemedText>
+              {declinedStored.map((t) => (
+                <ThemedText key={t.id} type="small" themeColor="textSecondary" tabular numberOfLines={1}>
+                  {formatDay(t.date)} · {t.description} · {formatMoney(t.amountCents, { currency: account?.currency })}
+                </ThemedText>
+              ))}
+              {declinedLikeChargedCount ? (
+                <ThemedText type="small" themeColor="textSecondary">
+                  {declinedLikeChargedCount === 1 ? 'One is' : `${declinedLikeChargedCount} are`} identical to a charge that went through, so which
+                  is the real one can’t be told: in Transactions, keep one per real charge and delete the rest.
+                </ThemedText>
+              ) : null}
+              {declinedOtherKept ? (
+                <ThemedText type="small" themeColor="textSecondary">
+                  {declinedOtherKept === 1 ? 'One has' : `${declinedOtherKept} have`} a receipt, a transfer link or splits, or can’t be changed
+                  here: delete {declinedOtherKept === 1 ? 'it' : 'those'} in Transactions.
+                </ThemedText>
+              ) : null}
+              <View style={styles.fileRow}>
+                {declinedDeletable.length ? (
+                  <Button
+                    size="sm"
+                    icon="delete"
+                    label={declinedDeletable.length === declinedStored.length ? `Delete ${declinedDeletable.length === 1 ? 'it' : `all ${declinedDeletable.length}`}` : `Delete the other ${declinedDeletable.length}`}
+                    onPress={() => void deleteDeclined()}
+                    disabled={deletingDeclined || importing}
+                  />
+                ) : null}
+                {declinedStored.length > declinedDeletable.length ? (
+                  <Button size="sm" variant="ghost" icon="transactions" label="Open transactions" onPress={() => router.navigate('/transactions')} />
+                ) : null}
+              </View>
+              <InlineError message={declinedError} />
             </View>
           ) : null}
 
