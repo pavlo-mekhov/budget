@@ -70,10 +70,22 @@ const panel = (s: ReceiptScan) => <ReviewPanel entries={entries} categories={cat
 const field = (r: ReactTestRenderer, label: string) => r.root.findAll((n) => n.props.label === label && typeof n.props.onChangeText === 'function')[0];
 const choice = (r: ReactTestRenderer, label: string) => r.root.findAll((n) => n.props.label === label && typeof n.props.onChange === 'function')[0].props.value as string;
 
+// Every renderer is unmounted after its test. One left mounted keeps its timers running (a scan being read ticks the
+// panel's clock) and renders again after the file's environment is torn down, failing the run.
+const mounted: ReactTestRenderer[] = [];
+function mount(element: Parameters<typeof create>[0]) {
+  const r = create(element);
+  mounted.push(r);
+  return r;
+}
+afterEach(async () => {
+  await act(async () => mounted.splice(0).forEach((r) => r.unmount()));
+});
+
 async function render(s: ReceiptScan) {
   let r!: ReactTestRenderer;
   await act(async () => {
-    r = create(panel(s));
+    r = mount(panel(s));
   });
   return r;
 }
@@ -110,7 +122,7 @@ describe('reviewing a scan that is read again', () => {
     const view = (s: ReceiptScan) => <ReviewPanel entries={logged} categories={categories} scans={[s]} pairing={pairScans(logged, [s])} focus={s.id} canScan />;
     let r!: ReactTestRenderer;
     await act(async () => {
-      r = create(view(confirmed));
+      r = mount(view(confirmed));
     });
     await act(async () => field(r, 'Vendor').props.onChangeText('Northway Fuels #12'));
     await act(async () => r.update(view({ ...confirmed, model: 'claude-sonnet-5-5', extracted: reading({ totalCents: 5400 }) })));
@@ -143,7 +155,7 @@ describe('a scan paired with a logged sale', () => {
     const s = scan();
     let r!: ReactTestRenderer;
     await act(async () => {
-      r = create(<ReviewPanel entries={logged} categories={categories} scans={[s]} pairing={pairScans(logged, [s])} focus={s.id} canScan />);
+      r = mount(<ReviewPanel entries={logged} categories={categories} scans={[s]} pairing={pairScans(logged, [s])} focus={s.id} canScan />);
     });
     expect(choice(r, 'This is')).toBe('gas-1');
     await act(async () => r.root.findAll((n) => n.props.label === 'It’s a' && typeof n.props.onChange === 'function')[0].props.onChange('refund'));
@@ -174,7 +186,7 @@ describe('a scan paired with a logged sale', () => {
     const view = (scans: ReceiptScan[]) => <ReviewPanel entries={two} categories={categories} scans={scans} pairing={pairScans(two, scans)} focus={null} canScan />;
     let r!: ReactTestRenderer;
     await act(async () => {
-      r = create(view([first]));
+      r = mount(view([first]));
     });
     await act(async () => field(r, 'Vendor').props.onChangeText('Northway Fuels #12'));
     // Read since, and a stronger pair (its note names the vendor): it sorts first.
@@ -194,7 +206,7 @@ describe('a scan not in the log', () => {
     const s = scan({ hint: { year: 2026, month: 3, categoryId: 'gas' } });
     let r!: ReactTestRenderer;
     await act(async () => {
-      r = create(view([], s, [...categories, { id: 'meals', label: 'Meals', key: 'm' }]));
+      r = mount(view([], s, [...categories, { id: 'meals', label: 'Meals', key: 'm' }]));
     });
     expect(choice(r, 'This is')).toBe('__new__');
     expect(choice(r, 'Category')).toBe('gas');
@@ -209,7 +221,7 @@ describe('a scan not in the log', () => {
     const s = scan();
     let r!: ReactTestRenderer;
     await act(async () => {
-      r = create(view(logged, s));
+      r = mount(view(logged, s));
     });
     expect(reviewQueue([s], pairScans(logged, [s])).map((q) => q.kind)).toEqual(['unmatched']);
     expect(choice(r, 'This is')).toBe('');
@@ -265,7 +277,7 @@ describe('a receipt in another currency', () => {
     const logged: ReceiptLogEntry[] = [{ id: 'gas-1', year, month: 3, categoryId: 'gas', cents: 6150, createdAt: 0, scanId: 'a'.repeat(64), receipt }];
     let r!: ReactTestRenderer;
     await act(async () => {
-      r = create(<LedgerPanel entries={logged} categories={categories} scans={[]} pairing={pairScans(logged, [])} onOpenScan={jest.fn()} />);
+      r = mount(<LedgerPanel entries={logged} categories={categories} scans={[]} pairing={pairScans(logged, [])} onOpenScan={jest.fn()} />);
     });
     const row = r.root.findAll((n) => typeof n.props.accessibilityLabel === 'string' && n.props.accessibilityLabel.startsWith('Northway Fuels'))[0];
     expect(row.props.accessibilityLabel).toContain('US$45.00');
