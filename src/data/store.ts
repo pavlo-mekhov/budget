@@ -171,7 +171,8 @@ export interface FinanceStore {
   watchReceiptScans(cb: (scans: ReceiptScan[]) => void, onError?: (message: string) => void): Unsubscribe;
   /**
    * Uploads a scan (a JPEG/PNG/WebP image or a PDF, already shrunk) named by `sha256`, the hash of the file as picked,
-   * and files it under `hint`. 'duplicate' when that file was uploaded before: nothing is uploaded again.
+   * and files it under `hint`. 'duplicate' when that file was uploaded before: nothing is uploaded again. A file
+   * uploaded before but never read (isStuck) is 'uploaded' without uploading it again, so it gets read this time.
    */
   uploadScan(file: { blob: Blob; contentType: string; name: string; sha256: string }, hint: ScanHint | null, onProgress?: (fraction: number) => void): Promise<'uploaded' | 'duplicate'>;
   /**

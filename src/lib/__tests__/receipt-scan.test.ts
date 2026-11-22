@@ -4,6 +4,7 @@ import {
   estimateMicros,
   fieldsOf,
   formatMicros,
+  isStuck,
   pairOption,
   pairScans,
   parseScan,
@@ -63,6 +64,8 @@ const scan = (over: Partial<ReceiptScan> = {}): ReceiptScan => ({
   entryId: null,
   rotation: 0,
   createdAt: 0,
+  claimedAt: null,
+  batchId: null,
   ...over,
 });
 
@@ -190,6 +193,36 @@ describe('confirmation', () => {
     expect(confirmation(s, fieldsOf(reading({ totalCents: null })), null, { categoryId: 'gas' })).toMatch(/total/);
     expect(confirmation(scan(), fieldsOf(reading({ date: null })), null, { categoryId: 'gas' })).toMatch(/date/);
     expect(confirmation(s, fieldsOf(reading({ date: null })), null, { categoryId: 'gas' })).toMatchObject({ entry: { year: 2026, month: 3 } });
+  });
+
+  it('refuses a detail longer than the rules take, before anything is written', () => {
+    const clipped = 'x'.repeat(200);
+    expect(confirmation(s, fieldsOf(reading({ description: clipped })), null, { categoryId: 'gas' })).toMatchObject({ entry: { receipt: { description: clipped } } });
+    expect(confirmation(s, fieldsOf(reading({ description: `${clipped} (for the Smith deck)` })), null, { categoryId: 'gas' })).toMatch(/What was bought can be at most 200/);
+    expect(confirmation(s, fieldsOf(reading({ vendorName: 'v'.repeat(121) })), null, { categoryId: 'gas' })).toMatch(/vendor/);
+    // A purchase drops what it says about an original sale, so that can't stop it.
+    expect(confirmation(s, fieldsOf(reading({ originalReference: 'r'.repeat(121) })), null, { categoryId: 'gas' })).toMatchObject({ entry: { receipt: { originalReference: null } } });
+  });
+});
+
+describe('isStuck', () => {
+  const now = 100 * 60 * 60 * 1000;
+  const minutes = (m: number) => now - m * 60 * 1000;
+
+  it('is a scan nothing is reading: never claimed, or a read or batch cut off', () => {
+    expect(isStuck({ status: 'uploaded', claimedAt: null, batchId: null }, now)).toBe(true);
+    expect(isStuck({ status: 'reading', claimedAt: minutes(2), batchId: null }, now)).toBe(false);
+    expect(isStuck({ status: 'reading', claimedAt: minutes(11), batchId: null }, now)).toBe(true);
+    expect(isStuck({ status: 'queued', claimedAt: minutes(11), batchId: null }, now)).toBe(true);
+    expect(isStuck({ status: 'queued', claimedAt: minutes(11), batchId: 'msgbatch_1' }, now)).toBe(false);
+    expect(isStuck({ status: 'queued', claimedAt: minutes(26 * 60), batchId: 'msgbatch_1' }, now)).toBe(true);
+    expect(isStuck({ status: 'read', claimedAt: minutes(26 * 60), batchId: null }, now)).toBe(false);
+    expect(isStuck({ status: 'failed', claimedAt: null, batchId: null }, now)).toBe(false);
+  });
+
+  it('reads when and in what batch the server claimed it', () => {
+    expect(parseScan('a'.repeat(64), { status: 'queued', claimedAt: 5, batchId: 'msgbatch_1' })).toMatchObject({ claimedAt: 5, batchId: 'msgbatch_1' });
+    expect(parseScan('a'.repeat(64), { status: 'uploaded' })).toMatchObject({ claimedAt: null, batchId: null });
   });
 });
 

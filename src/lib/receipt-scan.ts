@@ -51,6 +51,38 @@ export interface ScannedReceipt {
   originalDate: string | null;
 }
 
+/** The longest each text field of a confirmed receipt can be: firestore.rules isValidScannedReceipt refuses longer. */
+export const RECEIPT_TEXT_LIMITS = {
+  vendorName: 120,
+  vendorAddress: 200,
+  description: 200,
+  gstNumber: 40,
+  recipientName: 120,
+  cardType: 30,
+  cardLast4: 4,
+  currency: 3,
+  documentNumber: 80,
+  originalReference: 120,
+} as const satisfies Partial<Record<keyof ScannedReceipt, number>>;
+
+const TEXT_LABELS: Record<keyof typeof RECEIPT_TEXT_LIMITS, string> = {
+  vendorName: 'The vendor',
+  vendorAddress: 'The vendor’s address',
+  description: 'What was bought',
+  gstNumber: 'The GST/HST number',
+  recipientName: 'Your name on it',
+  cardType: 'The card',
+  cardLast4: 'The card’s last 4',
+  currency: 'The currency',
+  documentNumber: 'The receipt or invoice no.',
+  originalReference: 'The original receipt or invoice no.',
+};
+
+/** The first text field of a receipt longer than the rules allow, or null when none is. */
+export function overlongField(r: ScannedReceipt): keyof typeof RECEIPT_TEXT_LIMITS | null {
+  return (Object.keys(RECEIPT_TEXT_LIMITS) as (keyof typeof RECEIPT_TEXT_LIMITS)[]).find((k) => (r[k]?.length ?? 0) > RECEIPT_TEXT_LIMITS[k]) ?? null;
+}
+
 /** A model's reading (functions/src/scan/schema.ts): the receipt plus how sure it was, and what isn't confirmed. */
 export interface ScanReading extends ScannedReceipt {
   confidence: 'high' | 'medium' | 'low';
@@ -110,6 +142,25 @@ export interface ReceiptScan {
   /** Degrees clockwise to turn the file upright: from its reading, or the person's turn. */
   rotation: 0 | 90 | 180 | 270;
   createdAt: number;
+  /** When the server last claimed it for reading, and the batch it was sent in: for telling a read that was cut off. */
+  claimedAt: number | null;
+  batchId: string | null;
+}
+
+/** As the server's (functions/src/scan/process.ts claimable): a read cut off this long ago can be claimed again. */
+const READING_STALE_MS = 10 * 60 * 1000;
+const QUEUED_STALE_MS = 25 * 60 * 60 * 1000;
+
+/**
+ * Whether a scan is waiting on nothing: uploaded but never claimed (the read was refused, over the day's allowance
+ * say, or the app closed first), or claimed by a read or batch that was cut off. Nothing on the server picks those
+ * up, so Review offers to read them now, and scanReceipts claims them (process.ts claimable agrees).
+ */
+export function isStuck(scan: Pick<ReceiptScan, 'status' | 'claimedAt' | 'batchId'>, now: number): boolean {
+  if (scan.status === 'uploaded') return true;
+  if (scan.status === 'reading') return now - (scan.claimedAt ?? 0) > READING_STALE_MS;
+  if (scan.status === 'queued') return now - (scan.claimedAt ?? 0) > (scan.batchId ? QUEUED_STALE_MS : READING_STALE_MS);
+  return false;
 }
 
 export const MODEL_LABELS: Record<string, string> = {
@@ -136,22 +187,22 @@ export function parseScannedReceipt(v: unknown): ScannedReceipt | null {
   return {
     kind: r.kind === 'refund' ? 'refund' : 'purchase',
     date: dateOrNull(r.date),
-    vendorName: str(r.vendorName, 120),
-    vendorAddress: str(r.vendorAddress, 200),
-    description: str(r.description, 200),
+    vendorName: str(r.vendorName, RECEIPT_TEXT_LIMITS.vendorName),
+    vendorAddress: str(r.vendorAddress, RECEIPT_TEXT_LIMITS.vendorAddress),
+    description: str(r.description, RECEIPT_TEXT_LIMITS.description),
     subtotalCents: int(r.subtotalCents),
     taxCents: int(r.taxCents),
     otherTaxCents: int(r.otherTaxCents),
     tipCents: int(r.tipCents),
     totalCents: int(r.totalCents),
-    gstNumber: str(r.gstNumber, 40),
-    recipientName: str(r.recipientName, 120),
+    gstNumber: str(r.gstNumber, RECEIPT_TEXT_LIMITS.gstNumber),
+    recipientName: str(r.recipientName, RECEIPT_TEXT_LIMITS.recipientName),
     paymentMethod: PAYMENT.includes(r.paymentMethod as PaymentMethod) ? (r.paymentMethod as PaymentMethod) : null,
-    cardType: str(r.cardType, 30),
-    cardLast4: str(r.cardLast4, 4),
-    currency: str(r.currency, 3),
-    documentNumber: str(r.documentNumber, 80),
-    originalReference: str(r.originalReference, 120),
+    cardType: str(r.cardType, RECEIPT_TEXT_LIMITS.cardType),
+    cardLast4: str(r.cardLast4, RECEIPT_TEXT_LIMITS.cardLast4),
+    currency: str(r.currency, RECEIPT_TEXT_LIMITS.currency),
+    documentNumber: str(r.documentNumber, RECEIPT_TEXT_LIMITS.documentNumber),
+    originalReference: str(r.originalReference, RECEIPT_TEXT_LIMITS.originalReference),
     originalDate: dateOrNull(r.originalDate),
   };
 }
@@ -211,6 +262,8 @@ export function parseScan(id: string, data: unknown): ReceiptScan | null {
     entryId: str(d.entryId, 128),
     rotation: rotationOf(d.rotation),
     createdAt: int(d.createdAt) ?? 0,
+    claimedAt: int(d.claimedAt),
+    batchId: str(d.batchId, 200),
   };
 }
 
@@ -372,6 +425,10 @@ export function confirmation(
   if (fields.totalCents == null || fields.totalCents === 0) return 'Type the receipt’s total before confirming.';
   if (fields.date && !DATE.test(fields.date)) return 'Type the date as YYYY-MM-DD.';
   if (fields.originalDate && !DATE.test(fields.originalDate)) return 'Type the original sale’s date as YYYY-MM-DD.';
+  const receipt = fields.kind === 'refund' ? fields : { ...fields, originalReference: null, originalDate: null };
+  // Checked here so it shows on the form: the rules would refuse the write after the form has moved on.
+  const long = overlongField(receipt);
+  if (long) return `${TEXT_LABELS[long]} can be at most ${RECEIPT_TEXT_LIMITS[long]} characters.`;
   const year = fields.date ? Number(fields.date.slice(0, 4)) : (entry?.year ?? scan.hint?.year ?? null);
   const month = fields.date ? Number(fields.date.slice(5, 7)) : (entry?.month ?? scan.hint?.month ?? null);
   if (year == null) return 'Type the receipt’s date before confirming.';
@@ -379,7 +436,6 @@ export function confirmation(
   const like = entry ?? (refundOf ? original : null);
   const categoryId = like?.categoryId ?? scan.hint?.categoryId ?? fallback.categoryId;
   const businessId = like ? like.businessId : fallback.businessId;
-  const receipt = fields.kind === 'refund' ? fields : { ...fields, originalReference: null, originalDate: null };
   return { entry: { year, month, categoryId, cents: fields.totalCents, receipt, scanId: scan.id, ...(businessId ? { businessId } : {}), refundOf } };
 }
 

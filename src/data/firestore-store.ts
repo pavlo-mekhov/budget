@@ -30,7 +30,7 @@ import { webhookUrl } from '@/lib/invoice-sync';
 import { isMirror } from '@/lib/mirrors';
 import { PROJECT_VALIDATORS, normalizeProjectDoc, projectDocData, type ProjectDocs, type ProjectKind } from '@/lib/projects';
 import { isValidEntry, sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
-import { parseScan } from '@/lib/receipt-scan';
+import { isStuck, overlongField, parseScan } from '@/lib/receipt-scan';
 import { parseReceiptResult, parseSavedReceipt, receiptErrorMessage } from '@/lib/receipts';
 import { assertRowId } from '@/lib/splits';
 import { freePartners, partnerIdsOutside, SIDE_TAKEN } from '@/lib/transfers';
@@ -367,6 +367,7 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
 
   function receiptLogData(e: Omit<ReceiptLogEntry, 'id'>) {
     if (!isValidEntry(e)) throw new Error('That receipt can’t be saved: check the year and the amount.');
+    if (e.receipt && overlongField(e.receipt)) throw new Error('That receipt can’t be saved: one of its details is too long.');
     // Not assigned is left unset, as on entries logged before receipts had a business; so are a month, a note and
     // a scan the entry doesn't have.
     return {
@@ -837,7 +838,14 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       const scanDoc = doc(col('receiptScans'), file.sha256);
       // From the server when it can be: a scan deleted on another device shouldn't count as already uploaded.
       const existing = await getDocsFromServer(query(col('receiptScans'), where(documentId(), '==', file.sha256))).catch(() => null);
-      if (existing ? !existing.empty : (await getDoc(scanDoc)).exists()) return 'duplicate';
+      const found = existing ? existing.docs[0] : await getDoc(scanDoc);
+      if (found?.exists()) {
+        // Uploaded before but never read (or its read was cut off): its file is there, so picking it again reads it.
+        const scan = parseScan(found.id, found.data());
+        if (!scan || !isStuck(scan, Date.now())) return 'duplicate';
+        onProgress?.(1);
+        return 'uploaded';
+      }
       const path = `users/${uid}/receiptScans/${file.sha256}`;
       try {
         const { deleteObject, getStorage, ref, uploadBytesResumable } = await loadStorage();

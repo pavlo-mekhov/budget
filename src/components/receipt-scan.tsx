@@ -10,6 +10,7 @@ import { Badge, Button, Card, ChipGroup, DateField, Divider, EmptyState, InlineE
 import { useUndo } from '@/components/undo-toast';
 import { Radius, Spacing } from '@/constants/theme';
 import { useFinance } from '@/data/finance';
+import { useNow } from '@/data/projects';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 import { formatMoney, parseUserMoney } from '@/lib/money';
@@ -38,10 +39,12 @@ import {
   estimateMicros,
   fieldsOf,
   formatMicros,
+  isStuck,
   MODEL_LABELS,
   monthName,
   PAYMENT_LABELS,
   pairOption,
+  RECEIPT_TEXT_LIMITS as LIMITS,
   refundLink,
   refundOptions,
   salesOf,
@@ -307,7 +310,9 @@ export function UploadSheet({
                               ? (scan.error ?? 'Couldn’t be read')
                               : scan?.status === 'queued'
                                 ? 'In the batch'
-                                : 'Reading…';
+                                : scan?.status === 'uploaded' && !busy
+                                  ? 'Not read: read it from Review'
+                                  : 'Reading…';
               const bad = u.phase === 'failed' || scan?.status === 'failed' || !!u.error;
               return (
                 <View key={u.key} style={styles.uploadRow}>
@@ -481,20 +486,24 @@ function TurnedImage({ uri, rotation, label }: { uri: string; rotation: 0 | 90 |
   );
 }
 
-type QueueKind = 'paired' | 'unsure' | 'unmatched' | 'confirmed' | 'failed';
+type QueueKind = 'paired' | 'unsure' | 'unmatched' | 'confirmed' | 'failed' | 'unread';
 interface QueueItem {
   scan: ReceiptScan;
   kind: QueueKind;
 }
 
-/** The queue in the order to work through it: paired first (quickest), then those to pick, then those not logged, then failures. */
-export function reviewQueue(scans: ReceiptScan[], pairing: Pairing): QueueItem[] {
+/**
+ * The queue in the order to work through it: paired first (quickest), then those to pick, then those not logged, then
+ * failures, then those nothing is reading (isStuck), so each can be read now or deleted.
+ */
+export function reviewQueue(scans: ReceiptScan[], pairing: Pairing, now = Date.now()): QueueItem[] {
   const byId = new Map(scans.map((s) => [s.id, s]));
   const items: QueueItem[] = [];
   for (const id of pairing.pairs.keys()) items.push({ scan: byId.get(id)!, kind: 'paired' });
   for (const id of pairing.unsure.keys()) items.push({ scan: byId.get(id)!, kind: 'unsure' });
   for (const id of pairing.unmatched) items.push({ scan: byId.get(id)!, kind: 'unmatched' });
   for (const s of scans) if (s.status === 'failed' && s.review === 'needs_review') items.push({ scan: s, kind: 'failed' });
+  for (const s of scans) if (s.review === 'needs_review' && isStuck(s, now)) items.push({ scan: s, kind: 'unread' });
   return items.filter((i) => i.scan);
 }
 
@@ -521,14 +530,16 @@ export function ReviewPanel({
   canScan: boolean;
 }) {
   const { store, businesses } = useFinance();
-  const queue = useMemo(() => reviewQueue(scans, pairing), [scans, pairing]);
+  // Ticks while a read is under way, so one cut off moves from "being read" into the queue without a reload.
+  const now = useNow(scans.some((s) => s.status === 'reading' || s.status === 'queued'), 60_000);
+  const queue = useMemo(() => reviewQueue(scans, pairing, now), [scans, pairing, now]);
   const [selected, setSelected] = useState<string | null>(focus);
   const [checking, setChecking] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const showUndo = useUndo();
   if (focus && focus !== selected && scans.some((s) => s.id === focus) && !queue.some((q) => q.scan.id === selected)) setSelected(focus);
 
-  const waiting = scans.filter((s) => s.status === 'queued' || s.status === 'reading' || s.status === 'uploaded');
+  const waiting = scans.filter((s) => (s.status === 'queued' || s.status === 'reading') && !isStuck(s, now));
   const current = scans.find((s) => s.id === selected) ?? queue[0]?.scan ?? null;
   const index = current ? queue.findIndex((q) => q.scan.id === current.id) : -1;
   const kind: QueueKind = index >= 0 ? queue[index].kind : current?.review === 'confirmed' ? 'confirmed' : 'unmatched';
@@ -605,6 +616,7 @@ export function ReviewPanel({
           sales={sales}
           ownBusinesses={ownBusinesses}
           canScan={canScan}
+          stuck={isStuck(current, now)}
           onDone={() => setSelected(queue[index + 1]?.scan.id ?? queue[index - 1]?.scan.id ?? null)}
         />
       ) : waiting.length ? null : (
@@ -645,6 +657,7 @@ const KIND_LABELS: Record<QueueKind, string> = {
   unmatched: 'not in the log',
   confirmed: 'confirmed',
   failed: 'couldn’t be read',
+  unread: 'not read yet',
 };
 
 function ScanReview({
@@ -656,6 +669,7 @@ function ScanReview({
   sales,
   ownBusinesses,
   canScan,
+  stuck,
   onDone,
 }: {
   scan: ReceiptScan;
@@ -667,6 +681,8 @@ function ScanReview({
   sales: { entry: ReceiptLogEntry; receipt: ScannedReceipt }[];
   ownBusinesses: { id: string; name: string }[];
   canScan: boolean;
+  /** Nothing is reading it (isStuck): uploaded and never claimed, or its read was cut off. */
+  stuck: boolean;
   onDone: () => void;
 }) {
   const { store } = useFinance();
@@ -740,7 +756,8 @@ function ScanReview({
     setRereading(true);
     setError(null);
     try {
-      await store.scanReceipts([scan.id], 'sonnet', 'live');
+      // One nothing ever read gets the usual first reading; one read already, a second look from Sonnet.
+      await store.scanReceipts([scan.id], stuck && !scan.extracted ? 'auto' : 'sonnet', 'live');
     } catch (e) {
       setError(e instanceof Error ? e.message : 'It couldn’t be read again.');
     } finally {
@@ -862,7 +879,7 @@ function ScanReview({
                 </ThemedText>
               ) : null}
               <View style={styles.fieldGrid}>
-                <TextField label="Original receipt or invoice no." value={form.originalReference} onChangeText={set('originalReference')} error={mark('originalReference')} style={styles.half} />
+                <TextField label="Original receipt or invoice no." value={form.originalReference} onChangeText={set('originalReference')} maxLength={LIMITS.originalReference} error={mark('originalReference')} style={styles.half} />
                 <DateField label="Original sale’s date" value={form.originalDate} onChange={set('originalDate')} style={styles.half} />
               </View>
             </>
@@ -882,18 +899,18 @@ function ScanReview({
 
           <View style={styles.fieldGrid}>
             <DateField label="Date" value={form.date} onChange={set('date')} error={mark('date')} style={styles.half} />
-            <TextField label="Vendor" value={form.vendorName} onChangeText={set('vendorName')} style={styles.half} />
-            <TextField label="Vendor address" value={form.vendorAddress} onChangeText={set('vendorAddress')} style={styles.full} />
-            <TextField label="What was bought" value={form.description} onChangeText={set('description')} error={mark('description')} style={styles.full} />
+            <TextField label="Vendor" value={form.vendorName} onChangeText={set('vendorName')} maxLength={LIMITS.vendorName} style={styles.half} />
+            <TextField label="Vendor address" value={form.vendorAddress} onChangeText={set('vendorAddress')} maxLength={LIMITS.vendorAddress} style={styles.full} />
+            <TextField label="What was bought" value={form.description} onChangeText={set('description')} maxLength={LIMITS.description} error={mark('description')} style={styles.full} />
             {moneyField('Subtotal', 'subtotal')}
             {moneyField('GST/HST', 'tax')}
             {moneyField('Other tax (PST, QST)', 'otherTax')}
             {moneyField('Tip', 'tip')}
             {moneyField(refund ? 'Total refunded' : 'Total', 'total')}
-            <TextField label="Currency" value={form.currency} onChangeText={set('currency')} autoCapitalize="characters" maxLength={3} error={mark('currency')} style={styles.half} />
-            <TextField label="Vendor’s GST/HST number" value={form.gstNumber} onChangeText={set('gstNumber')} placeholder="123456789 RT0001" error={mark('gstNumber')} style={styles.half} />
-            <TextField label="Your name on it (from $500)" value={form.recipientName} onChangeText={set('recipientName')} error={mark('recipientName')} style={styles.half} />
-            <TextField label="Receipt or invoice no." value={form.documentNumber} onChangeText={set('documentNumber')} style={styles.half} />
+            <TextField label="Currency" value={form.currency} onChangeText={set('currency')} autoCapitalize="characters" maxLength={LIMITS.currency} error={mark('currency')} style={styles.half} />
+            <TextField label="Vendor’s GST/HST number" value={form.gstNumber} onChangeText={set('gstNumber')} maxLength={LIMITS.gstNumber} placeholder="123456789 RT0001" error={mark('gstNumber')} style={styles.half} />
+            <TextField label="Your name on it (from $500)" value={form.recipientName} onChangeText={set('recipientName')} maxLength={LIMITS.recipientName} error={mark('recipientName')} style={styles.half} />
+            <TextField label="Receipt or invoice no." value={form.documentNumber} onChangeText={set('documentNumber')} maxLength={LIMITS.documentNumber} style={styles.half} />
           </View>
           <ChipGroup<PaymentMethod | ''>
             label="Paid by"
@@ -903,7 +920,7 @@ function ScanReview({
           />
           {form.paymentMethod === 'card' || form.paymentMethod === 'debit' ? (
             <View style={styles.fieldGrid}>
-              <TextField label="Card" value={form.cardType} onChangeText={set('cardType')} placeholder="Visa" style={styles.half} />
+              <TextField label="Card" value={form.cardType} onChangeText={set('cardType')} maxLength={LIMITS.cardType} placeholder="Visa" style={styles.half} />
               <TextField label="Last 4" value={form.cardLast4} onChangeText={(v) => set('cardLast4')(v.replace(/\D/g, '').slice(0, 4))} inputMode="numeric" style={styles.half} />
             </View>
           ) : null}
@@ -912,8 +929,8 @@ function ScanReview({
           <View style={styles.actions}>
             <Button variant="primary" icon="check" label={kind === 'confirmed' ? 'Save changes' : 'Confirm'} onPress={confirm} />
             {kind === 'confirmed' ? <Button label="Unpair" onPress={() => void store.unconfirmScan(scan.id).then(onDone)} /> : null}
-            {canScan && scan.model !== 'claude-sonnet-5-5' && scan.status !== 'reading' && scan.status !== 'queued' ? (
-              <Button label="Read again with Sonnet" loading={rereading} onPress={() => void reread()} />
+            {canScan && (stuck || (scan.model !== 'claude-sonnet-5-5' && scan.status !== 'reading' && scan.status !== 'queued')) ? (
+              <Button label={stuck && !scan.extracted ? 'Read it now' : 'Read again with Sonnet'} loading={rereading} onPress={() => void reread()} />
             ) : null}
             <Button variant="ghost" icon="delete" label="Delete scan" onPress={() => void remove()} />
           </View>

@@ -54,7 +54,7 @@ Any flag sends the scan to Review with the reason shown. The form marks the fiel
 | Math | subtotal + GST/HST + other tax + tip differs from the total by more than $0.02 |
 | Tax rate | GST/HST isn't 13%, 5% or 0% of the subtotal (flagged, never rejected: mixed exempt items land in between) |
 | Month | the receipt's date isn't in the month it was filed under (upload or backlog folder) |
-| Duplicates | the same file again is skipped by its SHA-256. Another scan with the same vendor, date and total is flagged |
+| Duplicates | the same file again is skipped by its SHA-256, unless it was never read (then it's read now). Another scan with the same vendor, date and total is flagged |
 | CRA paperwork ([SOR/91-45 s.3](https://laws-lois.justice.gc.ca/eng/regulations/SOR-91-45/section-3.html)) | $100 or more with GST/HST and no vendor GST/HST number; $500 or more with no buyer name; a GST/HST number of the wrong shape (not for refunds: there's no credit to claim) |
 | GST/HST number check digit | the number fails the business number's check digit (Luhn): a digit was misread |
 | Date order | a date like `11/06/2026` that nothing on the receipt or its filing settles |
@@ -72,6 +72,8 @@ A scan pairs with a logged receipt that has no scan yet when:
 - and, if the scan was uploaded under a category, the category matches.
 
 A note that names the vendor or the item makes a pair stronger. The strongest pairs are made first, and each logged receipt pairs only once. A scan that fits two logged receipts equally well is left for you to pick, unless the two are identical, in which case either is right. Pairing runs again whenever the log or the scans change, so a receipt logged after its scan was read gets paired then.
+
+A scan that's waiting on nothing (`isStuck`: uploaded but its read was refused, over the day's 300 say, or the app closed before asking; or a read or batch cut off, 10 minutes or 25 hours on) is listed in Review as **not read yet**, with **Read it now** and **Delete scan**.
 
 **Confirm** copies the fields, as you left them, onto the log entry (`receipt`, `scanId`), along with the receipt's total and month. Reading the scan again later, for example with Sonnet, only updates the scan. **What you confirmed is never overwritten.** "Confirm N with nothing to check" confirms every clean pair at once, with Undo.
 

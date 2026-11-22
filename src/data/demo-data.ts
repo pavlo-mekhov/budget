@@ -256,6 +256,8 @@ function demoScans(log: ReceiptLogEntry[], year: number, month: number, created:
     entryId: null,
     rotation: 0,
     createdAt: created + n,
+    claimedAt: null,
+    batchId: null,
   });
   const returned = Math.min(1130, Math.floor(materials.cents / 2));
   return [
