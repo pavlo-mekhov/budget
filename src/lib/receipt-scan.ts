@@ -477,8 +477,11 @@ export function confirmation(
   // Checked here so it shows on the form: the rules would refuse the write after the form has moved on.
   const long = overlongField(receipt);
   if (long) return `${TEXT_LABELS[long]} can be at most ${RECEIPT_TEXT_LIMITS[long]} characters.`;
-  const year = fields.date ? Number(fields.date.slice(0, 4)) : (entry?.year ?? scan.hint?.year ?? null);
-  const month = fields.date ? Number(fields.date.slice(5, 7)) : (entry?.month ?? scan.hint?.month ?? null);
+  // A year and its month from the same place: an entry logged with a year only takes the month it was uploaded
+  // under only when that's in the same year.
+  const hint = scan.hint && (!entry || scan.hint.year === entry.year) ? scan.hint : null;
+  const year = fields.date ? Number(fields.date.slice(0, 4)) : (entry?.year ?? hint?.year ?? null);
+  const month = fields.date ? Number(fields.date.slice(5, 7)) : (entry?.month ?? hint?.month ?? null);
   if (year == null) return 'Type the receipt’s date before confirming.';
   const refundOf = fields.kind === 'refund' ? (original?.id ?? null) : null;
   const like = entry ?? (refundOf ? original : null);

@@ -251,6 +251,12 @@ describe('confirmation', () => {
     expect(confirmation(s, fieldsOf(reading({ date: null })), null, { categoryId: 'gas' })).toMatchObject({ entry: { year: 2026, month: 3 } });
   });
 
+  it('gives a dateless receipt on a year-only entry the month it was uploaded under only in that year', () => {
+    const dateless = fieldsOf(reading({ date: null }));
+    expect(confirmation(s, dateless, entry('tt-1', { year: 2024, month: null }), { categoryId: 'gas' })).toMatchObject({ entry: { year: 2024, month: null } });
+    expect(confirmation(s, dateless, entry('tt-2', { year: 2026, month: null }), { categoryId: 'gas' })).toMatchObject({ entry: { year: 2026, month: 3 } });
+  });
+
   it('refuses a detail longer than the rules take, before anything is written', () => {
     const clipped = 'x'.repeat(200);
     expect(confirmation(s, fieldsOf(reading({ description: clipped })), null, { categoryId: 'gas' })).toMatchObject({ entry: { receipt: { description: clipped } } });
