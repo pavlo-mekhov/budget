@@ -92,7 +92,7 @@ async function main() {
       if (e.rotation || e.handwriting) console.log(`  ${e.rotation ? `turn ${e.rotation}° to read` : ''}${e.rotation && e.handwriting ? ' · ' : ''}${e.handwriting ? `handwritten: ${e.handwriting}` : ''}`);
       console.log(`  subtotal ${dollars(e.subtotalCents)} + GST/HST ${dollars(e.taxCents)}${e.otherTaxCents ? ` + other ${dollars(e.otherTaxCents)}` : ''}${e.tipCents ? ` + tip ${dollars(e.tipCents)}` : ''} = total ${dollars(e.totalCents)} ${e.currency}`);
       console.log(`  GST/HST no. ${e.gstNumber ?? '—'} · paid ${e.paymentMethod ?? '—'}${e.cardType ? ` ${e.cardType}` : ''}${e.cardLast4 ? ` …${e.cardLast4}` : ''} · ${e.confidence} confidence${e.confidenceNote ? ` (${e.confidenceNote})` : ''}`);
-    } else console.log(`  FAILED: ${reading.error}`);
+    } else console.log(`  FAILED: ${reading.error}${reading.detail ? `\n  (API: ${reading.detail})` : ''}`);
     for (const f of flags) console.log(`  ! ${f.message}`);
     for (const c of used) console.log(`  ${c.model}: ${c.inputTokens} in / ${c.outputTokens} out tokens, ${money(c.costMicros)}`);
     console.log(`  cost ${money(cost)} live, ${money(cost / 2)} in a batch`);

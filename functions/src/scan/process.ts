@@ -100,6 +100,11 @@ async function othersLike(db: Firestore, uid: string, e: Extraction): Promise<Ot
   return snap.docs.map((d) => ({ id: d.id, vendorName: d.get('extracted.vendorName') ?? null, date: d.get('extracted.date') ?? null, totalCents: d.get('extracted.totalCents') ?? null }));
 }
 
+/** A read the API refused or failed, with what it said (the scan shows the person a plain message). */
+function logFailure(scanId: string, reading: Reading) {
+  if (!reading.ok && reading.detail) logger.warn('Receipt scan failed', { scanId: scanId.slice(0, 12), error: reading.error, detail: reading.detail.slice(0, 500) });
+}
+
 function logCall(uid: string, scanId: string, call: ScanCall | null) {
   if (call) logger.info('Receipt scan call', { scanId: scanId.slice(0, 12), model: call.model, batch: call.batch, inputTokens: call.inputTokens, outputTokens: call.outputTokens, costMicros: call.costMicros });
 }
@@ -174,6 +179,7 @@ export async function readScanNow(
   const first = fromTurned(await readLive(client, SCAN_MODELS[choice === 'sonnet' ? 'sonnet' : 'haiku'], prepared, signal), turn);
   if (first.call) calls.push(first.call);
   logCall(uid, scanId, first.call);
+  logFailure(scanId, first);
   let { reading, flags } = await checked(db, uid, scanId, scan, first);
   if (choice === 'auto' && (!reading.ok ? reading.retryable : needsEscalation(flags))) {
     // Sonnet gets the photo the right way up, when Haiku found it wasn't.
@@ -182,6 +188,7 @@ export async function readScanNow(
     const second = fromTurned(await readLive(client, SCAN_MODELS.sonnet, again, signal), upright);
     if (second.call) calls.push(second.call);
     logCall(uid, scanId, second.call);
+    logFailure(scanId, second);
     if (second.ok || !reading.ok) ({ reading, flags } = await checked(db, uid, scanId, scan, second));
   }
   await saveReading(ref, reading, flags, calls, { status: 'reading' });
@@ -286,6 +293,7 @@ export async function collectBatch(bucket: Bucket, client: Anthropic, docRef: Do
     if (!scan || scan.status !== 'queued' || scan.batchId !== batchId) continue;
     const { reading, flags } = await checked(db, uid, scanId, scan, fromTurned(readingOfBatchResult(item.result), turnOf(scan)));
     logCall(uid, scanId, reading.call);
+    logFailure(scanId, reading);
     const escalating = choice === 'auto' && claimed.model === SCAN_MODELS.haiku && (!reading.ok ? reading.retryable : needsEscalation(flags));
     if (escalating) {
       // Keep Haiku's reading and its cost on the scan, still queued, for the Sonnet batch to replace.

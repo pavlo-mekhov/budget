@@ -1,5 +1,6 @@
 import { fromTurned, readingOf, readingOfBatchResult, scanRequest } from '../scan/extract';
 import { costMicros } from '../scan/pricing';
+import { SCAN_SCHEMA } from '../scan/schema';
 
 /** Canned responses: no test calls the API. */
 const usage = { input_tokens: 2400, output_tokens: 600 };
@@ -73,6 +74,21 @@ describe('costMicros', () => {
 
   it('counts an unknown model at Sonnet’s prices, never as free', () => {
     expect(costMicros('claude-future-9', usage, false)).toBe(costMicros('claude-sonnet-5-5', usage, false));
+  });
+});
+
+describe('SCAN_SCHEMA', () => {
+  // Structured outputs refuse (400, "Schema is too complex") a schema with more than 16 union-typed fields (a nullable
+  // is one) or 24 optional ones: every read failed at once when it had 21.
+  const props = Object.values(SCAN_SCHEMA.properties) as Record<string, unknown>[];
+  it('stays inside the structured-output limits', () => {
+    expect(props.filter((p) => 'anyOf' in p || Array.isArray(p.type)).length).toBeLessThanOrEqual(16);
+    expect(Object.keys(SCAN_SCHEMA.properties).filter((k) => !SCAN_SCHEMA.required.includes(k)).length).toBeLessThanOrEqual(24);
+  });
+
+  it('reads an empty string as nothing printed', () => {
+    const reading = readingOf(message(JSON.stringify({ ...answer, cardType: '', currency: '', handwriting: '', confidenceNote: '' })), false);
+    expect(reading.ok && reading.extraction).toMatchObject({ cardType: null, currency: 'CAD', handwriting: null, confidenceNote: null });
   });
 });
 

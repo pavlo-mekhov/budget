@@ -8,7 +8,7 @@ export const SCAN_PROMPT = `Read this receipt and report what it shows, for a Ca
 
 The photo may be sideways or upside down, and a long receipt may come as several overlapping parts of one photo. Read it as one receipt. Ignore anything handwritten when reading amounts and dates (report it in handwriting).
 
-Amounts are integer cents: $12.34 is 1234. Use null for anything not printed. Don't guess or work out a value that isn't printed.
+Amounts are integer cents: $12.34 is 1234. Use null for anything not printed (an empty string for a text field that can't be null). Don't guess or work out a value that isn't printed.
 
 - kind: purchase, or refund for a return, refund or credit (the receipt says REFUND, RETURN or CREDIT, or its amounts are negative or in parentheses).
 - For a refund, give every amount as a negative number, however it's printed: -24.92, (24.92) and "24.92 CR" are all -2492.
@@ -38,6 +38,12 @@ Amounts are integer cents: $12.34 is 1234. Use null for anything not printed. Do
 - confidenceNote: one short sentence on what was hard to read, or null.`;
 
 const nullable = (type: 'string' | 'integer') => ({ anyOf: [{ type }, { type: 'null' }] });
+/**
+ * Text that may be missing, as "" rather than null: structured outputs take at most 16 fields of a union type
+ * (nullable included) across a request, so only the fields that matter most can be null. parseExtraction reads ""
+ * as null.
+ */
+const text_ = { type: 'string' } as const;
 
 export const SCAN_SCHEMA = {
   type: 'object',
@@ -72,10 +78,10 @@ export const SCAN_SCHEMA = {
   properties: {
     kind: { type: 'string', enum: ['purchase', 'refund'] },
     date: nullable('string'),
-    dateText: nullable('string'),
+    dateText: text_,
     dateOrder: { type: 'string', enum: ['ymd', 'dmy', 'mdy', 'unclear'] },
     vendorName: nullable('string'),
-    vendorAddress: nullable('string'),
+    vendorAddress: text_,
     description: nullable('string'),
     subtotalCents: nullable('integer'),
     taxCents: nullable('integer'),
@@ -84,17 +90,17 @@ export const SCAN_SCHEMA = {
     totalCents: nullable('integer'),
     gstNumber: nullable('string'),
     recipientName: nullable('string'),
-    documentNumber: nullable('string'),
-    originalReference: nullable('string'),
-    originalDate: nullable('string'),
+    documentNumber: text_,
+    originalReference: text_,
+    originalDate: text_,
     paymentMethod: { anyOf: [{ type: 'string', enum: ['card', 'debit', 'cash', 'e_transfer', 'cheque', 'other'] }, { type: 'null' }] },
-    cardType: nullable('string'),
-    cardLast4: nullable('string'),
-    currency: nullable('string'),
+    cardType: text_,
+    cardLast4: text_,
+    currency: text_,
     rotation: { type: 'integer', enum: [0, 90, 180, 270] },
-    handwriting: nullable('string'),
+    handwriting: text_,
     confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
-    confidenceNote: nullable('string'),
+    confidenceNote: text_,
   },
 };
 

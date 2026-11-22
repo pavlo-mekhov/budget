@@ -31,7 +31,8 @@ export function scanRequest(model: string, prepared: Prepared): Anthropic.Messag
 
 export type Reading =
   | { ok: true; extraction: Extraction; call: ScanCall }
-  | { ok: false; error: string; call: ScanCall | null; retryable: boolean };
+  /** `detail`: what the API said, for logs and the try script (the error is what the person sees). */
+  | { ok: false; error: string; call: ScanCall | null; retryable: boolean; detail?: string };
 
 /** What readingOf reads of a response, live or from a batch. */
 type AnyMessage = { model: string; stop_reason: string | null; usage: TokenUsage; content: Array<{ type: string; text?: string }> };
@@ -72,13 +73,13 @@ export async function readLive(client: Anthropic, model: string, prepared: Prepa
       : await client.messages.create(params, { signal });
     return readingOf(message as AnyMessage, false);
   } catch (e) {
-    if (e instanceof Anthropic.BadRequestError) return { ok: false, error: 'That file couldn’t be read as a receipt.', call: null, retryable: false };
+    if (e instanceof Anthropic.BadRequestError) return { ok: false, error: 'That file couldn’t be read as a receipt.', call: null, retryable: false, detail: e.message };
     // The key is wrong or not allowed: another model or another try won't help.
     if (e instanceof Anthropic.AuthenticationError || e instanceof Anthropic.PermissionDeniedError) {
-      return { ok: false, error: 'The receipt reader’s API key isn’t working. The app’s owner needs to check it.', call: null, retryable: false };
+      return { ok: false, error: 'The receipt reader’s API key isn’t working. The app’s owner needs to check it.', call: null, retryable: false, detail: e.message };
     }
-    if (e instanceof Anthropic.RateLimitError) return { ok: false, error: 'Too many receipts at once. Try again in a minute.', call: null, retryable: true };
-    if (e instanceof Anthropic.APIError) return { ok: false, error: 'The receipt reader isn’t available right now. Try again later.', call: null, retryable: true };
+    if (e instanceof Anthropic.RateLimitError) return { ok: false, error: 'Too many receipts at once. Try again in a minute.', call: null, retryable: true, detail: e.message };
+    if (e instanceof Anthropic.APIError) return { ok: false, error: 'The receipt reader isn’t available right now. Try again later.', call: null, retryable: true, detail: e.message };
     throw e;
   }
 }
@@ -88,7 +89,8 @@ export function readingOfBatchResult(result: Anthropic.Messages.MessageBatchResu
   if (result.type === 'succeeded') return readingOf(result.message as AnyMessage, true);
   if (result.type === 'errored') {
     const invalid = result.error.error?.type === 'invalid_request_error';
-    return { ok: false, error: invalid ? 'That file couldn’t be read as a receipt.' : 'The batch couldn’t read this receipt. Try again.', call: null, retryable: !invalid };
+    const detail = result.error.error?.message;
+    return { ok: false, error: invalid ? 'That file couldn’t be read as a receipt.' : 'The batch couldn’t read this receipt. Try again.', call: null, retryable: !invalid, ...(detail ? { detail } : {}) };
   }
   return { ok: false, error: result.type === 'expired' ? 'The batch ran out of time before reading this receipt. Try again.' : 'The batch was cancelled.', call: null, retryable: true };
 }
