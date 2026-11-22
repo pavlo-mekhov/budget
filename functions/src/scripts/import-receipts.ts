@@ -171,7 +171,7 @@ async function main() {
     fresh.push(scanId);
     if (fresh.length % 25 === 0) console.log(`Uploaded ${fresh.length}…`);
   }
-  console.log(`${files} receipts found${unsupported ? `, ${unsupported} other files ignored` : ''}${skipped ? `, ${skipped} already imported` : ''}.`);
+  console.log(`${files} receipt${files === 1 ? '' : 's'} found${unsupported ? `, ${unsupported} other files ignored` : ''}${skipped ? `, ${skipped} already imported` : ''}.`);
   if (o.dryRun) return;
   if (unfiled.length) console.warn(`No month could be read from ${unfiled.length} paths; they’ll be in the review queue to file by hand:\n  ${unfiled.slice(0, 10).join('\n  ')}${unfiled.length > 10 ? '\n  …' : ''}`);
 
@@ -182,7 +182,7 @@ async function main() {
   if (toSend.length) {
     const model = SCAN_MODELS[o.model === 'sonnet' ? 'sonnet' : 'haiku'];
     const batches = await submitBatch(db, bucket, client, o.uid, toSend, model, o.model);
-    console.log(`Sent ${toSend.length} receipts to ${batches.length} batch${batches.length === 1 ? '' : 'es'} (${model}).`);
+    console.log(`Sent ${toSend.length} receipt${toSend.length === 1 ? '' : 's'} to ${batches.length} batch${batches.length === 1 ? '' : 'es'} (${model}).`);
   }
 
   // 3. Collect every open batch of this user's (this run's, an earlier run's, and the Sonnet re-reads they start).

@@ -88,7 +88,7 @@ async function main() {
   }
   if (json || !files.length) return;
   const total = calls.reduce((s, c) => s + c.costMicros, 0);
-  console.log(`\n${files.length} receipts, ${escalated} read again with Sonnet.`);
+  console.log(`\n${files.length} receipt${files.length === 1 ? '' : 's'}, ${escalated} read again with Sonnet.`);
   for (const model of [...new Set(calls.map((c) => c.model))]) {
     const m = calls.filter((c) => c.model === model);
     const sum = (k: 'inputTokens' | 'outputTokens') => m.reduce((s, c) => s + c[k], 0);
