@@ -513,8 +513,11 @@ export const SCAN_PRICES: Record<string, { input: number; output: number }> = {
   'claude-sonnet-5-5': { input: 2, output: 10 },
 };
 
-/** Tokens a receipt takes before there's any history to go by: a ~1600 px photo, the prompt, thinking and the answer. */
-export const DEFAULT_TOKENS = { input: 2300, output: 700 };
+/**
+ * Tokens a receipt takes before there's any history to go by: a ~1600 px photo (or a strip's parts), the prompt,
+ * thinking and the answer. Measured on six real receipts with Haiku 5.5 (2026-11-21): 5,298 in, 1,524 out on average.
+ */
+export const DEFAULT_TOKENS = { input: 5300, output: 1500 };
 /** How often Auto reads again with Sonnet, before there's history to go by. */
 export const DEFAULT_ESCALATION = 0.15;
 

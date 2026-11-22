@@ -19,7 +19,7 @@ import { initializeApp } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
 import { getStorage } from 'firebase-admin/storage';
 
-import { hintFromPath, type FolderCategory } from '../scan/folders';
+import { hintFromPath, takenAt, type FolderCategory } from '../scan/folders';
 import { MAX_SCAN_BYTES, scanTypeOfName, storedImage } from '../scan/prepare';
 import { SCAN_MODELS, type ScanCall, type ScanModelChoice } from '../scan/pricing';
 import { collectBatch, scanRef, submitBatch } from '../scan/process';
@@ -164,6 +164,8 @@ async function main() {
       modelChoice: o.model,
       mode: 'batch',
       source: 'backlog',
+      // When the photo was taken (its file name), the latest the receipt can be dated.
+      ...(takenAt(rel) ? { takenAt: takenAt(rel) } : {}),
       ...(hint.year ? { hint: { year: hint.year, month: hint.month, categoryId: hint.categoryId } } : {}),
     });
     fresh.push(scanId);

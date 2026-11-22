@@ -42,6 +42,8 @@ export interface StoredScan {
   batchId?: string | null;
   claimedAt?: number;
   createdAt?: number;
+  /** A backlog photo's date (its file name): the latest the receipt can be dated, as createdAt is for an upload. */
+  takenAt?: number;
   /**
    * Degrees clockwise the stored file must turn to be upright: from the last reading (the model says how it found
    * the photo), or the person's turn in Review. Each read sends the file turned so, which reads better.
@@ -143,7 +145,7 @@ async function checked(db: Firestore, uid: string, scanId: string, scan: StoredS
     month: filedMonth(scan.hint),
     others: await othersLike(db, uid, reading.extraction),
     selfId: scanId,
-    scannedAt: scan.createdAt ?? Date.now(),
+    scannedAt: scan.takenAt ?? scan.createdAt ?? Date.now(),
   });
   return { reading: { ...reading, extraction }, flags };
 }

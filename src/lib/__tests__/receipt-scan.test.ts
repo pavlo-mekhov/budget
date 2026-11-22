@@ -273,11 +273,11 @@ describe('cost', () => {
   const call = (model: string, inputTokens: number, outputTokens: number, costMicros: number) => ({ model, batch: false, inputTokens, outputTokens, costMicros, at: 0 });
 
   it('estimates from defaults until there’s history, halved in a batch', () => {
-    // Haiku 5.5 at $0.10 / $0.50 per million: 2300 in + 700 out = 230 + 350 µ$.
-    expect(estimateMicros(10, 'haiku', 'live', [])).toBe(5800);
-    expect(estimateMicros(10, 'haiku', 'batch', [])).toBe(2900);
-    // Auto adds Sonnet for 15% of receipts: 2300 × 2 + 700 × 10 = 11600 µ$ each.
-    expect(estimateMicros(10, 'auto', 'live', [])).toBeCloseTo(5800 + 0.15 * 10 * 11600);
+    // Haiku 5.5 at $0.10 / $0.50 per million: 5300 in + 1500 out = 530 + 750 µ$ (as measured on real receipts).
+    expect(estimateMicros(10, 'haiku', 'live', [])).toBe(12800);
+    expect(estimateMicros(10, 'haiku', 'batch', [])).toBe(6400);
+    // Auto adds Sonnet for 15% of receipts: 5300 × 2 + 1500 × 10 = 25600 µ$ each.
+    expect(estimateMicros(10, 'auto', 'live', [])).toBeCloseTo(12800 + 0.15 * 10 * 25600);
   });
 
   it('estimates from the tokens earlier scans took', () => {

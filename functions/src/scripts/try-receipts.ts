@@ -16,7 +16,7 @@ import { basename, join } from 'path';
 import Anthropic from '@anthropic-ai/sdk';
 
 import { fromTurned, readLive, type Reading } from '../scan/extract';
-import { hintFromPath } from '../scan/folders';
+import { hintFromPath, takenAt } from '../scan/folders';
 import { prepareScan, scanTypeOfName } from '../scan/prepare';
 import { SCAN_MODELS, type ScanCall, type ScanModelChoice } from '../scan/pricing';
 import { checkReading, needsEscalation, type Flag, type OtherScan } from '../scan/validate';
@@ -55,7 +55,8 @@ async function main() {
     const prepared = await prepareScan(bytes, type);
     const hint = hintFromPath(file, []);
     const month = hint.year && hint.month ? { year: hint.year, month: hint.month } : null;
-    const scannedAt = (await fs.stat(file)).mtimeMs;
+    // No later than the photo (its file name's date), or the file.
+    const scannedAt = takenAt(file) ?? (await fs.stat(file)).mtimeMs;
     const check = (r: Reading): { reading: Reading; flags: Flag[] } => {
       if (!r.ok) return { reading: r, flags: [] };
       const { extraction, flags } = checkReading(r.extraction, { month, others: seen, selfId: String(i), scannedAt });

@@ -48,14 +48,27 @@ export function dateOfFolder(name: string): { year: number | null; month: number
   return { year, month: null };
 }
 
-/** A date in a file's name: 2025-03-14, 2025_03_14, 20250314 (as phones and scanners name them). */
-export function dateOfFileName(name: string): { year: number; month: number } | null {
+/**
+ * A date in a file's name: 2025-03-14, 2025_03_14, 20250314 (as phones and scanners name them). It's when the photo
+ * was taken, which may be months after the receipt (a backlog photographed in one go), so it's never a filing month:
+ * only the latest the receipt can be dated (takenAt).
+ */
+export function dateOfFileName(name: string): { year: number; month: number; day: number } | null {
   const m = /(?:^|\D)((?:19|20)\d{2})[-_.]?(\d{2})[-_.]?(\d{2})(?:\D|$)/.exec(name);
   if (!m) return null;
   const year = Number(m[1]);
   const month = Number(m[2]);
   const day = Number(m[3]);
-  return validYear(year) && validMonth(month) && day >= 1 && day <= 31 ? { year, month } : null;
+  return validYear(year) && validMonth(month) && day >= 1 && day <= 31 ? { year, month, day } : null;
+}
+
+/** The end of the day a file's name says its photo was taken (epoch ms, UTC), or null. */
+export function takenAt(path: string): number | null {
+  const file = (path.split(/[\\/]+/).pop() ?? '').replace(/\.[A-Za-z0-9]+$/, '');
+  const d = dateOfFileName(file);
+  if (!d) return null;
+  const t = Date.UTC(d.year, d.month - 1, d.day, 23, 59, 59);
+  return new Date(t).getUTCDate() === d.day ? t : null;
 }
 
 const key = (s: string) =>
@@ -93,11 +106,6 @@ export function hintFromPath(relPath: string, categories: FolderCategory[], alia
     if (year == null && d.year != null) year = d.year;
     if (month == null && d.month != null) month = d.month;
     if (categoryId == null && d.year == null && d.month == null) categoryId = categoryOfName(folder, categories, aliases);
-  }
-  const fromName = dateOfFileName(file);
-  if (fromName && (year == null || year === fromName.year) && month == null) {
-    year = fromName.year;
-    month = fromName.month;
   }
   if (categoryId == null) categoryId = categoryOfName(file, categories, aliases);
   return { year, month, categoryId };

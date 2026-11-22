@@ -145,7 +145,7 @@ node functions/lib/scripts/import-receipts.js --uid <your uid> --dir "D:/Receipt
 
 - **Folders → month and category.** Folder names are read from the deepest up:
   - `2025/03 March/Gas/…`, `2025-03/Materials/…`, `March 2025/…` and `2025/Sept/…` all give a month.
-  - Failing that, a date in the file's name (`IMG_20250314_…`) gives one.
+  - A date in the file's name (`IMG_20250314_…`) is when the photo was taken, not the receipt's month, so it never files a receipt. It's kept as the latest date the receipt can have, which settles a date printed either way (`11/03` read as 3 Nov can't be right in a photo taken in March).
   - A folder named after one of your receipt log categories, or a word of the file's name, gives the category.
   - `--aliases aliases.json` maps other folder names, e.g. `{"fuel": "gas", "meals": "food"}`.
   - `--dry-run` prints what each file would be filed under and touches nothing (without credentials it uses the default categories).

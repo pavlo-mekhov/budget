@@ -1,4 +1,4 @@
-import { categoryOfName, dateOfFileName, dateOfFolder, hintFromPath } from '../scan/folders';
+import { categoryOfName, dateOfFileName, dateOfFolder, hintFromPath, takenAt } from '../scan/folders';
 
 const categories = [
   { id: 'gas', label: 'Gas' },
@@ -24,9 +24,11 @@ describe('hintFromPath', () => {
     expect(hintFromPath('2025/03/Gas - Northway.jpg', categories)).toEqual({ year: 2025, month: 3, categoryId: 'gas' });
   });
 
-  it('takes the month from a date in the file’s name when no folder gives one', () => {
-    expect(hintFromPath('2025/Gas/IMG_20250314_101500.jpg', categories)).toEqual({ year: 2025, month: 3, categoryId: 'gas' });
-    expect(hintFromPath('Gas/2025-03-14 northway.pdf', categories)).toEqual({ year: 2025, month: 3, categoryId: 'gas' });
+  it('never files by a date in the file’s name: that’s when the photo was taken (takenAt)', () => {
+    // Six receipts from October and November, all photographed on 21 November.
+    expect(hintFromPath('test/IMG_20261121_204104.jpg', categories)).toEqual({ year: null, month: null, categoryId: null });
+    expect(hintFromPath('2025/Gas/IMG_20250314_101500.jpg', categories)).toEqual({ year: 2025, month: null, categoryId: 'gas' });
+    expect(hintFromPath('Gas/2025-03-14 northway.pdf', categories)).toEqual({ year: null, month: null, categoryId: 'gas' });
   });
 
   it('prefers the folder’s month to a date in the name', () => {
@@ -60,8 +62,11 @@ describe('dateOfFolder', () => {
 
 describe('dateOfFileName', () => {
   it('reads the dates phones and scanners put in names', () => {
-    expect(dateOfFileName('IMG_20250314_101500')).toEqual({ year: 2025, month: 3 });
-    expect(dateOfFileName('Scan 2025-03-14')).toEqual({ year: 2025, month: 3 });
+    expect(dateOfFileName('IMG_20250314_101500')).toEqual({ year: 2025, month: 3, day: 14 });
+    expect(dateOfFileName('Scan 2025-03-14')).toEqual({ year: 2025, month: 3, day: 14 });
+    expect(takenAt('D:/Receipts/test/IMG_20261121_204104.jpg')).toBe(Date.UTC(2026, 10, 21, 23, 59, 59));
+    expect(takenAt('IMG_20260231.jpg')).toBeNull();
+    expect(takenAt('receipt.jpg')).toBeNull();
     expect(dateOfFileName('IMG_0001')).toBeNull();
   });
 });
