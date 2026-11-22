@@ -298,6 +298,17 @@ describe('dates', () => {
     // Never a date after the receipt was scanned.
     expect(settleDate({ ...invoice, dateText: '03/12/2026' }, { month: null, scannedAt: nov21 }).extraction.date).toBe('2026-03-12');
   });
+
+  it('reads a card terminal’s YY/MM/DD year first', () => {
+    const terminal = { ...hardware, dateText: '26/11/10', dateOrder: 'ymd' as const, date: '2026-11-10' };
+    expect(checkReading(terminal, { month: null, others: [], selfId: 'a'.repeat(64), scannedAt: nov21 })).toEqual({ extraction: expect.objectContaining({ date: '2026-11-10' }), flags: [] });
+    expect(settleDate({ ...terminal, dateText: '26/11/05 14:02', date: null }, { month: null, scannedAt: nov21 }).extraction.date).toBe('2026-11-05');
+    // Unsure of the order, but the date given is the printed one read year first.
+    expect(settleDate({ ...terminal, dateOrder: 'unclear' }, { month: null, scannedAt: nov21 })).toEqual({ extraction: expect.objectContaining({ date: '2026-11-10' }), flags: [] });
+    // A refund's other dates are read the same way.
+    const refund = { ...terminal, kind: 'refund' as const, dateText: '26/10/31', date: '2026-10-31', otherDates: '26/11/03 18:55' };
+    expect(settleRefundDates(refund, nov21).extraction).toMatchObject({ date: '2026-11-03', originalDate: '2026-10-31' });
+  });
 });
 
 /**

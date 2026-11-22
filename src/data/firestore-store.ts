@@ -779,17 +779,16 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       const current = currentLog().find((e) => e.id === id);
       if (!current) return;
       const data = receiptLogData({ ...current, ...patch });
-      // updateDoc: an entry deleted meanwhile (in another tab) stays deleted.
+      // updateDoc: an entry deleted meanwhile (in another tab) stays deleted. A month, note, scan, receipt or refund
+      // link only when the patch changes it: written back from this tab's copy, a stale one would wipe a receipt
+      // confirmed on another device.
+      const optional = ['month', 'note', 'scanId', 'receipt', 'refundOf'] as const;
       const fields = {
         year: data.year,
         categoryId: data.categoryId,
         cents: data.cents,
         businessId: data.businessId ?? deleteField(),
-        month: data.month ?? deleteField(),
-        note: data.note ?? deleteField(),
-        scanId: data.scanId ?? deleteField(),
-        receipt: data.receipt ?? deleteField(),
-        refundOf: data.refundOf ?? deleteField(),
+        ...Object.fromEntries(optional.filter((key) => key in patch).map((key) => [key, data[key] ?? deleteField()])),
       };
       trackLog(id, { id, ...data }, updateDoc(doc(col('receiptLog'), id), fields), 'save the receipt');
     },

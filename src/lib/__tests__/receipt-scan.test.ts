@@ -1,3 +1,4 @@
+import { scanScale as serverScanScale } from '../../../functions/src/scan/prepare';
 import type { ReceiptLogEntry } from '../receipt-log';
 import {
   confirmation,
@@ -14,6 +15,7 @@ import {
   reviewOptions,
   salesOf,
   scanCosts,
+  scanScale,
   signed,
   type ReceiptScan,
   type ScannedReceipt,
@@ -196,12 +198,21 @@ describe('pairScans', () => {
   });
 
   it('leaves confirmed scans, unread scans and entries with a scan out of it', () => {
+    const done = scan({ review: 'confirmed', entryId: 'done' });
     const result = pairScans(
-      [entry('done', { scanId: 'f'.repeat(64) }), entry('open')],
-      [scan({ review: 'confirmed', entryId: 'done' }), scan({ status: 'queued', extracted: null }), scan({ status: 'failed', extracted: null })]
+      [entry('done', { scanId: done.id }), entry('taken', { scanId: 'f'.repeat(64) }), entry('open')],
+      [done, scan({ status: 'queued', extracted: null }), scan({ status: 'failed', extracted: null })]
     );
     expect(result.pairs.size + result.unsure.size + result.unmatched.length).toBe(0);
     expect(result.missing).toEqual(['open']);
+  });
+
+  it('puts a confirmed scan back in when its receipt no longer names it', () => {
+    // The entry written back from an older copy (a stale tab, an older ledger imported): its scan and receipt gone.
+    const fuel = scan({ review: 'confirmed', entryId: 'gas' });
+    expect(pairScans([entry('gas')], [fuel]).pairs.get(fuel.id)?.entryId).toBe('gas');
+    // Another scan confirmed onto it since: this one has nothing to pair with, so it's in review unmatched.
+    expect(pairScans([entry('gas', { scanId: 'f'.repeat(64) })], [fuel]).unmatched).toEqual([fuel.id]);
   });
 
   it('puts a confirmed scan whose receipt was deleted from the log back in, to pair again', () => {
@@ -425,5 +436,19 @@ describe('parseScan', () => {
     expect(parsed).toMatchObject({ id, status: 'read', flags: [{ code: 'tax_rate' }], costMicros: 5, extracted: { totalCents: 4520, confidence: 'high' } });
     expect(parseScan('short', { status: 'read' })).toBeNull();
     expect(parseScan(id, { status: 'lost' })).toBeNull();
+  });
+});
+
+describe('scanScale', () => {
+  it('sizes an upload as the server sizes it for the model', () => {
+    const sizes: [number, number][] = [[4000, 3000], [800, 600], [1600, 1600], [3139, 512], [512, 3139], [1800, 6000], [800, 20000], [20000, 800], [3000, 1360], [0, 0]];
+    for (const [w, h] of sizes) expect(scanScale(w, h)).toBe(serverScanScale(w, h));
+  });
+
+  it('keeps a long strip legible, either way round', () => {
+    expect(scanScale(3139, 512)).toBe(1);
+    expect(scanScale(512, 3139)).toBe(1);
+    expect(Math.round(1800 * scanScale(1800, 6000))).toBe(900);
+    expect(Math.round(4000 * scanScale(4000, 3000))).toBe(1600);
   });
 });

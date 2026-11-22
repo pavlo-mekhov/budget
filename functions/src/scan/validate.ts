@@ -178,6 +178,19 @@ export function readingsOf(dateText: string | null): { dmy: string | null; mdy: 
   return { dmy: realDay(year, b, a), mdy: realDay(year, a, b) };
 }
 
+/** A printed date read year first, as Moneris and other card terminals print it ("26/11/10" is 10 November 2026). */
+export function yearFirstOf(dateText: string | null): string | null {
+  const m = /^\s*(\d{2}|\d{4})[/.-](\d{1,2})[/.-](\d{1,2})(?!\d)/.exec(dateText ?? '');
+  if (!m) return null;
+  return realDay(m[1].length === 2 ? 2000 + Number(m[1]) : Number(m[1]), Number(m[2]), Number(m[3]));
+}
+
+/** Whether the receipt prints its date year first: the model says so, or isn't sure and gave the printed one read that way. */
+const isYearFirst = (e: Pick<Extraction, 'date' | 'dateText' | 'dateOrder'>) => {
+  const ymd = yearFirstOf(e.dateText);
+  return ymd != null && (e.dateOrder === 'ymd' || (e.dateOrder === 'unclear' && e.date === ymd));
+};
+
 const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const longDate = (iso: string) => {
   const [y, m, d] = iso.split('-').map(Number);
@@ -188,9 +201,11 @@ const longDate = (iso: string) => {
  * Settles a date printed with day and month both 12 or under ("06/11/26": 6 November or June 11?). Canadian receipts
  * use both orders. What this receipt shows wins (the model's dateOrder: another date on it, or a month in words);
  * else the reading in the month it was filed under; else the latest one that isn't after it was scanned (a receipt
- * is scanned after it's printed, usually soon after), flagged with the other one for the person to pick.
+ * is scanned after it's printed, usually soon after), flagged with the other one for the person to pick. A date
+ * printed year first ("26/11/10") is read that way: neither of the others applies.
  */
 export function settleDate(e: Extraction, context: { month: YearMonth | null; scannedAt: number }): { extraction: Extraction; flags: Flag[] } {
+  if (isYearFirst(e)) return { extraction: { ...e, date: yearFirstOf(e.dateText) }, flags: [] };
   const ways = readingsOf(e.dateText);
   if (!ways) return { extraction: e, flags: [] };
   const options = [...new Set([ways.dmy, ways.mdy].filter((d): d is string => d != null))];
@@ -213,6 +228,7 @@ export function settleDate(e: Extraction, context: { month: YearMonth | null; sc
 
 /** A printed date read the receipt's way: its order, else the latest reading not after `latest` (YYYY-MM-DD), else the earliest. */
 function readPrinted(text: string, order: Extraction['dateOrder'], latest: string): string | null {
+  if (order === 'ymd' && yearFirstOf(text)) return yearFirstOf(text);
   const ways = readingsOf(text);
   if (!ways) {
     const iso = /(\d{4})-(\d{2})-(\d{2})/.exec(text);
@@ -232,11 +248,12 @@ function readPrinted(text: string, order: Extraction['dateOrder'], latest: strin
 export function settleRefundDates(e: Extraction, scannedAt: number): { extraction: Extraction; flags: Flag[] } {
   if (e.kind !== 'refund' || !e.date) return { extraction: e, flags: [] };
   const latest = new Date(scannedAt).toISOString().slice(0, 10);
+  const order = isYearFirst(e) ? 'ymd' : e.dateOrder;
   const printed = (e.otherDates ?? '')
     .split(';')
     .map((t) => t.trim())
     .filter(Boolean)
-    .map((t) => readPrinted(t, e.dateOrder, latest))
+    .map((t) => readPrinted(t, order, latest))
     .filter((d): d is string => d != null && d <= latest);
   const refundDate = [e.date, ...printed].sort().pop()!;
   if (refundDate === e.date) return { extraction: e, flags: [] };

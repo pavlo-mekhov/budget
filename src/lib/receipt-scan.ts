@@ -389,12 +389,13 @@ const UNSURE_MARGIN = 5;
  * once. A scan whose best two fits are within UNSURE_MARGIN is left for the person, unless one of them is taken by
  * a stronger pair. Pure: it runs again whenever the log or the scans change, so a receipt logged after its scan
  * was read is paired then. A scan confirmed onto a receipt since deleted from the log is unconfirmed again here, so
- * it's back in review; an Undo of the delete puts the receipt back, and the scan with it. `entries` is the whole log.
+ * it's back in review; an Undo of the delete puts the receipt back, and the scan with it. So is one whose receipt no
+ * longer names it (put back from an older copy, or the scan taken off it). `entries` is the whole log.
  */
 export function pairScans(entries: ReceiptLogEntry[], scans: ReceiptScan[]): Pairing {
   const open = entries.filter((e) => !hasConfirmedReceipt(e));
-  const logged = new Set(entries.map((e) => e.id));
-  const waiting = scans.filter((s) => s.status === 'read' && (s.review === 'needs_review' || !s.entryId || !logged.has(s.entryId)) && s.extracted);
+  const scanOf = new Map(entries.map((e) => [e.id, e.scanId ?? null]));
+  const waiting = scans.filter((s) => s.status === 'read' && (s.review === 'needs_review' || !s.entryId || scanOf.get(s.entryId) !== s.id) && s.extracted);
   const options = new Map<string, PairOption[]>();
   for (const s of waiting) {
     const list = open.flatMap((e) => pairOption(e, s) ?? []).sort((a, b) => b.score - a.score || (a.entryId < b.entryId ? -1 : 1));
@@ -700,3 +701,20 @@ export async function sha256Hex(bytes: ArrayBuffer): Promise<string> {
 }
 
 export const SCAN_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'] as const;
+
+/**
+ * How much to shrink a photo before it's uploaded: the server's rule (functions/src/scan/prepare.ts scanScale, which
+ * a test pins this to), so a long receipt strip keeps the width the server needs to read it in parts. By the short
+ * and long sides: a strip photographed sideways is still a strip.
+ */
+const SCAN_MAX_EDGE = 1600;
+const STRIP_RATIO = 2.2;
+const STRIP_WIDTH = 900;
+const MAX_STRIP_LENGTH = 4 * (SCAN_MAX_EDGE - 128) + 128;
+export function scanScale(width: number, height: number): number {
+  const long = Math.max(width, height);
+  const short = Math.min(width, height);
+  if (short <= 0) return 1;
+  if (long / short < STRIP_RATIO) return Math.min(1, SCAN_MAX_EDGE / long);
+  return Math.min(1, STRIP_WIDTH / short, MAX_STRIP_LENGTH / long);
+}

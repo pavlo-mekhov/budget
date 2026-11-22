@@ -27,10 +27,15 @@ export const PICK_TYPES = Platform.OS === 'web' ? RECEIPT_PICK_TYPES_WEB : RECEI
 type Decoded = { source: CanvasImageSource; width: number; height: number; close: () => void };
 
 /**
- * A photo as a JPEG at most `maxSide` px a side, on the web: phones' HEIC photos and huge originals become
- * something Claude reads. The browser turns it upright by its EXIF orientation as it decodes it. A PDF goes as it is.
+ * A photo as a JPEG at most MAX_SIDE px a side (or shrunk by `scaleOf`), on the web: phones' HEIC photos and huge
+ * originals become something Claude reads. The browser turns it upright by its EXIF orientation as it decodes it. A
+ * PDF goes as it is.
  */
-export async function prepare(blob: Blob, type: string, maxSide = MAX_SIDE): Promise<{ blob: Blob; contentType: string }> {
+export async function prepare(
+  blob: Blob,
+  type: string,
+  scaleOf: (width: number, height: number) => number = (w, h) => Math.min(1, MAX_SIDE / Math.max(w, h))
+): Promise<{ blob: Blob; contentType: string }> {
   if (type === 'application/pdf' || Platform.OS !== 'web') return { blob, contentType: type };
   let image: Decoded;
   try {
@@ -41,7 +46,7 @@ export async function prepare(blob: Blob, type: string, maxSide = MAX_SIDE): Pro
     image = await decodeHeic(blob);
   }
   try {
-    const scale = Math.min(1, maxSide / Math.max(image.width, image.height));
+    const scale = scaleOf(image.width, image.height);
     const canvas = document.createElement('canvas');
     canvas.width = Math.round(image.width * scale);
     canvas.height = Math.round(image.height * scale);

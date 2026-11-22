@@ -50,6 +50,7 @@ import {
   reviewOptions,
   salesOf,
   scanCosts,
+  scanScale,
   SCAN_TYPES,
   sha256Hex,
   type Pairing,
@@ -67,8 +68,6 @@ import { entryPeriod } from './receipt-log';
 
 const isWeb = Platform.OS === 'web';
 const receipts = (n: number) => `${n.toLocaleString()} receipt${n === 1 ? '' : 's'}`;
-/** What a scan is shrunk to before upload: plenty for a receipt, and what the server sends the model anyway. */
-const SCAN_MAX_SIDE = 1600;
 const MAX_BYTES = 10 * 1024 * 1024;
 /** Live reads at once: each is one call to the function. */
 const LIVE_AT_ONCE = 3;
@@ -144,7 +143,8 @@ export function UploadSheet({
       // By the name when the browser gives no type (Chrome on Windows, for a .heic photo).
       const type = receiptTypeOf({ name: file.name, type: file.type || original.type });
       if (!type) throw new Error('Scans can be photos or PDFs.');
-      const ready = await prepare(original, type, SCAN_MAX_SIDE);
+      // Sized as the server sends it to the model (scanScale): a long strip keeps its width, to be read in parts.
+      const ready = await prepare(original, type, scanScale);
       if (!(SCAN_TYPES as readonly string[]).includes(ready.contentType)) throw new Error('That image couldn’t be converted. Try a JPEG or PNG.');
       if (ready.blob.size > MAX_BYTES) throw new Error('That file is over 10 MB.');
       patch(key, { phase: 'uploading' });

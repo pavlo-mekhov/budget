@@ -7,10 +7,10 @@ Log a receipt's total under its month and category (Receipts → Log). Scan the 
 ```
 App: pick or drop files            Server (Cloud Functions, northamerica-northeast2)
   SHA-256 of the file  ──────────▶ users/{uid}/receiptScans/{sha256}   (same file = same scan: skipped)
-  shrink to ≤1600 px JPEG          Storage: users/{uid}/receiptScans/{sha256}
+  shrink by scanScale (JPEG)       Storage: users/{uid}/receiptScans/{sha256}
   upload + create the scan
   call scanReceipts ─────────────▶ claim (transaction, daily allowance)
-                                   prepare: EXIF upright, ≤1600 px; PDF → first page
+                                   prepare: EXIF upright, ≤1600 px (a strip in parts); PDF → first page
                                    read: Haiku 5.5 → Sonnet 5.5 if the reading looks wrong  (structured JSON output)
                                    check: math, tax rate, month, duplicates, CRA paperwork
                                    save the reading, flags, model, tokens and cost on the scan
