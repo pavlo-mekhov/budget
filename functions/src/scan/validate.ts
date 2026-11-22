@@ -21,6 +21,7 @@ export type FlagCode =
   | 'gst_number_format'
   | 'gst_number_check'
   | 'date_ambiguous'
+  | 'refund_dates'
   | 'large_purchase_details'
   | 'foreign_currency';
 
@@ -210,6 +211,42 @@ export function settleDate(e: Extraction, context: { month: YearMonth | null; sc
   return pick(chosen, [{ code: 'date_ambiguous', date: other, message: `“${e.dateText}” could be ${longDate(chosen)} or ${longDate(other)}. Read as ${longDate(chosen)}: check it.` }]);
 }
 
+/** A printed date read the receipt's way: its order, else the latest reading not after `latest` (YYYY-MM-DD), else the earliest. */
+function readPrinted(text: string, order: Extraction['dateOrder'], latest: string): string | null {
+  const ways = readingsOf(text);
+  if (!ways) {
+    const iso = /(\d{4})-(\d{2})-(\d{2})/.exec(text);
+    return iso ? realDay(Number(iso[1]), Number(iso[2]), Number(iso[3])) : null;
+  }
+  if (order === 'dmy' && ways.dmy) return ways.dmy;
+  if (order === 'mdy' && ways.mdy) return ways.mdy;
+  const options = [ways.dmy, ways.mdy].filter((d): d is string => d != null).sort();
+  return options.filter((d) => d <= latest).pop() ?? options[0] ?? null;
+}
+
+/**
+ * A refund comes after the sale it refunds, so its own date is the latest transaction date it prints (not after it
+ * was scanned). A model reading "Orig Str 82641 Trx 28 10/26/2026" as the refund's date, when the refund's own is in a
+ * transaction line ("11/03/26 18:55"), is put right here: the later date is the refund's, the earlier the sale's.
+ */
+export function settleRefundDates(e: Extraction, scannedAt: number): { extraction: Extraction; flags: Flag[] } {
+  if (e.kind !== 'refund' || !e.date) return { extraction: e, flags: [] };
+  const latest = new Date(scannedAt).toISOString().slice(0, 10);
+  const printed = (e.otherDates ?? '')
+    .split(';')
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .map((t) => readPrinted(t, e.dateOrder, latest))
+    .filter((d): d is string => d != null && d <= latest);
+  const refundDate = [e.date, ...printed].sort().pop()!;
+  if (refundDate === e.date) return { extraction: e, flags: [] };
+  const originalDate = e.originalDate ?? e.date;
+  return {
+    extraction: { ...e, date: refundDate, originalDate },
+    flags: [{ code: 'refund_dates', message: `Read the refund as dated ${longDate(refundDate)} and its sale ${longDate(originalDate)}: a refund comes after its sale. Check both.` }],
+  };
+}
+
 /** Every check that needs nothing but the reading, its filing month, and the user's other scans. */
 export function validateExtraction(
   e: Extraction,
@@ -236,16 +273,17 @@ export function checkReading(
   context: { month: YearMonth | null; others: OtherScan[]; selfId: string; scannedAt: number }
 ): { extraction: Extraction; flags: Flag[] } {
   const settled = settleDate(e, context);
-  return { extraction: settled.extraction, flags: [...settled.flags, ...validateExtraction(settled.extraction, context)] };
+  const refund = settleRefundDates(settled.extraction, context.scannedAt);
+  return { extraction: refund.extraction, flags: [...settled.flags, ...refund.flags, ...validateExtraction(refund.extraction, context)] };
 }
 
 /**
  * Whether the reading itself looks wrong, so 'auto' reads it again with the stronger model: the model wasn't sure,
- * the numbers don't add up, the total or date is missing, or the GST/HST number fails its check digit (a digit
- * misread). A tax rate, month, duplicate or date-order flag is usually a true reading of an unusual receipt, which
+ * the numbers don't add up, the total or date is missing, or the GST/HST number has the wrong shape or fails its check
+ * digit (a digit misread: "10309624RT0001" for 103039624 RT0001). A tax rate, month, duplicate or date-order flag is usually a true reading of an unusual receipt, which
  * another model would read the same, so those go straight to review.
  */
-const MISREAD: FlagCode[] = ['low_confidence', 'math', 'missing_total', 'missing_date', 'gst_number_check'];
+const MISREAD: FlagCode[] = ['low_confidence', 'math', 'missing_total', 'missing_date', 'gst_number_check', 'gst_number_format'];
 export function needsEscalation(flags: Flag[]): boolean {
   return flags.some((f) => MISREAD.includes(f.code));
 }

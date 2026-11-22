@@ -67,6 +67,7 @@ async function main() {
     const used = reading.call ? [reading.call] : [];
     if (choice === 'auto' && (!reading.ok ? reading.retryable : needsEscalation(flags))) {
       escalated++;
+      if (!json) console.log(`\n(${basename(file)}: Haiku's reading is read again with Sonnet: ${reading.ok ? flags.map((f) => f.code).join(', ') : reading.error})`);
       // As the function does: Sonnet gets the photo the right way up.
       const turn = reading.ok ? reading.extraction.rotation : 0;
       const second = fromTurned(await readLive(client, SCAN_MODELS.sonnet, turn ? await prepareScan(bytes, type, turn) : prepared), turn);

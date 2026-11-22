@@ -12,6 +12,7 @@ import {
   checkReading,
   readingsOf,
   settleDate,
+  settleRefundDates,
 } from '../scan/validate';
 
 /** A clear Ontario receipt: $40.00 + 13% HST = $45.20. */
@@ -19,6 +20,7 @@ const hardware: Extraction = {
   kind: 'purchase',
   date: '2026-03-14',
   dateText: '2026-03-14',
+  otherDates: null,
   dateOrder: 'ymd',
   vendorName: 'Lakeshore Building Supply #12',
   vendorAddress: '120 Front St, Kingston ON',
@@ -201,6 +203,7 @@ describe('needsEscalation', () => {
     expect(needsEscalation([{ code: 'math', message: '' }])).toBe(true);
     expect(needsEscalation([{ code: 'missing_total', message: '' }])).toBe(true);
     expect(needsEscalation([{ code: 'missing_date', message: '' }])).toBe(true);
+    expect(needsEscalation([{ code: 'gst_number_format', message: '' }])).toBe(true);
   });
 
   it('doesn’t for flags another model would read the same', () => {
@@ -334,6 +337,31 @@ describe('the test receipts', () => {
     // FHST $8.58 + PHST $13.73 = $22.31, 13% of the $171.65 the $193.96 is before tax.
     const { flags } = read({ dateText: '2026-11-10 09:13:52', date: '2026-11-10', subtotalCents: null, taxCents: 858 + 1373, totalCents: 19396, gstNumber: '137236287' });
     expect(flags).toEqual([]);
+  });
+
+  it('a refund whose date was read off its “Orig” line: the later transaction date is the refund’s', () => {
+    // What Haiku gave twice for the Rona return: the sale's date as the refund's, the refund's own in otherDates.
+    const { extraction, flags } = read({
+      kind: 'refund',
+      dateText: '10/26/2026',
+      dateOrder: 'mdy',
+      otherDates: '11/03/26 18:55',
+      originalDate: null,
+      subtotalCents: -1326,
+      taxCents: -172,
+      totalCents: -1498,
+      gstNumber: '103039624 RT0001',
+      originalReference: 'Orig Str: 82641 Trx: 28',
+    });
+    expect(extraction).toMatchObject({ date: '2026-11-03', originalDate: '2026-10-26' });
+    expect(codes(flags)).toEqual(['refund_dates']);
+  });
+
+  it('leaves a refund read right alone, and a purchase, and dates after the scan', () => {
+    const right = { ...hardware, kind: 'refund' as const, date: '2026-11-06', dateOrder: 'dmy' as const, otherDates: '31/10/26', originalDate: '2026-10-31' };
+    expect(settleRefundDates(right, nov21)).toEqual({ extraction: right, flags: [] });
+    expect(settleRefundDates({ ...right, kind: 'purchase', otherDates: '30/11/26' }, nov21).flags).toEqual([]);
+    expect(settleRefundDates({ ...right, otherDates: '30/11/26' }, nov21).flags).toEqual([]);
   });
 
   it('a partial return, month first', () => {

@@ -419,6 +419,7 @@ const FLAG_FIELDS: Record<string, (keyof Form)[]> = {
   missing_date: ['date'],
   date_outside_month: ['date'],
   date_ambiguous: ['date'],
+  refund_dates: ['date', 'originalDate'],
   logged_month: ['date'],
   no_gst_number: ['gstNumber'],
   gst_number_format: ['gstNumber'],

@@ -35,7 +35,7 @@ Found on real receipts (`D:/Receipts/test`, not in the repo):
 
 | Case | Example | What happens |
 |---|---|---|
-| Refund with minus signs | "REFUND", `-$24.92`, `ORIG REC 7033 001 31532 31/10/26` | read as a refund: every amount negative, the original sale's number and date kept |
+| Refund with minus signs | "REFUND", `-$24.92`, `ORIG REC 7033 001 31532 31/10/26` | read as a refund: every amount negative, the original sale's number and date kept. A refund comes after its sale, so its own date is the latest transaction date it prints (the model lists the others): a date taken off the "Orig" line is put right and flagged |
 | Credit note in parentheses | "Cash Sale Refund", `($42.92)`, "Invoice number 2384208" | the same: parentheses, "CR" and minus signs all become negative amounts |
 | Long thermal strip | a gas station's 3139×512 photo | sent as up to 4 overlapping parts at full width (`prepare.ts`, `MAX_PARTS`, `STRIP_WIDTH`) instead of shrunk to 1600 px long, where its text was a few pixels tall; about the same tokens as a photo |
 | Sideways photo | all six test photos | the model says how far to turn it (`rotation`); kept on the scan, so Review shows it upright and every later read (Auto's Sonnet read too) sends it upright. **Turn** in Review fixes a wrong one |

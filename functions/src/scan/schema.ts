@@ -14,6 +14,7 @@ Amounts are integer cents: $12.34 is 1234. Use null for anything not printed (an
 - For a refund, give every amount as a negative number, however it's printed: -24.92, (24.92) and "24.92 CR" are all -2492.
 - date: the date of this receipt, YYYY-MM-DD. A refund prints two dates: its own (with the time, or at the top or bottom like any receipt) and the original sale's (next to ORIG, Orig Str, Original receipt or the original invoice). date is the refund's own; the sale's goes in originalDate.
 - dateText: that date exactly as printed (e.g. "06/11/26", "11/03/2026 18:55", "2026-11-10").
+- otherDates: every other date printed for a transaction (the original sale's, a refund's, a transaction line's like "387 82641 3 03 11/03/26 18:55"), exactly as printed, separated by "; ". Leave out survey deadlines, return-by and expiry dates. Empty if none.
 - dateOrder: how this receipt writes dates: ymd, dmy or mdy, judged from this receipt only (another date on it whose day is over 12, a month written as a word), or unclear when nothing on it settles whether 06/11 is the 6th of November or June 11.
 - vendorName: the business's name (the trade name at the top, or in the logo if that's the only place it is, or the legal name in the footer when the top is cut off; not the card processor).
 - vendorAddress: the vendor's street address, city and province, if printed.
@@ -52,6 +53,7 @@ export const SCAN_SCHEMA = {
     'kind',
     'date',
     'dateText',
+    'otherDates',
     'dateOrder',
     'vendorName',
     'vendorAddress',
@@ -79,6 +81,7 @@ export const SCAN_SCHEMA = {
     kind: { type: 'string', enum: ['purchase', 'refund'] },
     date: nullable('string'),
     dateText: text_,
+    otherDates: text_,
     dateOrder: { type: 'string', enum: ['ymd', 'dmy', 'mdy', 'unclear'] },
     vendorName: nullable('string'),
     vendorAddress: text_,
@@ -116,6 +119,8 @@ export interface Extraction {
   kind: ReceiptKind;
   date: string | null;
   dateText: string | null;
+  /** Other transaction dates printed, as printed, "; " between them: what settles a refund's own date. */
+  otherDates: string | null;
   dateOrder: DateOrder;
   vendorName: string | null;
   vendorAddress: string | null;
@@ -184,6 +189,7 @@ export function parseExtraction(value: unknown): Extraction | null {
     kind,
     date: isoDate(r.date),
     dateText: text(r.dateText, 40),
+    otherDates: text(r.otherDates, 200),
     dateOrder,
     vendorName: text(r.vendorName, 120),
     vendorAddress: text(r.vendorAddress, 200),
