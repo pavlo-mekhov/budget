@@ -18,6 +18,7 @@ import {
   paybackSince,
   paybackSuggestions,
   paymentFiling,
+  paymentMatches,
   rowMatches,
   settlesWith,
   SHARED_MINE_ID,
@@ -268,7 +269,7 @@ describe('finding rows', () => {
 
   it('spots an e-Transfer naming someone in the group', () => {
     // No history yet: the last 45 days.
-    const found = paybackSuggestions(etransfers, group, 'me', '2026-11-10', paybackSince([], '2026-11-10'), 'u1', new Set(['b1']));
+    const found = paybackSuggestions(etransfers, group, 'me', '2026-11-10', paybackSince([], '2026-11-10'), 'u1', new Set(['b1']), []);
     expect(found.map((s) => [s.row.id, s.from, s.to])).toEqual([
       ['out', 'me', 'rm'],
       ['in', 'rm', 'me'],
@@ -278,9 +279,45 @@ describe('finding rows', () => {
   it('looks back as far as my groups’ costs and payments go, for payments from before I joined', () => {
     const since = paybackSince([expense({ date: '2026-07-20' }), { date: '2026-10-01' }], '2026-11-10');
     expect(since).toBe('2026-07-20');
-    expect(paybackSuggestions(etransfers, group, 'me', '2026-11-10', since, 'u1', new Set(['b1'])).map((s) => s.row.id)).toEqual(['out', 'in', 'old']);
+    expect(paybackSuggestions(etransfers, group, 'me', '2026-11-10', since, 'u1', new Set(['b1']), []).map((s) => s.row.id)).toEqual(['out', 'in', 'old']);
     // Never less than the last 45 days.
     expect(paybackSince([{ date: '2026-11-01' }], '2026-11-10')).toBe('2026-09-26');
+  });
+
+  // Alex (u2) recorded the e-Transfer from their side; mine is the same money coming in.
+  const theirs: Settlement = { id: 'p1', date: '2026-11-03', cents: 120000, from: 'rm', to: 'me', note: 'E-Transfer', bankLinks: { u2: linkOf(row({ id: 'alex-row' })) }, createdBy: 'u2', createdAt: 1 };
+
+  it('finds a payment recorded already from the other side', () => {
+    expect(paymentMatches([theirs], { from: 'rm', to: 'me', cents: 120000, date: '2026-11-04' }, 'u1').map((s) => s.id)).toEqual(['p1']);
+    // One I recorded without my bank row (it hadn't come in yet) is the same money too.
+    const mineUnlinked = { ...theirs, id: 'p2', date: '2026-11-06', bankLinks: undefined, createdBy: 'u1' };
+    expect(paymentMatches([mineUnlinked, theirs], { from: 'rm', to: 'me', cents: 120000, date: '2026-11-04' }, 'u1').map((s) => s.id)).toEqual(['p1', 'p2']);
+  });
+
+  it('doesn’t take another payment for it', () => {
+    const at = { from: 'rm', to: 'me', cents: 120000, date: '2026-11-04' };
+    // The other way, another amount, too far apart, or my own row linked already.
+    expect(paymentMatches([theirs], { ...at, from: 'me', to: 'rm' }, 'u1')).toEqual([]);
+    expect(paymentMatches([theirs], { ...at, cents: 120001 }, 'u1')).toEqual([]);
+    expect(paymentMatches([theirs], { ...at, date: '2026-11-14' }, 'u1')).toEqual([]);
+    expect(paymentMatches([theirs], { ...at, date: '2026-11-13' }, 'u1').map((s) => s.id)).toEqual(['p1']);
+    expect(paymentMatches([{ ...theirs, bankLinks: { ...theirs.bankLinks, u1: linkOf(row({ id: 'other' })) } }], at, 'u1')).toEqual([]);
+    expect(paymentMatches([theirs], at, 'u2')).toEqual([]);
+  });
+
+  it('offers to link an e-Transfer recorded already, not record it again', () => {
+    const twice = [...etransfers, row({ id: 'in2', amountCents: 120000, date: '2026-11-05', description: 'INTERAC E-TRANSFER FROM ALEX M' })];
+    const found = paybackSuggestions(twice, group, 'me', '2026-11-10', paybackSince([], '2026-11-10'), 'u1', new Set(['b1']), [theirs]);
+    // Each payment for one row: the second $1,200 from Alex is another payment.
+    expect(found.map((s) => [s.row.id, s.payment?.id ?? null])).toEqual([
+      ['out', null],
+      ['in2', null],
+      ['in', 'p1'],
+    ]);
+    // Linked rather than recorded again, it counts once: what I paid is paid back, and we're square.
+    const rent = expense();
+    expect(balances(group.parties, [rent], [theirs]).me).toBe(0);
+    expect(balances(group.parties, [rent], [theirs, { ...theirs, id: 'p2', bankLinks: { u1: linkOf(row({ id: 'in' })) } }]).me).toBe(-120000);
   });
 
   // Studio, run by Pavlo (u1), seen by Sam (u2): money between Sam and Studio is Sam's own, settling up.
@@ -304,14 +341,14 @@ describe('finding rows', () => {
   });
 
   it('offers an e-Transfer with a business someone else runs, and it’s settling up', () => {
-    const found = paybackSuggestions(studioRows, studio, 'sam', '2026-11-10', paybackSince([], '2026-11-10'), 'u2', new Set());
+    const found = paybackSuggestions(studioRows, studio, 'sam', '2026-11-10', paybackSince([], '2026-11-10'), 'u2', new Set(), []);
     expect(found.map((s) => [s.row.id, s.from, s.to])).toEqual([
       ['share', 'sam', 'biz'],
       ['repaid', 'biz', 'sam'],
     ]);
     for (const s of found) expect(paymentFiling(s, 'sam')).toMatchObject({ categoryId: SHARED_OTHERS_ID, noOtherSide: true });
     // Not to the one running it: that's between its books and theirs.
-    expect(paybackSuggestions(studioRows, studio, 'me', '2026-11-10', paybackSince([], '2026-11-10'), 'u1', new Set(['b1']))).toEqual([]);
+    expect(paybackSuggestions(studioRows, studio, 'me', '2026-11-10', paybackSince([], '2026-11-10'), 'u1', new Set(['b1']), [])).toEqual([]);
   });
 });
 

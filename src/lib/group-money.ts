@@ -291,6 +291,8 @@ export interface PaybackSuggestion {
   /** The payment it would be recorded as. */
   from: PartyId;
   to: PartyId;
+  /** The same payment recorded already (paymentMatches), to link the row to rather than record it twice. */
+  payment: Settlement | null;
 }
 
 /** How far back paybackSuggestions looks at least: a payment for a cost not recorded yet. */
@@ -309,7 +311,8 @@ export function paybackSince(docs: readonly { date: string }[], today: string): 
  * Bank rows that look like a payment between the user and someone in the group: an e-Transfer from `since`
  * (paybackSince) to `today` whose description names them (a word of their name, three letters or more), money in
  * from them or out to them: a person, or a business someone else runs (settlesWith). Most recent first; each row
- * once, for the first one it names. `rows`: linkableRows.
+ * once, for the first one it names. `rows`: linkableRows. One recorded already (`settlements`: the group's), by the
+ * other person from their side, say, comes with that payment (paymentMatches), each payment for one row at most.
  */
 export function paybackSuggestions(
   rows: readonly Transaction[],
@@ -318,21 +321,38 @@ export function paybackSuggestions(
   today: string,
   since: string,
   uid: string,
-  ownedBusinesses: ReadonlySet<string>
+  ownedBusinesses: ReadonlySet<string>,
+  settlements: readonly Settlement[]
 ): PaybackSuggestion[] {
   const people = partiesOf(group)
     .filter((p) => p.id !== me && settlesWith(p, uid, ownedBusinesses))
     .map((p) => ({ id: p.id, words: p.name.toLowerCase().split(/[^a-zÀ-ɏ]+/).filter((w) => w.length >= 3) }))
     .filter((p) => p.words.length);
   const out: PaybackSuggestion[] = [];
+  const taken = new Set<string>();
   for (const row of rows) {
     if (row.date < since || row.date > today || !row.amountCents || !PERSON_PAYMENT.test(row.description)) continue;
     const words = new Set(row.description.toLowerCase().split(/[^a-zÀ-ɏ]+/));
     const person = people.find((p) => p.words.some((w) => words.has(w)));
     if (!person) continue;
-    out.push(row.amountCents > 0 ? { row, from: person.id, to: me } : { row, from: me, to: person.id });
+    const [from, to] = row.amountCents > 0 ? [person.id, me] : [me, person.id];
+    const payment = paymentMatches(settlements, { from, to, cents: Math.abs(row.amountCents), date: row.date }, uid).find((s) => !taken.has(s.id)) ?? null;
+    if (payment) taken.add(payment.id);
+    out.push({ row, from, to, payment });
   }
   return out.sort((a, b) => (a.row.date < b.row.date ? 1 : a.row.date > b.row.date ? -1 : 0));
+}
+
+/**
+ * Payments recorded already that may be this one: between the same two, the same way, the same amount, within
+ * LINK_DAYS, with no bank row of the user's linked yet; closest first. One of these is the same money seen from the
+ * other side (each member sees their own end of an e-Transfer): the user links their row to it, as recording it
+ * again would count it twice in everyone's balances.
+ */
+export function paymentMatches(settlements: readonly Settlement[], p: Pick<Settlement, 'from' | 'to' | 'cents' | 'date'>, uid: string): Settlement[] {
+  return settlements
+    .filter((s) => s.from === p.from && s.to === p.to && s.cents === p.cents && !s.bankLinks?.[uid] && Math.abs(daysBetween(p.date, s.date)) <= LINK_DAYS)
+    .sort((a, b) => Math.abs(daysBetween(p.date, a.date)) - Math.abs(daysBetween(p.date, b.date)) || (a.id < b.id ? -1 : 1));
 }
 
 /* ------------------------------------------------------------- reminders */

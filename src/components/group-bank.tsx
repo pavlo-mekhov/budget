@@ -8,7 +8,9 @@ import { useUndo } from '@/components/undo-toast';
 import { Spacing } from '@/constants/theme';
 import { useAllTransactions, useFinance } from '@/data/finance';
 import { putGroupDocs, withRows } from '@/data/group-actions';
+import type { GroupStore } from '@/data/group-store';
 import { useGroups, type GroupData } from '@/data/groups';
+import type { Done } from '@/data/project-actions';
 import { businessOf } from '@/lib/business';
 import { addDays, formatDay, todayISO } from '@/lib/dates';
 import {
@@ -289,9 +291,30 @@ export function LinkCostsCard({ data }: { data: GroupData }) {
 }
 
 /**
+ * Links the user's bank row to a payment recorded already (by someone else from their side, say), as the payment
+ * form does: only their own link is written, and the row is filed as settling up (paymentFiling).
+ */
+export function linkPayment(
+  bank: Pick<ReturnType<typeof useGroupBank>, 'finance' | 'ownCategories'>,
+  store: GroupStore,
+  groupId: string,
+  payment: Settlement,
+  row: Transaction,
+  me: PartyId,
+  uid: string,
+  message: string
+): Promise<Done> {
+  const filing = paymentFiling(payment, me);
+  if (!filing) return Promise.reject(new Error('That payment isn’t yours to link.'));
+  const next: Settlement = { ...payment, bankLinks: { ...payment.bankLinks, [uid]: linkOf(row) } };
+  return withRows(bank.finance, bank.ownCategories, [{ row, filing }], () => putGroupDocs(store, groupId, 'settlements', [next], [payment], message));
+}
+
+/**
  * e-Transfers in the user's bank that name someone in the group: one tap records the payment and links the row, so
  * it's settling up (paymentFiling), out of both their spending and their income. From as far back as the user's
- * groups go (paybackSince): one sent toward a cost from before they joined counts twice until it's recorded.
+ * groups go (paybackSince): one sent toward a cost from before they joined counts twice until it's recorded. One the
+ * other person recorded already from their side is linked to theirs, not recorded again: that would count it twice.
  */
 export function PaybacksCard({ data }: { data: GroupData }) {
   const { finance, uid, rows, owned, ownCategories } = useGroupBank();
@@ -299,26 +322,45 @@ export function PaybacksCard({ data }: { data: GroupData }) {
   const { store, groups } = useGroups();
   const [dismissed, setDismissed] = useState(readDismissed);
   const [error, setError] = useState<string | null>(null);
+  // A ref as well as state: a second tap can land before the re-render that disables the button.
+  const recording = useRef(false);
+  const [busy, setBusy] = useState<string | null>(null);
   const me = uid ? myParty(data.group, uid) : null;
   const since = useMemo(() => paybackSince((groups ?? [data]).flatMap((g) => [...(g.expenses ?? []), ...(g.settlements ?? [])]), todayISO()), [groups, data]);
+  // Not until the group's payments load: one recorded already is linked to, not recorded again.
   const found = useMemo(
-    () => (rows && me && uid ? paybackSuggestions(rows, data.group, me, todayISO(), since, uid, owned).filter((s) => !dismissed.includes(s.row.id)).slice(0, 5) : []),
-    [rows, me, uid, data.group, since, owned, dismissed]
+    () =>
+      rows && me && uid && data.settlements
+        ? paybackSuggestions(rows, data.group, me, todayISO(), since, uid, owned, data.settlements)
+            .filter((s) => !dismissed.includes(s.row.id))
+            .slice(0, 5)
+        : [],
+    [rows, me, uid, data.group, data.settlements, since, owned, dismissed]
   );
   const name = (id: PartyId) => (id === me ? 'you' : (data.group.parties[id]?.name ?? 'Someone'));
 
   async function record(s: PaybackSuggestion) {
-    if (!store || !uid || !me) return;
+    if (!store || !uid || !me || recording.current) return;
+    recording.current = true;
+    setBusy(s.row.id);
     setError(null);
     const cents = Math.abs(s.row.amountCents);
-    const settlement: Settlement = { id: newGroupDocId(), date: s.row.date, cents, from: s.from, to: s.to, note: 'E-Transfer', bankLinks: { [uid]: linkOf(s.row) }, createdBy: uid, createdAt: stamp() };
     try {
-      const done = await withRows(finance, ownCategories, [{ row: s.row, filing: paymentFiling(settlement, me)! }], () =>
-        putGroupDocs(store, data.group.id, 'settlements', [settlement], [], `Recorded ${name(s.from)} paying ${name(s.to)} ${formatMoney(cents)}`)
-      );
+      let done: Done;
+      if (s.payment) {
+        done = await linkPayment({ finance, ownCategories }, store, data.group.id, s.payment, s.row, me, uid, `Linked ${name(s.from)} paying ${name(s.to)} ${formatMoney(cents)} to your bank`);
+      } else {
+        const settlement: Settlement = { id: newGroupDocId(), date: s.row.date, cents, from: s.from, to: s.to, note: 'E-Transfer', bankLinks: { [uid]: linkOf(s.row) }, createdBy: uid, createdAt: stamp() };
+        done = await withRows(finance, ownCategories, [{ row: s.row, filing: paymentFiling(settlement, me)! }], () =>
+          putGroupDocs(store, data.group.id, 'settlements', [settlement], [], `Recorded ${name(s.from)} paying ${name(s.to)} ${formatMoney(cents)}`)
+        );
+      }
       undo(done);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'That didn’t save.');
+    } finally {
+      recording.current = false;
+      setBusy(null);
     }
   }
 
@@ -338,9 +380,22 @@ export function PaybacksCard({ data }: { data: GroupData }) {
         <View key={s.row.id}>
           {i > 0 ? <Divider /> : null}
           <BankRowLine row={s.row} />
+          {s.payment ? (
+            <ThemedText type="caption" themeColor="textMuted">
+              Recorded already, {formatDay(s.payment.date)}: this links your bank row to it, so it counts once.
+            </ThemedText>
+          ) : null}
           <View style={styles.actions}>
-            <Button size="sm" variant="primary" icon="check" label={`${s.from === me ? 'You' : name(s.from)} paid ${name(s.to)}`} onPress={() => record(s)} />
-            <Button size="sm" variant="ghost" label="Not a payment" onPress={() => dismiss(s.row.id)} />
+            <Button
+              size="sm"
+              variant="primary"
+              icon="check"
+              label={`${s.from === me ? 'You' : name(s.from)} paid ${name(s.to)}`}
+              loading={busy === s.row.id}
+              disabled={!!busy}
+              onPress={() => record(s)}
+            />
+            <Button size="sm" variant="ghost" label="Not a payment" disabled={!!busy} onPress={() => dismiss(s.row.id)} />
           </View>
         </View>
       ))}

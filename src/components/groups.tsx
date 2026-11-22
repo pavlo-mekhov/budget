@@ -1,8 +1,8 @@
 import * as DocumentPicker from 'expo-document-picker';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Linking, Platform, Share, StyleSheet, View } from 'react-native';
 
-import { BankLinkField, ROWS_LOADING, useGroupBank } from '@/components/group-bank';
+import { BankLinkField, linkPayment, ROWS_LOADING, useGroupBank } from '@/components/group-bank';
 import { prepareReceiptFile } from '@/components/receipt';
 import { ThemedText } from '@/components/themed-text';
 import { Button, ChipGroup, DateField, Divider, InlineError, Sheet, TextField } from '@/components/ui';
@@ -14,8 +14,8 @@ import { useFinance } from '@/data/finance';
 import { deleteGroupDocs, putGroupDocs, withRows, type RowChange } from '@/data/group-actions';
 import type { GroupData } from '@/data/groups';
 import { useGroups } from '@/data/groups';
-import { addMonths, formatMonth, monthKey, todayISO } from '@/lib/dates';
-import { costFiling, linkOf, myCategoryFor, otherLinkers, paymentFiling, settlesWith, unlinkedFiling } from '@/lib/group-money';
+import { addMonths, formatDay, formatMonth, monthKey, todayISO } from '@/lib/dates';
+import { costFiling, linkOf, myCategoryFor, otherLinkers, paymentFiling, paymentMatches, settlesWith, unlinkedFiling } from '@/lib/group-money';
 import type { Transaction } from '@/lib/types';
 import {
   allocate,
@@ -647,9 +647,37 @@ function SettleForm({ data, settlement, suggested, onClose }: { data: GroupData;
   // with a business they run or own is between its books and theirs).
   const other = from === me ? to : to === me ? from : null;
   const linkable = !!me && !!uid && !!other && settlesWith(group.parties[other], uid, bank.owned);
+  // A new payment someone recorded already (the other person, from their side of the same e-Transfer): recording it
+  // again would count it twice, so the form offers that one instead.
+  const twin = useMemo(
+    () => (!settlement && uid && from && to && from !== to && cents && /^\d{4}-\d{2}-\d{2}$/.test(date) ? (paymentMatches(data.settlements ?? [], { from, to, cents, date }, uid)[0] ?? null) : null),
+    [settlement, uid, from, to, cents, date, data.settlements]
+  );
+  // A ref: a second press can land before the re-render that would show it's saving.
+  const saving = useRef(false);
+
+  /** Uses the payment recorded already: links the user's bank row to it, if they picked one, rather than adding another. */
+  async function takeTwin() {
+    if (!store || !twin || saving.current) return;
+    const wanted = linkable && uid && me ? linkId : null;
+    if (!wanted || !uid || !me) return onClose();
+    const row = bank.byId.get(wanted);
+    if (!row) return setError(ROWS_LOADING);
+    if (row.amountCents !== (twin.from === me ? -twin.cents : twin.cents)) return setError('That bank row isn’t this payment’s amount. Unlink it, or pick the one that is.');
+    saving.current = true;
+    try {
+      const done = await linkPayment(bank, store, group.id, twin, row, me, uid, `Linked ${name(twin.from)} paying ${name(twin.to)} ${formatMoney(twin.cents)} to your bank`);
+      onClose();
+      undo(done);
+    } catch (e) {
+      setError(errorText(e, 'That didn’t save.'));
+    } finally {
+      saving.current = false;
+    }
+  }
 
   async function save() {
-    if (!store) return;
+    if (!store || saving.current) return;
     if (!from || !to) return setError('Pick who paid and who got it.');
     if (from === to) return setError('Pick two different people.');
     if (cents == null || cents <= 0 || cents > MAX_GROUP_CENTS) return setError('Enter an amount, like 600.');
@@ -687,6 +715,7 @@ function SettleForm({ data, settlement, suggested, onClose }: { data: GroupData;
     if (Object.keys(links).length) next.bankLinks = links;
     else delete next.bankLinks;
 
+    saving.current = true;
     try {
       const done = await withRows(bank.finance, bank.ownCategories, changes, () =>
         putGroupDocs(store, group.id, 'settlements', [next], latest ? [latest] : [], `${name(from)} paid ${name(to)} ${formatMoney(cents)}`)
@@ -695,6 +724,8 @@ function SettleForm({ data, settlement, suggested, onClose }: { data: GroupData;
       undo(done);
     } catch (e) {
       setError(errorText(e, 'That didn’t save.'));
+    } finally {
+      saving.current = false;
     }
   }
 
@@ -748,6 +779,14 @@ function SettleForm({ data, settlement, suggested, onClose }: { data: GroupData;
           direction={from === me ? 'out' : 'in'}
           what={from === me ? 'Your budget leaves it out of your spending: your share of what they paid counted when it was added.' : 'Your budget leaves it out of your income: it’s money you were owed coming back.'}
         />
+      ) : null}
+      {twin ? (
+        <View style={styles.inline}>
+          <ThemedText type="small" themeColor="textSecondary" style={{ flex: 1 }}>
+            {name(twin.from)} paying {name(twin.to)} {formatMoney(twin.cents)} is recorded already, {formatDay(twin.date)}. If it’s the same money, use that one{linkable && linkId ? ', with your bank row linked to it' : ''}, so it isn’t counted twice.
+          </ThemedText>
+          <Button size="sm" label="Use that one" onPress={takeTwin} />
+        </View>
       ) : null}
       <InlineError message={error} />
     </Sheet>
@@ -981,21 +1020,29 @@ function RepayForm({ data, business, owed, plan, onClose }: { data: GroupData; b
   const [amount, setAmount] = useState('');
   const [date, setDate] = useState(todayISO());
   const [error, setError] = useState<string | null>(null);
+  // A ref as well as state: a second press can land before the re-render that disables Record, and each press makes
+  // new payments.
+  const saving = useRef(false);
+  const [busy, setBusy] = useState(false);
   const cents = parseUserMoney(amount);
   const payments = cents && cents > 0 ? plan(cents) : [];
   const name = (p: PartyId) => group.parties[p]?.name ?? 'Someone';
 
   async function save() {
-    if (!store) return;
+    if (!store || saving.current) return;
     if (!payments.length) return setError('Enter what the business can pay back now.');
     const now = Date.now();
     const docs: Settlement[] = payments.map((d) => ({ id: newGroupDocId(), date, cents: d.cents, from: business, to: d.to, note: 'Loan repayment', createdBy: uid ?? '', createdAt: now }));
+    saving.current = true;
+    setBusy(true);
     try {
       const done = await putGroupDocs(store, group.id, 'settlements', docs, [], `${name(business)} paid back ${formatMoney(docs.reduce((s, d) => s + d.cents, 0))}`);
       onClose();
       undo(done);
     } catch (e) {
       setError(errorText(e, 'That didn’t save.'));
+      saving.current = false;
+      setBusy(false);
     }
   }
 
@@ -1008,7 +1055,7 @@ function RepayForm({ data, business, owed, plan, onClose }: { data: GroupData; b
       footer={
         <>
           <Button label="Cancel" onPress={onClose} />
-          <Button label="Record payments" variant="primary" onPress={save} shortcut="Mod+Enter" disabled={!payments.length} />
+          <Button label="Record payments" variant="primary" onPress={save} shortcut="Mod+Enter" loading={busy} disabled={!payments.length || busy} />
         </>
       }>
       <ThemedText type="small" themeColor="textSecondary">
