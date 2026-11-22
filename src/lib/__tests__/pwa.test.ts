@@ -6,6 +6,7 @@ import {
   entryScriptOf,
   extensionOf,
   IMAGE_EXTENSIONS,
+  isHeic,
   isNewDeploy,
   pickSharedFile,
   receiptTypeOf,
@@ -67,6 +68,23 @@ describe('classifySharedFile', () => {
   });
 });
 
+describe('isHeic', () => {
+  const head = (brand: string) => new Uint8Array([0, 0, 0, 0x1c, ...Buffer.from('ftyp' + brand)]);
+  it('knows an iPhone photo by its brand, whatever it is named', () => {
+    // The first bytes of functions/src/__tests__/fixtures/upright.heic.
+    expect(isHeic(new Uint8Array(readFileSync(join(__dirname, '../../../functions/src/__tests__/fixtures/upright.heic')).subarray(0, 12)))).toBe(true);
+    expect(isHeic(head('heic'))).toBe(true);
+    expect(isHeic(head('mif1'))).toBe(true);
+  });
+
+  it('isn’t fooled by other files', () => {
+    expect(isHeic(head('avif'))).toBe(false);
+    expect(isHeic(head('mp42'))).toBe(false);
+    expect(isHeic(new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x46, 0, 1]))).toBe(false);
+    expect(isHeic(new Uint8Array(4))).toBe(false);
+  });
+});
+
 describe('receiptTypeOf', () => {
   it('gives a mislabelled PDF or photo a type the receipt reader takes', () => {
     expect(receiptTypeOf({ name: 'scan.pdf', type: 'application/octet-stream' })).toBe('application/pdf');
@@ -75,6 +93,7 @@ describe('receiptTypeOf', () => {
     expect(receiptTypeOf({ name: 'receipt.jpeg', type: '' })).toBe('image/jpeg');
     expect(receiptTypeOf({ name: 'receipt.png', type: 'application/octet-stream' })).toBe('image/png');
     expect(receiptTypeOf({ name: 'receipt.webp', type: 'image/webp' })).toBe('image/webp');
+    expect(receiptTypeOf({ name: 'IMG_4521.HEIC', type: '' })).toBe('image/heic');
   });
 
   it('keeps other images as images, so they’re converted to JPEG', () => {

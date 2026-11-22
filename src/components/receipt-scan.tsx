@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Image, Linking, Platform, Pressable, StyleSheet, View } from 'react-native';
 
 import { useConfirm } from '@/components/confirm';
-import { prepare } from '@/components/receipt';
+import { PICK_TYPES, prepare } from '@/components/receipt';
 import { saveCsv } from '@/components/save-csv';
 import { ThemedText } from '@/components/themed-text';
 import { Badge, Button, Card, ChipGroup, DateField, Divider, EmptyState, InlineError, Sheet, SkeletonRows, TextField } from '@/components/ui';
@@ -13,6 +13,7 @@ import { useFinance } from '@/data/finance';
 import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 import { formatMoney, parseUserMoney } from '@/lib/money';
+import { receiptTypeOf } from '@/lib/pwa';
 import { businessLabeler, categoryLabeler, type ReceiptLogCategory, type ReceiptLogEntry } from '@/lib/receipt-log';
 import {
   ANY,
@@ -131,8 +132,9 @@ export function UploadSheet({
     try {
       const original = await file.blob();
       const sha256 = await sha256Hex(await original.arrayBuffer());
-      const type = file.type || original.type;
-      if (!type.startsWith('image/') && type !== 'application/pdf') throw new Error('Scans can be photos or PDFs.');
+      // By the name when the browser gives no type (Chrome on Windows, for a .heic photo).
+      const type = receiptTypeOf({ name: file.name, type: file.type || original.type });
+      if (!type) throw new Error('Scans can be photos or PDFs.');
       const ready = await prepare(original, type, SCAN_MAX_SIDE);
       if (!(SCAN_TYPES as readonly string[]).includes(ready.contentType)) throw new Error('That image couldn’t be converted. Try a JPEG or PNG.');
       if (ready.blob.size > MAX_BYTES) throw new Error('That file is over 10 MB.');
@@ -193,7 +195,7 @@ export function UploadSheet({
   }
 
   async function pick() {
-    const result = await DocumentPicker.getDocumentAsync({ multiple: true, type: ['image/*', 'application/pdf'], copyToCacheDirectory: false });
+    const result = await DocumentPicker.getDocumentAsync({ multiple: true, type: PICK_TYPES, copyToCacheDirectory: false });
     if (result.canceled) return;
     await addFiles(
       result.assets.map((a) => ({
@@ -273,7 +275,7 @@ export function UploadSheet({
           style={[styles.drop, { borderColor: dragging ? theme.text : theme.borderStrong, backgroundColor: dragging ? theme.backgroundSelected : theme.backgroundElement }]}>
           <ThemedText type="smallBold">{isWeb ? 'Drop receipts here' : 'Add receipts'}</ThemedText>
           <ThemedText type="caption" themeColor="textMuted">
-            One receipt per file: photos (JPEG, PNG, WebP, HEIC on Safari) or PDFs. The same file twice is skipped.
+            One receipt per file: photos (JPEG, PNG, WebP or iPhone HEIC) or PDFs. The same file twice is skipped.
           </ThemedText>
           <Button icon="add" label="Choose files" onPress={() => void pick()} disabled={busy && mode === 'batch'} />
         </View>

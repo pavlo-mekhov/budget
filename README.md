@@ -269,12 +269,13 @@ Every page is served with a `Content-Security-Policy-Report-Only` header (`fireb
 
 | Directive | Allows | For |
 |---|---|---|
-| `script-src` | the site; `apis.google.com`; reCAPTCHA on `www.google.com` and `www.gstatic.com` | the app and its lazily loaded chunks (pdf.js); Google sign-in; App Check |
-| `style-src` | the site, `'unsafe-inline'` | React Native Web writes its styles into `<style>` elements as it renders, and `index.html` has the inline reset. Scripts need no `'unsafe-inline'` or `'unsafe-eval'`: the export has no inline scripts, and pdf.js runs without `eval` |
+| `script-src` | the site; `'wasm-unsafe-eval'`; `apis.google.com`; reCAPTCHA on `www.google.com` and `www.gstatic.com` | the app and its lazily loaded chunks (pdf.js, the HEIC decoder); compiling WebAssembly (the HEIC decoder's libheif; it allows no JavaScript `eval`); Google sign-in; App Check |
+| `style-src` | the site, `'unsafe-inline'` | React Native Web writes its styles into `<style>` elements as it renders, and `index.html` has the inline reset. Scripts need no `'unsafe-inline'` or `'unsafe-eval'`: the export has no inline scripts, and pdf.js and the HEIC decoder (its `csp` build) run without `eval` |
 | `connect-src` | the site, `blob:`, `data:`, `*.googleapis.com`, `*.cloudfunctions.net`, reCAPTCHA | Firestore, Auth, Storage, App Check, `readReceipt`; reading a picked file |
 | `img-src` | the site, `data:`, `blob:`, `firebasestorage.googleapis.com` | receipt previews and stored receipts |
 | `frame-src` | the site, `mekhov-budget.firebaseapp.com`, `accounts.google.com`, reCAPTCHA | the Auth iframe and Google sign-in; App Check |
-| `worker-src`, `manifest-src` | the site | the service worker and the manifest |
+| `worker-src` | the site, `blob:` | the service worker; the HEIC decoder's worker, which it starts from a `blob:` URL |
+| `manifest-src` | the site | the manifest |
 | `object-src`, `frame-ancestors` | nothing | no plugins; no other site may frame the app |
 
 Checked by serving the web export with the policy enforced and using the app in demo mode (every tab, the service worker, importing a Neo PDF): nothing was blocked. Firebase itself (sign-in, Firestore, receipts, App Check) can only be checked live, which is what the report-only week is for.
