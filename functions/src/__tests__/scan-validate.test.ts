@@ -1,0 +1,396 @@
+import { normalizeGstNumber, parseExtraction, type Extraction } from '../scan/schema';
+import {
+  checkCraDocuments,
+  checkDuplicates,
+  checkMath,
+  checkMonth,
+  checkTaxRate,
+  needsEscalation,
+  sameVendor,
+  validateExtraction,
+  businessNumberChecks,
+  checkReading,
+  readingsOf,
+  settleDate,
+  settleRefundDates,
+} from '../scan/validate';
+
+/** A clear Ontario receipt: $40.00 + 13% HST = $45.20. */
+const hardware: Extraction = {
+  kind: 'purchase',
+  date: '2026-03-14',
+  dateText: '2026-03-14',
+  otherDates: null,
+  dateOrder: 'ymd',
+  vendorName: 'Lakeshore Building Supply #12',
+  vendorAddress: '120 Front St, Kingston ON',
+  description: '2x4 lumber, deck screws',
+  subtotalCents: 4000,
+  taxCents: 520,
+  otherTaxCents: null,
+  tipCents: null,
+  totalCents: 4520,
+  gstNumber: '123456782 RT0001',
+  recipientName: null,
+  documentNumber: null,
+  originalReference: null,
+  originalDate: null,
+  paymentMethod: 'card',
+  cardType: 'Visa',
+  cardLast4: '4242',
+  currency: 'CAD',
+  rotation: 0,
+  handwriting: null,
+  confidence: 'high',
+  confidenceNote: null,
+};
+
+const codes = (flags: { code: string }[]) => flags.map((f) => f.code);
+const march = { year: 2026, month: 3 };
+
+describe('checkMath', () => {
+  it('passes when subtotal + tax = total', () => {
+    expect(checkMath(hardware)).toEqual([]);
+  });
+
+  it('allows two cents of rounding either way', () => {
+    expect(checkMath({ ...hardware, totalCents: 4522 })).toEqual([]);
+    expect(checkMath({ ...hardware, totalCents: 4518 })).toEqual([]);
+  });
+
+  it('flags three cents off, naming the sum', () => {
+    const [flag] = checkMath({ ...hardware, totalCents: 4523 });
+    expect(flag.code).toBe('math');
+    expect(flag.message).toContain('$45.20');
+    expect(flag.message).toContain('$45.23');
+  });
+
+  it('counts a tip and other sales tax in the total', () => {
+    // A restaurant in BC: $50.00 + 5% GST $2.50 + 7% PST $3.50 + $9.00 tip = $65.00
+    expect(checkMath({ ...hardware, subtotalCents: 5000, taxCents: 250, otherTaxCents: 350, tipCents: 900, totalCents: 6500 })).toEqual([]);
+  });
+
+  it('flags a missing total', () => {
+    expect(codes(checkMath({ ...hardware, totalCents: null }))).toEqual(['missing_total']);
+  });
+
+  it('has nothing to check on a total-only receipt', () => {
+    expect(checkMath({ ...hardware, subtotalCents: null, taxCents: null })).toEqual([]);
+  });
+});
+
+describe('checkTaxRate', () => {
+  it('accepts 13% HST and 5% GST', () => {
+    expect(checkTaxRate(hardware)).toEqual([]);
+    expect(checkTaxRate({ subtotalCents: 4000, taxCents: 200 })).toEqual([]);
+  });
+
+  it('accepts no tax (exempt or zero-rated)', () => {
+    expect(checkTaxRate({ subtotalCents: 4000, taxCents: 0 })).toEqual([]);
+  });
+
+  it('allows a cent or two of rounding', () => {
+    // 13% of $9.99 is 129.87 cents
+    expect(checkTaxRate({ subtotalCents: 999, taxCents: 130 })).toEqual([]);
+    expect(checkTaxRate({ subtotalCents: 999, taxCents: 131 })).toEqual([]);
+  });
+
+  it('flags a rate in between (a mix of taxable and exempt groceries), without rejecting it', () => {
+    const [flag] = checkTaxRate({ subtotalCents: 10000, taxCents: 650 });
+    expect(flag.code).toBe('tax_rate');
+    expect(flag.message).toContain('6.5%');
+  });
+
+  it('flags a rate above HST', () => {
+    expect(codes(checkTaxRate({ subtotalCents: 10000, taxCents: 1500 }))).toEqual(['tax_rate']);
+  });
+
+  it('has nothing to check without a subtotal or a tax amount', () => {
+    expect(checkTaxRate({ subtotalCents: null, taxCents: 520 })).toEqual([]);
+    expect(checkTaxRate({ subtotalCents: 4000, taxCents: null })).toEqual([]);
+  });
+});
+
+describe('checkMonth', () => {
+  it('passes a date in the month it was filed under', () => {
+    expect(checkMonth('2026-03-01', march)).toEqual([]);
+    expect(checkMonth('2026-03-31', march)).toEqual([]);
+  });
+
+  it('flags a date in another month, or another year', () => {
+    expect(codes(checkMonth('2026-02-28', march))).toEqual(['date_outside_month']);
+    expect(codes(checkMonth('2025-03-14', march))).toEqual(['date_outside_month']);
+  });
+
+  it('flags a missing date when a month was given', () => {
+    expect(codes(checkMonth(null, march))).toEqual(['missing_date']);
+  });
+
+  it('has nothing to check when no month was given', () => {
+    expect(checkMonth('2026-02-28', null)).toEqual([]);
+  });
+});
+
+describe('checkCraDocuments', () => {
+  it('needs nothing extra under $100', () => {
+    expect(checkCraDocuments({ ...hardware, gstNumber: null })).toEqual([]);
+  });
+
+  it('needs the GST/HST number from $100', () => {
+    expect(codes(checkCraDocuments({ ...hardware, totalCents: 10000, taxCents: 1150, gstNumber: null }))).toEqual(['no_gst_number']);
+    expect(checkCraDocuments({ ...hardware, totalCents: 9999, taxCents: 1150, gstNumber: null })).toEqual([]);
+  });
+
+  it('needs the buyer’s name from $500', () => {
+    expect(codes(checkCraDocuments({ ...hardware, totalCents: 56500, taxCents: 6500 }))).toEqual(['large_purchase_details']);
+    expect(checkCraDocuments({ ...hardware, totalCents: 56500, taxCents: 6500, recipientName: 'Mekhov Renovations' })).toEqual([]);
+  });
+
+  it('needs nothing when there’s no GST/HST to claim, or it’s in another currency', () => {
+    expect(checkCraDocuments({ ...hardware, totalCents: 20000, taxCents: 0, gstNumber: null })).toEqual([]);
+    expect(checkCraDocuments({ ...hardware, totalCents: 20000, taxCents: 2300, gstNumber: null, currency: 'USD' })).toEqual([]);
+  });
+
+  it('flags a GST/HST number of the wrong shape', () => {
+    expect(codes(checkCraDocuments({ ...hardware, gstNumber: '12345 RT1' }))).toEqual(['gst_number_format']);
+  });
+});
+
+describe('duplicates', () => {
+  const other = { id: 'b'.repeat(64), vendorName: 'LAKESHORE BUILDING SUPPLY', date: '2026-03-14', totalCents: 4520 };
+
+  it('matches vendors by name, ignoring case, store numbers and punctuation', () => {
+    expect(sameVendor('Lakeshore Building Supply #12', 'LAKESHORE BUILDING SUPPLY')).toBe(true);
+    expect(sameVendor('The Corner Bakery Ltd.', 'corner bakery')).toBe(true);
+    expect(sameVendor('Lakeshore Building Supply', 'Northway Fuels')).toBe(false);
+    expect(sameVendor(null, 'Northway Fuels')).toBe(false);
+  });
+
+  it('flags another scan with the same vendor, date and total', () => {
+    const [flag] = checkDuplicates(hardware, [other], 'a'.repeat(64));
+    expect(flag).toMatchObject({ code: 'possible_duplicate', scanId: other.id });
+  });
+
+  it('doesn’t flag the scan itself, another day, another total or another vendor', () => {
+    expect(checkDuplicates(hardware, [{ ...other, id: 'a'.repeat(64) }], 'a'.repeat(64))).toEqual([]);
+    expect(checkDuplicates(hardware, [{ ...other, date: '2026-03-15' }], 'a'.repeat(64))).toEqual([]);
+    expect(checkDuplicates(hardware, [{ ...other, totalCents: 4521 }], 'a'.repeat(64))).toEqual([]);
+    expect(checkDuplicates(hardware, [{ ...other, vendorName: 'Northway Fuels' }], 'a'.repeat(64))).toEqual([]);
+  });
+});
+
+describe('validateExtraction', () => {
+  const context = { month: march, others: [], selfId: 'a'.repeat(64) };
+
+  it('passes a clear receipt with nothing to review', () => {
+    expect(validateExtraction(hardware, context)).toEqual([]);
+  });
+
+  it('collects every flag with its reason', () => {
+    const flags = validateExtraction({ ...hardware, date: '2026-04-02', totalCents: 4600, confidence: 'low', confidenceNote: 'The total is smudged.', currency: 'USD' }, context);
+    expect(codes(flags)).toEqual(['low_confidence', 'math', 'date_outside_month', 'foreign_currency']);
+    expect(flags[0].message).toContain('smudged');
+  });
+
+  it('flags a missing date even with no month to check it against', () => {
+    expect(codes(validateExtraction({ ...hardware, date: null }, { ...context, month: null }))).toEqual(['missing_date']);
+  });
+});
+
+describe('needsEscalation', () => {
+  it('reads again when the reading looks wrong', () => {
+    expect(needsEscalation([{ code: 'low_confidence', message: '' }])).toBe(true);
+    expect(needsEscalation([{ code: 'math', message: '' }])).toBe(true);
+    expect(needsEscalation([{ code: 'missing_total', message: '' }])).toBe(true);
+    expect(needsEscalation([{ code: 'missing_date', message: '' }])).toBe(true);
+    expect(needsEscalation([{ code: 'gst_number_format', message: '' }])).toBe(true);
+  });
+
+  it('doesn’t for flags another model would read the same', () => {
+    expect(needsEscalation([{ code: 'tax_rate', message: '' }, { code: 'date_outside_month', message: '' }, { code: 'possible_duplicate', message: '' }, { code: 'no_gst_number', message: '' }])).toBe(false);
+    expect(needsEscalation([])).toBe(false);
+  });
+});
+
+describe('parseExtraction', () => {
+  it('keeps a well-formed reading', () => {
+    expect(parseExtraction(hardware)).toEqual(hardware);
+  });
+
+  it('defaults the currency to CAD and drops what doesn’t fit', () => {
+    const parsed = parseExtraction({ ...hardware, currency: null, date: '2026-02-30', cardLast4: '42', subtotalCents: 40.5, paymentMethod: 'barter' });
+    expect(parsed).toMatchObject({ currency: 'CAD', date: null, cardLast4: null, subtotalCents: null, paymentMethod: null });
+  });
+
+  it('refuses something that isn’t a reading', () => {
+    expect(parseExtraction(null)).toBeNull();
+    expect(parseExtraction([])).toBeNull();
+    expect(parseExtraction({ ...hardware, confidence: 'certain' })).toBeNull();
+  });
+
+  it('writes GST/HST numbers one way', () => {
+    expect(normalizeGstNumber('123456789RT0001')).toBe('123456789 RT0001');
+    expect(normalizeGstNumber('123456789 - rt - 0001')).toBe('123456789 RT0001');
+    expect(normalizeGstNumber('QST 1234567890')).toBe('QST 1234567890');
+    // The business number alone, and the older R-prefixed registration number, as receipts print them.
+    expect(normalizeGstNumber('R135772911')).toBe('135772911');
+    expect(normalizeGstNumber('137236287')).toBe('137236287');
+    expect(normalizeGstNumber('103039624RT0001')).toBe('103039624 RT0001');
+  });
+
+  it('makes a refund’s amounts negative, however the model gave them', () => {
+    const refund = parseExtraction({ ...hardware, kind: 'refund', subtotalCents: 2205, taxCents: 287, totalCents: 2492, originalReference: 'ORIG REC 7033 001 31532' });
+    expect(refund).toMatchObject({ kind: 'refund', subtotalCents: -2205, taxCents: -287, totalCents: -2492, originalReference: 'ORIG REC 7033 001 31532' });
+    // Negative amounts are a refund even when the model said purchase.
+    expect(parseExtraction({ ...hardware, kind: 'purchase', subtotalCents: -3798, taxCents: -494, totalCents: -4292 })).toMatchObject({ kind: 'refund', totalCents: -4292 });
+    // A purchase has no original.
+    expect(parseExtraction({ ...hardware, originalReference: 'Invoice 1', originalDate: '2026-01-01' })).toMatchObject({ originalReference: null, originalDate: null });
+  });
+
+  it('keeps a rotation of 0, 90, 180 or 270 and a date order, else 0 and unclear', () => {
+    expect(parseExtraction({ ...hardware, rotation: 270, dateOrder: 'dmy' })).toMatchObject({ rotation: 270, dateOrder: 'dmy' });
+    expect(parseExtraction({ ...hardware, rotation: 45, dateOrder: 'dym' })).toMatchObject({ rotation: 0, dateOrder: 'unclear' });
+  });
+});
+
+describe('GST/HST number check digit', () => {
+  it('passes real business numbers and fails one with a digit misread', () => {
+    // Printed on the test receipts (each vendor's public registration number).
+    for (const n of ['103039624', '135772911', '137236287', '101147007', '137797312']) expect(businessNumberChecks(n)).toBe(true);
+    expect(businessNumberChecks('137236281')).toBe(false);
+    expect(businessNumberChecks('12345678')).toBe(false);
+  });
+
+  it('flags a number that fails it, and reads that receipt again', () => {
+    const flags = checkCraDocuments({ ...hardware, gstNumber: '137236281' });
+    expect(codes(flags)).toEqual(['gst_number_check']);
+    expect(needsEscalation(flags)).toBe(true);
+    expect(checkCraDocuments({ ...hardware, gstNumber: '137236287' })).toEqual([]);
+  });
+});
+
+describe('dates', () => {
+  const nov21 = Date.UTC(2026, 10, 21, 20, 41);
+
+  it('reads a printed date both ways', () => {
+    expect(readingsOf('06/11/26')).toEqual({ dmy: '2026-11-06', mdy: '2026-06-11' });
+    expect(readingsOf('10/26/26 08:35')).toEqual({ dmy: null, mdy: '2026-10-26' });
+    expect(readingsOf('2026-11-10 09:13:52')).toBeNull();
+    expect(readingsOf(null)).toBeNull();
+  });
+
+  it('goes by what the receipt shows: another date on it, or a day over 12', () => {
+    // A refund printed "06/11/26" that also prints the original sale as "31/10/26": day first.
+    expect(settleDate({ ...hardware, dateText: '06/11/26', dateOrder: 'dmy', date: '2026-06-11' }, { month: null, scannedAt: nov21 })).toEqual({
+      extraction: expect.objectContaining({ date: '2026-11-06' }),
+      flags: [],
+    });
+    expect(settleDate({ ...hardware, dateText: '10/26/26', dateOrder: 'unclear' }, { month: null, scannedAt: nov21 }).extraction.date).toBe('2026-10-26');
+  });
+
+  it('settles an unclear one by the month it was filed under, else flags the one it picked', () => {
+    const invoice = { ...hardware, dateText: '11/06/2026', dateOrder: 'unclear' as const, date: '2026-11-06' };
+    expect(settleDate(invoice, { month: { year: 2026, month: 6 }, scannedAt: nov21 })).toEqual({ extraction: expect.objectContaining({ date: '2026-06-11' }), flags: [] });
+    const unsure = settleDate(invoice, { month: null, scannedAt: nov21 });
+    // The latest reading that isn't after the scan: 6 Nov, with June 11 offered.
+    expect(unsure.extraction.date).toBe('2026-11-06');
+    expect(unsure.flags).toEqual([expect.objectContaining({ code: 'date_ambiguous', date: '2026-06-11' })]);
+    // Never a date after the receipt was scanned.
+    expect(settleDate({ ...invoice, dateText: '03/12/2026' }, { month: null, scannedAt: nov21 }).extraction.date).toBe('2026-03-12');
+  });
+
+  it('reads a card terminal’s YY/MM/DD year first', () => {
+    const terminal = { ...hardware, dateText: '26/11/10', dateOrder: 'ymd' as const, date: '2026-11-10' };
+    expect(checkReading(terminal, { month: null, others: [], selfId: 'a'.repeat(64), scannedAt: nov21 })).toEqual({ extraction: expect.objectContaining({ date: '2026-11-10' }), flags: [] });
+    expect(settleDate({ ...terminal, dateText: '26/11/05 14:02', date: null }, { month: null, scannedAt: nov21 }).extraction.date).toBe('2026-11-05');
+    // Unsure of the order, but the date given is the printed one read year first.
+    expect(settleDate({ ...terminal, dateOrder: 'unclear' }, { month: null, scannedAt: nov21 })).toEqual({ extraction: expect.objectContaining({ date: '2026-11-10' }), flags: [] });
+    // A refund's other dates are read the same way.
+    const refund = { ...terminal, kind: 'refund' as const, dateText: '26/10/31', date: '2026-10-31', otherDates: '26/11/03 18:55' };
+    expect(settleRefundDates(refund, nov21).extraction).toMatchObject({ date: '2026-11-03', originalDate: '2026-10-31' });
+  });
+});
+
+/**
+ * The six test receipts' readings, as a model should give them (amounts, dates, numbers as printed; the business names,
+ * buyer and cards made up). checkReading should leave nothing to review except what's really unclear.
+ */
+describe('the test receipts', () => {
+  const nov21 = Date.UTC(2026, 10, 21, 20, 41);
+  const read = (e: Partial<Extraction>, month: { year: number; month: number } | null = null) =>
+    checkReading({ ...hardware, recipientName: null, rotation: 90, ...e }, { month, others: [], selfId: 'a'.repeat(64), scannedAt: nov21 });
+
+  it('a refund printed with minus signs, day first, referring to its sale', () => {
+    const { extraction, flags } = read({
+      kind: 'refund',
+      dateText: '06/11/26',
+      dateOrder: 'dmy',
+      vendorName: 'Big Box Hardware',
+      subtotalCents: -2205,
+      taxCents: -287,
+      totalCents: -2492,
+      gstNumber: '135772911',
+      documentNumber: '7033 00030 75223',
+      originalReference: 'ORIG REC 7033 001 31532',
+      originalDate: '2026-10-31',
+    });
+    expect(extraction.date).toBe('2026-11-06');
+    expect(flags).toEqual([]);
+  });
+
+  it('a credit note with amounts in parentheses and a date that reads both ways', () => {
+    const note = { kind: 'refund' as const, dateText: '11/06/2026', dateOrder: 'unclear' as const, subtotalCents: -3798, taxCents: -494, totalCents: -4292, gstNumber: '101147007', originalReference: 'Invoice 2384208' };
+    expect(read(note, { year: 2026, month: 11 })).toEqual({ extraction: expect.objectContaining({ date: '2026-11-06' }), flags: [] });
+    expect(codes(read(note).flags)).toEqual(['date_ambiguous']);
+  });
+
+  it('a gas receipt with HST included, printed as federal and provincial parts, and no subtotal', () => {
+    // FHST $8.58 + PHST $13.73 = $22.31, 13% of the $171.65 the $193.96 is before tax.
+    const { flags } = read({ dateText: '2026-11-10 09:13:52', date: '2026-11-10', subtotalCents: null, taxCents: 858 + 1373, totalCents: 19396, gstNumber: '137236287' });
+    expect(flags).toEqual([]);
+  });
+
+  it('a refund whose date was read off its “Orig” line: the later transaction date is the refund’s', () => {
+    // What Haiku gave twice for the Rona return: the sale's date as the refund's, the refund's own in otherDates.
+    const { extraction, flags } = read({
+      kind: 'refund',
+      dateText: '10/26/2026',
+      dateOrder: 'mdy',
+      otherDates: '11/03/26 18:55',
+      originalDate: null,
+      subtotalCents: -1326,
+      taxCents: -172,
+      totalCents: -1498,
+      gstNumber: '103039624 RT0001',
+      originalReference: 'Orig Str: 82641 Trx: 28',
+    });
+    expect(extraction).toMatchObject({ date: '2026-11-03', originalDate: '2026-10-26' });
+    expect(codes(flags)).toEqual(['refund_dates']);
+  });
+
+  it('leaves a refund read right alone, and a purchase, and dates after the scan', () => {
+    const right = { ...hardware, kind: 'refund' as const, date: '2026-11-06', dateOrder: 'dmy' as const, otherDates: '31/10/26', originalDate: '2026-10-31' };
+    expect(settleRefundDates(right, nov21)).toEqual({ extraction: right, flags: [] });
+    expect(settleRefundDates({ ...right, kind: 'purchase', otherDates: '30/11/26' }, nov21).flags).toEqual([]);
+    expect(settleRefundDates({ ...right, otherDates: '30/11/26' }, nov21).flags).toEqual([]);
+  });
+
+  it('a partial return, month first', () => {
+    const { extraction, flags } = read({ kind: 'refund', dateText: '11/03/26 18:55', dateOrder: 'mdy', subtotalCents: -1326, taxCents: -172, totalCents: -1498, gstNumber: '103039624 RT0001', originalReference: 'Orig Str 82641 Trx 28', originalDate: '2026-10-26' });
+    expect(extraction.date).toBe('2026-11-03');
+    expect(flags).toEqual([]);
+  });
+
+  it('the sale it returns: the header cut off, handwriting on it', () => {
+    const { extraction, flags } = read({ dateText: '10/26/26 08:35', dateOrder: 'unclear', subtotalCents: 6716, taxCents: 873, totalCents: 7589, gstNumber: '103039624 RT0001', recipientName: 'Maple Ridge Contracting', documentNumber: '0028 82641 25', handwriting: '7 circled; R2' });
+    expect(extraction.date).toBe('2026-10-26');
+    expect(flags).toEqual([]);
+  });
+
+  it('an invoice over $500 that names the buyer', () => {
+    const invoice = { dateText: '11/03/2026', dateOrder: 'unclear' as const, subtotalCents: 48294, taxCents: 6278, totalCents: 54572, gstNumber: '137797312', recipientName: 'Maple Ridge Contracting', documentNumber: '172950150-001' };
+    expect(read(invoice, { year: 2026, month: 11 }).flags).toEqual([]);
+    // Without the buyer's name CRA wants it on a purchase this size.
+    expect(codes(read({ ...invoice, recipientName: null }, { year: 2026, month: 11 }).flags)).toEqual(['large_purchase_details']);
+  });
+});

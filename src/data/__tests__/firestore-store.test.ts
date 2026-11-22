@@ -17,6 +17,8 @@ let mockAutoId = 0;
 let mockServer: Record<string, { id: string; [field: string]: unknown }[]> = {};
 // Each batch committed: its writes, as [kind, collection/ID, data].
 let mockBatches: [string, string, unknown?][][] = [];
+// The fields each updateDoc wrote.
+const mockUpdates: unknown[] = [];
 type MockFilter = { field: string; op: string; value: unknown };
 jest.mock('firebase/firestore', () => {
   const name = (ref: { path: unknown[] }) => String(ref.path[ref.path.length - 1]);
@@ -26,7 +28,10 @@ jest.mock('firebase/firestore', () => {
     // doc(collection) makes a new ID, as Firestore does.
     doc: (...path: unknown[]) => ({ path, id: path.length === 1 ? `auto${++mockAutoId}` : path[path.length - 1] }),
     setDoc: () => mockNextWrite(),
-    updateDoc: () => mockNextWrite(),
+    updateDoc: (_ref: unknown, fields: unknown) => {
+      mockUpdates.push(fields);
+      return mockNextWrite();
+    },
     deleteDoc: () => mockNextWrite(),
     deleteField: () => '<deleted>',
     documentId: () => '__id__',
@@ -218,7 +223,7 @@ describe('createFirestoreStore: the receipt log shows its own writes at once', (
     let latest: string[] = [];
     store.watchReceiptLog((entries) => (latest = entries.map((e) => `${e.id}:${e.cents}`)));
     mockSnapshot!({
-      docs: [doc('a', { year: 2026, categoryId: 'gas', cents: 100, createdAt: 1 }), doc('bad', { year: 2026, categoryId: 'gas', cents: -5, createdAt: 2 })],
+      docs: [doc('a', { year: 2026, categoryId: 'gas', cents: 100, createdAt: 1 }), doc('bad', { year: 2026, categoryId: 'gas', cents: 0, createdAt: 2 })],
     });
     expect(latest).toEqual(['a:100']);
     mockNextWrite = () => new Promise<void>(() => {});
@@ -256,6 +261,17 @@ describe('createFirestoreStore: the receipt log shows its own writes at once', (
     expect(latest).toEqual(['studio']);
     await store.updateReceiptLogEntry('a', { businessId: null });
     expect(latest).toEqual([undefined]);
+  });
+
+  it('writes an edit’s own fields, not a scan or receipt this tab may have missed', async () => {
+    const store = createFirestoreStore({} as Firestore, 'u1', {});
+    store.watchReceiptLog(() => undefined);
+    // This tab's copy, from before the scan was confirmed onto it on another device.
+    mockSnapshot!({ docs: [doc('a', { year: 2026, month: 11, categoryId: 'gas', cents: -100, refundOf: 'b', createdAt: 1 })] });
+    mockNextWrite = () => new Promise<void>(() => {});
+    mockUpdates.length = 0;
+    await store.updateReceiptLogEntry('a', { categoryId: 'food', cents: 300, businessId: null, note: 'fuel', refundOf: null });
+    expect(mockUpdates).toEqual([{ year: 2026, categoryId: 'food', cents: 300, businessId: '<deleted>', note: 'fuel', refundOf: '<deleted>' }]);
   });
 
   it('refuses an entry the rules would refuse, before writing', async () => {

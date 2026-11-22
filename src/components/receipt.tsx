@@ -10,6 +10,7 @@ import { categorize } from '@/lib/categorize';
 import { formatDay } from '@/lib/dates';
 import { filingBusiness, namesFor } from '@/lib/members';
 import { formatMoney } from '@/lib/money';
+import { isHeic, RECEIPT_PICK_TYPES, RECEIPT_PICK_TYPES_WEB } from '@/lib/pwa';
 import { receiptParts, STILL_READING, STILL_READING_REPLACEMENT, type ReceiptResult } from '@/lib/receipts';
 import { ownNamesOf, type Split, type Transaction } from '@/lib/types';
 
@@ -20,12 +21,45 @@ import { Button, InlineError } from './ui';
 const MAX_SIDE = 2000;
 const MAX_BYTES = 10 * 1024 * 1024;
 
+/** What the receipt pickers offer here (the web's names .heic too). */
+export const PICK_TYPES = Platform.OS === 'web' ? RECEIPT_PICK_TYPES_WEB : RECEIPT_PICK_TYPES;
+
+type Decoded = { source: CanvasImageSource; width: number; height: number; close: () => void };
+
 /**
- * A photo as a JPEG at most MAX_SIDE px a side, on the web: phones' HEIC photos and huge originals become
- * something Claude reads. A PDF goes as it is.
+ * A photo as a JPEG at most MAX_SIDE px a side (or shrunk by `scaleOf`), on the web: phones' HEIC photos and huge
+ * originals become something Claude reads. The browser turns it upright by its EXIF orientation as it decodes it. A
+ * PDF goes as it is.
  */
-async function prepare(blob: Blob, type: string): Promise<{ blob: Blob; contentType: string }> {
+export async function prepare(
+  blob: Blob,
+  type: string,
+  scaleOf: (width: number, height: number) => number = (w, h) => Math.min(1, MAX_SIDE / Math.max(w, h))
+): Promise<{ blob: Blob; contentType: string }> {
   if (type === 'application/pdf' || Platform.OS !== 'web') return { blob, contentType: type };
+  let image: Decoded;
+  try {
+    image = await decodeImage(blob);
+  } catch (e) {
+    // Only Safari opens HEIC photos itself; elsewhere libheif decodes them (below).
+    if (!isHeic(new Uint8Array(await blob.slice(0, 12).arrayBuffer()))) throw e;
+    image = await decodeHeic(blob);
+  }
+  try {
+    const scale = scaleOf(image.width, image.height);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(image.width * scale);
+    canvas.height = Math.round(image.height * scale);
+    canvas.getContext('2d')!.drawImage(image.source, 0, 0, canvas.width, canvas.height);
+    const jpeg = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.85));
+    if (!jpeg) throw new Error('That image couldn’t be converted. Try a JPEG or PNG.');
+    return { blob: jpeg, contentType: 'image/jpeg' };
+  } finally {
+    image.close();
+  }
+}
+
+async function decodeImage(blob: Blob): Promise<Decoded> {
   const url = URL.createObjectURL(blob);
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -34,16 +68,23 @@ async function prepare(blob: Blob, type: string): Promise<{ blob: Blob; contentT
       el.onerror = () => reject(new Error('That image couldn’t be opened. Try a JPEG or PNG.'));
       el.src = url;
     });
-    const scale = Math.min(1, MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.round(img.naturalWidth * scale);
-    canvas.height = Math.round(img.naturalHeight * scale);
-    canvas.getContext('2d')!.drawImage(img, 0, 0, canvas.width, canvas.height);
-    const jpeg = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.85));
-    if (!jpeg) throw new Error('That image couldn’t be converted. Try a JPEG or PNG.');
-    return { blob: jpeg, contentType: 'image/jpeg' };
+    return { source: img, width: img.naturalWidth, height: img.naturalHeight, close: () => undefined };
   } finally {
     URL.revokeObjectURL(url);
+  }
+}
+
+/**
+ * A HEIC photo decoded by libheif (heic-to, WebAssembly in a worker), turned upright by the rotation stored in it.
+ * Its 3 MB is a chunk of its own, loaded the first time a HEIC photo comes up; the `csp` build runs without eval.
+ */
+async function decodeHeic(blob: Blob): Promise<Decoded> {
+  try {
+    const { heicTo } = await import('heic-to/csp');
+    const bitmap = await heicTo({ blob, type: 'bitmap' });
+    return { source: bitmap, width: bitmap.width, height: bitmap.height, close: () => bitmap.close() };
+  } catch {
+    throw new Error('That HEIC photo couldn’t be converted. Try exporting it as a JPEG.');
   }
 }
 
@@ -98,7 +139,7 @@ export function ReceiptSection({ transaction, owner, amountCents, onSplit }: { t
 
   async function pick() {
     setError(null);
-    const res = await DocumentPicker.getDocumentAsync({ type: ['image/*', 'application/pdf'], copyToCacheDirectory: true, multiple: false });
+    const res = await DocumentPicker.getDocumentAsync({ type: PICK_TYPES, copyToCacheDirectory: true, multiple: false });
     if (res.canceled) return;
     const asset = res.assets[0];
     await read(async () => {

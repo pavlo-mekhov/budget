@@ -1,5 +1,6 @@
 import { stableHash } from './hash';
 import { parseAmountToCents } from './money';
+import type { ScannedReceipt } from './receipt-scan';
 
 /**
  * The receipt log: a fast tally of paper receipts (gas, meals, materials…), each just a year, a category and an
@@ -21,18 +22,30 @@ export interface ReceiptLogEntry {
   id: string;
   year: number;
   categoryId: string;
-  /** Positive integer cents. */
+  /** Integer cents: positive for a purchase, negative for a refund (which takes it off the totals). */
   cents: number;
   /**
    * The business it's for. Unset or null: not assigned yet, so it's there for whichever business turns out to need it
    * (byBusiness counts those apart).
    */
   businessId?: string | null;
+  /** 1–12: the month it's logged under. Unset on entries logged by year only (before months, or Tracktable's). */
+  month?: number | null;
+  /** A few words to know it by ("lumber for the deck"); pairing a scan uses them too. */
+  note?: string | null;
+  /** The scan confirmed onto it (receipt-scan.ts), and what the person confirmed from it. */
+  scanId?: string | null;
+  receipt?: ScannedReceipt | null;
+  /** A refund's: the logged sale it refunds (its entry's ID). */
+  refundOf?: string | null;
   /** Epoch ms; orders the log. */
   createdAt: number;
 }
 
 export type NewReceiptLogEntry = Omit<ReceiptLogEntry, 'id' | 'createdAt'>;
+
+/** Whether a receipt was confirmed onto the entry: its scan, or what was kept from it when the scan was deleted. */
+export const hasConfirmedReceipt = (e: Pick<ReceiptLogEntry, 'scanId' | 'receipt'>): boolean => !!(e.scanId || e.receipt);
 
 /** What an entry's business picker and filters use for "not assigned". */
 export const UNASSIGNED = '';
@@ -160,8 +173,15 @@ export function amountToCents(amount: string): number | null {
   return cents > 0 && cents <= MAX_RECEIPT_CENTS ? cents : null;
 }
 
-export function isValidEntry(e: Pick<ReceiptLogEntry, 'year' | 'categoryId' | 'cents' | 'businessId'>): boolean {
+/** firestore.rules rejects a longer note. */
+export const MAX_RECEIPT_NOTE = 200;
+
+export function isValidEntry(e: Pick<ReceiptLogEntry, 'year' | 'categoryId' | 'cents' | 'businessId' | 'month' | 'note' | 'scanId'> & { refundOf?: string | null }): boolean {
   return (
+    (e.refundOf == null || (typeof e.refundOf === 'string' && e.refundOf.length > 0 && e.refundOf.length <= 128 && e.cents < 0)) &&
+    (e.month == null || (Number.isInteger(e.month) && e.month >= 1 && e.month <= 12)) &&
+    (e.note == null || (typeof e.note === 'string' && e.note.length <= MAX_RECEIPT_NOTE)) &&
+    (e.scanId == null || (typeof e.scanId === 'string' && /^[0-9a-f]{64}$/.test(e.scanId))) &&
     (e.businessId == null || (typeof e.businessId === 'string' && e.businessId.length > 0 && e.businessId.length <= 128)) &&
     Number.isInteger(e.year) &&
     e.year >= MIN_RECEIPT_YEAR &&
@@ -169,8 +189,8 @@ export function isValidEntry(e: Pick<ReceiptLogEntry, 'year' | 'categoryId' | 'c
     typeof e.categoryId === 'string' &&
     e.categoryId.length > 0 &&
     Number.isInteger(e.cents) &&
-    e.cents > 0 &&
-    e.cents <= MAX_RECEIPT_CENTS
+    e.cents !== 0 &&
+    Math.abs(e.cents) <= MAX_RECEIPT_CENTS
   );
 }
 
@@ -215,8 +235,9 @@ export function yearsOf(entries: ReceiptLogEntry[]): number[] {
 
 const csvCell = (s: string | number) => {
   const v = String(s);
-  // Quote what CSV needs quoted, and stop a spreadsheet reading a label as a formula.
-  const safe = /^[=+\-@\t\r]/.test(v) && typeof s === 'string' ? `'${v}` : v;
+  // Quote what CSV needs quoted, and stop a spreadsheet reading a label as a formula. A plain negative number (a
+  // refund's amount, or a total refunds took below zero) stays a number.
+  const safe = /^[=+\-@\t\r]/.test(v) && typeof s === 'string' && !/^-\d+(\.\d+)?$/.test(v) ? `'${v}` : v;
   return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 };
 const amount = (cents: number) => (cents / 100).toFixed(2);
@@ -324,7 +345,8 @@ export function parseTracktableCsv(
     const cents = parseAmountToCents(amountText);
     const label = labelText.trim();
     if (!Number.isInteger(year) || year < MIN_RECEIPT_YEAR || year > MAX_RECEIPT_YEAR) return void skipped.push(`Line ${line}: “${yearText}” isn’t a year.`);
-    if (cents == null || cents <= 0 || cents > MAX_RECEIPT_CENTS) return void skipped.push(`Line ${line}: “${amountText}” isn’t an amount.`);
+    // Negative is a refund (this app's export has them); never zero, as for one typed in (isValidEntry).
+    if (cents == null || cents === 0 || Math.abs(cents) > MAX_RECEIPT_CENTS) return void skipped.push(`Line ${line}: “${amountText}” isn’t an amount.`);
     if (!label) return void skipped.push(`Line ${line}: no category.`);
     const fileId = idColumn === -1 ? '' : (r[idColumn] ?? '').trim();
     if (fileId && !FILE_ID.test(fileId)) return void skipped.push(`Line ${line}: “${fileId.slice(0, 40)}” isn’t a receipt ID.`);
