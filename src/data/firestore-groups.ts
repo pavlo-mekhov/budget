@@ -17,7 +17,7 @@ import {
   type Firestore,
 } from 'firebase/firestore';
 
-import { GROUP_VALIDATORS, isValidGroup, myParty, type Group, type GroupDocs, type GroupKind, type JoinLink } from '@/lib/groups';
+import { GROUP_VALIDATORS, isValidGroup, myParty, readableGroup, type Group, type GroupDocs, type GroupKind, type JoinLink } from '@/lib/groups';
 import { rejectedWriteMessage } from '@/lib/write-errors';
 
 import { loadFunctions, loadStorage } from './firebase-lazy';
@@ -64,7 +64,7 @@ export function createFirestoreGroups(db: Firestore, uid: string, notices: Write
       // The rules let a user list only the groups they're in, so the query must say so.
       return onSnapshot(
         query(collection(db, 'groups'), where('memberUids', 'array-contains', uid)),
-        (s) => cb(s.docs.map((d) => ({ ...(d.data() as Omit<Group, 'id'>), id: d.id }))),
+        (s) => cb(s.docs.map((d) => ({ ...readableGroup(d.data() as Omit<Group, 'id'>), id: d.id }))),
         (e) => {
           console.error('Watching groups failed', e);
           onError?.('Couldn’t load your shared groups. Check your connection and reload.');

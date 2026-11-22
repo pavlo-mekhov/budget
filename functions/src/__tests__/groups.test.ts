@@ -1,4 +1,4 @@
-import { groupAfterAccountDeleted, groupJoinUrl, joinedFields, joinProblem, linkProblem, MAX_GROUP_MEMBERS } from '../groups';
+import { groupAfterAccountDeleted, groupJoinUrl, joinedFields, joinProblem, leftGroup, linkProblem, MAX_GROUP_MEMBERS } from '../groups';
 
 const NOW = 1_800_000_000_000;
 const group = (patch: Record<string, unknown> = {}) => ({
@@ -92,5 +92,27 @@ describe('deleting an account', () => {
     });
     expect(groupAfterAccountDeleted(shared, 'u1')).toEqual({ memberUids: ['u2'], 'parties.me.uid': null, 'parties.biz.actingUid': null, createdBy: 'u2' });
     expect(groupAfterAccountDeleted(shared, 'u2')).toEqual({ memberUids: ['u1'], 'parties.rm.uid': null });
+  });
+});
+
+describe('someone leaving', () => {
+  it('names whoever was in memberUids before and isn’t after', () => {
+    expect(leftGroup(group({ memberUids: ['u1', 'u2', 'u3'] }), group({ memberUids: ['u1', 'u3'] }))).toEqual(['u2']);
+    expect(leftGroup(group({ memberUids: ['u1', 'u2'] }), undefined)).toEqual(['u1', 'u2']);
+  });
+
+  it('names nobody for a join or any other edit', () => {
+    expect(leftGroup(group(), group({ memberUids: ['u1', 'u2'] }))).toEqual([]);
+    expect(leftGroup(group(), group({ name: 'Our house' }))).toEqual([]);
+    expect(leftGroup(undefined, group())).toEqual([]);
+    expect(leftGroup({ memberUids: 'x' }, {})).toEqual([]);
+  });
+});
+
+describe('a party out of shape', () => {
+  it('is skipped, not read', () => {
+    const bad = group({ parties: { ...group().parties, z: null } });
+    expect(joinProblem(link(), bad, 'u2', NOW)).toEqual({ again: false, partyId: 'rm' });
+    expect(groupAfterAccountDeleted({ ...bad, memberUids: ['u1', 'u2'] }, 'u1')).toMatchObject({ 'parties.me.uid': null });
   });
 });

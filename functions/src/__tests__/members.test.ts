@@ -88,7 +88,7 @@ describe('revokeReceiptLinks', () => {
       }),
     }));
     const getFiles = jest.fn(async () => [files]);
-    const count = await revokeReceiptLinks({ getFiles } as never, 'b1');
+    const count = await revokeReceiptLinks({ getFiles } as never, 'businesses/b1');
     expect(getFiles).toHaveBeenCalledWith({ prefix: 'businesses/b1/receipts/' });
     expect(count).toBe(45);
     expect(files.every((f) => f.setMetadata.mock.calls.length === 1)).toBe(true);

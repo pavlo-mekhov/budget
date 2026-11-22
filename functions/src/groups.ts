@@ -45,8 +45,11 @@ export interface StoredLink {
   createdBy?: unknown;
 }
 
-const partiesOf = (group: StoredGroup | undefined): Record<string, StoredParty> =>
-  group?.parties && typeof group.parties === 'object' ? (group.parties as Record<string, StoredParty>) : {};
+/** Its parties, without any that isn't one (firestore.rules refuse those; one written before they did is skipped). */
+export const partiesOf = (group: StoredGroup | undefined): Record<string, StoredParty> =>
+  group?.parties && typeof group.parties === 'object'
+    ? Object.fromEntries(Object.entries(group.parties as Record<string, unknown>).filter((e): e is [string, StoredParty] => !!e[1] && typeof e[1] === 'object'))
+    : {};
 const membersOf = (group: StoredGroup | undefined): string[] => (Array.isArray(group?.memberUids) ? (group!.memberUids as unknown[]).filter((u): u is string => typeof u === 'string') : []);
 const formerOf = (group: StoredGroup | undefined): Record<string, unknown> =>
   group?.formerMembers && typeof group.formerMembers === 'object' ? (group.formerMembers as Record<string, unknown>) : {};
@@ -124,4 +127,13 @@ export function groupAfterAccountDeleted(group: StoredGroup, uid: string): 'dele
   }
   if (typeof group.createdBy !== 'string' || !rest.includes(group.createdBy)) update.createdBy = rest[0];
   return update;
+}
+
+/**
+ * Who a change to a group took out of memberUids (left, taken out, deleted their account): storage.rules read it,
+ * so their receipt links are ended with it (revokeGroupLeaversReceiptLinks).
+ */
+export function leftGroup(before: StoredGroup | undefined, after: StoredGroup | undefined): string[] {
+  const kept = new Set(membersOf(after));
+  return membersOf(before).filter((uid) => !kept.has(uid));
 }

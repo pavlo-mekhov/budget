@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { FieldValue, getFirestore } from 'firebase-admin/firestore';
 import { HttpsError, onCall, type CallableRequest } from 'firebase-functions/https';
 
-import { groupJoinUrl, isPartyId, joinedFields, joinProblem, LINK_MS, linkProblem, MAX_OPEN_LINKS, type StoredGroup, type StoredLink } from './groups';
+import { groupJoinUrl, isPartyId, joinedFields, joinProblem, LINK_MS, linkProblem, MAX_OPEN_LINKS, partiesOf, type StoredGroup, type StoredLink } from './groups';
 import { ID } from './invoice-webhook';
 import { memberName } from './members';
 import { enforceAppCheck } from './params';
@@ -45,7 +45,7 @@ export const createGroupLink = onCall(OPTIONS, async (request) => {
     const now = Date.now();
     if (open.docs.filter((d) => Number(d.get('expiresAt')) > now).length >= MAX_OPEN_LINKS) throw new HttpsError('resource-exhausted', 'Too many links are waiting. Withdraw some first.');
     const token = randomBytes(24).toString('base64url');
-    const parties = (data!.parties ?? {}) as Record<string, { name?: unknown; uid?: unknown }>;
+    const parties = partiesOf(data);
     const me = Object.values(parties).find((p) => p.uid === uid);
     tx.set(links.doc(token), {
       partyId,
@@ -80,7 +80,7 @@ export const joinGroup = onCall(OPTIONS, async (request) => {
     const data = group.exists ? (group.data() as StoredGroup) : undefined;
     const check = joinProblem(link.exists ? (link.data() as StoredLink) : undefined, data, uid, Date.now());
     if ('problem' in check) throw new HttpsError(check.code, check.problem);
-    const parties = (data!.parties ?? {}) as Record<string, { name?: unknown }>;
+    const parties = partiesOf(data);
     const answer = { groupId, groupName: String(data!.name ?? ''), partyName: String(parties[check.partyId]?.name ?? '') };
     if (check.again) return answer;
     // Any other link still waiting for this person is withdrawn: they're in.

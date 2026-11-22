@@ -97,6 +97,62 @@ describe('a group', () => {
     await assertSucceeds(updateDoc(doc(db(MAKER), `groups/${G}`), { name: 'Our house' }));
   });
 
+  it('is made with the maker as their own person, and nobody else in the app', async () => {
+    const mine = {
+      ...group,
+      createdBy: STRANGER,
+      memberUids: [STRANGER],
+      parties: { me: { name: 'Me', kind: 'person', uid: STRANGER }, rm: { name: 'Alex', kind: 'person', uid: null }, biz: { name: 'Studio', kind: 'business', uid: null, actingUid: STRANGER, businessId: 'b1' } },
+    };
+    await assertSucceeds(setDoc(doc(db(STRANGER), 'groups/new'), mine));
+    await assertFails(setDoc(doc(db(STRANGER), 'groups/new2'), { ...mine, parties: { ...mine.parties, rm: { name: 'Alex', kind: 'person', uid: ROOMIE } } }));
+    await assertFails(setDoc(doc(db(STRANGER), 'groups/new3'), { ...mine, parties: { ...mine.parties, biz: { ...mine.parties.biz, actingUid: MAKER } } }));
+    await assertFails(setDoc(doc(db(STRANGER), 'groups/new4'), { ...mine, parties: { ...mine.parties, me: { ...mine.parties.me, joinedAt: 5 } } }));
+    await assertFails(setDoc(doc(db(STRANGER), 'groups/new5'), { ...mine, parties: { ...mine.parties, z: null } }));
+  });
+
+  it('takes the app’s changes to who’s in it: adding, renaming, moving out and back, taking someone out', async () => {
+    const g = doc(db(ROOMIE), `groups/${G}`);
+    await assertSucceeds(updateDoc(g, { 'parties.y': { name: 'Kim', kind: 'person', uid: null } }));
+    await assertSucceeds(updateDoc(g, { 'parties.x.name': 'Samantha', 'parties.x.inactive': true, 'parties.x.until': '2026-11-15' }));
+    await assertSucceeds(updateDoc(g, { 'parties.x.name': 'Samantha', 'parties.x.inactive': false, 'parties.x.until': null }));
+    // removeMember, by the maker: out of memberUids, their person a name again, who they were kept.
+    await assertSucceeds(updateDoc(doc(db(MAKER), `groups/${G}`), { memberUids: arrayRemove(ROOMIE), 'parties.rm.uid': null, [`formerMembers.${ROOMIE}`]: 'rm' }));
+  });
+
+  it('refuses a party out of shape, which would break every member’s app', async () => {
+    const g = doc(db(ROOMIE), `groups/${G}`);
+    await assertFails(updateDoc(g, { 'parties.z': null }));
+    await assertFails(updateDoc(g, { 'parties.z': 'Sam' }));
+    await assertFails(updateDoc(g, { 'parties.z': { kind: 'person', uid: null } }));
+    await assertFails(updateDoc(g, { 'parties.z': { name: '  ', kind: 'person', uid: null } }));
+    await assertFails(updateDoc(g, { 'parties.z': { name: 'Kim', kind: 'robot', uid: null } }));
+    await assertFails(updateDoc(g, { 'parties.z': { name: 'Kim', kind: 'person', uid: null, extra: 1 } }));
+    await assertFails(updateDoc(g, { 'parties.x.name': 7 }));
+    await assertFails(updateDoc(g, { 'parties.x.until': 'soon' }));
+    await assertFails(updateDoc(g, { parties: { me: group.parties.me, rm: group.parties.rm, x: null } }));
+  });
+
+  it('keeps who each person is: nobody takes another’s place, unsets someone still in it, or takes a party away', async () => {
+    const g = doc(db(ROOMIE), `groups/${G}`);
+    // Becoming Sam, who hasn't joined yet (whose own link would then fail), and leaving Alex behind.
+    await assertFails(updateDoc(g, { 'parties.x.uid': ROOMIE, 'parties.rm.uid': null }));
+    await assertFails(updateDoc(g, { 'parties.x.uid': ROOMIE }));
+    await assertFails(updateDoc(g, { 'parties.x.uid': STRANGER }));
+    // The maker's share dropped from their budget.
+    await assertFails(updateDoc(g, { 'parties.me.uid': null }));
+    await assertFails(updateDoc(g, { 'parties.me.kind': 'business' }));
+    await assertFails(updateDoc(g, { 'parties.me.joinedAt': 5 }));
+    await assertFails(updateDoc(g, { 'parties.z': { name: 'Kim', kind: 'person', uid: STRANGER } }));
+    await assertFails(updateDoc(g, { 'parties.z': { name: 'Studio', kind: 'business', uid: null, actingUid: MAKER } }));
+    await assertFails(updateDoc(g, { 'parties.x': deleteField() }));
+    await env.withSecurityRulesDisabled((ctx) =>
+      setDoc(doc(ctx.firestore() as unknown as Firestore, `groups/${G}`), { ...group, parties: { ...group.parties, biz: { name: 'Studio', kind: 'business', uid: null, actingUid: MAKER } } })
+    );
+    await assertFails(updateDoc(g, { 'parties.biz.actingUid': ROOMIE }));
+    await assertSucceeds(updateDoc(g, { 'parties.biz.name': 'Studio Inc.' }));
+  });
+
   it('is deleted only by its maker', async () => {
     await assertFails(deleteDoc(doc(db(ROOMIE), `groups/${G}`)));
     await assertSucceeds(deleteDoc(doc(db(MAKER), `groups/${G}`)));

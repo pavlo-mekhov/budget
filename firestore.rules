@@ -732,8 +732,8 @@ service cloud.firestore {
     // A group, groups/{g}, is open to the app users in its memberUids, and every one of them may add to it and change
     // what's in it: a household or a few founders, who all keep its books. Nobody is added here: only the joinGroup
     // function puts someone in memberUids, from a join link. A member may take themselves out; its maker may take out
-    // anyone but themselves, and delete it. The documents' shapes are checked, not who's named in them: what a member
-    // writes into their own group only shows to that group.
+    // anyone but themselves, and delete it. The documents' shapes are checked, not who's named in them (but for who each
+    // party is: groupPartiesOk): what a member writes into their own group only shows to that group.
     function groupData(g) {
       return get(/databases/$(database)/documents/groups/$(g)).data;
     }
@@ -759,6 +759,55 @@ service cloud.firestore {
         && isGroupSplit(d.defaultSplit)
         && d.get('archived', false) is bool
         && d.get('formerMembers', {}) is map;
+    }
+
+    // A party (Party), in shape: every member's app reads every one of them, so one out of shape would break it for all.
+    function isGroupParty(id, p) {
+      return id.matches('^[A-Za-z0-9_-]{1,40}$')
+        && p is map
+        && p.keys().hasAll(['name', 'kind', 'uid'])
+        && p.keys().hasOnly(['name', 'kind', 'uid', 'actingUid', 'businessId', 'inactive', 'until', 'joinedAt'])
+        && isName(p.name) && p.name.trim().size() >= 1
+        && p.kind in ['person', 'business']
+        && (p.uid == null || isId(p.uid))
+        && isIdOrNull(p.get('actingUid', null))
+        && isIdOrNull(p.get('businessId', null))
+        && p.get('inactive', false) is bool
+        && (p.get('until', null) == null || isDate(p.until))
+        && p.get('joinedAt', 0) is int;
+    }
+
+    // A party as written, against what's stored (`was`: null for a new group). Who a person is (uid, joinedAt) is set
+    // only by joinGroup, with admin rights, or on the maker's own person as they make it; it's only taken off them as
+    // they leave or are taken out (they're not in memberUids after). Who acts for a business is its adder, and stays.
+    // Only its name, and moving out (inactive, until), change.
+    function groupPartyOk(d, was, id) {
+      let p = d.parties[id];
+      let b = was == null ? null : was.parties.get(id, null);
+      return (was != null && id in was.parties && p == b) || (isGroupParty(id, p) && (b == null
+        ? (p.uid == null || (was == null && p.uid == request.auth.uid))
+          && (p.get('actingUid', null) == null || p.actingUid == request.auth.uid)
+          && !('joinedAt' in p)
+        : p.diff(b).affectedKeys().hasOnly(['name', 'inactive', 'until', 'uid'])
+          && (p.uid == b.get('uid', null) || (p.uid == null && !(b.get('uid', null) in d.memberUids)))));
+    }
+
+    // Every party (at most 12: rules can't loop), and none taken away: costs and balances name them.
+    function groupPartiesOk(d, was) {
+      let ids = d.parties.keys();
+      return (was == null || d.parties.diff(was.parties).removedKeys().size() == 0)
+        && (ids.size() < 1 || groupPartyOk(d, was, ids[0]))
+        && (ids.size() < 2 || groupPartyOk(d, was, ids[1]))
+        && (ids.size() < 3 || groupPartyOk(d, was, ids[2]))
+        && (ids.size() < 4 || groupPartyOk(d, was, ids[3]))
+        && (ids.size() < 5 || groupPartyOk(d, was, ids[4]))
+        && (ids.size() < 6 || groupPartyOk(d, was, ids[5]))
+        && (ids.size() < 7 || groupPartyOk(d, was, ids[6]))
+        && (ids.size() < 8 || groupPartyOk(d, was, ids[7]))
+        && (ids.size() < 9 || groupPartyOk(d, was, ids[8]))
+        && (ids.size() < 10 || groupPartyOk(d, was, ids[9]))
+        && (ids.size() < 11 || groupPartyOk(d, was, ids[10]))
+        && (ids.size() < 12 || groupPartyOk(d, was, ids[11]));
     }
 
     // A change to who's in it: nobody added (only joinGroup adds), its maker never taken out, and only themselves
@@ -878,10 +927,12 @@ service cloud.firestore {
       allow create: if request.auth != null
         && request.resource.data.createdBy == request.auth.uid
         && request.resource.data.memberUids == [request.auth.uid]
-        && isValidGroupDoc(request.resource.data);
+        && isValidGroupDoc(request.resource.data)
+        && groupPartiesOk(request.resource.data, null);
       allow update: if request.auth != null && request.auth.uid in resource.data.memberUids
         && changedKeys().hasOnly(['name', 'parties', 'defaultSplit', 'archived', 'memberUids', 'formerMembers'])
         && isValidGroupDoc(request.resource.data)
+        && (!('parties' in changedKeys()) || groupPartiesOk(request.resource.data, resource.data))
         && (!('memberUids' in changedKeys()) || groupMembersChangeOk())
         && groupFormerChangeOk();
       allow delete: if request.auth != null && resource.data.createdBy == request.auth.uid;

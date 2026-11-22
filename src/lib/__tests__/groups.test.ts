@@ -14,6 +14,8 @@ import {
   myParty,
   pairwiseDebts,
   partiesActedFor,
+  partiesOf,
+  readableGroup,
   repaymentPlan,
   settleUp,
   sharesOf,
@@ -189,6 +191,15 @@ describe('validation', () => {
     expect(isValidExpense(expense({ paidBy: { me: 100 } }))).toBe(false);
     expect(isValidSettlement(settlement({ from: 'me', to: 'me' }))).toBe(false);
     expect(isValidBill({ name: 'Rent', cents: 1, day: 32, payer: 'me', split: null, category: '', from: '2026-01', until: null, createdBy: 'u1', createdAt: 1 })).toBe(false);
+  });
+
+  it('reads a group without a party out of shape, so the rest still works', () => {
+    const bad = { ...group, parties: { ...parties, z: null, y: { kind: 'person', uid: 'u2' }, 'a.b': { name: 'Dot', kind: 'person', uid: null } } } as unknown as Omit<Group, 'id'>;
+    const read = readableGroup(bad);
+    expect(read.parties).toEqual(parties);
+    expect(myParty(read, 'u1')).toBe('me');
+    expect(partiesOf(read).map((p) => p.id)).toEqual(['rm', 'me', 'biz']);
+    expect(readableGroup({ ...group, parties: null } as unknown as Omit<Group, 'id'>).parties).toEqual({});
   });
 
   it('reads a join link’s parameters', () => {

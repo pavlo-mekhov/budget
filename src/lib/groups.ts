@@ -592,6 +592,15 @@ export function isValidGroup(g: Omit<Group, 'id'>): boolean {
   );
 }
 
+/**
+ * A group as read, without any party out of shape (firestore.rules refuse one; one written before they did is left
+ * out): every screen reads every party, so one bad one would break the app for everyone in it.
+ */
+export function readableGroup<G extends Pick<Group, 'parties'>>(g: G): G {
+  const parties = g.parties && typeof g.parties === 'object' ? g.parties : {};
+  return { ...g, parties: Object.fromEntries(Object.entries(parties).filter(([id, p]) => PARTY_ID.test(id) && isValidParty(p))) };
+}
+
 export function isValidExpense(e: Omit<GroupExpense, 'id'>): boolean {
   return (
     DATE.test(e.date) &&

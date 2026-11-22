@@ -26,7 +26,7 @@ import { syncRow } from './mirror-sync';
 import { removedMembers } from './members';
 import { mediaTypeOf, RECEIPT_PROMPT, RECEIPT_SCHEMA } from './receipt';
 import { enforceAppCheck } from './params';
-import { groupAfterAccountDeleted, type StoredGroup } from './groups';
+import { groupAfterAccountDeleted, leftGroup, type StoredGroup } from './groups';
 import { revokeReceiptLinks, roleIn, spaceReceiptFileOf, webhookTarget } from './spaces';
 import { exportFields, oldEnough, receiptLeftBehind, signedInRecently } from './user-data';
 
@@ -429,8 +429,16 @@ export const cleanUpBusinessReceipts = onDocumentDeleted({ document: 'businesses
 export const revokeLeaversReceiptLinks = onDocumentUpdated({ document: 'businesses/{businessId}', region: REGION, retry: true, timeoutSeconds: 540, maxInstances: 3 }, async (event) => {
   const gone = removedMembers(event.data?.before.data(), event.data?.after.data());
   if (!gone.length) return;
-  const files = await revokeReceiptLinks(getStorage().bucket(), event.params.businessId);
+  const files = await revokeReceiptLinks(getStorage().bucket(), `businesses/${event.params.businessId}`);
   logger.info('Receipt links revoked after a member left', { businessId: event.params.businessId, members: gone.length, files });
+});
+
+/** The same for a shared group's receipts, when someone leaves it, is taken out, or deletes their account. */
+export const revokeGroupLeaversReceiptLinks = onDocumentUpdated({ document: 'groups/{groupId}', region: REGION, retry: true, timeoutSeconds: 540, maxInstances: 3 }, async (event) => {
+  const gone = leftGroup(event.data?.before.data(), event.data?.after.data());
+  if (!gone.length) return;
+  const files = await revokeReceiptLinks(getStorage().bucket(), `groups/${event.params.groupId}`);
+  logger.info('Receipt links revoked after someone left a group', { groupId: event.params.groupId, members: gone.length, files });
 });
 
 /**

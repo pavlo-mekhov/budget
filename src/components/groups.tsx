@@ -227,6 +227,7 @@ function GroupForm({ data, onClose, onCreated }: { data: GroupData | null; onClo
   async function save() {
     if (!store) return;
     if (!name.trim()) return setError('Give it a name, like “House”.');
+    if (Object.values(parties).some((p) => !p.name.trim())) return setError('Give everyone in it a name.');
     if (!partsValid(split)) return setError('Check the split: each part is a number.');
     const problem = splitProblem(split, 0, parties);
     if (problem) return setError(problem);
