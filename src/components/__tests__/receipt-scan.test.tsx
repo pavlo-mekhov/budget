@@ -132,6 +132,59 @@ describe('a scan that couldn’t be read', () => {
   });
 });
 
+describe('a scan paired with a logged sale', () => {
+  const options = (r: ReactTestRenderer) => (r.root.findAll((n) => n.props.label === 'This is' && typeof n.props.onChange === 'function')[0].props.options as { value: string }[]).map((o) => o.value);
+  const press = (r: ReactTestRenderer, label: string) => r.root.findAll((n) => n.props.label === label && typeof n.props.onPress === 'function')[0].props.onPress();
+
+  it('turned into a refund, is offered the refund logged for it, never the sale', async () => {
+    mockFinance.store.confirmScan.mockClear();
+    // A return slip printing its amounts as positive, read as a purchase of $45.00.
+    const logged: ReceiptLogEntry[] = [...entries, { id: 'back-1', year: 2026, month: 3, categoryId: 'gas', cents: -4500, createdAt: 0 }];
+    const s = scan();
+    let r!: ReactTestRenderer;
+    await act(async () => {
+      r = create(<ReviewPanel entries={logged} categories={categories} scans={[s]} pairing={pairScans(logged, [s])} focus={s.id} canScan />);
+    });
+    expect(choice(r, 'This is')).toBe('gas-1');
+    await act(async () => r.root.findAll((n) => n.props.label === 'It’s a' && typeof n.props.onChange === 'function')[0].props.onChange('refund'));
+    expect(options(r)).toEqual(['back-1', '__new__']);
+    expect(choice(r, 'This is')).toBe('');
+    // Picked before, the sale is refused.
+    await act(async () => r.root.findAll((n) => n.props.label === 'This is' && typeof n.props.onChange === 'function')[0].props.onChange('gas-1'));
+    await act(async () => press(r, 'Confirm'));
+    expect(mockFinance.store.confirmScan).not.toHaveBeenCalled();
+    await act(async () => r.root.findAll((n) => n.props.label === 'This is' && typeof n.props.onChange === 'function')[0].props.onChange('back-1'));
+    await act(async () => press(r, 'Confirm'));
+    expect(mockFinance.store.confirmScan).toHaveBeenCalledWith(s.id, 'back-1', expect.objectContaining({ cents: -4500 }));
+  });
+
+  it('can’t be confirmed while it’s read again', async () => {
+    mockFinance.store.confirmScan.mockClear();
+    const r = await render(scan());
+    await act(async () => r.update(panel(scan({ status: 'reading', claimedAt: Date.now() }))));
+    const confirm = r.root.findAll((n) => n.props.label === 'Confirm' && typeof n.props.onPress === 'function')[0];
+    expect(confirm.props.disabled).toBe(true);
+    await act(async () => confirm.props.onPress());
+    expect(mockFinance.store.confirmScan).not.toHaveBeenCalled();
+  });
+
+  it('stays in the form when a reading lands first in the queue', async () => {
+    const two: ReceiptLogEntry[] = [...entries, { id: 'gas-2', year: 2026, month: 3, categoryId: 'gas', cents: 6000, createdAt: 0, note: 'Northway' }];
+    const first = scan();
+    const view = (scans: ReceiptScan[]) => <ReviewPanel entries={two} categories={categories} scans={scans} pairing={pairScans(two, scans)} focus={null} canScan />;
+    let r!: ReactTestRenderer;
+    await act(async () => {
+      r = create(view([first]));
+    });
+    await act(async () => field(r, 'Vendor').props.onChangeText('Northway Fuels #12'));
+    // Read since, and a stronger pair (its note names the vendor): it sorts first.
+    const second = scan({ id: 'b'.repeat(64), extracted: reading({ totalCents: 6000 }) });
+    await act(async () => r.update(view([first, second])));
+    expect(field(r, 'Vendor').props.value).toBe('Northway Fuels #12');
+    expect(field(r, 'Total').props.value).toBe('45.00');
+  });
+});
+
 describe('the review queue', () => {
   const queue = (logged: ReceiptLogEntry[], s: ReceiptScan) => reviewQueue([s], pairScans(logged, [s])).map((q) => q.kind);
   const naming = (s: ReceiptScan): ReceiptLogEntry[] => [{ ...entries[0], scanId: s.id }];

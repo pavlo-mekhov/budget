@@ -7,7 +7,7 @@ import { fromTurned, readingOfBatchResult, readLive, scanRequest, type Reading }
 import { MAX_SCAN_BYTES, prepareScan, preparedBytes, scanTypeOf, UnreadableFile, type Prepared, type ScanType } from './prepare';
 import { SCAN_MODELS, type ScanCall, type ScanModelChoice, type ScanMode } from './pricing';
 import type { Extraction, Rotation } from './schema';
-import { checkReading, needsEscalation, type Flag, type OtherScan } from './validate';
+import { checkReading, needsEscalation, settleDates, type Flag, type OtherScan } from './validate';
 
 /**
  * Scans in Firestore: users/{uid}/receiptScans/{scanId}, the ID being the SHA-256 of the file as picked, so the same
@@ -139,14 +139,20 @@ async function saveReading(
   });
 }
 
-/** A reading with its date settled, and its flags (checkReading). */
-async function checked(db: Firestore, uid: string, scanId: string, scan: StoredScan, reading: Reading): Promise<{ reading: Reading; flags: Flag[] }> {
+/**
+ * A reading with its date settled, and its flags (checkReading). Other scans are stored with their dates settled, so
+ * they're looked up by this one's settled date: by the date as read, a second photo of a receipt whose date was put
+ * right finds nothing.
+ */
+export async function checked(db: Firestore, uid: string, scanId: string, scan: Pick<StoredScan, 'hint' | 'takenAt' | 'createdAt'>, reading: Reading): Promise<{ reading: Reading; flags: Flag[] }> {
   if (!reading.ok) return { reading, flags: [] };
+  const month = filedMonth(scan.hint);
+  const scannedAt = scan.takenAt ?? scan.createdAt ?? Date.now();
   const { extraction, flags } = checkReading(reading.extraction, {
-    month: filedMonth(scan.hint),
-    others: await othersLike(db, uid, reading.extraction),
+    month,
+    others: await othersLike(db, uid, settleDates(reading.extraction, { month, scannedAt }).extraction),
     selfId: scanId,
-    scannedAt: scan.takenAt ?? scan.createdAt ?? Date.now(),
+    scannedAt,
   });
   return { reading: { ...reading, extraction }, flags };
 }

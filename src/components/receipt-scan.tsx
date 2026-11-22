@@ -54,6 +54,7 @@ import {
   scanStanding,
   SCAN_TYPES,
   sha256Hex,
+  signed,
   type Pairing,
   type PaymentMethod,
   type ReceiptKind,
@@ -541,10 +542,14 @@ export function ReviewPanel({
   const [checking, setChecking] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const showUndo = useUndo();
-  if (focus && focus !== selected && scans.some((s) => s.id === focus) && !queue.some((q) => q.scan.id === selected)) setSelected(focus);
+  const refocus = !!focus && focus !== selected && scans.some((s) => s.id === focus) && !queue.some((q) => q.scan.id === selected);
+  if (refocus) setSelected(focus);
 
   const waiting = scans.filter((s) => (s.status === 'queued' || s.status === 'reading') && !isStuck(s, now));
   const current = scans.find((s) => s.id === selected) ?? queue[0]?.scan ?? null;
+  // The one shown stays until the person moves on: a reading landing first in the queue mustn't swap the form, and
+  // what's typed in it, for another receipt.
+  if (!refocus && current && current.id !== selected) setSelected(current.id);
   const index = current ? queue.findIndex((q) => q.scan.id === current.id) : -1;
   const kind: QueueKind = index >= 0 ? queue[index].kind : current && pairing.confirmed.has(current.id) ? 'confirmed' : 'unmatched';
   const sales = useMemo(() => salesOf(entries, scans, pairing), [entries, scans, pairing]);
@@ -579,6 +584,8 @@ export function ReviewPanel({
       await store.confirmScan(scan.id, entry.id, result.entry);
       done.push(scan.id);
     }
+    // The one shown, confirmed so, makes way for the next.
+    setSelected((s) => (s && done.includes(s) ? null : s));
     showUndo({ message: `${done.length} receipts confirmed`, undo: async () => void (await Promise.all(done.map((id) => store.unconfirmScan(id)))) });
   }
 
@@ -707,12 +714,19 @@ function ScanReview({
   // Every logged receipt this scan could be, best first: the pairing's own choice leads, then others near its date.
   // With no reading, those near what's typed and the month it was filed under.
   const typed = useMemo(() => (scan.extracted ? undefined : signedReceipt(receiptOf(form))), [scan.extracted, form]);
-  const options = useMemo(() => reviewOptions(entries, scan, pairing.pairs.get(scan.id), typed), [entries, scan, pairing, typed]);
+  // A reading the person says is the other kind (a purchase read off a return slip) is offered that kind's logged
+  // receipts, not the pairing's: a refund never goes onto the sale it refunds, nor a purchase onto a refund.
+  const turned = !!scan.extracted && form.kind !== scan.extracted.kind;
+  const options = useMemo(
+    () => reviewOptions(entries, turned && scan.extracted ? { ...scan, extracted: { ...scan.extracted, ...signed({ ...scan.extracted, kind: form.kind }) } } : scan, turned ? undefined : pairing.pairs.get(scan.id), typed),
+    [entries, scan, pairing, typed, turned, form.kind]
+  );
   // What the person picked; until they pick, what the pairing says now, which can change with the form open. One with
-  // no reading is picked by the person when anything logged could be it: it's most likely logged already.
+  // no reading, or turned to the other kind, is picked by the person when anything logged could be it: it's most
+  // likely logged already.
   const [picked, setTarget] = useState<string | null>(null);
   const unread = (kind === 'failed' || kind === 'unread') && !scan.extracted;
-  const target = picked ?? confirmedOn?.id ?? (kind === 'paired' ? (options[0]?.entryId ?? NEW_ENTRY) : kind === 'unsure' || (unread && options.length) ? '' : NEW_ENTRY);
+  const target = picked ?? confirmedOn?.id ?? (kind === 'paired' && !turned ? (options[0]?.entryId ?? NEW_ENTRY) : kind === 'unsure' || ((unread || turned) && options.length) ? '' : NEW_ENTRY);
   const [newCategory, setNewCategory] = useState(scan.hint?.categoryId ?? categories[0]?.id ?? '');
   const [newBusiness, setNewBusiness] = useState('');
   // A refund's sale: the one the person picked, else the one that fits clearly ('' for none).
@@ -755,8 +769,13 @@ function ScanReview({
   const mark = (k: keyof Form) => (marked.has(k) ? 'Check this' : undefined);
   const pdf = scan.contentType === 'application/pdf';
 
+  // Being read again: its place in the queue (and so what it's paired with) is known once the reading lands, and the
+  // form starts over from it then.
+  const midRead = kind !== 'confirmed' && (rereading || ((scan.status === 'reading' || scan.status === 'queued') && !stuck));
+
   function confirm() {
     setError(null);
+    if (midRead) return;
     if (!target) return setError('Pick which logged receipt this is, or add it as a new one.');
     const result = confirmation(scan, receipt, chosen ?? null, { categoryId: newCategory, businessId: newBusiness || null }, refund ? sale : null, foreign ? moneyOrNull(cad) : null);
     if (typeof result === 'string') return setError(result);
@@ -942,8 +961,13 @@ function ScanReview({
           ) : null}
 
           <InlineError message={error} />
+          {midRead ? (
+            <ThemedText type="small" themeColor="textSecondary" accessibilityLiveRegion="polite">
+              Reading again… Confirm once the new reading is in.
+            </ThemedText>
+          ) : null}
           <View style={styles.actions}>
-            <Button variant="primary" icon="check" label={kind === 'confirmed' ? 'Save changes' : 'Confirm'} onPress={confirm} />
+            <Button variant="primary" icon="check" label={kind === 'confirmed' ? 'Save changes' : 'Confirm'} disabled={midRead} onPress={confirm} />
             {kind === 'confirmed' ? <Button label="Unpair" onPress={() => void store.unconfirmScan(scan.id).then(onDone)} /> : null}
             {canScan && (stuck || (scan.model !== 'claude-sonnet-5-5' && scan.status !== 'reading' && scan.status !== 'queued')) ? (
               <Button label={stuck && !scan.extracted ? 'Read it now' : 'Read again with Sonnet'} loading={rereading} onPress={() => void reread()} />

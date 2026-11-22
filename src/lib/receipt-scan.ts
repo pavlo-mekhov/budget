@@ -492,12 +492,17 @@ export interface ConfirmedEntry {
 export function confirmation(
   scan: Pick<ReceiptScan, 'id' | 'hint'>,
   typed: ScannedReceipt,
-  entry: Pick<ReceiptLogEntry, 'year' | 'month' | 'categoryId' | 'businessId' | 'cents'> | null,
+  entry: Pick<ReceiptLogEntry, 'year' | 'month' | 'categoryId' | 'businessId' | 'cents' | 'scanId'> | null,
   fallback: { categoryId: string; businessId?: string | null },
   original: Pick<ReceiptLogEntry, 'id' | 'categoryId' | 'businessId'> | null = null,
   cadCents: number | null = null
 ): { entry: ConfirmedEntry } | string {
   const fields = signed(typed);
+  // A refund never goes onto a logged sale, or a purchase onto a logged refund: it would turn the one logged around.
+  // The receipt already confirmed onto an entry can be put right, the entry with it.
+  if (entry && entry.scanId !== scan.id && (fields.kind === 'refund' ? entry.cents > 0 : entry.cents < 0)) {
+    return fields.kind === 'refund' ? 'That’s a purchase in the log: pick the refund logged for this, or add it as a new one.' : 'That’s a refund in the log: pick the purchase logged for this, or add it as a new one.';
+  }
   if (fields.totalCents == null || fields.totalCents === 0) return 'Type the receipt’s total before confirming.';
   const foreign = (fields.currency ?? 'CAD') !== 'CAD';
   const cad = foreign ? (cadCents ?? entry?.cents ?? null) : fields.totalCents;

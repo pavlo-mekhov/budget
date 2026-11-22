@@ -282,16 +282,25 @@ export function validateExtraction(
 }
 
 /**
- * The reading with its date settled (settleDate), and every flag on it: what's stored on the scan. `scannedAt`: when
- * the file was uploaded, which a receipt can't postdate.
+ * The reading with its dates settled (settleDate, settleRefundDates), and what was flagged doing it: the date stored
+ * on the scan, so the one to look its other scans up by (checkDuplicates).
+ */
+export function settleDates(e: Extraction, context: { month: YearMonth | null; scannedAt: number }): { extraction: Extraction; flags: Flag[] } {
+  const settled = settleDate(e, context);
+  const refund = settleRefundDates(settled.extraction, context.scannedAt);
+  return { extraction: refund.extraction, flags: [...settled.flags, ...refund.flags] };
+}
+
+/**
+ * The reading with its date settled (settleDates), and every flag on it: what's stored on the scan. `scannedAt`: when
+ * the file was uploaded, which a receipt can't postdate. `others`: the user's other scans like it, by the settled date.
  */
 export function checkReading(
   e: Extraction,
   context: { month: YearMonth | null; others: OtherScan[]; selfId: string; scannedAt: number }
 ): { extraction: Extraction; flags: Flag[] } {
-  const settled = settleDate(e, context);
-  const refund = settleRefundDates(settled.extraction, context.scannedAt);
-  return { extraction: refund.extraction, flags: [...settled.flags, ...refund.flags, ...validateExtraction(refund.extraction, context)] };
+  const settled = settleDates(e, context);
+  return { extraction: settled.extraction, flags: [...settled.flags, ...validateExtraction(settled.extraction, context)] };
 }
 
 /**

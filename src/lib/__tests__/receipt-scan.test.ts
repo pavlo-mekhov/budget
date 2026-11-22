@@ -435,6 +435,15 @@ describe('refunds', () => {
     expect(confirmation(scan(), sale, null, { categoryId: 'personal' }, original)).toMatchObject({ entry: { cents: 7589, refundOf: null, receipt: { originalReference: null } } });
   });
 
+  it('never confirms a refund onto a logged sale, or a purchase onto a logged refund', () => {
+    const logged = entry('sale', { year: 2026, month: 11, cents: 1498 });
+    expect(confirmation(scan(), refund, logged, { categoryId: 'personal' })).toMatch(/purchase in the log/);
+    expect(confirmation(scan(), { ...sale, date: '2026-11-03' }, entry('back', { year: 2026, month: 11, cents: -7589 }), { categoryId: 'personal' })).toMatch(/refund in the log/);
+    // The receipt already on it can be put right.
+    const confirmed = scan();
+    expect(confirmation(confirmed, refund, { ...logged, scanId: confirmed.id }, { categoryId: 'personal' })).toMatchObject({ entry: { cents: -1498 } });
+  });
+
   it('logs a receipt in another currency at what it cost in CAD, never its own amount', () => {
     const usd = { ...sale, currency: 'USD', subtotalCents: 5000, taxCents: 0, totalCents: 5000 };
     // Onto a receipt logged at the card's C$68.50: that stays.

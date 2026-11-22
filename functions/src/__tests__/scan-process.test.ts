@@ -1,6 +1,7 @@
 import { PDFDocument } from 'pdf-lib';
 
-import { claimable, submitBatch } from '../scan/process';
+import { checked, claimable, submitBatch } from '../scan/process';
+import type { Extraction } from '../scan/schema';
 
 describe('claimable', () => {
   const now = 100 * 60 * 60 * 1000;
@@ -95,5 +96,63 @@ describe('submitBatch', () => {
     expect(docs.get(path(ids[0]))).toMatchObject({ status: 'queued', batchId: 'msgbatch_1' });
     expect(docs.get(path(ids[2]))).toMatchObject({ status: 'queued', batchId: 'msgbatch_1' });
     expect(docs.has(path(ids[1]))).toBe(false);
+  });
+});
+
+describe('checked', () => {
+  /** Just enough of Firestore for othersLike: a collection's documents, filtered by equal fields (dotted paths). */
+  const field = (d: Record<string, unknown>, f: string) => f.split('.').reduce<unknown>((o, k) => (o as Record<string, unknown> | undefined)?.[k], d);
+  function scansDb(docs: Map<string, Record<string, unknown>>) {
+    const query = (path: string, filters: Array<[string, unknown]>) => ({
+      where: (f: string, _op: string, v: unknown) => query(path, [...filters, [f, v]]),
+      limit: () => query(path, filters),
+      get: async () => ({
+        docs: [...docs]
+          .filter(([p, d]) => p.startsWith(`${path}/`) && filters.every(([f, v]) => field(d, f) === v))
+          .map(([p, d]) => ({ id: p.split('/').pop(), get: (f: string) => field(d, f) })),
+      }),
+    });
+    return { collection: (path: string) => query(path, []) };
+  }
+
+  const receipt: Extraction = {
+    kind: 'purchase',
+    date: '2026-11-06',
+    dateText: '06/11/26',
+    otherDates: null,
+    dateOrder: 'unclear',
+    vendorName: 'Lakeshore Building Supply #12',
+    vendorAddress: null,
+    description: null,
+    subtotalCents: 4000,
+    taxCents: 520,
+    otherTaxCents: null,
+    tipCents: null,
+    totalCents: 4520,
+    gstNumber: '123456782 RT0001',
+    recipientName: null,
+    documentNumber: null,
+    originalReference: null,
+    originalDate: null,
+    paymentMethod: 'card',
+    cardType: 'Visa',
+    cardLast4: '4242',
+    currency: 'CAD',
+    rotation: 0,
+    handwriting: null,
+    confidence: 'high',
+    confidenceNote: null,
+  };
+
+  test('finds a second photo of a receipt by the date as settled, the one the first is stored with', async () => {
+    const first = 'a'.repeat(64);
+    // Filed under November: "06/11/26" settled as 6 November, and stored so.
+    const docs = new Map([[`users/u1/receiptScans/${first}`, { status: 'read', extracted: receipt }]]);
+    const scan = { hint: { year: 2026, month: 11, categoryId: null }, createdAt: Date.UTC(2026, 10, 21) };
+    const call = { model: 'claude-haiku-5-5', batch: false, inputTokens: 1, outputTokens: 1, costMicros: 1, at: 0 };
+    // The second photo read the other way round, as June 11.
+    const { reading, flags } = await checked(scansDb(docs) as never, 'u1', 'b'.repeat(64), scan, { ok: true, extraction: { ...receipt, date: '2026-06-11' }, call });
+    expect(reading.ok && reading.extraction.date).toBe('2026-11-06');
+    expect(flags).toEqual([expect.objectContaining({ code: 'possible_duplicate', scanId: first })]);
   });
 });
