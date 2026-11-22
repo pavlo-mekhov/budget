@@ -297,6 +297,9 @@ describe('refunds', () => {
   it('signs amounts by the kind, however they were typed', () => {
     expect(signed({ ...refund, subtotalCents: 1326, totalCents: 1498 })).toMatchObject({ subtotalCents: -1326, taxCents: -172, totalCents: -1498 });
     expect(signed({ ...sale, totalCents: -7589 }).totalCents).toBe(7589);
+    // A refund's HST 0.00 is 0, not -0, which Firestore would write as a double the rules refuse.
+    expect(Object.is(signed({ ...refund, taxCents: 0, tipCents: -0 }).taxCents, 0)).toBe(true);
+    expect(Object.is(signed({ ...refund, taxCents: 0, tipCents: -0 }).tipCents, 0)).toBe(true);
   });
 
   it('confirms a refund as a negative entry under its sale’s category and business, linked to it', () => {
@@ -307,6 +310,18 @@ describe('refunds', () => {
     expect(confirmation(scan(), refund, null, { categoryId: 'personal' })).toMatchObject({ entry: { cents: -1498, categoryId: 'personal', refundOf: null } });
     // A purchase never refunds anything, and keeps no original's details.
     expect(confirmation(scan(), sale, null, { categoryId: 'personal' }, original)).toMatchObject({ entry: { cents: 7589, refundOf: null, receipt: { originalReference: null } } });
+  });
+
+  it('logs a receipt in another currency at what it cost in CAD, never its own amount', () => {
+    const usd = { ...sale, currency: 'USD', subtotalCents: 5000, taxCents: 0, totalCents: 5000 };
+    // Onto a receipt logged at the card's C$68.50: that stays.
+    const logged = entry('usd', { year: 2026, month: 10, categoryId: 'materials', cents: 6850 });
+    expect(confirmation(scan(), usd, logged, { categoryId: 'personal' })).toMatchObject({ entry: { cents: 6850, receipt: { currency: 'USD', totalCents: 5000 } } });
+    expect(confirmation(scan(), usd, logged, { categoryId: 'personal' }, null, 6900)).toMatchObject({ entry: { cents: 6900 } });
+    // Added to the log, it needs the CAD amount typed.
+    expect(confirmation(scan(), usd, null, { categoryId: 'personal' })).toMatch(/cost in CAD/);
+    expect(confirmation(scan(), usd, null, { categoryId: 'personal' }, null, 6850)).toMatchObject({ entry: { cents: 6850 } });
+    expect(confirmation(scan(), { ...usd, kind: 'refund' }, null, { categoryId: 'personal' }, null, 6850)).toMatchObject({ entry: { cents: -6850, receipt: { totalCents: -5000 } } });
   });
 
   it('pairs a refund with a refund logged as one, never with its sale', () => {

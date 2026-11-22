@@ -100,8 +100,11 @@ export interface LedgerTotals {
   receipts: { count: number; subtotalCents: number; taxCents: number; otherTaxCents: number; tipCents: number; totalCents: number };
   /** Rows with no confirmed receipt: their logged totals, tax unknown. */
   withoutReceipt: { count: number; totalCents: number };
-  /** Confirmed receipts in another currency, left out of the CAD totals. */
-  otherCurrency: number;
+  /**
+   * Confirmed receipts in another currency: in the logged total at what was logged for them in CAD, left out of the
+   * receipts' totals, which add up what the receipts show.
+   */
+  otherCurrency: { count: number; totalCents: number };
   /** Refunds among the rows (in the totals above, as negative amounts). */
   refunds: { count: number; totalCents: number };
 }
@@ -112,14 +115,10 @@ export function ledgerTotals(rows: LedgerRow[]): LedgerTotals {
     totalCents: 0,
     receipts: { count: 0, subtotalCents: 0, taxCents: 0, otherTaxCents: 0, tipCents: 0, totalCents: 0 },
     withoutReceipt: { count: 0, totalCents: 0 },
-    otherCurrency: 0,
+    otherCurrency: { count: 0, totalCents: 0 },
     refunds: { count: 0, totalCents: 0 },
   };
   for (const { entry, receipt } of rows) {
-    if (receipt && receipt.currency && receipt.currency !== 'CAD') {
-      t.otherCurrency++;
-      continue;
-    }
     t.count++;
     t.totalCents += entry.cents;
     if (entry.cents < 0) {
@@ -129,6 +128,11 @@ export function ledgerTotals(rows: LedgerRow[]): LedgerTotals {
     if (!receipt) {
       t.withoutReceipt.count++;
       t.withoutReceipt.totalCents += entry.cents;
+      continue;
+    }
+    if (receipt.currency && receipt.currency !== 'CAD') {
+      t.otherCurrency.count++;
+      t.otherCurrency.totalCents += entry.cents;
       continue;
     }
     t.receipts.count++;
@@ -226,8 +230,9 @@ export function ledgerCsv(rows: LedgerRow[], labels: LedgerLabels): string {
   const pad = ['', '', '', '', '', '', ''];
   lines.push(['Totals (CAD)', ...pad, `${receiptCount(t.receipts.count)} on file`, '', '', amount(t.receipts.subtotalCents), amount(t.receipts.taxCents), amount(t.receipts.otherTaxCents), amount(t.receipts.tipCents), amount(t.receipts.totalCents)]);
   if (t.withoutReceipt.count) lines.push(['No receipt on file', ...pad, `${t.withoutReceipt.count} logged`, '', '', '', '', '', '', amount(t.withoutReceipt.totalCents)]);
+  // Their rows show the receipts' own amounts; this is what was logged for them in CAD.
+  if (t.otherCurrency.count) lines.push(['In another currency (CAD as logged)', ...pad, `${receiptCount(t.otherCurrency.count)} on file`, '', '', '', '', '', '', amount(t.otherCurrency.totalCents)]);
   if (t.refunds.count) lines.push([`Refunds (in the totals above)`, ...pad, `${t.refunds.count} refund${t.refunds.count === 1 ? '' : 's'}`, '', '', '', '', '', '', amount(t.refunds.totalCents)]);
-  if (t.otherCurrency) lines.push([`${t.otherCurrency} receipts in another currency are listed above but not in these totals.`]);
   return lines.map((l) => l.map(csvCell).join(',')).join('\r\n') + '\r\n';
 }
 
@@ -310,11 +315,10 @@ ${body}
 <tfoot>
 <tr><td colspan="3">${receiptCount(t.receipts.count)} on file (CAD)</td><td class="num">${money(t.receipts.subtotalCents)}</td><td class="num">${money(t.receipts.taxCents)}</td><td class="num">${money(t.receipts.totalCents)}</td><td></td></tr>
 ${t.withoutReceipt.count ? `<tr><td colspan="5">${t.withoutReceipt.count} logged with no receipt on file</td><td class="num">${money(t.withoutReceipt.totalCents)}</td><td></td></tr>` : ''}
+${t.otherCurrency.count ? `<tr><td colspan="5">${receiptCount(t.otherCurrency.count)} in another currency, in CAD as logged</td><td class="num">${money(t.otherCurrency.totalCents)}</td><td></td></tr>` : ''}
 ${t.refunds.count ? `<tr><td colspan="5">Of which ${t.refunds.count} refund${t.refunds.count === 1 ? '' : 's'}</td><td class="num">${money(t.refunds.totalCents)}</td><td></td></tr>` : ''}
 </tfoot>
-</table>
-${t.otherCurrency ? `<p class="muted">${t.otherCurrency} receipts in another currency are listed but not in the totals.</p>` : ''}
-${pages}
+</table>${pages}
 </body></html>`;
 }
 

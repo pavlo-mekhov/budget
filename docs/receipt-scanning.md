@@ -77,6 +77,8 @@ A scan that's waiting on nothing (`isStuck`: uploaded but its read was refused, 
 
 **Confirm** copies the fields, as you left them, onto the log entry (`receipt`, `scanId`), along with the receipt's total and month. Reading the scan again later, for example with Sonnet, only updates the scan. **What you confirmed is never overwritten.** "Confirm N with nothing to check" confirms every clean pair at once, with Undo.
 
+The log counts CAD. A receipt in another currency asks for what it cost in CAD (the card's charge), filled in with what you logged for it, and the log entry takes that; the receipt keeps its own amounts in its currency.
+
 ### Refunds
 
 A refund is a log entry with a **negative** amount: log one with **Refund** next to the amount (or the − key), or let confirming its scan add it. The totals everywhere (log, summary, year-end, ledger) are then net of it.
@@ -93,7 +95,7 @@ Ledger filters by year and month, category, business and status:
 - **Needs review:** a scan is paired with it and waiting.
 - **No receipt:** neither.
 
-The totals are subtotal, GST/HST and total for the receipts on file (CAD only), net of refunds, with logged receipts that have no receipt on file shown separately. **CSV** has one row per receipt with the columns CRA asks about. **PDF** opens a printable page with the table, the totals and each receipt's image, which the browser saves as a PDF. PDF receipts are listed by file name, because a page can't embed them.
+The totals are subtotal, GST/HST and total for the receipts on file (CAD only), net of refunds, with logged receipts that have no receipt on file, and receipts in another currency (at what was logged for them in CAD), shown separately. **CSV** has one row per receipt with the columns CRA asks about. **PDF** opens a printable page with the table, the totals and each receipt's image, which the browser saves as a PDF. PDF receipts are listed by file name, because a page can't embed them.
 
 The ledger's GST/HST is what the receipts show. It's deliberately **not** added to the GST/HST return: a receipt paid by a card whose statement you import is already a bank row there, so adding it would claim the credit twice.
 

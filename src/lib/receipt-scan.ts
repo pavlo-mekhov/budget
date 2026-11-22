@@ -389,10 +389,13 @@ export function pairScans(entries: ReceiptLogEntry[], scans: ReceiptScan[]): Pai
 
 const AMOUNTS = ['subtotalCents', 'taxCents', 'otherTaxCents', 'tipCents', 'totalCents'] as const;
 
-/** A receipt's amounts with the sign its kind says: a refund's negative, a purchase's positive, however they were typed. */
+/**
+ * A receipt's amounts with the sign its kind says: a refund's negative, a purchase's positive, however they were typed.
+ * A refund's 0 stays 0, not -0: Firestore writes -0 as a double, and the rules take only whole cents.
+ */
 export function signed(r: ScannedReceipt): ScannedReceipt {
   const out = { ...r };
-  for (const k of AMOUNTS) if (out[k] != null) out[k] = r.kind === 'refund' ? -Math.abs(out[k]!) : Math.abs(out[k]!);
+  for (const k of AMOUNTS) if (out[k] != null) out[k] = r.kind === 'refund' ? -Math.abs(out[k]!) || 0 : Math.abs(out[k]!);
   return out;
 }
 
@@ -412,17 +415,22 @@ export interface ConfirmedEntry {
  * receipt's details, its total (negative for a refund) and (when the receipt has a date) its month; the scan is marked
  * confirmed. `entry` null adds the receipt to the log, filed under the given category, or the one it was uploaded
  * under; a refund added so goes under its original's category and business. `original`: the logged sale a refund
- * refunds, linked from it.
+ * refunds, linked from it. The log counts CAD, so a receipt in another currency is logged at `cadCents`, what it cost
+ * in CAD (the card's charge), or else at what was logged for it; its own amounts stay on the receipt, in its currency.
  */
 export function confirmation(
   scan: Pick<ReceiptScan, 'id' | 'hint'>,
   typed: ScannedReceipt,
-  entry: Pick<ReceiptLogEntry, 'year' | 'month' | 'categoryId' | 'businessId'> | null,
+  entry: Pick<ReceiptLogEntry, 'year' | 'month' | 'categoryId' | 'businessId' | 'cents'> | null,
   fallback: { categoryId: string; businessId?: string | null },
-  original: Pick<ReceiptLogEntry, 'id' | 'categoryId' | 'businessId'> | null = null
+  original: Pick<ReceiptLogEntry, 'id' | 'categoryId' | 'businessId'> | null = null,
+  cadCents: number | null = null
 ): { entry: ConfirmedEntry } | string {
   const fields = signed(typed);
   if (fields.totalCents == null || fields.totalCents === 0) return 'Type the receipt’s total before confirming.';
+  const foreign = (fields.currency ?? 'CAD') !== 'CAD';
+  const cad = foreign ? (cadCents ?? entry?.cents ?? null) : fields.totalCents;
+  if (cad == null || cad === 0) return `Type what it cost in CAD before confirming: the log counts CAD, and this receipt is in ${fields.currency}.`;
   if (fields.date && !DATE.test(fields.date)) return 'Type the date as YYYY-MM-DD.';
   if (fields.originalDate && !DATE.test(fields.originalDate)) return 'Type the original sale’s date as YYYY-MM-DD.';
   const receipt = fields.kind === 'refund' ? fields : { ...fields, originalReference: null, originalDate: null };
@@ -436,7 +444,8 @@ export function confirmation(
   const like = entry ?? (refundOf ? original : null);
   const categoryId = like?.categoryId ?? scan.hint?.categoryId ?? fallback.categoryId;
   const businessId = like ? like.businessId : fallback.businessId;
-  return { entry: { year, month, categoryId, cents: fields.totalCents, receipt, scanId: scan.id, ...(businessId ? { businessId } : {}), refundOf } };
+  const cents = fields.kind === 'refund' ? -Math.abs(cad) : Math.abs(cad);
+  return { entry: { year, month, categoryId, cents, receipt, scanId: scan.id, ...(businessId ? { businessId } : {}), refundOf } };
 }
 
 /** The confirmable fields of a scan's reading: what the review form starts from. */

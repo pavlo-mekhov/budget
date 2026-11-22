@@ -709,6 +709,8 @@ function ScanReview({
   const [newBusiness, setNewBusiness] = useState('');
   // A refund's sale: the one the person picked, else the one that fits clearly ('' for none).
   const [pickedSale, setPickedSale] = useState<string | null>(confirmedOn ? (confirmedOn.refundOf ?? '') : null);
+  // A receipt in another currency: what it cost in CAD, as typed (null: what's logged for the chosen receipt).
+  const [cadText, setCadText] = useState<string | null>(null);
 
   useEffect(() => {
     let live = true;
@@ -722,6 +724,8 @@ function ScanReview({
   const chosen = target && target !== NEW_ENTRY ? entries.find((e) => e.id === target) : undefined;
   const pairFlags = chosen ? (options.find((o) => o.entryId === chosen.id)?.flags ?? []) : [];
   const refund = form.kind === 'refund';
+  const foreign = receipt.currency !== 'CAD';
+  const cad = cadText ?? (chosen ? centsText(chosen.cents) : '');
   // A sale named by its receipt: confirmed, or read from its paired scan.
   const saleText = (id: string) => {
     const known = sales.find((x) => x.entry.id === id);
@@ -746,7 +750,7 @@ function ScanReview({
   function confirm() {
     setError(null);
     if (!target) return setError('Pick which logged receipt this is, or add it as a new one.');
-    const result = confirmation(scan, receipt, chosen ?? null, { categoryId: newCategory, businessId: newBusiness || null }, refund ? sale : null);
+    const result = confirmation(scan, receipt, chosen ?? null, { categoryId: newCategory, businessId: newBusiness || null }, refund ? sale : null, foreign ? moneyOrNull(cad) : null);
     if (typeof result === 'string') return setError(result);
     store.confirmScan(scan.id, chosen?.id ?? null, result.entry).catch((e: unknown) => setError(e instanceof Error ? e.message : 'That didn’t save.'));
     onDone();
@@ -908,6 +912,9 @@ function ScanReview({
             {moneyField('Tip', 'tip')}
             {moneyField(refund ? 'Total refunded' : 'Total', 'total')}
             <TextField label="Currency" value={form.currency} onChangeText={set('currency')} autoCapitalize="characters" maxLength={LIMITS.currency} error={mark('currency')} style={styles.half} />
+            {foreign ? (
+              <TextField label={refund ? 'Refunded in CAD' : 'Cost in CAD'} value={cad} onChangeText={setCadText} prefix="$" inputMode="decimal" placeholder="As charged to your card" style={styles.half} />
+            ) : null}
             <TextField label="Vendor’s GST/HST number" value={form.gstNumber} onChangeText={set('gstNumber')} maxLength={LIMITS.gstNumber} placeholder="123456789 RT0001" error={mark('gstNumber')} style={styles.half} />
             <TextField label="Your name on it (from $500)" value={form.recipientName} onChangeText={set('recipientName')} maxLength={LIMITS.recipientName} error={mark('recipientName')} style={styles.half} />
             <TextField label="Receipt or invoice no." value={form.documentNumber} onChangeText={set('documentNumber')} maxLength={LIMITS.documentNumber} style={styles.half} />
@@ -1056,13 +1063,9 @@ export function LedgerPanel({
           <Total label="Total of those receipts" cents={totals.receipts.totalCents} />
           <Divider />
           {totals.withoutReceipt.count ? <Total label={`Logged with no receipt on file · ${totals.withoutReceipt.count}`} cents={totals.withoutReceipt.totalCents} /> : null}
+          {totals.otherCurrency.count ? <Total label={`Receipts in another currency, in CAD as logged · ${totals.otherCurrency.count}`} cents={totals.otherCurrency.totalCents} /> : null}
           {totals.refunds.count ? <Total label={`Refunds, taken off the totals · ${totals.refunds.count}`} cents={totals.refunds.totalCents} /> : null}
           <Total label={`Everything logged · ${totals.count}`} cents={totals.totalCents} strong />
-          {totals.otherCurrency ? (
-            <ThemedText type="caption" themeColor="textMuted">
-              {totals.otherCurrency} receipts in another currency aren’t in these totals.
-            </ThemedText>
-          ) : null}
           <ThemedText type="caption" themeColor="textMuted">
             GST/HST as the receipts show it. The GST/HST return counts card purchases from your bank rows, so check against it rather than adding these on top.
           </ThemedText>

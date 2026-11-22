@@ -72,11 +72,13 @@ describe('filterLedger', () => {
 
 describe('ledgerTotals', () => {
   it('totals subtotal, GST/HST and total of the receipts on file, apart from those without one and other currencies', () => {
-    const t = ledgerTotals(ledgerRows(entries, pairing));
+    // The US$50.00 receipt was logged at the C$68.50 it cost: everything logged counts that, as the log does.
+    const t = ledgerTotals(ledgerRows(entries.map((e) => (e.id === 'usd' ? { ...e, cents: 6850 } : e)), pairing));
     expect(t.receipts).toMatchObject({ count: 1, subtotalCents: 10000, taxCents: 1300, totalCents: 11300 });
     expect(t.withoutReceipt).toEqual({ count: 2, totalCents: 6620 });
-    expect(t.otherCurrency).toBe(1);
-    expect(t.totalCents).toBe(11300 + 6620);
+    expect(t.otherCurrency).toEqual({ count: 1, totalCents: 6850 });
+    expect(t.count).toBe(4);
+    expect(t.totalCents).toBe(11300 + 6620 + 6850);
   });
 
   it('works a subtotal out when none was printed', () => {
@@ -99,6 +101,7 @@ describe('ledgerCsv', () => {
   it('ends with the totals', () => {
     expect(csv).toContain('Totals (CAD),,,,,,,,1 receipt on file,,,100.00,13.00,0.00,0.00,113.00');
     expect(csv).toContain('No receipt on file,,,,,,,,2 logged,,,,,,,66.20');
+    expect(csv).toContain('In another currency (CAD as logged),,,,,,,,1 receipt on file,,,,,,,50.00');
   });
 
   it('keeps a spreadsheet from reading text as a formula', () => {
