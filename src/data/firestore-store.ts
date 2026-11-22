@@ -836,7 +836,8 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       if (!/^[0-9a-f]{64}$/.test(file.sha256)) throw new Error('That file couldn’t be read.');
       const scanDoc = doc(col('receiptScans'), file.sha256);
       // From the server when it can be: a scan deleted on another device shouldn't count as already uploaded.
-      const existing = await getDocsFromServer(query(col('receiptScans'), where(documentId(), '==', file.sha256))).catch(() => null);
+      const onServer = () => getDocsFromServer(query(col('receiptScans'), where(documentId(), '==', file.sha256))).catch(() => null);
+      const existing = await onServer();
       const found = existing ? existing.docs[0] : await getDoc(scanDoc);
       if (found?.exists()) {
         // Uploaded before but never read (or its read was cut off): its file is there, so picking it again reads it.
@@ -853,8 +854,10 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
           const task = uploadBytesResumable(fileRef, file.blob, { contentType: file.contentType });
           task.on('state_changed', (snap) => onProgress?.(snap.totalBytes ? snap.bytesTransferred / snap.totalBytes : 0), reject, () => resolve());
         });
-        // Awaited: the function reads it from the server. A file no document names is deleted here if it can be.
-        await setDoc(scanDoc, {
+        // Awaited: the function reads it from the server. A file no document names is deleted here if it can be. One
+        // whose document is there after all was the same file uploaded at once (picked twice): that upload wrote first,
+        // its document names this file, so it stays and this one is a duplicate.
+        return await setDoc(scanDoc, {
           fileName: file.name.slice(0, 200) || 'receipt',
           path,
           contentType: file.contentType,
@@ -863,11 +866,15 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
           review: 'needs_review',
           createdAt: Date.now(),
           ...(hint ? { hint } : {}),
-        }).catch(async (e: unknown) => {
-          await deleteObject(fileRef).catch(() => undefined);
-          throw e;
-        });
-        return 'uploaded';
+        }).then(
+          () => 'uploaded' as const,
+          async (e: unknown) => {
+            const now = await onServer();
+            if (now?.docs.length) return 'duplicate' as const;
+            if (now) await deleteObject(fileRef).catch(() => undefined);
+            throw e;
+          }
+        );
       } catch (e) {
         throw new Error(receiptErrorMessage(e));
       }

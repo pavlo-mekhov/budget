@@ -704,7 +704,9 @@ function ScanReview({
 
   // Every logged receipt this scan could be, best first: the pairing's own choice leads, then others near its date.
   const options = useMemo(() => reviewOptions(entries, scan, pairing.pairs.get(scan.id)), [entries, scan, pairing]);
-  const [target, setTarget] = useState<string>(() => confirmedOn?.id ?? (kind === 'paired' ? (options[0]?.entryId ?? NEW_ENTRY) : kind === 'unsure' ? '' : NEW_ENTRY));
+  // What the person picked; until they pick, what the pairing says now, which can change with the form open.
+  const [picked, setTarget] = useState<string | null>(null);
+  const target = picked ?? confirmedOn?.id ?? (kind === 'paired' ? (options[0]?.entryId ?? NEW_ENTRY) : kind === 'unsure' ? '' : NEW_ENTRY);
   const [newCategory, setNewCategory] = useState(scan.hint?.categoryId ?? categories[0]?.id ?? '');
   const [newBusiness, setNewBusiness] = useState('');
   // A refund's sale: the one the person picked, else the one that fits clearly ('' for none).

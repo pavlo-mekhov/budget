@@ -390,12 +390,14 @@ const UNSURE_MARGIN = 5;
  * a stronger pair. Pure: it runs again whenever the log or the scans change, so a receipt logged after its scan
  * was read is paired then. A scan confirmed onto a receipt since deleted from the log is unconfirmed again here, so
  * it's back in review; an Undo of the delete puts the receipt back, and the scan with it. So is one whose receipt no
- * longer names it (put back from an older copy, or the scan taken off it). `entries` is the whole log.
+ * longer names it (put back from an older copy, or the scan taken off it). The log says what's confirmed, not the
+ * scan's `review`: a confirm shows in the log at once, while the scan's own write lands later, and a scan a receipt
+ * names counted as waiting until then would pair again with another. `entries` is the whole log.
  */
 export function pairScans(entries: ReceiptLogEntry[], scans: ReceiptScan[]): Pairing {
   const open = entries.filter((e) => !hasConfirmedReceipt(e));
-  const scanOf = new Map(entries.map((e) => [e.id, e.scanId ?? null]));
-  const waiting = scans.filter((s) => s.status === 'read' && (s.review === 'needs_review' || !s.entryId || scanOf.get(s.entryId) !== s.id) && s.extracted);
+  const named = new Set(entries.flatMap((e) => (e.scanId ? [e.scanId] : [])));
+  const waiting = scans.filter((s) => s.status === 'read' && !named.has(s.id) && s.extracted);
   const options = new Map<string, PairOption[]>();
   for (const s of waiting) {
     const list = open.flatMap((e) => pairOption(e, s) ?? []).sort((a, b) => b.score - a.score || (a.entryId < b.entryId ? -1 : 1));

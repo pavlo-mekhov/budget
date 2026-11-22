@@ -215,6 +215,15 @@ describe('pairScans', () => {
     expect(pairScans([entry('gas', { scanId: 'f'.repeat(64) })], [fuel]).unmatched).toEqual([fuel.id]);
   });
 
+  it('leaves out a scan just confirmed, before its own review comes back', () => {
+    // Two $45.20 fill-ups, one scan confirmed onto `a`: the log names it at once, the scan still says needs_review.
+    const [one, two] = [scan(), scan()];
+    const result = pairScans([entry('a', { scanId: one.id, receipt: reading() }), entry('b')], [one, two]);
+    expect(result.pairs.has(one.id)).toBe(false);
+    expect(result.pairs.get(two.id)?.entryId).toBe('b');
+    expect(result.unmatched).toEqual([]);
+  });
+
   it('puts a confirmed scan whose receipt was deleted from the log back in, to pair again', () => {
     // Gas logged twice by mistake, the scan confirmed onto one copy, and that copy deleted.
     const fuel = scan({ review: 'confirmed', entryId: 'deleted' });
