@@ -7,6 +7,7 @@ import {
   myParty,
   pairwiseDebts,
   partiesOf,
+  repaymentPlan,
   sharesOf,
   type BankLink,
   type Bill,
@@ -353,6 +354,39 @@ export function paymentMatches(settlements: readonly Settlement[], p: Pick<Settl
   return settlements
     .filter((s) => s.from === p.from && s.to === p.to && s.cents === p.cents && !s.bankLinks?.[uid] && Math.abs(daysBetween(p.date, s.date)) <= LINK_DAYS)
     .sort((a, b) => Math.abs(daysBetween(p.date, a.date)) - Math.abs(daysBetween(p.date, b.date)) || (a.id < b.id ? -1 : 1));
+}
+
+/**
+ * Payments from `business` within LINK_DAYS of `date` that someone other than the user (`uid`, paying back for it)
+ * recorded: a lender, say, from their side of the e-Transfer it sent them. A repayment the business makes now may
+ * take them in (repaymentLeft). Oldest first.
+ */
+export function recordedRepayments(settlements: readonly Settlement[], business: PartyId, date: string, uid: string): Settlement[] {
+  return settlements
+    .filter((s) => s.from === business && s.createdBy !== uid && Math.abs(daysBetween(date, s.date)) <= LINK_DAYS)
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.id < b.id ? -1 : 1));
+}
+
+/**
+ * What's left to record of `business` paying back `available` cents, when `recorded` (recordedRepayments) may be
+ * part of it: shared between its loans as they stood before those (repaymentPlan), less what each lender has
+ * recorded, so no payment counts twice. `counted`: the recorded ones it takes in, those to someone it owed.
+ */
+export function repaymentLeft(
+  available: number,
+  business: PartyId,
+  expenses: GroupExpense[],
+  settlements: Settlement[],
+  recorded: readonly Settlement[]
+): { payments: Debt[]; counted: Settlement[] } {
+  const ids = new Set(recorded.map((s) => s.id));
+  const before = pairwiseDebts(expenses, settlements.filter((s) => !ids.has(s.id))).filter((d) => d.from === business);
+  const counted = recorded.filter((s) => before.some((d) => d.to === s.to));
+  const got = new Map<PartyId, number>();
+  for (const s of counted) got.set(s.to, (got.get(s.to) ?? 0) + s.cents);
+  const left = repaymentPlan(available, before).map((d) => ({ ...d, cents: Math.max(0, d.cents - (got.get(d.to) ?? 0)) }));
+  const paid = counted.reduce((sum, s) => sum + s.cents, 0);
+  return { payments: repaymentPlan(available - paid, left.filter((d) => d.cents > 0)), counted };
 }
 
 /* ------------------------------------------------------------- reminders */

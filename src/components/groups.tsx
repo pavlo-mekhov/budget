@@ -15,7 +15,7 @@ import { deleteGroupDocs, putGroupDocs, withRows, type RowChange } from '@/data/
 import type { GroupData } from '@/data/groups';
 import { useGroups } from '@/data/groups';
 import { addMonths, formatDay, formatMonth, monthKey, todayISO } from '@/lib/dates';
-import { costFiling, linkOf, myCategoryFor, otherLinkers, paymentFiling, paymentMatches, settlesWith, unlinkedFiling } from '@/lib/group-money';
+import { costFiling, linkOf, myCategoryFor, otherLinkers, paymentFiling, paymentMatches, recordedRepayments, repaymentLeft, settlesWith, unlinkedFiling } from '@/lib/group-money';
 import type { Transaction } from '@/lib/types';
 import {
   allocate,
@@ -33,6 +33,7 @@ import {
   MAX_SHARES,
   newGroupDocId,
   newPartyId,
+  pairwiseDebts,
   partiesOf,
   partiesOn,
   sharesOf,
@@ -1019,35 +1020,44 @@ function PayBillForm({ data, bill, month, onClose }: { data: GroupData; bill: Bi
 
 /* -------------------------------------------------------- paying back loans */
 
+/** When a repayment is recorded: called from a tap, never while drawing. */
+const stamp = () => Date.now();
+
 /**
- * A business pays back what it owes (`owed`, from pairwiseDebts) out of `available`: shared in proportion to each
- * loan (repaymentPlan), recorded as one payment to each lender.
+ * A business pays back what it owes (pairwiseDebts) out of `available`: shared in proportion to each loan
+ * (repaymentPlan), recorded as one payment to each lender, less any of it a lender recorded already (repaymentLeft).
  */
-export function RepaySheet({ visible, data, business, owed, plan, onClose }: { visible: boolean; data: GroupData; business: PartyId; owed: Debt[]; plan: (cents: number) => Debt[]; onClose: () => void }) {
+export function RepaySheet({ visible, data, business, onClose }: { visible: boolean; data: GroupData; business: PartyId; onClose: () => void }) {
   if (!visible) return null;
-  return <RepayForm data={data} business={business} owed={owed} plan={plan} onClose={onClose} />;
+  return <RepayForm data={data} business={business} onClose={onClose} />;
 }
 
-function RepayForm({ data, business, owed, plan, onClose }: { data: GroupData; business: PartyId; owed: Debt[]; plan: (cents: number) => Debt[]; onClose: () => void }) {
+function RepayForm({ data, business, onClose }: { data: GroupData; business: PartyId; onClose: () => void }) {
   const { store, uid } = useGroups();
   const undo = useUndo();
   const { group } = data;
-  const total = owed.reduce((s, d) => s + d.cents, 0);
+  const expenses = data.expenses ?? [];
+  const settlements = data.settlements ?? [];
+  const total = pairwiseDebts(expenses, settlements).reduce((s, d) => s + (d.from === business ? d.cents : 0), 0);
   const [amount, setAmount] = useState('');
   const [date, setDate] = useState(todayISO());
+  // The user says the payments recorded already around this day are other money, not part of this repayment.
+  const [separate, setSeparate] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // A ref as well as state: a second press can land before the re-render that disables Record, and each press makes
   // new payments.
   const saving = useRef(false);
   const [busy, setBusy] = useState(false);
   const cents = parseUserMoney(amount);
-  const payments = cents && cents > 0 ? plan(cents) : [];
+  // A lender may have recorded their part from their side already: that's taken off, not recorded again.
+  const recorded = /^\d{4}-\d{2}-\d{2}$/.test(date) ? recordedRepayments(settlements, business, date, uid ?? '') : [];
+  const { payments, counted } = cents && cents > 0 ? repaymentLeft(cents, business, expenses, settlements, separate ? [] : recorded) : { payments: [], counted: [] };
   const name = (p: PartyId) => group.parties[p]?.name ?? 'Someone';
 
   async function save() {
     if (!store || saving.current) return;
-    if (!payments.length) return setError('Enter what the business can pay back now.');
-    const now = Date.now();
+    if (!payments.length) return setError(counted.length ? 'The payments recorded already cover it: there’s nothing left to record.' : 'Enter what the business can pay back now.');
+    const now = stamp();
     const docs: Settlement[] = payments.map((d) => ({ id: newGroupDocId(), date, cents: d.cents, from: business, to: d.to, note: 'Loan repayment', createdBy: uid ?? '', createdAt: now }));
     saving.current = true;
     setBusy(true);
@@ -1089,6 +1099,16 @@ function RepayForm({ data, business, owed, plan, onClose }: { data: GroupData; b
           </ThemedText>
         </View>
       ))}
+      {recorded.length ? (
+        <View style={styles.inline}>
+          <ThemedText type="small" themeColor="textSecondary" style={{ flex: 1 }}>
+            {recorded.map((s) => `${name(s.from)} paying ${name(s.to)} ${formatMoney(s.cents)} is recorded already, ${formatDay(s.date)}. `)}
+            {separate ? 'As other money, it isn’t taken off: all of this repayment is recorded.' : 'As part of this repayment, it’s taken off what’s recorded now, so it isn’t counted twice.'}
+            {counted.length && !payments.length ? ' That covers all of it: there’s nothing left to record.' : ''}
+          </ThemedText>
+          <Button size="sm" label={separate ? 'It’s part of this' : 'It’s other money'} onPress={() => setSeparate(!separate)} />
+        </View>
+      ) : null}
       <InlineError message={error} />
     </Sheet>
   );

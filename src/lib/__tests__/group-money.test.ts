@@ -19,6 +19,8 @@ import {
   paybackSuggestions,
   paymentFiling,
   paymentMatches,
+  recordedRepayments,
+  repaymentLeft,
   rowMatches,
   settlesWith,
   SHARED_MINE_ID,
@@ -28,7 +30,7 @@ import {
   unlinkedFiling,
   type RowFiling,
 } from '../group-money';
-import { balances, billExpense, daysPresent, equalSplit, proratedSplit, sharesOf, splitOn, type Bill, type Group, type GroupExpense, type Settlement } from '../groups';
+import { balances, billExpense, daysPresent, equalSplit, pairwiseDebts, proratedSplit, sharesOf, splitOn, type Bill, type Group, type GroupExpense, type Settlement } from '../groups';
 import { assertRowId, expandSplits, partOf } from '../splits';
 import type { Category, Transaction } from '../types';
 
@@ -349,6 +351,54 @@ describe('finding rows', () => {
     for (const s of found) expect(paymentFiling(s, 'sam')).toMatchObject({ categoryId: SHARED_OTHERS_ID, noOtherSide: true });
     // Not to the one running it: that's between its books and theirs.
     expect(paybackSuggestions(studioRows, studio, 'me', '2026-11-10', paybackSince([], '2026-11-10'), 'u1', new Set(['b1']), [])).toEqual([]);
+  });
+
+  describe('Studio paying back its loans', () => {
+    // It owes Pavlo and Sam $1,000 each; it sent each $500, and Sam recorded his from his side first.
+    const loans = [
+      expense({ id: 'l1', cents: 100000, paidBy: { me: 100000 }, split: equalSplit(['biz']) }),
+      expense({ id: 'l2', cents: 100000, paidBy: { sam: 100000 }, split: equalSplit(['biz']) }),
+    ];
+    const sams: Settlement = { id: 's1', date: '2026-11-20', cents: 50000, from: 'biz', to: 'sam', note: 'E-Transfer', bankLinks: { u2: linkOf(row({ id: 'sam-row' })) }, createdBy: 'u2', createdAt: 1 };
+
+    it('finds what a lender recorded from their side, not what I did, nor long ago', () => {
+      const mine = { ...sams, id: 's2', createdBy: 'u1' };
+      const old = { ...sams, id: 's3', date: '2026-11-01' };
+      expect(recordedRepayments([sams, mine, old], 'biz', '2026-11-22', 'u1').map((s) => s.id)).toEqual(['s1']);
+      expect(recordedRepayments([sams], 'me', '2026-11-22', 'u1')).toEqual([]);
+    });
+
+    it('records only the rest of a repayment a lender recorded part of, so it counts once', () => {
+      const recorded = recordedRepayments([sams], 'biz', '2026-11-22', 'u1');
+      const { payments, counted } = repaymentLeft(100000, 'biz', loans, [sams], recorded);
+      expect(counted.map((s) => s.id)).toEqual(['s1']);
+      expect(payments).toEqual([{ from: 'biz', to: 'me', cents: 50000 }]);
+      // $1,000 repaid in all: $500 still owed to each.
+      const all = [sams, ...payments.map((d, i) => ({ ...sams, ...d, id: `n${i}`, createdBy: 'u1' }))];
+      expect(pairwiseDebts(loans, all)).toEqual([
+        { from: 'biz', to: 'me', cents: 50000 },
+        { from: 'biz', to: 'sam', cents: 50000 },
+      ]);
+      // Paying no more than was recorded already leaves nothing to record.
+      expect(repaymentLeft(50000, 'biz', loans, [sams], recorded).payments).toEqual([]);
+      // Told it's other money, it's all recorded, shared by what's left of each loan.
+      expect(repaymentLeft(60000, 'biz', loans, [sams], []).payments).toEqual([
+        { from: 'biz', to: 'me', cents: 40000 },
+        { from: 'biz', to: 'sam', cents: 20000 },
+      ]);
+    });
+
+    it('takes in a lender paid back in full, but not money to someone it owed nothing', () => {
+      const full = { ...sams, cents: 100000 };
+      expect(repaymentLeft(150000, 'biz', loans, [full], [full]).payments).toEqual([{ from: 'biz', to: 'me', cents: 50000 }]);
+      const other = { ...sams, to: 'rm' };
+      const { payments, counted } = repaymentLeft(100000, 'biz', loans, [other], [other]);
+      expect(counted).toEqual([]);
+      expect(payments).toEqual([
+        { from: 'biz', to: 'me', cents: 50000 },
+        { from: 'biz', to: 'sam', cents: 50000 },
+      ]);
+    });
   });
 });
 

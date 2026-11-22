@@ -24,7 +24,6 @@ import {
   myParty,
   pairwiseDebts,
   partiesOf,
-  repaymentPlan,
   settleUpPlan,
   sharesOf,
   splitLabel,
@@ -185,7 +184,7 @@ type SheetState =
   | { kind: 'settle'; settlement: Settlement | null; suggested: Debt | null }
   | { kind: 'bill'; bill: Bill | null }
   | { kind: 'pay'; bill: Bill; month: string }
-  | { kind: 'repay'; business: PartyId; owed: Debt[] }
+  | { kind: 'repay'; business: PartyId }
   | { kind: 'invite'; partyId: PartyId }
   | null;
 
@@ -473,7 +472,7 @@ function GroupDetail({ data, onBack }: { data: GroupData; onBack: () => void }) 
                       <ThemedText type="small" themeColor="textSecondary" style={{ flex: 1 }} tabular>
                         {formatMoney(total)} to pay back from its income, shared by how much each put in.
                       </ThemedText>
-                      {acts ? <Button size="sm" label="Pay back" onPress={() => setSheet({ kind: 'repay', business: b.id, owed })} /> : null}
+                      {acts ? <Button size="sm" label="Pay back" onPress={() => setSheet({ kind: 'repay', business: b.id })} /> : null}
                     </View>
                   </>
                 )}
@@ -595,7 +594,7 @@ function GroupDetail({ data, onBack }: { data: GroupData; onBack: () => void }) 
       <BillSheet visible={sheet?.kind === 'bill'} data={data} bill={sheet?.kind === 'bill' ? sheet.bill : null} onClose={() => setSheet(null)} />
       <PayBillSheet visible={sheet?.kind === 'pay'} data={data} bill={sheet?.kind === 'pay' ? sheet.bill : null} month={sheet?.kind === 'pay' ? sheet.month : month} onClose={() => setSheet(null)} />
       {sheet?.kind === 'repay' ? (
-        <RepaySheet visible data={data} business={sheet.business} owed={sheet.owed} plan={(cents) => repaymentPlan(cents, sheet.owed)} onClose={() => setSheet(null)} />
+        <RepaySheet visible data={data} business={sheet.business} onClose={() => setSheet(null)} />
       ) : null}
       <InviteSheet visible={sheet?.kind === 'invite'} group={group} partyId={sheet?.kind === 'invite' ? sheet.partyId : null} onClose={() => setSheet(null)} />
       {confirmDialog}
