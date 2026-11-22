@@ -503,15 +503,24 @@ export const billExpenseId = (billId: string, month: string) => `bill-${billId}-
  */
 export function splitOn(group: Pick<Group, 'defaultSplit' | 'parties'>, date: string): SplitRule {
   const rule = group.defaultSplit;
-  const gone = (id: PartyId) => {
-    const p = group.parties[id];
-    return !!p?.inactive && (!p.until || p.until < date);
-  };
-  const kept = splitParties(rule).filter((id) => !gone(id));
+  const kept = splitParties(rule).filter((id) => presentOn(group.parties[id], date));
   if (!kept.length || kept.length === splitParties(rule).length) return rule;
   if (rule.mode === 'equal') return equalSplit(kept);
   if (rule.mode === 'percent') return { mode: 'percent', parts: allocate(BASIS_POINTS, Object.fromEntries(kept.map((id) => [id, rule.parts[id]]))) };
   return { mode: rule.mode, parts: Object.fromEntries(kept.map((id) => [id, rule.parts[id]])) };
+}
+
+/**
+ * Was the party still there on `date`, for a cost or payment that day: not left out, or moved out that day or later
+ * (Party.until). One left out with no last day (a business left out) wasn't.
+ */
+export function presentOn(party: Pick<Party, 'inactive' | 'until'> | undefined, date: string): boolean {
+  return !party?.inactive || (!!party.until && party.until >= date);
+}
+
+/** The parties a cost or payment on `date` can name: those still there then (presentOn), and any `keep` (already on it). */
+export function partiesOn(group: Pick<Group, 'parties'>, date: string, keep: PartyId[] = []): (Party & { id: PartyId })[] {
+  return partiesOf(group).filter((p) => presentOn(p, date) || keep.includes(p.id));
 }
 
 /** The parties in display order: people, then businesses, each by name; inactive ones last. */

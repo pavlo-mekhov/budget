@@ -16,6 +16,8 @@ import {
   pairwiseDebts,
   partiesActedFor,
   partiesOf,
+  partiesOn,
+  presentOn,
   proratedSplit,
   readableGroup,
   repaymentPlan,
@@ -259,6 +261,23 @@ describe('bills', () => {
     expect(isValidExpense(e)).toBe(true);
     expect(splitProblem(e.split, 9500, gone.parties)).toBeNull();
     expect(proratedSplit(equalSplit(['rm', 'biz']), 9000, gone.parties, '2026-11')).toEqual(equalSplit(['rm', 'biz']));
+  });
+
+  it('keeps in a cost from before a move-out whoever still lived there that day', () => {
+    const sam: Party = { name: 'Sam', kind: 'person', uid: null, inactive: true, until: '2026-11-10' };
+    const house = { defaultSplit: equalSplit(['me', 'rm', 'sam']), parties: { ...parties, sam, biz: { ...parties.biz, inactive: true, until: null } } };
+    expect(presentOn(sam, '2026-11-08')).toBe(true);
+    expect(presentOn(sam, '2026-11-10')).toBe(true);
+    expect(presentOn(sam, '2026-11-11')).toBe(false);
+    expect(presentOn(house.parties.biz, '2026-01-01')).toBe(false);
+    expect(presentOn(undefined, '2026-11-11')).toBe(true);
+    expect(sharesOf(splitOn(house, '2026-11-08'), 9000)).toEqual({ me: 3000, rm: 3000, sam: 3000 });
+    expect(sharesOf(splitOn(house, '2026-11-22'), 9000)).toEqual({ me: 4500, rm: 4500 });
+    const ids = (date: string, keep?: string[]) => partiesOn(house, date, keep).map((p) => p.id);
+    expect(ids('2026-11-08')).toEqual(['rm', 'me', 'sam']);
+    expect(ids('2026-11-22')).toEqual(['rm', 'me']);
+    // Anyone already on it stays, a business left out among them.
+    expect(ids('2026-11-22', ['sam', 'biz'])).toEqual(['rm', 'me', 'sam', 'biz']);
   });
 });
 

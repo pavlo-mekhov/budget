@@ -34,6 +34,7 @@ import {
   newGroupDocId,
   newPartyId,
   partiesOf,
+  partiesOn,
   sharesOf,
   splitOn,
   splitParties,
@@ -68,7 +69,10 @@ const canShare = Platform.OS !== 'web' || (typeof navigator !== 'undefined' && t
 
 const errorText = (e: unknown, fallback: string) => (e instanceof Error && e.message ? e.message : fallback);
 
-/** The parties a new cost can name: everyone not marked inactive, and any `keep` (already on the one being edited). */
+/**
+ * The parties a monthly bill can name: everyone not marked inactive, and any `keep` (already on the one being edited).
+ * A cost or payment on a day names those still there that day (partiesOn).
+ */
 function activeParties(group: Group, keep: PartyId[] = []) {
   return partiesOf(group).filter((p) => !p.inactive || keep.includes(p.id));
 }
@@ -391,7 +395,6 @@ function ExpenseForm({ data, expense, fromRow, onClose }: { data: GroupData; exp
   const { group } = data;
   const me = Object.entries(group.parties).find(([, p]) => p.uid === uid)?.[0] ?? null;
   const keep = expense ? [...Object.keys(expense.paidBy), ...Object.keys(expense.split.parts)] : [];
-  const parties = activeParties(group, keep);
   const [amount, setAmount] = useState(expense ? centsToInput(expense.cents) : fromRow ? centsToInput(-fromRow.amountCents) : '');
   const [date, setDate] = useState(expense?.date ?? fromRow?.date ?? todayISO());
   const [description, setDescription] = useState(expense?.description ?? fromRow?.description.slice(0, MAX_GROUP_TEXT) ?? '');
@@ -402,6 +405,8 @@ function ExpenseForm({ data, expense, fromRow, onClose }: { data: GroupData; exp
   // The usual split, without anyone moved out by then.
   const [split, setSplit] = useState<SplitRule>(() => expense?.split ?? splitOn(group, fromRow?.date ?? todayISO()));
   const [custom, setCustom] = useState(!!expense && JSON.stringify(expense.split) !== JSON.stringify(splitOn(group, expense.date)));
+  // Whoever was still there on its day, and whoever's on it already or picked.
+  const parties = partiesOn(group, date, [...keep, ...(payer ? [payer] : []), ...Object.keys(split.parts)]);
   // The cost as it is now, not as it was when the sheet opened: another member may have linked it meanwhile.
   const latest = (expense && data.expenses?.find((e) => e.id === expense.id)) || expense;
   const existingLink = uid ? latest?.bankLinks?.[uid] : undefined;
@@ -415,6 +420,12 @@ function ExpenseForm({ data, expense, fromRow, onClose }: { data: GroupData; exp
   const cents = parseUserMoney(amount);
   const categories = categoriesOf(data);
   const paidByMe = !!me && payer === me;
+
+  /** A new day: the usual split on it (someone moved out by then, or not yet), unless the user changed the split. */
+  function pickDate(day: string) {
+    setDate(day);
+    if (!custom && /^\d{4}-\d{2}-\d{2}$/.test(day)) setSplit(splitOn(group, day));
+  }
 
   async function save() {
     if (!store || busy) return;
@@ -522,7 +533,7 @@ function ExpenseForm({ data, expense, fromRow, onClose }: { data: GroupData; exp
       }>
       <View style={styles.pair}>
         <TextField label="Amount" prefix="$" value={amount} onChangeText={setAmount} onSubmitEditing={save} inputMode="decimal" keyboardType="decimal-pad" placeholder="0.00" style={styles.half} autoFocus={!expense && !fromRow} />
-        <DateField label="Day" value={date} onChange={setDate} onSubmit={save} style={styles.half} />
+        <DateField label="Day" value={date} onChange={pickDate} onSubmit={save} style={styles.half} />
       </View>
       <TextField label="What for" value={description} onChangeText={setDescription} onSubmitEditing={save} placeholder="Groceries at Costco…" maxLength={MAX_GROUP_TEXT} />
       <View style={{ gap: Spacing.one }}>
@@ -631,11 +642,12 @@ function SettleForm({ data, settlement, suggested, onClose }: { data: GroupData;
   const undo = useUndo();
   const { group } = data;
   const me = Object.entries(group.parties).find(([, p]) => p.uid === uid)?.[0] ?? null;
-  const parties = activeParties(group, settlement ? [settlement.from, settlement.to] : suggested ? [suggested.from, suggested.to] : []);
   const [from, setFrom] = useState<PartyId | null>(settlement?.from ?? suggested?.from ?? null);
   const [to, setTo] = useState<PartyId | null>(settlement?.to ?? suggested?.to ?? null);
   const [amount, setAmount] = useState(settlement ? centsToInput(settlement.cents) : suggested ? centsToInput(suggested.cents) : '');
   const [date, setDate] = useState(settlement?.date ?? todayISO());
+  // Whoever was still there on its day, and whoever's on it already or picked.
+  const parties = partiesOn(group, date, [settlement?.from, settlement?.to, suggested?.from, suggested?.to, from, to].filter((p): p is PartyId => !!p));
   const [note, setNote] = useState(settlement?.note ?? '');
   // The payment as it is now, not as it was when the sheet opened: another member may have linked it meanwhile.
   const latest = (settlement && data.settlements?.find((s) => s.id === settlement.id)) || settlement;
@@ -941,7 +953,6 @@ function PayBillForm({ data, bill, month, onClose }: { data: GroupData; bill: Bi
   const undo = useUndo();
   const { group } = data;
   const me = Object.entries(group.parties).find(([, p]) => p.uid === uid)?.[0] ?? null;
-  const parties = activeParties(group, [bill.payer]);
   const [amount, setAmount] = useState(centsToInput(bill.cents));
   const [payer, setPayer] = useState<PartyId>(bill.payer);
   const [date, setDate] = useState(() => {
@@ -949,6 +960,7 @@ function PayBillForm({ data, bill, month, onClose }: { data: GroupData; bill: Bi
     const today = todayISO();
     return monthKey(today) === month && today < due ? today : due;
   });
+  const parties = partiesOn(group, date, [bill.payer, payer]);
   const [linkId, setLinkId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const cents = parseUserMoney(amount);
