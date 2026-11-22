@@ -25,7 +25,7 @@ import {
   pairwiseDebts,
   partiesOf,
   repaymentPlan,
-  settleUp,
+  settleUpPlan,
   sharesOf,
   splitLabel,
   type Bill,
@@ -213,8 +213,8 @@ function GroupDetail({ data, onBack }: { data: GroupData; onBack: () => void }) 
   const loading = expenses === null || settlements === null || bills === null || net === null;
   const today = todayISO();
 
-  const suggestions = useMemo(() => (net ? settleUp(net) : []), [net]);
   const pairs = useMemo(() => (expenses && settlements ? pairwiseDebts(expenses, settlements) : []), [expenses, settlements]);
+  const suggestions = useMemo(() => (net ? settleUpPlan(group.parties, net, pairs) : []), [group.parties, net, pairs]);
   const businesses = parties.filter((p) => p.kind === 'business');
   const statuses = useMemo(() => (bills && expenses ? billsFor(month, bills, expenses, today) : []), [bills, expenses, month, today]);
 

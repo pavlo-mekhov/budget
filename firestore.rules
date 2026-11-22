@@ -913,6 +913,16 @@ service cloud.firestore {
       return mine.hasOnly([request.auth.uid])
         && (mine.size() == 0 || isOwnBankLink(sent[request.auth.uid]));
     }
+    // Another member's linked row was filed on the money as stored, and only their own phone can file it anew: while
+    // anyone still in the group but the caller has a link on it, its money (`fields`) stays as it is. What the app
+    // checks first (moneyChangeProblem, components/groups.tsx), here too for a write from an out-of-date copy: one
+    // queued offline, or a bill marked paid twice.
+    function groupMoneyChangeOk(g, fields) {
+      let stored = resource == null ? null : resource.data.get('bankLinks', null);
+      return stored == null
+        || !groupData(g).memberUids.removeAll([request.auth.uid]).hasAny(stored.keys())
+        || !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
     function isOwnBankLink(l) {
       return l is map && l.keys().hasAll(['txId', 'before']) && l.keys().hasOnly(['txId', 'before'])
         && l.txId is string && l.txId.size() >= 1 && l.txId.size() <= 128
@@ -969,12 +979,14 @@ service cloud.firestore {
 
       match /expenses/{e} {
         allow read, delete: if inGroup(g);
-        allow create, update: if inGroup(g) && isValidGroupExpense(request.resource.data) && groupBankLinksChangeOk();
+        allow create, update: if inGroup(g) && isValidGroupExpense(request.resource.data) && groupBankLinksChangeOk()
+          && groupMoneyChangeOk(g, ['cents', 'paidBy', 'split']);
       }
 
       match /settlements/{s} {
         allow read, delete: if inGroup(g);
-        allow create, update: if inGroup(g) && isValidGroupSettlement(request.resource.data) && groupBankLinksChangeOk();
+        allow create, update: if inGroup(g) && isValidGroupSettlement(request.resource.data) && groupBankLinksChangeOk()
+          && groupMoneyChangeOk(g, ['cents', 'from', 'to']);
       }
 
       match /bills/{b} {

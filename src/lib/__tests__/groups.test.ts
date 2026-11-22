@@ -18,6 +18,7 @@ import {
   readableGroup,
   repaymentPlan,
   settleUp,
+  settleUpPlan,
   sharesOf,
   splitLabel,
   splitProblem,
@@ -96,6 +97,57 @@ describe('balances and settling up', () => {
       { from: 'b', to: 'a', cents: 1000 },
     ]);
     expect(settleUp({ a: 0, b: 0 })).toEqual([]);
+  });
+
+  /** The plan for these costs and payments, then the balances and pair-by-pair debts once it's all recorded. */
+  const settled = (ps: Record<string, Party>, costs: GroupExpense[], paid: Settlement[] = []) => {
+    const plan = settleUpPlan(ps, balances(ps, costs, paid), pairwiseDebts(costs, paid));
+    const after = [...paid, ...plan.map((d, i) => settlement({ id: `p${i}`, ...d }))];
+    return { plan, net: balances(ps, costs, after), pairs: pairwiseDebts(costs, after) };
+  };
+  const settledUp = (ps: Record<string, Party>) => Object.fromEntries(Object.keys(ps).map((id) => [id, 0]));
+
+  it('never has a business pay someone else’s debt, so its loans read settled once everyone is', () => {
+    // The user paid for the business's laptop; Alex paid for a dinner the user shared.
+    const costs = [
+      expense({ id: 'laptop', cents: 100000, paidBy: { me: 100000 }, split: equalSplit(['biz']) }),
+      expense({ id: 'dinner', cents: 20000, paidBy: { rm: 20000 }, split: equalSplit(['me', 'rm']) }),
+    ];
+    // Not settleUp's Studio → Alex $100: Studio owes Alex nothing.
+    expect(settleUp(balances(parties, costs, []))).toContainEqual({ from: 'biz', to: 'rm', cents: 10000 });
+    const { plan, net, pairs } = settled(parties, costs);
+    expect(plan).toEqual([
+      { from: 'biz', to: 'me', cents: 100000 },
+      { from: 'me', to: 'rm', cents: 10000 },
+    ]);
+    expect(net).toEqual(settledUp(parties));
+    expect(pairs).toEqual([]);
+  });
+
+  it('settles people alone with the fewest payments, as before', () => {
+    const people = { a: parties.me, b: parties.rm, c: { name: 'Kim', kind: 'person' as const, uid: null } };
+    const costs = [
+      expense({ id: 'x', cents: 9000, paidBy: { a: 9000 }, split: equalSplit(['a', 'b', 'c']) }),
+      expense({ id: 'y', cents: 6000, paidBy: { b: 6000 }, split: equalSplit(['b', 'c']) }),
+    ];
+    const net = balances(people, costs, []);
+    expect(settleUpPlan(people, net, pairwiseDebts(costs, []))).toEqual(settleUp(net));
+    expect(settled(people, costs).net).toEqual(settledUp(people));
+  });
+
+  it('settles two businesses each pair by pair, with each other too', () => {
+    const two: Record<string, Party> = { ...parties, biz2: { name: 'Shop', kind: 'business', uid: null, actingUid: 'u2', businessId: 'b2' } };
+    const costs = [
+      expense({ id: 'a', cents: 50000, paidBy: { me: 50000 }, split: equalSplit(['biz']) }),
+      expense({ id: 'b', cents: 30000, paidBy: { rm: 30000 }, split: equalSplit(['biz2']) }),
+      expense({ id: 'c', cents: 20000, paidBy: { biz: 20000 }, split: equalSplit(['me', 'rm']) }),
+      expense({ id: 'd', cents: 10000, paidBy: { biz2: 10000 }, split: equalSplit(['biz']) }),
+      expense({ id: 'e', cents: 4000, paidBy: { me: 4000 }, split: equalSplit(['me', 'rm']) }),
+    ];
+    const { plan, net, pairs } = settled(two, costs, [settlement({ id: 'old', from: 'biz', to: 'me', cents: 5000 })]);
+    expect(plan).toContainEqual({ from: 'biz', to: 'biz2', cents: 10000 });
+    expect(net).toEqual(settledUp(two));
+    expect(pairs).toEqual([]);
   });
 });
 

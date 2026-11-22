@@ -361,6 +361,29 @@ export function pairwiseDebts(expenses: GroupExpense[], settlements: Settlement[
 }
 
 /**
+ * The payments "To settle up" suggests, from the balances (`net`) and who owes whom pair by pair (`pairs`, from
+ * pairwiseDebts on the same costs and payments). A business pays or is paid exactly what it owes or is owed each
+ * party, never someone else's debt: its loans are read pair by pair, and a payment routed through it would leave them
+ * showing debts nobody has once everyone's settled. What's left between people is the fewest payments (settleUp).
+ */
+export function settleUpPlan(parties: Record<PartyId, Party>, net: Record<PartyId, number>, pairs: Debt[]): Debt[] {
+  const isBusiness = (id: PartyId) => parties[id]?.kind === 'business';
+  const direct = pairs.filter((d) => isBusiness(d.from) || isBusiness(d.to));
+  const rest = { ...net };
+  for (const d of direct) {
+    rest[d.from] = (rest[d.from] ?? 0) + d.cents;
+    rest[d.to] = (rest[d.to] ?? 0) - d.cents;
+  }
+  // A cost several paid for can leave a business a cent off its pairs (rounding): settleUp clears that too.
+  const out = new Map<string, Debt>();
+  for (const d of [...direct, ...settleUp(rest)]) {
+    const k = `${d.from}\u0000${d.to}`;
+    out.set(k, { ...d, cents: (out.get(k)?.cents ?? 0) + d.cents });
+  }
+  return [...out.values()];
+}
+
+/**
  * How to share `available` cents between what a party owes each lender (pairwiseDebts from it), in proportion to
  * each one's part, never more than they're owed: a business paying back its founders' loans from its first income.
  */

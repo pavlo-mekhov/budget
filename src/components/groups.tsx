@@ -369,7 +369,8 @@ function linkerNames(group: Group, links: Record<string, BankLink> | undefined, 
 /**
  * Why a change to a cost's or payment's money can't be saved, as a sentence; null when it can. Another member's linked
  * row was filed on its amount and who paid whom, and only their own phone can file it anew: they unlink it first, or
- * make the change there. What it's for, its label and its day can still change.
+ * make the change there. What it's for, its label and its day can still change. firestore.rules hold to it too
+ * (groupMoneyChangeOk), for a write from an out-of-date copy.
  */
 function moneyChangeProblem(group: Group, links: Record<string, BankLink> | undefined, uid: string | null, changed: boolean): string | null {
   const others = changed ? linkerNames(group, links, uid) : null;

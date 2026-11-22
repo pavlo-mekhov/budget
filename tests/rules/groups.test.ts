@@ -317,6 +317,55 @@ describe('what’s in it', () => {
     await assertSucceeds(updateDoc(e1, new FieldPath('bankLinks', MAKER), deleteField()));
   });
 
+  it('keeps a cost’s or payment’s money as it is while another member has it linked to their bank', async () => {
+    const link = { txId: 't1', before: { categoryId: 'housing', businessId: null, noOtherSide: false } };
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      const admin = ctx.firestore() as unknown as Firestore;
+      await setDoc(doc(admin, `groups/${G}/expenses/e1`), { ...expense, bankLinks: { [MAKER]: link } });
+      await setDoc(doc(admin, `groups/${G}/settlements/s1`), { ...settlement, bankLinks: { [MAKER]: link } });
+      await setDoc(doc(admin, `groups/${G}/expenses/e2`), expense);
+      // A link left by someone no longer in it holds nothing back.
+      await setDoc(doc(admin, `groups/${G}/expenses/e3`), { ...expense, bankLinks: { [STRANGER]: link } });
+    });
+    // As firestore-groups.ts writes one: every field but the links whole, and of the links the saver's alone.
+    const save = (uid: string, path: string, fields: object, mine: unknown = deleteField()) =>
+      setDoc(doc(db(uid), `groups/${G}/${path}`), { ...fields, bankLinks: { [uid]: mine } }, { mergeFields: [...Object.keys(fields), new FieldPath('bankLinks', uid)] });
+    // Another member's money changed: the bill marked paid again by someone else, a stale edit.
+    await assertFails(save(ROOMIE, 'expenses/e1', { ...expense, cents: 9000, paidBy: { rm: 9000 } }));
+    await assertFails(save(ROOMIE, 'expenses/e1', { ...expense, paidBy: { rm: 200000 } }));
+    await assertFails(save(ROOMIE, 'expenses/e1', { ...expense, split: { mode: 'equal', parts: { me: 1 } } }));
+    await assertFails(save(ROOMIE, 'settlements/s1', { ...settlement, cents: 5000 }));
+    await assertFails(save(ROOMIE, 'settlements/s1', { ...settlement, to: 'x' }));
+    // What it's for and its day still change, and the saver links and unlinks their own row.
+    const renamed = { ...expense, description: 'Rent, Nov', date: '2026-11-02' };
+    await assertSucceeds(save(ROOMIE, 'expenses/e1', renamed));
+    await assertSucceeds(save(ROOMIE, 'expenses/e1', renamed, link));
+    await assertSucceeds(save(ROOMIE, 'expenses/e1', renamed, deleteField()));
+    await assertSucceeds(save(ROOMIE, 'settlements/s1', { ...settlement, note: 'e-Transfer' }, link));
+    // The same change on a cost nobody else linked, and the linker changing their own.
+    await assertSucceeds(save(ROOMIE, 'expenses/e2', { ...expense, cents: 9000, paidBy: { rm: 9000 } }));
+    await assertSucceeds(save(ROOMIE, 'expenses/e3', { ...expense, cents: 9000, paidBy: { rm: 9000 } }));
+    await assertSucceeds(save(MAKER, 'expenses/e1', { ...renamed, cents: 9000, paidBy: { me: 9000 } }, link));
+    // Deleting is the app's to hold back (deleteProblem), and Undo's put back a new one.
+    await assertSucceeds(deleteDoc(doc(db(ROOMIE), `groups/${G}/settlements/s1`)));
+    await assertSucceeds(save(ROOMIE, 'settlements/s1', { ...settlement, cents: 5000 }));
+  });
+
+  it('keeps the money of a cost all 12 members linked, but its other fields still change', async () => {
+    const members = Array.from({ length: 12 }, (_, i) => (i === 0 ? MAKER : `member-${i}-uid`));
+    const link = { txId: 't1', before: { categoryId: 'housing', businessId: null, noOtherSide: false } };
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      const admin = ctx.firestore() as unknown as Firestore;
+      await setDoc(doc(admin, `groups/${G}`), { ...group, memberUids: members });
+      await setDoc(doc(admin, `groups/${G}/expenses/e1`), { ...expense, bankLinks: Object.fromEntries(members.map((u) => [u, link])) });
+    });
+    const by = members[11];
+    const e1 = doc(db(by), `groups/${G}/expenses/e1`);
+    await assertFails(updateDoc(e1, { cents: 9000, paidBy: { me: 9000 } }));
+    await assertSucceeds(updateDoc(e1, { description: 'Rent, Nov' }));
+    await assertSucceeds(updateDoc(e1, new FieldPath('bankLinks', by), deleteField()));
+  });
+
   it('refuses documents out of shape', async () => {
     await assertFails(setDoc(doc(db(ROOMIE), `groups/${G}/expenses/e2`), { ...expense, cents: 0 }));
     await assertFails(setDoc(doc(db(ROOMIE), `groups/${G}/expenses/e2`), { ...expense, date: 'today' }));
