@@ -17,6 +17,7 @@ App: pick or drop files            Server (Cloud Functions, northamerica-northea
 App: pair scans with the log (code, not a model) → Review → Confirm copies the fields onto the log entry
 ```
 
+- **Files.** One receipt per file: a photo (JPEG, PNG, WebP or an iPhone's HEIC) or a PDF, of which only the first page is read. HEIC photos are made JPEGs before anything else: in the app by the browser (Safari opens them itself; elsewhere `heic-to`, libheif built to WebAssembly, is loaded the first time one is picked, about 3 MB), and in the scripts by `heic-decode`. Storage only ever holds JPEG, PNG, WebP and PDF, which every browser shows.
 - **The API key stays on the server.** It's the Functions secret `ANTHROPIC_API_KEY`, also used by `readReceipt`. The app never sees it.
 - **Models.** Upload has a switch. **Auto** (the default) reads with `claude-haiku-5-5`, then again with `claude-sonnet-5-5` only when the first reading looks wrong: low confidence, a total that doesn't add up, or a missing total or date. Tax-rate, month and duplicate flags don't trigger a second read, because they're usually a correct reading of an unusual receipt. **Haiku** or **Sonnet** use that one model only. The model that made the final reading is stored on the scan (`model`).
 - **Now or batch.** **Now** reads each file as it's uploaded (seconds each). **Batch** sends them to the Message Batches API at half price. The readings land within the hour, usually minutes: `collectScanBatches` collects them every 10 minutes, or Review → "Check batches now".
@@ -92,7 +93,14 @@ ANTHROPIC_API_KEY=sk-ant-... node functions/lib/scripts/try-receipts.js "D:/Rece
 ANTHROPIC_API_KEY=sk-ant-... node functions/lib/scripts/try-receipts.js --model haiku receipt1.jpg receipt2.pdf
 ```
 
-`--model auto|haiku|sonnet` picks the model (Auto by default), and `--json` prints one JSON line per receipt. If the files sit in month folders (`2025/03 March/...`), the month check runs as well.
+In PowerShell, set the key for that window first, then run the script without the `ANTHROPIC_API_KEY=...` prefix:
+
+```powershell
+$env:ANTHROPIC_API_KEY = "sk-ant-..."
+node functions/lib/scripts/try-receipts.js "D:\Receipts\2025\03 March"
+```
+
+It takes `.jpg`, `.jpeg`, `.png`, `.webp`, `.heic`, `.heif` and `.pdf` files. `--model auto|haiku|sonnet` picks the model (Auto by default), and `--json` prints one JSON line per receipt. If the files sit in month folders (`2025/03 March/...`), the month check runs as well.
 
 ## Backlog import (one-time, admin)
 
@@ -112,7 +120,7 @@ node functions/lib/scripts/import-receipts.js --uid <your uid> --dir "D:/Receipt
   - A folder named after one of your receipt log categories, or a word of the file's name, gives the category.
   - `--aliases aliases.json` maps other folder names, e.g. `{"fuel": "gas", "meals": "food"}`.
   - `--dry-run` prints what each file would be filed under and touches nothing (without credentials it uses the default categories).
-- **Same pipeline.** Each file is shrunk as the app would, uploaded to your scans, and sent through the Message Batches API at half price. The results go through the same checks into Review, where you confirm them. Confirming a scan that's not in the log adds it under the folder's month and category.
+- **Same pipeline.** Each file (the same types as `try-receipts`; a HEIC photo becomes a JPEG) is shrunk as the app would, uploaded to your scans, and sent through the Message Batches API at half price. The results go through the same checks into Review, where you confirm them. Confirming a scan that's not in the log adds it under the folder's month and category.
 - **Resumable.** Files are named by their SHA-256, so a rerun skips everything already imported. Batches still waiting from an earlier run are collected first, and anything uploaded but never sent is sent. Ctrl+C at any point and run it again. `--no-wait` sends the batches and stops, and a later run collects them (so does the deployed `collectScanBatches`).
 - **Cost summary.** At the end it prints the receipts read, failed and flagged, the calls per model with average input and output tokens, and the cost in total and per receipt, at batch prices.
 - **Other options:** `--model auto|haiku|sonnet`, `--project <id>` (default `mekhov-budget`) and `--bucket <name>` (default `<project>.firebasestorage.app`).

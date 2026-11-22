@@ -1,6 +1,9 @@
 /** @jest-environment node */
+import { readFileSync } from 'fs';
+import { join } from 'path';
 import { PDFDocument } from 'pdf-lib';
 import sharp from 'sharp';
+import { TextDecoder as NodeTextDecoder } from 'util';
 
 import { MAX_EDGE, prepareScan, scanTypeOf, scanTypeOfName, UnreadableFile } from '../scan/prepare';
 
@@ -9,6 +12,22 @@ const photo = (width: number, height: number, orientation?: number) =>
     .jpeg()
     .withMetadata(orientation ? { orientation } : {})
     .toBuffer();
+
+// jest-expo puts Expo's UTF-8-only TextDecoder in place of Node's, and libheif (the HEIC decoder) needs UTF-16 as it
+// loads. The scripts run on Node's own.
+globalThis.TextDecoder = NodeTextDecoder as unknown as typeof TextDecoder;
+
+/** 120×80, red on the left and blue on the right; rotated.heic is the same stored with a 90° turn (shown 80×120). */
+const heic = (name: string) => readFileSync(join(__dirname, 'fixtures', name));
+
+/** The colour at (x, y) of an image, as [r, g, b]. */
+async function pixel(bytes: Buffer, x: number, y: number): Promise<number[]> {
+  const { data, info } = await sharp(bytes).raw().toBuffer({ resolveWithObject: true });
+  const at = (y * info.width + x) * info.channels;
+  return [data[at], data[at + 1], data[at + 2]];
+}
+
+const near = (rgb: number[], want: number[]) => rgb.every((v, i) => Math.abs(v - want[i]) < 40);
 
 async function pdf(pages: number): Promise<Buffer> {
   const doc = await PDFDocument.create();
@@ -44,6 +63,24 @@ describe('prepareScan', () => {
     await expect(prepareScan(Buffer.from('not an image'), 'image/png')).rejects.toBeInstanceOf(UnreadableFile);
   });
 
+  it('makes a HEIC photo a JPEG', async () => {
+    const prepared = await prepareScan(heic('upright.heic'), 'image/heic');
+    expect(prepared).toMatchObject({ kind: 'image', mediaType: 'image/jpeg', width: 120, height: 80 });
+    const data = prepared.data as Buffer;
+    expect((await sharp(data).metadata()).format).toBe('jpeg');
+    expect(near(await pixel(data, 10, 40), [220, 30, 30])).toBe(true);
+    expect(near(await pixel(data, 110, 40), [30, 30, 220])).toBe(true);
+  });
+
+  it('turns a HEIC photo upright by the rotation stored in it', async () => {
+    const prepared = await prepareScan(heic('rotated.heic'), 'image/heic');
+    expect(prepared).toMatchObject({ kind: 'image', width: 80, height: 120 });
+  });
+
+  it('refuses a HEIC that isn’t one', async () => {
+    await expect(prepareScan(Buffer.from('not an image at all'), 'image/heic')).rejects.toBeInstanceOf(UnreadableFile);
+  });
+
   it('sends a one-page PDF as it is', async () => {
     const bytes = await pdf(1);
     const prepared = await prepareScan(bytes, 'application/pdf');
@@ -59,12 +96,14 @@ describe('prepareScan', () => {
 });
 
 describe('scan types', () => {
-  it('takes JPEG, PNG, WebP and PDF only', () => {
+  it('stores JPEG, PNG, WebP and PDF only, and reads HEIC photos off a disk', () => {
     expect(scanTypeOf('image/jpeg')).toBe('image/jpeg');
     expect(scanTypeOf('application/pdf; charset=binary')).toBe('application/pdf');
     expect(scanTypeOf('image/heic')).toBeNull();
     expect(scanTypeOfName('2026-03/Gas/IMG_0001.JPG')).toBe('image/jpeg');
     expect(scanTypeOfName('receipt.pdf')).toBe('application/pdf');
+    expect(scanTypeOfName('IMG_4521.HEIC')).toBe('image/heic');
+    expect(scanTypeOfName('IMG_4521.heif')).toBe('image/heic');
     expect(scanTypeOfName('notes.txt')).toBeNull();
   });
 });
