@@ -20,10 +20,10 @@ import {
   buildTransactions,
   chooseMapping,
   columnLabels,
+  declinedRowIds,
   detectInvertAmounts,
   findRemappedRows,
   importSignature,
-  rowIds,
   type CsvMapping,
   type ParsedCsv,
 } from '@/lib/csv';
@@ -389,11 +389,10 @@ export default function ImportScreen() {
     [mapped, accountId, sideRules, validCategoryIds, fromOfx, fromPdf, lossyMapped, ownNames]
   );
   // The IDs the file's declined rows got when they were imported, before declined rows were skipped.
-  const declinedIds = useMemo(() => {
-    if (!accountId || fromOfx || fromPdf) return [];
-    const ids = rowIds(mapped, accountId, lossyMapped);
-    return ids.filter((id, i): id is string => !!id && !!mapped[i].notCharged);
-  }, [mapped, accountId, lossyMapped, fromOfx, fromPdf]);
+  const declinedIds = useMemo(
+    () => (accountId && !fromOfx && !fromPdf ? declinedRowIds(mapped, accountId, lossyMapped) : []),
+    [mapped, accountId, lossyMapped, fromOfx, fromPdf]
+  );
   // Those still in the account, to list for deleting. Read again on coming back, so the ones deleted since drop off.
   // Only the latest read lands: an older one (another file, or before a delete) is stale.
   const [declinedStored, setDeclinedStored] = useState<Transaction[]>([]);
