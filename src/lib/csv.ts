@@ -207,6 +207,28 @@ export interface MappedRow {
   description: string;
   amountCents: number | null;
   error: string | null;
+  /** The bank's status column says the charge never went through (Declined). Its `error` says so too. */
+  notCharged?: boolean;
+}
+
+/** What banks put in a status column. Neo's credit card CSV: "Posted" or "Declined". */
+const STATUS_WORD = /^(posted|pending|declined|rejected|failed|cancell?ed|void(ed)?|reversed|authori[sz]ed|approved|completed|cleared|settled)$/i;
+/** A status meaning no money moved, so the row isn't a transaction. A pending row is a real charge still settling. */
+const NOT_CHARGED = /^(declined|rejected|failed|cancell?ed|void(ed)?)$/i;
+
+/**
+ * The file's status column: one the mapping doesn't use, holding only status words. Found by what it holds,
+ * not its header, so column settings saved before this existed find it too.
+ */
+export function statusColumn(parsed: ParsedCsv, mapping: CsvMapping): number {
+  const used = new Set([mapping.dateColumn, ...mapping.descriptionColumns, mapping.amountColumn, mapping.debitColumn, mapping.creditColumn]);
+  const rows = dataRows(parsed, mapping.hasHeader);
+  for (let i = 0; i < parsed.columnCount; i++) {
+    if (used.has(i)) continue;
+    const values = rows.map((r) => (r[i] ?? '').trim()).filter(Boolean);
+    if (values.length && values.every((v) => STATUS_WORD.test(v))) return i;
+  }
+  return -1;
 }
 
 /**
@@ -220,6 +242,7 @@ function capDescription(s: string): string {
 export function applyMapping(parsed: ParsedCsv, mapping: CsvMapping): MappedRow[] {
   const rows = dataRows(parsed, mapping.hasHeader);
   const offset = mapping.hasHeader ? 1 : 0;
+  const status = statusColumn(parsed, mapping);
   return rows.map((r, i) => {
     const date = parseDate(r[mapping.dateColumn] ?? '', mapping.dateFormat);
     const description = capDescription(
@@ -246,28 +269,30 @@ export function applyMapping(parsed: ParsedCsv, mapping: CsvMapping): MappedRow[
     if (!date) error = `Can't read date "${r[mapping.dateColumn] ?? ''}"`;
     else if (amountCents == null) error = 'Missing amount';
     else if (!description) error = 'Missing description';
+    const said = status >= 0 ? (r[status] ?? '').trim() : '';
+    if (!error && NOT_CHARGED.test(said)) {
+      return { rowIndex: i + offset, date, description, amountCents, error: `${said} by the bank, so never charged`, notCharged: true };
+    }
     return { rowIndex: i + offset, date, description, amountCents, error };
   });
 }
 
+/** A row that gets an ID: one to import, or one the bank declined. */
+const counted = (row: MappedRow) => (!row.error || !!row.notCharged) && !!row.date && row.amountCents != null;
+
 /**
- * Turn mapped rows into transactions with deterministic IDs, so importing the
- * same (or an overlapping) file twice doesn't create duplicates. Identical
- * rows on the same day (two $2.10 coffees) get distinct IDs via an
- * occurrence counter.
+ * Each row's ID, or null for a row that didn't read. Identical rows on the same day (two $2.10 coffees)
+ * get distinct IDs via an occurrence counter.
+ *
+ * A declined row gets one too, though it isn't imported: files imported before declined rows were skipped
+ * counted them, so an identical row after one keeps the ID it got then, and a declined row imported then
+ * can be found by its ID.
  *
  * `lossy`: the same rows mapped from lossyUtf8Text, for a file that isn't valid UTF-8. Rows keep the
  * IDs they got when such files were read that way, so those imported then are recognised. They're
  * counted first and in full, as they were then; a row that didn't read then gets its own ID.
  */
-export function buildTransactions(
-  mapped: MappedRow[],
-  accountId: string,
-  rules: Rule[],
-  validCategoryIds: Set<string>,
-  lossy?: MappedRow[] | null,
-  ownNames: string[] = []
-): NewTransaction[] {
+export function rowIds(mapped: MappedRow[], accountId: string, lossy?: MappedRow[] | null): (string | null)[] {
   const seen = new Map<string, number>();
   const idOf = (row: MappedRow) => {
     const base = `${accountId}|${row.date}|${row.amountCents}|${row.description.toUpperCase()}`;
@@ -278,16 +303,33 @@ export function buildTransactions(
   const lossyIds: (string | undefined)[] = [];
   if (lossy && lossy.length === mapped.length) {
     lossy.forEach((l, i) => {
-      if (l.error || !l.date || l.amountCents == null) return;
+      if (!counted(l)) return;
       const id = idOf(l);
       if (l.date === mapped[i].date && l.amountCents === mapped[i].amountCents) lossyIds[i] = id;
     });
   }
+  return mapped.map((row, i) => (counted(row) ? (lossyIds[i] ?? idOf(row)) : null));
+}
+
+/**
+ * Turn mapped rows into transactions with deterministic IDs (rowIds), so importing the same (or an
+ * overlapping) file twice doesn't create duplicates. Rows with an error, declined ones included, are left out.
+ */
+export function buildTransactions(
+  mapped: MappedRow[],
+  accountId: string,
+  rules: Rule[],
+  validCategoryIds: Set<string>,
+  lossy?: MappedRow[] | null,
+  ownNames: string[] = []
+): NewTransaction[] {
+  const ids = rowIds(mapped, accountId, lossy);
   const out: NewTransaction[] = [];
   for (const [i, row] of mapped.entries()) {
-    if (row.error || !row.date || row.amountCents == null) continue;
+    const id = ids[i];
+    if (row.error || !id || !row.date || row.amountCents == null) continue;
     out.push({
-      id: lossyIds[i] ?? idOf(row),
+      id,
       accountId,
       date: row.date,
       amountCents: row.amountCents,

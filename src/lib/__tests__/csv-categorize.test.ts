@@ -8,6 +8,8 @@ import {
   findRemappedRows,
   importSignature,
   remapLookupDates,
+  rowIds,
+  statusColumn,
   type CsvMapping,
 } from '../csv';
 import { parseCsvText } from '../csv-text';
@@ -264,6 +266,55 @@ describe('CSV import', () => {
     expect(ids[0]).toBe(buildTransactions([row('CAFE')], 'acct1', [], validIds)[0].id);
     // Rows that don't line up (another row count) keep their own IDs.
     expect(buildTransactions([row('CAFÉ')], 'acct1', [], validIds, lossy)[0].id).toBe(buildTransactions([row('CAFÉ')], 'acct1', [], validIds)[0].id);
+  });
+
+  describe('a status column (Neo’s credit card CSV)', () => {
+    const neo = [
+      'Transaction Date,Posted Date,Status,Description,Amount',
+      '2026-10-16,,Declined,KICKSTARTER.COM        TSIM SHA TSUI HKG,-2106.83',
+      '2026-10-15,2026-10-15,Posted,Payment Received - Thank you,417.03',
+      '2026-10-15,,Declined,KICKSTARTER.COM        TSIM SHA TSUI HKG,-2109.58',
+      '2026-10-15,,Declined,KICKSTARTER.COM        TSIM SHA TSUI HKG,-2109.58',
+      '2026-10-15,2026-10-15,Posted,KICKSTARTER.COM        TSIM SHA TSUI HKG,-2109.58',
+      '2026-10-13,2026-10-13,Posted,ANTHROPIC* CLAUDE SUB  SAN FRANCISCO USA,-130.62',
+    ].join('\n');
+    const parsed = parseCsvText(neo);
+
+    it('skips declined rows, saying why', () => {
+      const m = detectMapping(parsed, 'credit');
+      expect(statusColumn(parsed, m)).toBe(2);
+      const rows = applyMapping(parsed, m);
+      expect(rows.map((r) => r.notCharged ?? false)).toEqual([true, false, true, true, false, false]);
+      expect(rows[0].error).toBe('Declined by the bank, so never charged');
+      expect(buildTransactions(rows, 'neo', [], validIds).map((t) => [t.date, t.amountCents])).toEqual([
+        ['2026-10-15', 41703],
+        ['2026-10-15', -210958],
+        ['2026-10-13', -13062],
+      ]);
+    });
+
+    it('finds the column under settings saved before it was looked for', () => {
+      const saved: CsvMapping = { ...detectMapping(parsed, 'credit') };
+      expect(applyMapping(parsed, { ...saved, hasHeader: true }).filter((r) => r.notCharged)).toHaveLength(3);
+    });
+
+    it('keeps the IDs rows got when declined ones were imported, and gives those theirs', () => {
+      const m = detectMapping(parsed, 'credit');
+      const rows = applyMapping(parsed, m);
+      // Before: every row imported, so the posted Kickstarter row was the third of its kind that day.
+      const before = buildTransactions(rows.map((r) => ({ ...r, error: null, notCharged: undefined })), 'neo', [], validIds).map((t) => t.id);
+      const ids = rowIds(rows, 'neo');
+      expect(ids).toEqual(before);
+      expect(buildTransactions(rows, 'neo', [], validIds).map((t) => t.id)).toEqual([before[1], before[4], before[5]]);
+    });
+
+    it('leaves a file without one alone, and doesn’t take a text column for one', () => {
+      const plain = parseCsvText(['Date,Description,Type,Amount', '2026-10-02,NETFLIX.COM,Purchase,-16.49', '2026-10-03,REFUND,Return,4.00'].join('\n'));
+      expect(statusColumn(plain, detectMapping(plain))).toBe(-1);
+      // A pending charge is real: it's still imported.
+      const pending = parseCsvText(['Date,Status,Description,Amount', '2026-10-02,Pending,NETFLIX.COM,-16.49', '2026-10-03,Posted,LOBLAWS,-4.00'].join('\n'));
+      expect(buildTransactions(applyMapping(pending, detectMapping(pending)), 'a', [], validIds)).toHaveLength(2);
+    });
   });
 });
 
