@@ -20,7 +20,7 @@ import { getFirestore } from 'firebase-admin/firestore';
 import { getStorage } from 'firebase-admin/storage';
 
 import { hintFromPath, type FolderCategory } from '../scan/folders';
-import { MAX_SCAN_BYTES, prepareScan, scanTypeOfName } from '../scan/prepare';
+import { MAX_SCAN_BYTES, scanTypeOfName, storedImage } from '../scan/prepare';
 import { SCAN_MODELS, type ScanCall, type ScanModelChoice } from '../scan/pricing';
 import { collectBatch, scanRef, submitBatch } from '../scan/process';
 
@@ -136,16 +136,14 @@ async function main() {
       continue;
     }
     if (!hint.year) unfiled.push(rel);
-    // Stored as the app stores scans: an image upright and at most 1600 px; a PDF as it is.
+    // Stored as the app stores scans: an image upright and sized by scanScale (a long strip keeps its width); a PDF as it is.
     let stored: Buffer = bytes;
     let contentType: string = type;
     if (type !== 'application/pdf') {
       try {
-        const prepared = await prepareScan(bytes, type);
-        if (prepared.kind === 'image') {
-          stored = prepared.data;
-          contentType = prepared.mediaType;
-        }
+        const image = await storedImage(bytes, type);
+        stored = image.data;
+        contentType = image.mediaType;
       } catch {
         console.warn(`Skipped (can’t open the image): ${rel}`);
         continue;

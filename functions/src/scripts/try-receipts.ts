@@ -15,11 +15,11 @@ import { basename, join } from 'path';
 
 import Anthropic from '@anthropic-ai/sdk';
 
-import { readLive } from '../scan/extract';
+import { fromTurned, readLive, type Reading } from '../scan/extract';
 import { hintFromPath } from '../scan/folders';
 import { prepareScan, scanTypeOfName } from '../scan/prepare';
 import { SCAN_MODELS, type ScanCall, type ScanModelChoice } from '../scan/pricing';
-import { needsEscalation, validateExtraction, type OtherScan } from '../scan/validate';
+import { checkReading, needsEscalation, type Flag, type OtherScan } from '../scan/validate';
 
 async function filesIn(paths: string[]): Promise<string[]> {
   const out: string[] = [];
@@ -51,21 +51,26 @@ async function main() {
   let escalated = 0;
   for (const [i, file] of files.entries()) {
     const type = scanTypeOfName(file)!;
-    const prepared = await prepareScan(await fs.readFile(file), type);
+    const bytes = await fs.readFile(file);
+    const prepared = await prepareScan(bytes, type);
     const hint = hintFromPath(file, []);
     const month = hint.year && hint.month ? { year: hint.year, month: hint.month } : null;
+    const scannedAt = (await fs.stat(file)).mtimeMs;
+    const check = (r: Reading): { reading: Reading; flags: Flag[] } => {
+      if (!r.ok) return { reading: r, flags: [] };
+      const { extraction, flags } = checkReading(r.extraction, { month, others: seen, selfId: String(i), scannedAt });
+      return { reading: { ...r, extraction }, flags };
+    };
     const started = Date.now();
-    let reading = await readLive(client, SCAN_MODELS[choice === 'sonnet' ? 'sonnet' : 'haiku'], prepared);
+    let { reading, flags } = check(await readLive(client, SCAN_MODELS[choice === 'sonnet' ? 'sonnet' : 'haiku'], prepared));
     const used = reading.call ? [reading.call] : [];
-    let flags = reading.ok ? validateExtraction(reading.extraction, { month, others: seen, selfId: String(i) }) : [];
     if (choice === 'auto' && (!reading.ok ? reading.retryable : needsEscalation(flags))) {
       escalated++;
-      const second = await readLive(client, SCAN_MODELS.sonnet, prepared);
+      // As the function does: Sonnet gets the photo the right way up.
+      const turn = reading.ok ? reading.extraction.rotation : 0;
+      const second = fromTurned(await readLive(client, SCAN_MODELS.sonnet, turn ? await prepareScan(bytes, type, turn) : prepared), turn);
       if (second.call) used.push(second.call);
-      if (second.ok || !reading.ok) {
-        reading = second;
-        flags = reading.ok ? validateExtraction(reading.extraction, { month, others: seen, selfId: String(i) }) : [];
-      }
+      if (second.ok || !reading.ok) ({ reading, flags } = check(second));
     }
     calls.push(...used);
     const seconds = ((Date.now() - started) / 1000).toFixed(1);
@@ -75,10 +80,16 @@ async function main() {
       console.log(JSON.stringify({ file, ok: reading.ok, reading: reading.ok ? reading.extraction : reading.error, flags, calls: used, seconds: Number(seconds) }));
       continue;
     }
-    console.log(`\n${basename(file)}  (${prepared.kind === 'image' ? `${prepared.width}×${prepared.height}` : `PDF, ${prepared.pages} page${prepared.pages === 1 ? '' : 's'}`}, ${seconds}s)`);
+    const size =
+      prepared.kind === 'image'
+        ? `${prepared.width}×${prepared.height}${prepared.parts.length > 1 ? ` in ${prepared.parts.length} parts` : ''}`
+        : `PDF, ${prepared.pages} page${prepared.pages === 1 ? '' : 's'}`;
+    console.log(`\n${basename(file)}  (${size}, ${seconds}s)`);
     if (reading.ok) {
       const e = reading.extraction;
-      console.log(`  ${e.date ?? 'no date'} · ${e.vendorName ?? 'no vendor'} · ${e.description ?? ''}`);
+      console.log(`  ${e.kind === 'refund' ? 'REFUND · ' : ''}${e.date ?? 'no date'} (printed “${e.dateText ?? '—'}”, ${e.dateOrder}) · ${e.vendorName ?? 'no vendor'} · ${e.description ?? ''}`);
+      if (e.documentNumber || e.originalReference) console.log(`  no. ${e.documentNumber ?? '—'}${e.kind === 'refund' ? ` · original: ${e.originalReference ?? '—'}${e.originalDate ? ` of ${e.originalDate}` : ''}` : ''}`);
+      if (e.rotation || e.handwriting) console.log(`  ${e.rotation ? `turn ${e.rotation}° to read` : ''}${e.rotation && e.handwriting ? ' · ' : ''}${e.handwriting ? `handwritten: ${e.handwriting}` : ''}`);
       console.log(`  subtotal ${dollars(e.subtotalCents)} + GST/HST ${dollars(e.taxCents)}${e.otherTaxCents ? ` + other ${dollars(e.otherTaxCents)}` : ''}${e.tipCents ? ` + tip ${dollars(e.tipCents)}` : ''} = total ${dollars(e.totalCents)} ${e.currency}`);
       console.log(`  GST/HST no. ${e.gstNumber ?? '—'} · paid ${e.paymentMethod ?? '—'}${e.cardType ? ` ${e.cardType}` : ''}${e.cardLast4 ? ` …${e.cardLast4}` : ''} · ${e.confidence} confidence${e.confidenceNote ? ` (${e.confidenceNote})` : ''}`);
     } else console.log(`  FAILED: ${reading.error}`);

@@ -1,28 +1,39 @@
 /**
  * What a model is asked to read off a scanned receipt, the JSON schema its answer must follow (structured outputs,
  * so it's always JSON of this shape), and the check that cleans the answer before anything stores it. Amounts are
- * integer cents, as everywhere in the app.
+ * integer cents, as everywhere in the app; a refund's are negative.
  */
 
 export const SCAN_PROMPT = `Read this receipt and report what it shows, for a Canadian sole proprietor's GST/HST records.
 
-Amounts are integer cents: $12.34 is 1234. Use null for anything not printed on the receipt. Don't guess or work out a value that isn't printed.
+The photo may be sideways or upside down, and a long receipt may come as several overlapping parts of one photo. Read it as one receipt. Ignore anything handwritten when reading amounts and dates (report it in handwriting).
 
-- date: the purchase date, YYYY-MM-DD.
-- vendorName: the business's name as printed (the trade name at the top, not the card processor).
+Amounts are integer cents: $12.34 is 1234. Use null for anything not printed. Don't guess or work out a value that isn't printed.
+
+- kind: purchase, or refund for a return, refund or credit (the receipt says REFUND, RETURN or CREDIT, or its amounts are negative or in parentheses).
+- For a refund, give every amount as a negative number, however it's printed: -24.92, (24.92) and "24.92 CR" are all -2492.
+- date: the date of this receipt (for a refund, the refund's date), YYYY-MM-DD.
+- dateText: that date exactly as printed (e.g. "06/11/26", "11/03/2026 18:55", "2026-11-10").
+- dateOrder: how this receipt writes dates: ymd, dmy or mdy, judged from this receipt only (another date on it whose day is over 12, a month written as a word), or unclear when nothing on it settles whether 06/11 is the 6th of November or June 11.
+- vendorName: the business's name (the trade name at the top, or in the logo if that's the only place it is, or the legal name in the footer when the top is cut off; not the card processor).
 - vendorAddress: the vendor's street address, city and province, if printed.
-- description: what was bought, in a few words (e.g. "2x4 lumber, screws", "unleaded gas 42.1 L", "lunch for 2").
+- description: what was bought or returned, in a few words (e.g. "2x4 lumber, screws", "regular gas 119.1 L", "return: 2 bags concrete mix").
 - subtotalCents: the amount before tax, if printed.
-- taxCents: the GST or HST charged, all of it together. Not PST or QST.
+- taxCents: the GST or HST charged, all of it together, including when it's printed as "included" in the price or split into federal and provincial parts (FHST + PHST, or GST + the provincial part of HST: add them up). Not PST or QST.
 - otherTaxCents: any other sales tax (PST, QST), if printed.
 - tipCents: a tip or gratuity, if printed.
-- totalCents: the amount actually paid in the end, after tax and tip.
-- gstNumber: the vendor's GST/HST registration number, usually 9 digits then RT and 4 digits (e.g. 123456789 RT0001), if printed.
-- recipientName: the buyer's name or business name, if the receipt or invoice names the customer.
-- paymentMethod: how it was paid: card (credit card), debit, cash, e_transfer, cheque or other. Null if it doesn't say.
+- totalCents: the amount actually paid (or refunded) in the end, after tax and tip.
+- gstNumber: the vendor's GST/HST registration number as printed (e.g. "123456789 RT0001", "R123456789", "123456789"), if printed.
+- recipientName: the buyer's name or business name, if the receipt or invoice names the customer (Sold to, Customer, Bill to).
+- documentNumber: this receipt's own number: invoice, transaction, refund or receipt number, as printed (with the store and register numbers if they're printed with it).
+- originalReference: for a refund, what it says about the original sale: its receipt, transaction or invoice number, store and register, as printed (e.g. "ORIG REC 7033 001 31532", "Orig Str 82641 Trx 28", "Invoice 2384208"). Null for a purchase.
+- originalDate: for a refund, the original sale's date if printed, YYYY-MM-DD.
+- paymentMethod: how it was paid (or refunded): card (credit card), debit, cash, e_transfer, cheque or other. Null if it doesn't say.
 - cardType: the card brand if printed (Visa, Mastercard, Amex, Interac).
 - cardLast4: the card's last 4 digits, if printed.
 - currency: the ISO code (CAD, USD...). Null if nothing on the receipt says.
+- rotation: how far the photo must be turned clockwise for the text to be upright: 0, 90, 180 or 270.
+- handwriting: anything written on the receipt by hand, transcribed in a few words, or null.
 - confidence: high if every amount and the date are clear; medium if something was hard to read but you're fairly sure; low if an amount or the date is unreadable, cut off or ambiguous, or this isn't a receipt.
 - confidenceNote: one short sentence on what was hard to read, or null.`;
 
@@ -32,7 +43,10 @@ export const SCAN_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   required: [
+    'kind',
     'date',
+    'dateText',
+    'dateOrder',
     'vendorName',
     'vendorAddress',
     'description',
@@ -43,15 +57,23 @@ export const SCAN_SCHEMA = {
     'totalCents',
     'gstNumber',
     'recipientName',
+    'documentNumber',
+    'originalReference',
+    'originalDate',
     'paymentMethod',
     'cardType',
     'cardLast4',
     'currency',
+    'rotation',
+    'handwriting',
     'confidence',
     'confidenceNote',
   ],
   properties: {
+    kind: { type: 'string', enum: ['purchase', 'refund'] },
     date: nullable('string'),
+    dateText: nullable('string'),
+    dateOrder: { type: 'string', enum: ['ymd', 'dmy', 'mdy', 'unclear'] },
     vendorName: nullable('string'),
     vendorAddress: nullable('string'),
     description: nullable('string'),
@@ -62,10 +84,15 @@ export const SCAN_SCHEMA = {
     totalCents: nullable('integer'),
     gstNumber: nullable('string'),
     recipientName: nullable('string'),
+    documentNumber: nullable('string'),
+    originalReference: nullable('string'),
+    originalDate: nullable('string'),
     paymentMethod: { anyOf: [{ type: 'string', enum: ['card', 'debit', 'cash', 'e_transfer', 'cheque', 'other'] }, { type: 'null' }] },
     cardType: nullable('string'),
     cardLast4: nullable('string'),
     currency: nullable('string'),
+    rotation: { type: 'integer', enum: [0, 90, 180, 270] },
+    handwriting: nullable('string'),
     confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
     confidenceNote: nullable('string'),
   },
@@ -74,10 +101,16 @@ export const SCAN_SCHEMA = {
 export const PAYMENT_METHODS = ['card', 'debit', 'cash', 'e_transfer', 'cheque', 'other'] as const;
 export type PaymentMethod = (typeof PAYMENT_METHODS)[number];
 export type Confidence = 'high' | 'medium' | 'low';
+export type ReceiptKind = 'purchase' | 'refund';
+export type DateOrder = 'ymd' | 'dmy' | 'mdy' | 'unclear';
+export type Rotation = 0 | 90 | 180 | 270;
 
-/** A scan's reading, cleaned (parseExtraction). Currency is CAD unless the receipt says otherwise. */
+/** A scan's reading, cleaned (parseExtraction). Currency is CAD unless the receipt says otherwise. A refund's amounts are negative. */
 export interface Extraction {
+  kind: ReceiptKind;
   date: string | null;
+  dateText: string | null;
+  dateOrder: DateOrder;
   vendorName: string | null;
   vendorAddress: string | null;
   description: string | null;
@@ -88,10 +121,16 @@ export interface Extraction {
   totalCents: number | null;
   gstNumber: string | null;
   recipientName: string | null;
+  documentNumber: string | null;
+  originalReference: string | null;
+  originalDate: string | null;
   paymentMethod: PaymentMethod | null;
   cardType: string | null;
   cardLast4: string | null;
   currency: string;
+  /** Degrees clockwise the image needs to be upright, as the model saw it. */
+  rotation: Rotation;
+  handwriting: string | null;
   confidence: Confidence;
   confidenceNote: string | null;
 }
@@ -106,12 +145,20 @@ export function isoDate(v: unknown): string | null {
   return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v ? v : null;
 }
 
-/** A GST/HST number as 123456789 RT0001 when it has that shape; otherwise as printed (validate flags it). */
+/**
+ * A GST/HST number cleaned up: "123456789 RT0001" for a full registration number, "123456789" for the business
+ * number alone (receipts often print just that, or the older "R123456789"). Anything else is left as printed, and
+ * validate flags it.
+ */
 export function normalizeGstNumber(v: string | null): string | null {
   if (!v) return null;
-  const m = /^(\d{9})\s*-?\s*RT\s*-?\s*(\d{4})$/i.exec(v.replace(/\s+/g, ' ').trim());
-  return m ? `${m[1]} RT${m[2]}` : v;
+  const compact = v.toUpperCase().replace(/[\s.-]+/g, '');
+  const m = /^R?(\d{9})(?:RT(\d{4}))?$/.exec(compact);
+  if (!m) return v;
+  return m[2] ? `${m[1]} RT${m[2]}` : m[1];
 }
+
+const AMOUNTS = ['subtotalCents', 'taxCents', 'otherTaxCents', 'tipCents', 'totalCents'] as const;
 
 /** The model's answer cleaned up, or null when it isn't the expected shape at all. */
 export function parseExtraction(value: unknown): Extraction | null {
@@ -121,22 +168,32 @@ export function parseExtraction(value: unknown): Extraction | null {
   if (!confidence) return null;
   const currency = text(r.currency, 3)?.toUpperCase();
   const last4 = text(r.cardLast4, 4);
+  const amounts = Object.fromEntries(AMOUNTS.map((k) => [k, cents(r[k])])) as Record<(typeof AMOUNTS)[number], number | null>;
+  // A refund's amounts are negative, and negative amounts are a refund, whichever the model got right.
+  const kind: ReceiptKind = r.kind === 'refund' || (amounts.totalCents ?? 0) < 0 ? 'refund' : 'purchase';
+  if (kind === 'refund') for (const k of AMOUNTS) if (amounts[k] != null && amounts[k]! > 0) amounts[k] = -amounts[k]!;
+  const rotation = [0, 90, 180, 270].includes(r.rotation as number) ? (r.rotation as Rotation) : 0;
+  const dateOrder = ['ymd', 'dmy', 'mdy'].includes(r.dateOrder as string) ? (r.dateOrder as DateOrder) : 'unclear';
   return {
+    kind,
     date: isoDate(r.date),
+    dateText: text(r.dateText, 40),
+    dateOrder,
     vendorName: text(r.vendorName, 120),
     vendorAddress: text(r.vendorAddress, 200),
     description: text(r.description, 200),
-    subtotalCents: cents(r.subtotalCents),
-    taxCents: cents(r.taxCents),
-    otherTaxCents: cents(r.otherTaxCents),
-    tipCents: cents(r.tipCents),
-    totalCents: cents(r.totalCents),
+    ...amounts,
     gstNumber: normalizeGstNumber(text(r.gstNumber, 40)),
     recipientName: text(r.recipientName, 120),
+    documentNumber: text(r.documentNumber, 80),
+    originalReference: kind === 'refund' ? text(r.originalReference, 120) : null,
+    originalDate: kind === 'refund' ? isoDate(r.originalDate) : null,
     paymentMethod: (PAYMENT_METHODS as readonly unknown[]).includes(r.paymentMethod) ? (r.paymentMethod as PaymentMethod) : null,
     cardType: text(r.cardType, 30),
     cardLast4: last4 && /^\d{4}$/.test(last4) ? last4 : null,
     currency: currency && /^[A-Z]{3}$/.test(currency) ? currency : 'CAD',
+    rotation,
+    handwriting: text(r.handwriting, 200),
     confidence,
     confidenceNote: text(r.confidenceNote, 300),
   };

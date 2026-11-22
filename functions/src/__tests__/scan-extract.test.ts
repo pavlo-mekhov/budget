@@ -1,4 +1,4 @@
-import { readingOf, readingOfBatchResult, scanRequest } from '../scan/extract';
+import { fromTurned, readingOf, readingOfBatchResult, scanRequest } from '../scan/extract';
 import { costMicros } from '../scan/pricing';
 
 /** Canned responses: no test calls the API. */
@@ -45,6 +45,13 @@ describe('readingOf', () => {
     expect(readingOf(message('{"vendorName":"x"}'), false)).toMatchObject({ ok: false });
   });
 
+  it('makes the rotation the stored file’s when the photo was sent turned', () => {
+    const reading = readingOf(message(JSON.stringify({ ...answer, rotation: 90 })), false);
+    const turned = fromTurned(reading, 270);
+    expect(turned.ok && turned.extraction.rotation).toBe(0);
+    expect(fromTurned(readingOf(message(JSON.stringify({ ...answer, rotation: 0 })), false), 90)).toMatchObject({ extraction: { rotation: 90 } });
+  });
+
   it('prices a batch result at half', () => {
     const reading = readingOfBatchResult({ type: 'succeeded', message: message(JSON.stringify(answer)) } as never);
     expect(reading.call).toMatchObject({ batch: true, costMicros: 270 });
@@ -71,10 +78,19 @@ describe('costMicros', () => {
 
 describe('scanRequest', () => {
   it('sends an image with the prompt, asking for the schema', () => {
-    const params = scanRequest('claude-haiku-5-5', { kind: 'image', mediaType: 'image/jpeg', data: Buffer.from('abc'), width: 1, height: 1 });
+    const part = { mediaType: 'image/jpeg' as const, data: Buffer.from('abc'), width: 1, height: 1 };
+    const params = scanRequest('claude-haiku-5-5', { kind: 'image', parts: [part], width: 1, height: 1 });
     expect(params.output_config?.format?.type).toBe('json_schema');
     const content = params.messages[0].content as { type: string }[];
     expect(content.map((b) => b.type)).toEqual(['image', 'text']);
+  });
+
+  it('sends a long strip’s parts together, saying they’re one receipt', () => {
+    const part = { mediaType: 'image/jpeg' as const, data: Buffer.from('abc'), width: 1, height: 1 };
+    const params = scanRequest('claude-haiku-5-5', { kind: 'image', parts: [part, part, part], width: 1, height: 3 });
+    const content = params.messages[0].content as { type: string; text?: string }[];
+    expect(content.map((b) => b.type)).toEqual(['image', 'image', 'image', 'text', 'text']);
+    expect(content[3].text).toContain('3 images are overlapping parts of one photo');
   });
 
   it('sends a PDF as a document', () => {

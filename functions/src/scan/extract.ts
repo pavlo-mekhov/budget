@@ -2,7 +2,7 @@ import Anthropic from '@anthropic-ai/sdk';
 
 import type { Prepared } from './prepare';
 import { scanCall, type ScanCall, type TokenUsage } from './pricing';
-import { parseExtraction, SCAN_PROMPT, SCAN_SCHEMA, type Extraction } from './schema';
+import { parseExtraction, SCAN_PROMPT, SCAN_SCHEMA, type Extraction, type Rotation } from './schema';
 
 /**
  * Reading a prepared scan with a model, live (one request) or as one request of a Message Batch. Only server code
@@ -14,16 +14,18 @@ const MAX_TOKENS = 8000;
 
 /** The request for one scan. Low effort: reading a receipt needs little reasoning, and thinking tokens are billed as output. */
 export function scanRequest(model: string, prepared: Prepared): Anthropic.MessageCreateParamsNonStreaming {
-  const data = prepared.data.toString('base64');
-  const file: Anthropic.ContentBlockParam =
+  const files: Anthropic.ContentBlockParam[] =
     prepared.kind === 'pdf'
-      ? { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data } }
-      : { type: 'image', source: { type: 'base64', media_type: prepared.mediaType, data } };
+      ? [{ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: prepared.data.toString('base64') } }]
+      : prepared.parts.map((p) => ({ type: 'image', source: { type: 'base64', media_type: p.mediaType, data: p.data.toString('base64') } }));
+  // A long strip comes in parts (prepare.ts): say so, so they're read as one receipt.
+  const parts: Anthropic.ContentBlockParam[] =
+    files.length > 1 ? [{ type: 'text', text: `These ${files.length} images are overlapping parts of one photo of a long receipt, in order along the strip.` }] : [];
   return {
     model,
     max_tokens: MAX_TOKENS,
     output_config: { effort: 'low', format: { type: 'json_schema', schema: SCAN_SCHEMA } },
-    messages: [{ role: 'user', content: [file, { type: 'text', text: SCAN_PROMPT }] }],
+    messages: [{ role: 'user', content: [...files, ...parts, { type: 'text', text: SCAN_PROMPT }] }],
   };
 }
 
@@ -33,6 +35,12 @@ export type Reading =
 
 /** What readingOf reads of a response, live or from a batch. */
 type AnyMessage = { model: string; stop_reason: string | null; usage: TokenUsage; content: Array<{ type: string; text?: string }> };
+
+/** A reading of a file sent turned `turn`°: its rotation made the stored file's (the model said how far from what it saw). */
+export function fromTurned(reading: Reading, turn: Rotation): Reading {
+  if (!reading.ok) return reading;
+  return { ...reading, extraction: { ...reading.extraction, rotation: ((turn + reading.extraction.rotation) % 360) as Rotation } };
+}
 
 /** What a response says, checked: never trusted to be the right shape, even with structured output. */
 export function readingOf(message: AnyMessage, batch: boolean): Reading {

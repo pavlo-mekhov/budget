@@ -3,11 +3,11 @@ import { FieldValue, type DocumentReference, type Firestore } from 'firebase-adm
 import type { getStorage } from 'firebase-admin/storage';
 import { logger } from 'firebase-functions/logger';
 
-import { readingOfBatchResult, readLive, scanRequest, type Reading } from './extract';
-import { MAX_SCAN_BYTES, prepareScan, scanTypeOf, UnreadableFile, type Prepared } from './prepare';
+import { fromTurned, readingOfBatchResult, readLive, scanRequest, type Reading } from './extract';
+import { MAX_SCAN_BYTES, prepareScan, preparedBytes, scanTypeOf, UnreadableFile, type Prepared, type ScanType } from './prepare';
 import { SCAN_MODELS, type ScanCall, type ScanModelChoice, type ScanMode } from './pricing';
-import type { Extraction } from './schema';
-import { needsEscalation, validateExtraction, type Flag, type OtherScan } from './validate';
+import type { Extraction, Rotation } from './schema';
+import { checkReading, needsEscalation, type Flag, type OtherScan } from './validate';
 
 /**
  * Scans in Firestore: users/{uid}/receiptScans/{scanId}, the ID being the SHA-256 of the file as picked, so the same
@@ -41,6 +41,12 @@ export interface StoredScan {
   extracted: Extraction | null;
   batchId?: string | null;
   claimedAt?: number;
+  createdAt?: number;
+  /**
+   * Degrees clockwise the stored file must turn to be upright: from the last reading (the model says how it found
+   * the photo), or the person's turn in Review. Each read sends the file turned so, which reads better.
+   */
+  rotation?: Rotation;
 }
 
 /** A read left 'reading' this long was cut off (the function's limit is 9 minutes); it can be claimed again. */
@@ -64,15 +70,23 @@ function filedMonth(hint: ScanHint | null): { year: number; month: number } | nu
   return hint && hint.month ? { year: hint.year, month: hint.month } : null;
 }
 
-async function prepareStored(bucket: Bucket, scan: Pick<StoredScan, 'path' | 'contentType'>): Promise<Prepared> {
+const turnOf = (scan: Pick<StoredScan, 'rotation'>): Rotation => ([90, 180, 270].includes(scan.rotation as number) ? (scan.rotation as Rotation) : 0);
+
+async function loadStored(bucket: Bucket, scan: Pick<StoredScan, 'path' | 'contentType'>): Promise<{ bytes: Buffer; type: ScanType }> {
   const type = scanTypeOf(scan.contentType);
   if (!type) throw new UnreadableFile('Scans can be JPEG, PNG or WebP images, or PDFs.');
   const file = bucket.file(scan.path);
   const [metadata] = await file.getMetadata();
   if (Number(metadata.size) > MAX_SCAN_BYTES) throw new UnreadableFile('That file is over 10 MB.');
   const [bytes] = await file.download();
-  return prepareScan(bytes, type);
+  return { bytes, type };
 }
+
+async function prepareStored(bucket: Bucket, scan: StoredScan): Promise<Prepared> {
+  const { bytes, type } = await loadStored(bucket, scan);
+  return prepareScan(bytes, type, turnOf(scan));
+}
+
 
 /** The user's other scans with the same date and total, for checkDuplicates. Two equality filters: no index needed. */
 async function othersLike(db: Firestore, uid: string, e: Extraction): Promise<OtherScan[]> {
@@ -108,7 +122,7 @@ async function saveReading(
     const cost = calls.reduce((s, c) => s + c.costMicros, 0);
     const paid = calls.length ? { calls: FieldValue.arrayUnion(...calls), costMicros: FieldValue.increment(cost) } : {};
     if (reading.ok) {
-      tx.update(ref, { status: 'read', extracted: reading.extraction, flags, model: reading.call.model, error: null, readAt: Date.now(), batchId: null, ...paid });
+      tx.update(ref, { status: 'read', extracted: reading.extraction, flags, model: reading.call.model, rotation: reading.extraction.rotation, error: null, readAt: Date.now(), batchId: null, ...paid });
     } else {
       const earlier = snap.get('extracted') as Extraction | null | undefined;
       tx.update(ref, earlier ? { status: 'read', error: reading.error, batchId: null, readAt: Date.now(), ...paid } : { status: 'failed', error: reading.error, batchId: null, ...paid });
@@ -117,9 +131,16 @@ async function saveReading(
   });
 }
 
-async function flagsFor(db: Firestore, uid: string, scanId: string, hint: ScanHint | null, reading: Reading): Promise<Flag[]> {
-  if (!reading.ok) return [];
-  return validateExtraction(reading.extraction, { month: filedMonth(hint), others: await othersLike(db, uid, reading.extraction), selfId: scanId });
+/** A reading with its date settled, and its flags (checkReading). */
+async function checked(db: Firestore, uid: string, scanId: string, scan: StoredScan, reading: Reading): Promise<{ reading: Reading; flags: Flag[] }> {
+  if (!reading.ok) return { reading, flags: [] };
+  const { extraction, flags } = checkReading(reading.extraction, {
+    month: filedMonth(scan.hint),
+    others: await othersLike(db, uid, reading.extraction),
+    selfId: scanId,
+    scannedAt: scan.createdAt ?? Date.now(),
+  });
+  return { reading: { ...reading, extraction }, flags };
 }
 
 /**
@@ -138,27 +159,30 @@ export async function readScanNow(
   const ref = scanRef(db, uid, scanId);
   const scan = (await ref.get()).data() as StoredScan | undefined;
   if (!scan) return { status: 'failed', flags: [], costMicros: 0 };
+  let file: { bytes: Buffer; type: ScanType };
   let prepared: Prepared;
+  const turn = turnOf(scan);
   try {
-    prepared = await prepareStored(bucket, scan);
+    file = await loadStored(bucket, scan);
+    prepared = await prepareScan(file.bytes, file.type, turn);
   } catch (e) {
     const error = e instanceof UnreadableFile ? e.message : 'The file couldn’t be opened.';
     await saveReading(ref, { ok: false, error, call: null, retryable: false }, [], [], { status: 'reading' });
     return { status: 'failed', flags: [], costMicros: 0 };
   }
   const calls: ScanCall[] = [];
-  let reading = await readLive(client, SCAN_MODELS[choice === 'sonnet' ? 'sonnet' : 'haiku'], prepared, signal);
-  if (reading.call) calls.push(reading.call);
-  logCall(uid, scanId, reading.call);
-  let flags = await flagsFor(db, uid, scanId, scan.hint, reading);
+  const first = fromTurned(await readLive(client, SCAN_MODELS[choice === 'sonnet' ? 'sonnet' : 'haiku'], prepared, signal), turn);
+  if (first.call) calls.push(first.call);
+  logCall(uid, scanId, first.call);
+  let { reading, flags } = await checked(db, uid, scanId, scan, first);
   if (choice === 'auto' && (!reading.ok ? reading.retryable : needsEscalation(flags))) {
-    const second = await readLive(client, SCAN_MODELS.sonnet, prepared, signal);
+    // Sonnet gets the photo the right way up, when Haiku found it wasn't.
+    const upright = reading.ok ? reading.extraction.rotation : turn;
+    const again = upright === turn ? prepared : await prepareScan(file.bytes, file.type, upright);
+    const second = fromTurned(await readLive(client, SCAN_MODELS.sonnet, again, signal), upright);
     if (second.call) calls.push(second.call);
     logCall(uid, scanId, second.call);
-    if (second.ok || !reading.ok) {
-      reading = second;
-      flags = await flagsFor(db, uid, scanId, scan.hint, reading);
-    }
+    if (second.ok || !reading.ok) ({ reading, flags } = await checked(db, uid, scanId, scan, second));
   }
   await saveReading(ref, reading, flags, calls, { status: 'reading' });
   return { status: reading.ok ? 'read' : 'failed', flags, costMicros: calls.reduce((s, c) => s + c.costMicros, 0) };
@@ -219,7 +243,7 @@ export async function submitBatch(
       await saveReading(ref, { ok: false, error, call: null, retryable: false }, [], [], { status: 'queued' });
       continue;
     }
-    const bytes = Math.ceil((prepared.data.length * 4) / 3) + 4096;
+    const bytes = Math.ceil((preparedBytes(prepared) * 4) / 3) + 4096;
     if (size + bytes > MAX_BATCH_BODY || requests.length >= MAX_BATCH_REQUESTS) await flush();
     requests.push({ custom_id: scanId, params: scanRequest(model, prepared) });
     size += bytes;
@@ -260,9 +284,8 @@ export async function collectBatch(bucket: Bucket, client: Anthropic, docRef: Do
     const ref = scanRef(db, uid, scanId);
     const scan = (await ref.get()).data() as StoredScan | undefined;
     if (!scan || scan.status !== 'queued' || scan.batchId !== batchId) continue;
-    const reading = readingOfBatchResult(item.result);
+    const { reading, flags } = await checked(db, uid, scanId, scan, fromTurned(readingOfBatchResult(item.result), turnOf(scan)));
     logCall(uid, scanId, reading.call);
-    const flags = await flagsFor(db, uid, scanId, scan.hint, reading);
     const escalating = choice === 'auto' && claimed.model === SCAN_MODELS.haiku && (!reading.ok ? reading.retryable : needsEscalation(flags));
     if (escalating) {
       // Keep Haiku's reading and its cost on the scan, still queued, for the Sonnet batch to replace.
@@ -270,7 +293,8 @@ export async function collectBatch(bucket: Bucket, client: Anthropic, docRef: Do
         const current = await tx.get(ref);
         if (current.get('status') !== 'queued' || current.get('batchId') !== batchId) return;
         const paid = reading.call ? { calls: FieldValue.arrayUnion(reading.call), costMicros: FieldValue.increment(reading.call.costMicros) } : {};
-        tx.update(ref, { ...(reading.ok ? { extracted: reading.extraction, flags, model: reading.call.model } : {}), batchId: null, claimedAt: Date.now(), ...paid });
+        // With the rotation Haiku found, so the Sonnet batch sends the photo the right way up.
+        tx.update(ref, { ...(reading.ok ? { extracted: reading.extraction, flags, model: reading.call.model, rotation: reading.extraction.rotation } : {}), batchId: null, claimedAt: Date.now(), ...paid });
       });
       escalate.push(scanId);
     } else {

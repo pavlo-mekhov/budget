@@ -5,7 +5,7 @@ import { PDFDocument } from 'pdf-lib';
 import sharp from 'sharp';
 import { TextDecoder as NodeTextDecoder } from 'util';
 
-import { MAX_EDGE, prepareScan, scanTypeOf, scanTypeOfName, UnreadableFile } from '../scan/prepare';
+import { MAX_EDGE, MAX_PARTS, prepareScan, scanScale, scanTypeOf, scanTypeOfName, storedImage, STRIP_WIDTH, stripParts, UnreadableFile } from '../scan/prepare';
 
 const photo = (width: number, height: number, orientation?: number) =>
   sharp({ create: { width, height, channels: 3, background: { r: 240, g: 240, b: 230 } } })
@@ -39,8 +39,8 @@ describe('prepareScan', () => {
   it('sends a small upright photo as it is', async () => {
     const bytes = await photo(800, 1200);
     const prepared = await prepareScan(bytes, 'image/jpeg');
-    expect(prepared).toMatchObject({ kind: 'image', mediaType: 'image/jpeg', width: 800, height: 1200 });
-    expect(prepared.kind === 'image' && prepared.data).toBe(bytes);
+    expect(prepared).toMatchObject({ kind: 'image', width: 800, height: 1200 });
+    expect(prepared.kind === 'image' && prepared.parts).toEqual([{ mediaType: 'image/jpeg', data: bytes, width: 800, height: 1200 }]);
   });
 
   it('shrinks a big photo to MAX_EDGE on its long side', async () => {
@@ -65,8 +65,8 @@ describe('prepareScan', () => {
 
   it('makes a HEIC photo a JPEG', async () => {
     const prepared = await prepareScan(heic('upright.heic'), 'image/heic');
-    expect(prepared).toMatchObject({ kind: 'image', mediaType: 'image/jpeg', width: 120, height: 80 });
-    const data = prepared.data as Buffer;
+    expect(prepared).toMatchObject({ kind: 'image', width: 120, height: 80 });
+    const data = prepared.kind === 'image' ? prepared.parts[0].data : Buffer.alloc(0);
     expect((await sharp(data).metadata()).format).toBe('jpeg');
     expect(near(await pixel(data, 10, 40), [220, 30, 30])).toBe(true);
     expect(near(await pixel(data, 110, 40), [30, 30, 220])).toBe(true);
@@ -85,13 +85,70 @@ describe('prepareScan', () => {
     const bytes = await pdf(1);
     const prepared = await prepareScan(bytes, 'application/pdf');
     expect(prepared).toMatchObject({ kind: 'pdf', pages: 1 });
-    expect(prepared.data).toBe(bytes);
+    expect(prepared.kind === 'pdf' && prepared.data).toBe(bytes);
   });
 
   it('cuts a longer PDF to its first page', async () => {
     const prepared = await prepareScan(await pdf(3), 'application/pdf');
     expect(prepared).toMatchObject({ kind: 'pdf', pages: 3 });
-    expect((await PDFDocument.load(prepared.data)).getPageCount()).toBe(1);
+    expect(prepared.kind === 'pdf' && (await PDFDocument.load(prepared.data)).getPageCount()).toBe(1);
+  });
+
+  it('turns a photo the way an earlier reading found it needed', async () => {
+    // A 1200×800 photo of a receipt lying on its side: turned 90° it's 800 wide, 1200 tall.
+    const prepared = await prepareScan(await photo(1200, 800), 'image/jpeg', 90);
+    expect(prepared).toMatchObject({ kind: 'image', width: 800, height: 1200 });
+  });
+});
+
+describe('long strips', () => {
+  it('sends a long thermal receipt as overlapping parts at full width, not shrunk to a sliver', async () => {
+    // A gas station's receipt photographed sideways: 3139×512. Shrunk to 1600 long, its text would be half as tall.
+    const prepared = await prepareScan(await photo(3139, 512), 'image/jpeg');
+    if (prepared.kind !== 'image') throw new Error('not an image');
+    expect(prepared).toMatchObject({ width: 3139, height: 512 });
+    expect(prepared.parts.length).toBe(3);
+    for (const part of prepared.parts) {
+      expect(part.height).toBe(512);
+      expect(part.width).toBeLessThanOrEqual(MAX_EDGE);
+      expect((await sharp(part.data).metadata()).width).toBe(part.width);
+    }
+  });
+
+  it('cuts along its length whichever way it lies', async () => {
+    const prepared = await prepareScan(await photo(512, 3139), 'image/jpeg');
+    expect(prepared.kind === 'image' && prepared.parts.map((p) => [p.width, p.height])).toEqual([
+      [512, 1132],
+      [512, 1132],
+      [512, 1132],
+    ]);
+  });
+
+  it('covers the whole strip, each part overlapping the next', () => {
+    for (const long of [1601, 2603, 3139, 6000]) {
+      const parts = stripParts(long);
+      expect(parts[0][0]).toBe(0);
+      expect(parts[parts.length - 1][0] + parts[parts.length - 1][1]).toBe(long);
+      for (const [, size] of parts) expect(size).toBeLessThanOrEqual(MAX_EDGE);
+      for (let i = 1; i < parts.length; i++) expect(parts[i][0]).toBeLessThan(parts[i - 1][0] + parts[i - 1][1]);
+    }
+    expect(stripParts(1200)).toEqual([[0, 1200]]);
+  });
+
+  it('sizes a photo to MAX_EDGE, a strip to STRIP_WIDTH across and MAX_PARTS parts along', () => {
+    expect(scanScale(4000, 3000)).toBeCloseTo(MAX_EDGE / 4000);
+    expect(scanScale(800, 600)).toBe(1);
+    expect(scanScale(3139, 512)).toBe(1);
+    expect(scanScale(1800, 6000)).toBeCloseTo(STRIP_WIDTH / 1800);
+    // Very long: shrunk until it fits in MAX_PARTS parts.
+    expect(stripParts(Math.round(20000 * scanScale(800, 20000))).length).toBeLessThanOrEqual(MAX_PARTS);
+  });
+
+  it('stores a strip whole, upright, at its legible size', async () => {
+    const image = await storedImage(await photo(6000, 1800), 'image/jpeg');
+    expect(image).toMatchObject({ mediaType: 'image/jpeg', width: 3000, height: STRIP_WIDTH });
+    const small = await photo(1000, 700);
+    expect((await storedImage(small, 'image/jpeg')).data).toBe(small);
   });
 });
 
