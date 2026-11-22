@@ -16,6 +16,7 @@ import {
   salesOf,
   scanCosts,
   scanScale,
+  scanStanding,
   signed,
   type ReceiptScan,
   type ScannedReceipt,
@@ -263,6 +264,22 @@ describe('pairScans', () => {
     const result = pairScans([entry('kept', { scanId: null, receipt: reading() })], [fuel]);
     expect(result.pairs.size + result.unsure.size).toBe(0);
     expect(result.unmatched).toEqual([fuel.id]);
+  });
+});
+
+describe('scanStanding', () => {
+  it('is confirmed only while a logged receipt names it, whatever the scan says', () => {
+    const none = new Set<string>();
+    for (const [over, waiting] of [
+      [{}, 'read'],
+      [{ status: 'failed', extracted: null }, 'failed'],
+      [{ status: 'uploaded', extracted: null }, 'unread'],
+    ] as const) {
+      const s = scan({ ...over, review: 'confirmed', entryId: 'deleted' });
+      expect(scanStanding(s, new Set([s.id]))).toBe('confirmed');
+      expect(scanStanding(s, none)).toBe(waiting);
+    }
+    expect(scanStanding(scan({ status: 'reading', extracted: null, claimedAt: 1000 }), none, 2000)).toBe('reading');
   });
 });
 

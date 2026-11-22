@@ -3,7 +3,7 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import type { ReceiptLogCategory, ReceiptLogEntry } from '@/lib/receipt-log';
 import { pairScans, type ReceiptScan, type ScanReading } from '@/lib/receipt-scan';
 
-import { LedgerPanel, ReviewPanel } from '../receipt-scan';
+import { LedgerPanel, ReviewPanel, reviewQueue } from '../receipt-scan';
 
 const mockFinance = { store: { scanUrl: () => Promise.resolve(null), scanReceipts: jest.fn(), confirmScan: jest.fn(() => Promise.resolve('gas-1')) }, businesses: [] };
 jest.mock('@/data/finance', () => ({ useFinance: () => mockFinance }));
@@ -129,6 +129,38 @@ describe('a scan that couldn’t be read', () => {
     await act(async () => r.root.findAll((n) => n.props.label === 'This is' && typeof n.props.onChange === 'function')[0].props.onChange('gas-1'));
     await act(async () => r.root.findAll((n) => n.props.label === 'Confirm' && typeof n.props.onPress === 'function')[0].props.onPress());
     expect(mockFinance.store.confirmScan).toHaveBeenCalledWith('a'.repeat(64), 'gas-1', expect.objectContaining({ year: 2026, month: 3, categoryId: 'gas', cents: 4500 }));
+  });
+});
+
+describe('the review queue', () => {
+  const queue = (logged: ReceiptLogEntry[], s: ReceiptScan) => reviewQueue([s], pairScans(logged, [s])).map((q) => q.kind);
+  const naming = (s: ReceiptScan): ReceiptLogEntry[] => [{ ...entries[0], scanId: s.id }];
+
+  it('puts a scan confirmed by hand back when its receipt is deleted from the log', () => {
+    // Typed by hand and confirmed onto gas-1, then gas-1 deleted: the scan still says confirmed.
+    const failed = scan({ status: 'failed', extracted: null, model: null, review: 'confirmed', entryId: 'gas-1' });
+    expect(queue(naming(failed), failed)).toEqual([]);
+    expect(queue([], failed)).toEqual(['failed']);
+    const unread = scan({ status: 'uploaded', extracted: null, model: null, review: 'confirmed', entryId: 'gas-1' });
+    expect(queue(naming(unread), unread)).toEqual([]);
+    expect(queue([], unread)).toEqual(['unread']);
+  });
+
+  it('takes a scan off as soon as the log names it, before its own review comes back', () => {
+    const failed = scan({ status: 'failed', extracted: null, model: null });
+    expect(queue(entries, failed)).toEqual(['failed']);
+    expect(queue(naming(failed), failed)).toEqual([]);
+  });
+
+  it('puts a read scan back the same way', () => {
+    const read = scan({ review: 'confirmed', entryId: 'gas-1' });
+    expect(queue(naming(read), read)).toEqual([]);
+    expect(queue(entries, read)).toEqual(['paired']);
+    expect(queue([], read)).toEqual(['unmatched']);
+  });
+
+  it('leaves out a scan still being read', () => {
+    expect(queue([], scan({ status: 'reading', extracted: null, claimedAt: Date.now() }))).toEqual([]);
   });
 });
 

@@ -51,6 +51,7 @@ import {
   salesOf,
   scanCosts,
   scanScale,
+  scanStanding,
   SCAN_TYPES,
   sha256Hex,
   type Pairing,
@@ -496,7 +497,8 @@ interface QueueItem {
 
 /**
  * The queue in the order to work through it: paired first (quickest), then those to pick, then those not logged, then
- * failures, then those nothing is reading (isStuck), so each can be read now or deleted.
+ * failures, then those nothing is reading (isStuck), so each can be read now or deleted. Each as scanStanding says:
+ * one no logged receipt names is here, whatever its `review`.
  */
 export function reviewQueue(scans: ReceiptScan[], pairing: Pairing, now = Date.now()): QueueItem[] {
   const byId = new Map(scans.map((s) => [s.id, s]));
@@ -504,8 +506,8 @@ export function reviewQueue(scans: ReceiptScan[], pairing: Pairing, now = Date.n
   for (const id of pairing.pairs.keys()) items.push({ scan: byId.get(id)!, kind: 'paired' });
   for (const id of pairing.unsure.keys()) items.push({ scan: byId.get(id)!, kind: 'unsure' });
   for (const id of pairing.unmatched) items.push({ scan: byId.get(id)!, kind: 'unmatched' });
-  for (const s of scans) if (s.status === 'failed' && s.review === 'needs_review') items.push({ scan: s, kind: 'failed' });
-  for (const s of scans) if (s.review === 'needs_review' && isStuck(s, now)) items.push({ scan: s, kind: 'unread' });
+  for (const s of scans) if (scanStanding(s, pairing.confirmed, now) === 'failed') items.push({ scan: s, kind: 'failed' });
+  for (const s of scans) if (scanStanding(s, pairing.confirmed, now) === 'unread') items.push({ scan: s, kind: 'unread' });
   return items.filter((i) => i.scan);
 }
 
@@ -544,7 +546,7 @@ export function ReviewPanel({
   const waiting = scans.filter((s) => (s.status === 'queued' || s.status === 'reading') && !isStuck(s, now));
   const current = scans.find((s) => s.id === selected) ?? queue[0]?.scan ?? null;
   const index = current ? queue.findIndex((q) => q.scan.id === current.id) : -1;
-  const kind: QueueKind = index >= 0 ? queue[index].kind : current?.review === 'confirmed' ? 'confirmed' : 'unmatched';
+  const kind: QueueKind = index >= 0 ? queue[index].kind : current && pairing.confirmed.has(current.id) ? 'confirmed' : 'unmatched';
   const sales = useMemo(() => salesOf(entries, scans, pairing), [entries, scans, pairing]);
   // A refund's sale, when one fits clearly.
   const saleOf = (scan: ReceiptScan) => {
@@ -612,7 +614,7 @@ export function ReviewPanel({
           // The form starts from the reading: a new one (Read it now, Read again) starts it over, paired afresh, while
           // the same reading arriving again (the scan turned, say) keeps what's typed. A confirmed scan's form shows
           // what was confirmed, which reading it again never changes.
-          key={current.id + (current.review === 'confirmed' ? ':c' : `:${JSON.stringify(current.extracted)}`)}
+          key={current.id + (kind === 'confirmed' ? ':c' : `:${JSON.stringify(current.extracted)}`)}
           scan={current}
           kind={kind}
           entries={entries}

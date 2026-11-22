@@ -31,7 +31,7 @@ export default function ReceiptsScreen() {
   const allScans = scans ?? NO_SCANS;
   // Not until the log is in: a confirmed scan whose receipt isn't in the log is back in review.
   const pairing = useMemo(() => pairScans(entries ?? [], entries ? allScans : NO_SCANS), [entries, allScans]);
-  const toReview = useMemo(() => reviewQueue(allScans, pairing).length, [allScans, pairing]);
+  const toReview = useMemo(() => reviewQueue(entries ? allScans : NO_SCANS, pairing).length, [entries, allScans, pairing]);
 
   const step = (by: number) =>
     setPeriod(({ year, month }) => {

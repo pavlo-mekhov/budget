@@ -32,7 +32,7 @@ const entries: ReceiptLogEntry[] = [
   { id: 'lunch', year: 2026, month: 4, categoryId: 'food', cents: 2100, createdAt: 3 },
   { id: 'usd', year: 2026, month: 4, categoryId: 'materials', cents: 5000, scanId: 'b'.repeat(64), receipt: receipt({ currency: 'USD', totalCents: 5000, taxCents: 0, subtotalCents: 5000 }), createdAt: 4 },
 ];
-const pairing: Pairing = { pairs: new Map([['c'.repeat(64), { entryId: 'gas', score: 130, flags: [] }]]), unsure: new Map(), unmatched: [], missing: ['lunch'] };
+const pairing: Pairing = { pairs: new Map([['c'.repeat(64), { entryId: 'gas', score: 130, flags: [] }]]), unsure: new Map(), unmatched: [], missing: ['lunch'], confirmed: new Set() };
 const labels: LedgerLabels = { category: (id) => id[0].toUpperCase() + id.slice(1), business: () => 'Renovations', fileName: () => 'IMG_0001.jpg' };
 
 describe('ledgerRows', () => {
@@ -133,7 +133,7 @@ describe('refunds', () => {
     receipt: receipt({ kind: 'refund', date: '2026-11-03', vendorName: 'RONA Inc.', subtotalCents: -1326, taxCents: -172, totalCents: -1498, originalReference: 'Orig Str 82641 Trx 28', originalDate: '2026-10-26' }),
     createdAt: 2,
   };
-  const none: Pairing = { pairs: new Map(), unsure: new Map(), unmatched: [], missing: [] };
+  const none: Pairing = { pairs: new Map(), unsure: new Map(), unmatched: [], missing: [], confirmed: new Set() };
   const rows = ledgerRows([sale, refund], none);
 
   it('links a refund to its sale and nets the totals', () => {

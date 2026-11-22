@@ -164,6 +164,29 @@ export function isStuck(scan: Pick<ReceiptScan, 'status' | 'claimedAt' | 'batchI
   return false;
 }
 
+/** The scans a logged receipt names: the confirmed ones (scanStanding). */
+export function namedScans(entries: Pick<ReceiptLogEntry, 'scanId'>[]): Set<string> {
+  return new Set(entries.flatMap((e) => (e.scanId ? [e.scanId] : [])));
+}
+
+/**
+ * Where a scan stands. Confirmed when a logged receipt names it (`named`, namedScans): the log says, not the scan's
+ * `review`, which a confirm writes after the log and nothing resets when the receipt is deleted. So a scan whose
+ * receipt was deleted, or no longer names it, is back in Review however it was confirmed, read or typed by hand.
+ * Otherwise 'read' waits to be paired (pairScans), 'failed' and 'unread' (isStuck) wait in Review in sections of
+ * their own, and 'reading' isn't in Review until its read ends.
+ */
+export function scanStanding(
+  scan: Pick<ReceiptScan, 'id' | 'status' | 'extracted' | 'claimedAt' | 'batchId'>,
+  named: ReadonlySet<string>,
+  now = Date.now()
+): 'confirmed' | 'read' | 'failed' | 'unread' | 'reading' {
+  if (named.has(scan.id)) return 'confirmed';
+  if (scan.status === 'read') return scan.extracted ? 'read' : 'failed';
+  if (scan.status === 'failed') return 'failed';
+  return isStuck(scan, now) ? 'unread' : 'reading';
+}
+
 export const MODEL_LABELS: Record<string, string> = {
   'claude-haiku-5-5': 'Haiku 5.5',
   'claude-sonnet-5-5': 'Sonnet 5.5',
@@ -289,6 +312,8 @@ export interface Pairing {
   unmatched: string[];
   /** Logged receipts with no scan confirmed or paired. */
   missing: string[];
+  /** Scans a logged receipt names: the confirmed ones (scanStanding). */
+  confirmed: Set<string>;
 }
 
 const ym = (year: number, month: number) => year * 12 + (month - 1);
@@ -395,13 +420,13 @@ const UNSURE_MARGIN = 5;
  * was read is paired then. A scan confirmed onto a receipt since deleted from the log is unconfirmed again here, so
  * it's back in review; an Undo of the delete puts the receipt back, and the scan with it. So is one whose receipt no
  * longer names it (put back from an older copy, or the scan taken off it). The log says what's confirmed, not the
- * scan's `review`: a confirm shows in the log at once, while the scan's own write lands later, and a scan a receipt
- * names counted as waiting until then would pair again with another. `entries` is the whole log.
+ * scan's `review` (scanStanding): a confirm shows in the log at once, while the scan's own write lands later, and a
+ * scan a receipt names counted as waiting until then would pair again with another. `entries` is the whole log.
  */
 export function pairScans(entries: ReceiptLogEntry[], scans: ReceiptScan[]): Pairing {
   const open = entries.filter((e) => !hasConfirmedReceipt(e));
-  const named = new Set(entries.flatMap((e) => (e.scanId ? [e.scanId] : [])));
-  const waiting = scans.filter((s) => s.status === 'read' && !named.has(s.id) && s.extracted);
+  const named = namedScans(entries);
+  const waiting = scans.filter((s) => scanStanding(s, named) === 'read');
   const options = new Map<string, PairOption[]>();
   for (const s of waiting) {
     const list = open.flatMap((e) => pairOption(e, s) ?? []).sort((a, b) => b.score - a.score || (a.entryId < b.entryId ? -1 : 1));
@@ -430,7 +455,7 @@ export function pairScans(entries: ReceiptLogEntry[], scans: ReceiptScan[]): Pai
   }
   const unmatched = waiting.filter((s) => !pairs.has(s.id) && !unsure.has(s.id)).map((s) => s.id);
   const missing = open.filter((e) => !taken.has(e.id)).map((e) => e.id);
-  return { pairs, unsure, unmatched, missing };
+  return { pairs, unsure, unmatched, missing, confirmed: named };
 }
 
 const AMOUNTS = ['subtotalCents', 'taxCents', 'otherTaxCents', 'tipCents', 'totalCents'] as const;
