@@ -8,6 +8,7 @@ import {
   pairOption,
   pairScans,
   parseScan,
+  receiptMoney,
   refundLink,
   refundOptions,
   reviewOptions,
@@ -246,6 +247,16 @@ describe('confirmation', () => {
     expect(confirmation(s, fieldsOf(reading({ vendorName: 'v'.repeat(121) })), null, { categoryId: 'gas' })).toMatch(/vendor/);
     // A purchase drops what it says about an original sale, so that can't stop it.
     expect(confirmation(s, fieldsOf(reading({ originalReference: 'r'.repeat(121) })), null, { categoryId: 'gas' })).toMatchObject({ entry: { receipt: { originalReference: null } } });
+  });
+});
+
+describe('receiptMoney', () => {
+  it('shows an amount in the receipt’s own currency, never one from away as CAD', () => {
+    expect(receiptMoney(4520, 'CAD')).toBe('$45.20');
+    expect(receiptMoney(4520, null)).toBe('$45.20');
+    expect(receiptMoney(4520, 'USD')).toBe('US$45.20');
+    expect(receiptMoney(123456, 'eur')).toBe('1,234.56 EUR');
+    expect(receiptMoney(-4520, 'GBP')).toBe('-45.20 GBP');
   });
 });
 

@@ -1,3 +1,4 @@
+import { formatMoney } from './money';
 import { hasConfirmedReceipt, type ReceiptLogEntry } from './receipt-log';
 
 /**
@@ -510,6 +511,16 @@ export function fieldsOf(reading: ScanReading | null): ScannedReceipt {
     originalReference: r.originalReference ?? null,
     originalDate: r.originalDate ?? null,
   };
+}
+
+/**
+ * One of a receipt's own amounts, in its currency: CAD as the app shows money, USD as US$, any other with its code
+ * after ("45.00 EUR"). Its amounts stay in its currency while the log counts CAD, so one from away mustn't read as CAD.
+ */
+export function receiptMoney(cents: number, currency: string | null | undefined): string {
+  const code = (currency ?? 'CAD').toUpperCase();
+  if (code === 'CAD' || code === 'USD') return formatMoney(cents, { currency: code });
+  return `${(cents / 100).toLocaleString('en-CA', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${code}`;
 }
 
 // ——— Refunds and their sales ———

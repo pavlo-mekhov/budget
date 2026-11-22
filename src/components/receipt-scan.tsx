@@ -43,6 +43,7 @@ import {
   MODEL_LABELS,
   monthName,
   PAYMENT_LABELS,
+  receiptMoney,
   RECEIPT_TEXT_LIMITS as LIMITS,
   refundLink,
   refundOptions,
@@ -440,7 +441,7 @@ function liveFlags(r: ScannedReceipt): ScanFlag[] {
   const flags: ScanFlag[] = [];
   if (r.subtotalCents != null && r.totalCents != null) {
     const parts = r.subtotalCents + (r.taxCents ?? 0) + (r.otherTaxCents ?? 0) + (r.tipCents ?? 0);
-    if (Math.abs(parts - r.totalCents) > 2) flags.push({ code: 'live_math', message: `The parts add up to ${formatMoney(parts)}, not the total of ${formatMoney(r.totalCents)}.` });
+    if (Math.abs(parts - r.totalCents) > 2) flags.push({ code: 'live_math', message: `The parts add up to ${receiptMoney(parts, r.currency)}, not the total of ${receiptMoney(r.totalCents, r.currency)}.` });
   }
   if (r.kind !== 'refund' && (r.currency ?? 'CAD') === 'CAD' && (r.taxCents ?? 0) > 0 && (r.totalCents ?? 0) >= 10000 && !r.gstNumber) {
     flags.push({ code: 'no_gst_number', message: 'CRA needs the vendor’s GST/HST number to allow the HST on $100 or more.' });
@@ -608,7 +609,10 @@ export function ReviewPanel({
 
       {current ? (
         <ScanReview
-          key={current.id + (current.review === 'confirmed' ? ':c' : '')}
+          // The form starts from the reading: a new one (Read it now, Read again) starts it over, paired afresh, while
+          // the same reading arriving again (the scan turned, say) keeps what's typed. A confirmed scan's form shows
+          // what was confirmed, which reading it again never changes.
+          key={current.id + (current.review === 'confirmed' ? ':c' : `:${JSON.stringify(current.extracted)}`)}
           scan={current}
           kind={kind}
           entries={entries}
@@ -636,7 +640,7 @@ function QueueChip({ item, n, on, onPress }: { item: QueueItem; n: number; on: b
       onPress={onPress}
       accessibilityRole="tab"
       accessibilityState={{ selected: on }}
-      accessibilityLabel={`Receipt ${n}: ${e?.vendorName ?? item.scan.fileName}, ${e?.totalCents != null ? formatMoney(e.totalCents) : 'no total'}, ${KIND_LABELS[item.kind]}`}
+      accessibilityLabel={`Receipt ${n}: ${e?.vendorName ?? item.scan.fileName}, ${e?.totalCents != null ? receiptMoney(e.totalCents, e.currency) : 'no total'}, ${KIND_LABELS[item.kind]}`}
       style={({ hovered }: { hovered?: boolean }) => [
         styles.queueChip,
         { borderColor: on ? theme.text : theme.border, backgroundColor: on ? theme.backgroundSelected : hovered ? theme.backgroundElement : theme.surfaceRaised },
@@ -646,7 +650,7 @@ function QueueChip({ item, n, on, onPress }: { item: QueueItem; n: number; on: b
         {e?.vendorName ?? item.scan.fileName}
       </ThemedText>
       <ThemedText type="small" tabular themeColor="textSecondary">
-        {e?.totalCents != null ? formatMoney(e.totalCents) : '—'}
+        {e?.totalCents != null ? receiptMoney(e.totalCents, e.currency) : '—'}
       </ThemedText>
     </Pressable>
   );
@@ -727,8 +731,8 @@ function ScanReview({
     const known = sales.find((x) => x.entry.id === id);
     const e = known?.entry ?? entries.find((x) => x.id === id);
     if (!e) return 'A sale no longer in the log';
-    const { vendorName, date, totalCents, documentNumber } = known?.receipt ?? e.receipt ?? ({} as Partial<ScannedReceipt>);
-    return [date ?? entryPeriod(e), vendorName ?? labelOf(e.categoryId), formatMoney(totalCents ?? e.cents), documentNumber ? `no. ${documentNumber}` : null].filter(Boolean).join(' · ');
+    const { vendorName, date, totalCents, currency, documentNumber } = known?.receipt ?? e.receipt ?? ({} as Partial<ScannedReceipt>);
+    return [date ?? entryPeriod(e), vendorName ?? labelOf(e.categoryId), totalCents != null ? receiptMoney(totalCents, currency) : formatMoney(e.cents), documentNumber ? `no. ${documentNumber}` : null].filter(Boolean).join(' · ');
   };
   const saleOptions = refund ? refundOptions(signedReceipt(receipt), sales).filter((o) => o.entryId !== chosen?.id) : [];
   const saleId = pickedSale ?? refundLink(saleOptions)?.entryId ?? '';
@@ -1090,7 +1094,10 @@ export function LedgerPanel({
         ) : (
           rows.map((r, i) => {
             const rc = r.receipt;
-            const badge = <Badge label={STATUS_LABELS[r.status]} status={r.status === 'confirmed' ? 'good' : r.status === 'needs_review' ? 'warning' : 'info'} />;
+            // The receipt's amounts are in its currency; with no total on it, what's logged, in CAD.
+            const own = (c: number) => receiptMoney(c, rc?.currency);
+            const total = rc?.totalCents != null ? own(rc.totalCents) : formatMoney(r.entry.cents);
+            const badge =<Badge label={STATUS_LABELS[r.status]} status={r.status === 'confirmed' ? 'good' : r.status === 'needs_review' ? 'warning' : 'info'} />;
             return (
               <View key={r.entry.id}>
                 {i > 0 ? <Divider /> : null}
@@ -1098,7 +1105,7 @@ export function LedgerPanel({
                   disabled={!r.scanId}
                   onPress={() => r.scanId && onOpenScan(r.scanId)}
                   accessibilityRole={r.scanId ? 'button' : undefined}
-                  accessibilityLabel={`${rc?.vendorName ?? labels.category(r.entry.categoryId)}, ${formatMoney(rc?.totalCents ?? r.entry.cents)}, ${STATUS_LABELS[r.status]}`}
+                  accessibilityLabel={`${rc?.vendorName ?? labels.category(r.entry.categoryId)}, ${total}, ${STATUS_LABELS[r.status]}`}
                   style={({ hovered }: { hovered?: boolean }) => [styles.ledgerRow, hovered && r.scanId ? { backgroundColor: theme.backgroundElement } : null]}>
                   {isWide ? (
                     <ThemedText type="small" tabular themeColor="textSecondary" style={{ width: 84 }}>
@@ -1129,23 +1136,23 @@ export function LedgerPanel({
                   {isWide ? (
                     <>
                       <ThemedText type="small" tabular themeColor="textSecondary" style={styles.moneyCell}>
-                        {rc && subtotalOf(rc) != null ? formatMoney(subtotalOf(rc)!) : ''}
+                        {rc && subtotalOf(rc) != null ? own(subtotalOf(rc)!) : ''}
                       </ThemedText>
                       <ThemedText type="small" tabular themeColor="textSecondary" style={styles.moneyCell}>
-                        {rc?.taxCents != null ? formatMoney(rc.taxCents) : ''}
+                        {rc?.taxCents != null ? own(rc.taxCents) : ''}
                       </ThemedText>
                       <ThemedText tabular style={styles.moneyCell}>
-                        {formatMoney(rc?.totalCents ?? r.entry.cents)}
+                        {total}
                       </ThemedText>
                       {badge}
                     </>
                   ) : (
                     // Narrower, the columns don't fit beside the vendor: the amounts and status stack at the right.
                     <View style={styles.stackedAmounts}>
-                      <ThemedText tabular>{formatMoney(rc?.totalCents ?? r.entry.cents)}</ThemedText>
+                      <ThemedText tabular>{total}</ThemedText>
                       {rc?.taxCents != null ? (
                         <ThemedText type="caption" tabular themeColor="textMuted">
-                          GST/HST {formatMoney(rc.taxCents)}
+                          GST/HST {own(rc.taxCents)}
                         </ThemedText>
                       ) : null}
                       {badge}
