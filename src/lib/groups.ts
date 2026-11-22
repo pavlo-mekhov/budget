@@ -435,11 +435,15 @@ export function leftToPay(statuses: BillStatus[]): number {
   return statuses.filter((s) => s.state !== 'paid').reduce((sum, s) => sum + s.bill.cents, 0);
 }
 
-/** The days of `month` a party lived there: all of them, or up to the day they moved out (0 if before it). */
-export function daysPresent(party: Pick<Party, 'until'> | undefined, month: string): number {
+/**
+ * The days of `month` a party lived there: all of them, or up to the day they moved out (0 if before it). None for
+ * one left out with no last day (a business left out, a move-out with no date), as new costs leave them out (splitOn).
+ */
+export function daysPresent(party: Pick<Party, 'until' | 'inactive'> | undefined, month: string): number {
   const days = daysInMonth(month);
   const until = party?.until;
-  if (!until || until >= `${month}-${String(days).padStart(2, '0')}`) return days;
+  if (!until) return party?.inactive ? 0 : days;
+  if (until >= `${month}-${String(days).padStart(2, '0')}`) return days;
   if (until < `${month}-01`) return 0;
   return Number(until.slice(8, 10));
 }
@@ -448,12 +452,15 @@ export function daysPresent(party: Pick<Party, 'until'> | undefined, month: stri
  * A bill's split for `month`, for those who lived there only part of it (moved out: Party.until): each one's part
  * weighted by the days they were there, as exact amounts of `cents`. Exact amounts are scaled the same way to a month
  * that came to more or less than the bill's usual amount. Unchanged when everyone was there all month (and exact
- * amounts add up to `cents`). Someone gone the whole month is left out; null when no one in the split was there.
+ * amounts add up to `cents`). Someone gone the whole month is left out; when no one in the split was there, it's
+ * shared as if everyone was (as splitOn keeps the usual split when it would leave everyone out). Null when the rule
+ * can't split it.
  */
 export function proratedSplit(rule: SplitRule, cents: number, parties: Record<PartyId, Party>, month: string): SplitRule | null {
   const ids = splitParties(rule);
   const full = daysInMonth(month);
   const days = Object.fromEntries(ids.map((id) => [id, daysPresent(parties[id], month)]));
+  if (!ids.some((id) => days[id])) for (const id of ids) days[id] = full;
   if (ids.every((id) => days[id] === full) && (rule.mode !== 'exact' || ids.reduce((s, id) => s + rule.parts[id], 0) === cents)) return rule;
   // Exact amounts are weights as they are: they add up to the bill's usual amount, not to this.
   const base = rule.mode === 'exact' ? rule.parts : sharesOf(rule, BASIS_POINTS * full);

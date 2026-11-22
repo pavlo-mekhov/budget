@@ -4,6 +4,7 @@ import {
   billDate,
   billExpense,
   billsFor,
+  daysPresent,
   equalSplit,
   isValidBill,
   isValidExpense,
@@ -15,12 +16,14 @@ import {
   pairwiseDebts,
   partiesActedFor,
   partiesOf,
+  proratedSplit,
   readableGroup,
   repaymentPlan,
   settleUp,
   settleUpPlan,
   sharesOf,
   splitLabel,
+  splitOn,
   splitProblem,
   type Bill,
   type Group,
@@ -234,6 +237,28 @@ describe('bills', () => {
     // Its usual amount: the split as it is.
     expect(billExpense(internet, '2026-11', withParties, 'u1', 1).split).toBe(internet.split);
     expect(billExpense(internet, '2026-11', withParties, 'u1', 1, 9000).split).toBe(internet.split);
+  });
+
+  it('leaves out of bills anyone left out with no last day, as new costs do', () => {
+    const house = { defaultSplit: equalSplit(['me', 'rm', 'sam']), parties: { ...parties, rm: { ...parties.rm, inactive: true, until: null }, sam: { name: 'Sam', kind: 'person' as const, uid: null } } };
+    expect(daysPresent(house.parties.rm, '2026-11')).toBe(0);
+    expect(daysPresent({ inactive: true, until: '2026-12-10' }, '2026-11')).toBe(30);
+    const rent = billExpense({ ...bill, cents: 240000 }, '2026-11', house, 'u1', 1);
+    expect(sharesOf(rent.split, 240000)).toEqual({ me: 120000, sam: 120000 });
+    expect(sharesOf(splitOn(house, '2026-11-30'), 240000)).toEqual({ me: 120000, sam: 120000 });
+    // A business left out, in a bill split by exact amounts: its part goes to the rest.
+    const biz = { ...house, parties: { ...house.parties, rm: parties.rm, biz: { ...parties.biz, inactive: true, until: null } } };
+    const split = billExpense({ ...bill, cents: 9000, split: { mode: 'exact', parts: { me: 3000, biz: 6000 } } }, '2026-11', biz, 'u1', 1).split;
+    expect(sharesOf(split, 9000)).toEqual({ me: 9000 });
+  });
+
+  it('shares a bill as usual when no one in its split was there', () => {
+    const gone = { defaultSplit: equalSplit(['me', 'rm']), parties: { me: parties.me, rm: { ...parties.rm, inactive: true, until: '2026-10-31' }, biz: { ...parties.biz, inactive: true, until: null } } };
+    const e = billExpense({ ...bill, payer: 'me', split: { mode: 'exact', parts: { rm: 5000, biz: 4000 } } }, '2026-11', gone, 'u1', 1, 9500);
+    expect(e.split).toEqual({ mode: 'exact', parts: { rm: 5278, biz: 4222 } });
+    expect(isValidExpense(e)).toBe(true);
+    expect(splitProblem(e.split, 9500, gone.parties)).toBeNull();
+    expect(proratedSplit(equalSplit(['rm', 'biz']), 9000, gone.parties, '2026-11')).toEqual(equalSplit(['rm', 'biz']));
   });
 });
 

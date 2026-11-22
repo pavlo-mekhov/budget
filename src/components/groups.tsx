@@ -228,6 +228,9 @@ function GroupForm({ data, onClose, onCreated }: { data: GroupData | null; onClo
     if (!store) return;
     if (!name.trim()) return setError('Give it a name, like “House”.');
     if (Object.values(parties).some((p) => !p.name.trim())) return setError('Give everyone in it a name.');
+    // Without it they'd be out of every month's bills, the ones before they left too.
+    const noDay = Object.values(parties).find((p) => p.kind === 'person' && p.inactive && !p.until);
+    if (noDay) return setError(`Give the last day ${noDay.name.trim()} was there.`);
     if (!partsValid(split)) return setError('Check the split: each part is a number.');
     const problem = splitProblem(split, 0, parties);
     if (problem) return setError(problem);
