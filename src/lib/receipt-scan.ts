@@ -1,4 +1,4 @@
-import type { ReceiptLogEntry } from './receipt-log';
+import { hasConfirmedReceipt, type ReceiptLogEntry } from './receipt-log';
 
 /**
  * Scanned receipts (docs/receipt-scanning.md). The receipt log is the ledger: a receipt is logged with its month,
@@ -296,11 +296,13 @@ const UNSURE_MARGIN = 5;
  * Pairs every read, unconfirmed scan with a logged receipt that has no scan yet. Strongest fits first, each receipt
  * once. A scan whose best two fits are within UNSURE_MARGIN is left for the person, unless one of them is taken by
  * a stronger pair. Pure: it runs again whenever the log or the scans change, so a receipt logged after its scan
- * was read is paired then.
+ * was read is paired then. A scan confirmed onto a receipt since deleted from the log is unconfirmed again here, so
+ * it's back in review; an Undo of the delete puts the receipt back, and the scan with it. `entries` is the whole log.
  */
 export function pairScans(entries: ReceiptLogEntry[], scans: ReceiptScan[]): Pairing {
-  const open = entries.filter((e) => !e.scanId);
-  const waiting = scans.filter((s) => s.status === 'read' && s.review === 'needs_review' && s.extracted);
+  const open = entries.filter((e) => !hasConfirmedReceipt(e));
+  const logged = new Set(entries.map((e) => e.id));
+  const waiting = scans.filter((s) => s.status === 'read' && (s.review === 'needs_review' || !s.entryId || !logged.has(s.entryId)) && s.extracted);
   const options = new Map<string, PairOption[]>();
   for (const s of waiting) {
     const list = open.flatMap((e) => pairOption(e, s) ?? []).sort((a, b) => b.score - a.score || (a.entryId < b.entryId ? -1 : 1));

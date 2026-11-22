@@ -14,7 +14,7 @@ import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 import { formatMoney, parseUserMoney } from '@/lib/money';
 import { receiptTypeOf } from '@/lib/pwa';
-import { businessLabeler, categoryLabeler, type ReceiptLogCategory, type ReceiptLogEntry } from '@/lib/receipt-log';
+import { businessLabeler, categoryLabeler, hasConfirmedReceipt, type ReceiptLogCategory, type ReceiptLogEntry } from '@/lib/receipt-log';
 import {
   ANY,
   fileNamer,
@@ -683,7 +683,7 @@ function ScanReview({
 
   // Every logged receipt this scan could be, best first: the pairing's own choice leads.
   const options = useMemo(() => {
-    const open = entries.filter((e) => !e.scanId || e.scanId === scan.id);
+    const open = entries.filter((e) => !hasConfirmedReceipt(e) || e.scanId === scan.id);
     const list = open.flatMap((e) => pairOption(e, scan) ?? []).sort((a, b) => b.score - a.score);
     const paired = pairing.pairs.get(scan.id);
     return paired ? [paired, ...list.filter((o) => o.entryId !== paired.entryId)] : list;
@@ -1074,6 +1074,7 @@ export function LedgerPanel({
         ) : (
           rows.map((r, i) => {
             const rc = r.receipt;
+            const badge = <Badge label={STATUS_LABELS[r.status]} status={r.status === 'confirmed' ? 'good' : r.status === 'needs_review' ? 'warning' : 'info'} />;
             return (
               <View key={r.entry.id}>
                 {i > 0 ? <Divider /> : null}
@@ -1083,16 +1084,25 @@ export function LedgerPanel({
                   accessibilityRole={r.scanId ? 'button' : undefined}
                   accessibilityLabel={`${rc?.vendorName ?? labels.category(r.entry.categoryId)}, ${formatMoney(rc?.totalCents ?? r.entry.cents)}, ${STATUS_LABELS[r.status]}`}
                   style={({ hovered }: { hovered?: boolean }) => [styles.ledgerRow, hovered && r.scanId ? { backgroundColor: theme.backgroundElement } : null]}>
-                  <ThemedText type="small" tabular themeColor="textSecondary" style={{ width: 84 }}>
-                    {rc?.date ?? entryPeriod(r.entry)}
-                  </ThemedText>
+                  {isWide ? (
+                    <ThemedText type="small" tabular themeColor="textSecondary" style={{ width: 84 }}>
+                      {rc?.date ?? entryPeriod(r.entry)}
+                    </ThemedText>
+                  ) : null}
                   <View style={{ flex: 1, minWidth: 0 }}>
                     <ThemedText numberOfLines={1}>
                       {r.entry.cents < 0 ? 'Refund · ' : ''}
                       {rc?.vendorName ?? r.entry.note ?? labels.category(r.entry.categoryId)}
                     </ThemedText>
                     <ThemedText type="caption" themeColor="textMuted" numberOfLines={1}>
-                      {[labels.category(r.entry.categoryId), r.entry.businessId ? labels.business(r.entry.businessId) : null, rc?.gstNumber ? `GST/HST ${rc.gstNumber}` : null].filter(Boolean).join(' · ')}
+                      {[
+                        isWide ? null : (rc?.date ?? entryPeriod(r.entry)),
+                        labels.category(r.entry.categoryId),
+                        r.entry.businessId ? labels.business(r.entry.businessId) : null,
+                        rc?.gstNumber ? `GST/HST ${rc.gstNumber}` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
                     </ThemedText>
                     {r.entry.cents < 0 && (r.original || rc?.originalReference) ? (
                       <ThemedText type="caption" themeColor="textMuted" numberOfLines={1}>
@@ -1101,17 +1111,30 @@ export function LedgerPanel({
                     ) : null}
                   </View>
                   {isWide ? (
-                    <ThemedText type="small" tabular themeColor="textSecondary" style={styles.moneyCell}>
-                      {rc && subtotalOf(rc) != null ? formatMoney(subtotalOf(rc)!) : ''}
-                    </ThemedText>
-                  ) : null}
-                  <ThemedText type="small" tabular themeColor="textSecondary" style={styles.moneyCell}>
-                    {rc?.taxCents != null ? formatMoney(rc.taxCents) : ''}
-                  </ThemedText>
-                  <ThemedText tabular style={styles.moneyCell}>
-                    {formatMoney(rc?.totalCents ?? r.entry.cents)}
-                  </ThemedText>
-                  <Badge label={STATUS_LABELS[r.status]} status={r.status === 'confirmed' ? 'good' : r.status === 'needs_review' ? 'warning' : 'info'} />
+                    <>
+                      <ThemedText type="small" tabular themeColor="textSecondary" style={styles.moneyCell}>
+                        {rc && subtotalOf(rc) != null ? formatMoney(subtotalOf(rc)!) : ''}
+                      </ThemedText>
+                      <ThemedText type="small" tabular themeColor="textSecondary" style={styles.moneyCell}>
+                        {rc?.taxCents != null ? formatMoney(rc.taxCents) : ''}
+                      </ThemedText>
+                      <ThemedText tabular style={styles.moneyCell}>
+                        {formatMoney(rc?.totalCents ?? r.entry.cents)}
+                      </ThemedText>
+                      {badge}
+                    </>
+                  ) : (
+                    // Narrower, the columns don't fit beside the vendor: the amounts and status stack at the right.
+                    <View style={styles.stackedAmounts}>
+                      <ThemedText tabular>{formatMoney(rc?.totalCents ?? r.entry.cents)}</ThemedText>
+                      {rc?.taxCents != null ? (
+                        <ThemedText type="caption" tabular themeColor="textMuted">
+                          GST/HST {formatMoney(rc.taxCents)}
+                        </ThemedText>
+                      ) : null}
+                      {badge}
+                    </View>
+                  )}
                 </Pressable>
               </View>
             );
@@ -1164,4 +1187,5 @@ const styles = StyleSheet.create({
   totalLine: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, minHeight: 26 },
   ledgerRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, minHeight: 52, paddingHorizontal: Spacing.three, paddingVertical: Spacing.one },
   moneyCell: { width: 88, textAlign: 'right' },
+  stackedAmounts: { flexShrink: 0, alignItems: 'flex-end', gap: 2 },
 });

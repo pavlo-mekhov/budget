@@ -61,9 +61,10 @@ export function scanRef(db: Firestore, uid: string, scanId: string): DocumentRef
 }
 
 /** Whether a scan can be (re)read now: not already being read or waiting in a batch, unless that was cut off. */
-export function claimable(scan: Pick<StoredScan, 'status' | 'claimedAt'>, now: number): boolean {
+export function claimable(scan: Pick<StoredScan, 'status' | 'claimedAt' | 'batchId'>, now: number): boolean {
   if (scan.status === 'reading') return now - (scan.claimedAt ?? 0) > READING_STALE_MS;
-  if (scan.status === 'queued') return now - (scan.claimedAt ?? 0) > QUEUED_STALE_MS;
+  // Queued with no batch yet is a send in progress, as long as a function runs; one cut off before sending never will.
+  if (scan.status === 'queued') return now - (scan.claimedAt ?? 0) > (scan.batchId ? QUEUED_STALE_MS : READING_STALE_MS);
   return true;
 }
 
@@ -311,7 +312,21 @@ export async function collectBatch(bucket: Bucket, client: Anthropic, docRef: Do
       await saveReading(ref, reading, flags, reading.call ? [reading.call] : [], { status: 'queued', batchId });
     }
   }
-  if (escalate.length) await submitBatch(db, bucket, client, uid, escalate, SCAN_MODELS.sonnet, 'sonnet');
+  if (escalate.length) {
+    try {
+      await submitBatch(db, bucket, client, uid, escalate, SCAN_MODELS.sonnet, 'sonnet');
+    } catch (e) {
+      logger.error('Sending a scan batch to Sonnet failed', { batchId, message: e instanceof Error ? e.message : String(e) });
+      // As scanReceipts does: those not sent keep Haiku's reading, shown with the error, or fail, to be read again.
+      const error = 'The second reading couldn’t be sent. Read it again to try.';
+      const snaps = await db.getAll(...escalate.map((id) => scanRef(db, uid, id)));
+      const writer = db.batch();
+      for (const s of snaps) {
+        if (s.exists && s.get('status') === 'queued' && !s.get('batchId')) writer.update(s.ref, s.get('extracted') ? { status: 'read', error, readAt: Date.now() } : { status: 'failed', error });
+      }
+      await writer.commit().catch(() => undefined);
+    }
+  }
   await docRef.update({ done: true, endedAt: Date.now(), collectingUntil: 0, counts: batch.request_counts });
   return 'done';
 }

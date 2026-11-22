@@ -170,6 +170,22 @@ describe('Tracktable import', () => {
     expect(r.entries.map((e) => e.id)).toEqual(['a', 'b']);
   });
 
+  it('writes a refund as a number, and reads it back', () => {
+    const entries = [entry('a', 2026, 'materials', 7589, 1), entry('r', 2026, 'materials', -1498, 2), entry('s', 2025, 'gas', -500, 3)];
+    const csv = receiptLogCsv(entries, cats);
+    expect(csv).toContain('2026,Materials,-14.98,r,');
+    expect(csv).toContain('2025,-5.00,0.00,0.00,0.00,-5.00,1');
+    expect(csv).not.toContain("'-");
+    const r = parseTracktableCsv(rowsOf(csv), cats);
+    expect(r.skipped).toEqual([]);
+    expect(r.entries.map((e) => [e.id, e.cents])).toEqual([
+      ['s', -500],
+      ['a', 7589],
+      ['r', -1498],
+    ]);
+    expect(parseTracktableCsv(rowsOf('Year,Category,Amount\n2026,Gas,0.00'), cats).skipped).toHaveLength(1);
+  });
+
   it('knows this app’s own CSV again by its IDs: into the same log it adds nothing, into an empty one all', () => {
     // Typed here (random IDs, twins included) and imported from Tracktable (tt- IDs).
     const tracktable = parseTracktableCsv(rowsOf(file), cats, 1000).entries;

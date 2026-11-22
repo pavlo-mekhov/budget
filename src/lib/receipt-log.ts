@@ -44,6 +44,9 @@ export interface ReceiptLogEntry {
 
 export type NewReceiptLogEntry = Omit<ReceiptLogEntry, 'id' | 'createdAt'>;
 
+/** Whether a receipt was confirmed onto the entry: its scan, or what was kept from it when the scan was deleted. */
+export const hasConfirmedReceipt = (e: Pick<ReceiptLogEntry, 'scanId' | 'receipt'>): boolean => !!(e.scanId || e.receipt);
+
 /** What an entry's business picker and filters use for "not assigned". */
 export const UNASSIGNED = '';
 
@@ -232,8 +235,9 @@ export function yearsOf(entries: ReceiptLogEntry[]): number[] {
 
 const csvCell = (s: string | number) => {
   const v = String(s);
-  // Quote what CSV needs quoted, and stop a spreadsheet reading a label as a formula.
-  const safe = /^[=+\-@\t\r]/.test(v) && typeof s === 'string' ? `'${v}` : v;
+  // Quote what CSV needs quoted, and stop a spreadsheet reading a label as a formula. A plain negative number (a
+  // refund's amount, or a total refunds took below zero) stays a number.
+  const safe = /^[=+\-@\t\r]/.test(v) && typeof s === 'string' && !/^-\d+(\.\d+)?$/.test(v) ? `'${v}` : v;
   return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 };
 const amount = (cents: number) => (cents / 100).toFixed(2);
@@ -341,7 +345,8 @@ export function parseTracktableCsv(
     const cents = parseAmountToCents(amountText);
     const label = labelText.trim();
     if (!Number.isInteger(year) || year < MIN_RECEIPT_YEAR || year > MAX_RECEIPT_YEAR) return void skipped.push(`Line ${line}: “${yearText}” isn’t a year.`);
-    if (cents == null || cents <= 0 || cents > MAX_RECEIPT_CENTS) return void skipped.push(`Line ${line}: “${amountText}” isn’t an amount.`);
+    // Negative is a refund (this app's export has them); never zero, as for one typed in (isValidEntry).
+    if (cents == null || cents === 0 || Math.abs(cents) > MAX_RECEIPT_CENTS) return void skipped.push(`Line ${line}: “${amountText}” isn’t an amount.`);
     if (!label) return void skipped.push(`Line ${line}: no category.`);
     const fileId = idColumn === -1 ? '' : (r[idColumn] ?? '').trim();
     if (fileId && !FILE_ID.test(fileId)) return void skipped.push(`Line ${line}: “${fileId.slice(0, 40)}” isn’t a receipt ID.`);

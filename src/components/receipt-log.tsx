@@ -25,6 +25,7 @@ import {
   categoryColumns,
   categoryForKey,
   categoryLabeler,
+  hasConfirmedReceipt,
   newCategoryId,
   parseTracktableCsv,
   receiptCategoryColor,
@@ -259,7 +260,9 @@ export function LogPanel({
   }
 
   function undoDelete(entry: ReceiptLogEntry) {
-    store.putReceiptLogEntries([entry]).catch(failed);
+    // Its scan went back to review with the delete (pairScans); one confirmed onto another receipt since stays there.
+    const moved = !!entry.scanId && entries.some((e) => e.scanId === entry.scanId);
+    store.putReceiptLogEntries([moved ? { ...entry, scanId: null, receipt: null } : entry]).catch(failed);
     say(`Put back ${labelOf(entry.categoryId)} ${formatMoney(entry.cents)}`);
   }
 
@@ -400,7 +403,7 @@ export function LogPanel({
         {editing ? (
           <View style={styles.editingBar}>
             <ThemedText type="small" style={{ flex: 1, minWidth: 180 }}>
-              Editing <ThemedText type="smallBold">#{numbers.get(editing.id)}</ThemedText> ({entryPeriod(editing)}){editing.scanId ? ' · receipt confirmed' : ''}
+              Editing <ThemedText type="smallBold">#{numbers.get(editing.id)}</ThemedText> ({entryPeriod(editing)}){hasConfirmedReceipt(editing) ? ' · receipt confirmed' : ''}
               {showKeys ? ' · Enter saves, Esc cancels' : ''}
             </ThemedText>
             <Button size="sm" variant="ghost" label="Cancel" onPress={stopEdit} />
@@ -487,7 +490,7 @@ export function LogPanel({
                 <Pressable
                   onPress={() => (e.id === editingId ? stopEdit() : startEdit(e))}
                   accessibilityRole="button"
-                  accessibilityLabel={`Edit #${numbers.get(e.id)}, ${labelOf(e.categoryId)} ${formatMoney(e.cents)}, ${entryPeriod(e)}${e.note ? `, ${e.note}` : ''}${e.scanId ? ', receipt confirmed' : ''}${hasBusinesses ? `, ${biz.labelOf(businessOf(e))}` : ''}`}
+                  accessibilityLabel={`Edit #${numbers.get(e.id)}, ${labelOf(e.categoryId)} ${formatMoney(e.cents)}, ${entryPeriod(e)}${e.note ? `, ${e.note}` : ''}${hasConfirmedReceipt(e) ? ', receipt confirmed' : ''}${hasBusinesses ? `, ${biz.labelOf(businessOf(e))}` : ''}`}
                   style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
                     styles.entryRow,
                     e.id === editingId && { backgroundColor: theme.backgroundSelected },
@@ -498,7 +501,7 @@ export function LogPanel({
                   </ThemedText>
                   <View style={[styles.dot, { backgroundColor: colorOf(e.categoryId) }]} />
                   <EntryLabel category={labelOf(e.categoryId)} business={[e.note, hasBusinesses ? biz.labelOf(businessOf(e)) : null].filter(Boolean).join(' · ') || null} />
-                  {e.scanId ? <Icon name="receipt" size={16} color={theme.good} /> : null}
+                  {hasConfirmedReceipt(e) ? <Icon name="receipt" size={16} color={theme.good} /> : null}
                   <ThemedText type="small" themeColor="textMuted" tabular>
                     {entryPeriod(e)}
                   </ThemedText>

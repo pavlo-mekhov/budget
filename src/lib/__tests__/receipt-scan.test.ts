@@ -155,6 +155,22 @@ describe('pairScans', () => {
     expect(result.pairs.size + result.unsure.size + result.unmatched.length).toBe(0);
     expect(result.missing).toEqual(['open']);
   });
+
+  it('puts a confirmed scan whose receipt was deleted from the log back in, to pair again', () => {
+    // Gas logged twice by mistake, the scan confirmed onto one copy, and that copy deleted.
+    const fuel = scan({ review: 'confirmed', entryId: 'deleted' });
+    const result = pairScans([entry('copy')], [fuel]);
+    expect(result.pairs.get(fuel.id)?.entryId).toBe('copy');
+    // The delete undone: it's confirmed onto that receipt again.
+    expect(pairScans([entry('copy'), entry('deleted', { scanId: fuel.id, receipt: reading() })], [fuel]).pairs.size).toBe(0);
+  });
+
+  it('leaves out an entry that kept its confirmed receipt when the scan was deleted', () => {
+    const fuel = scan();
+    const result = pairScans([entry('kept', { scanId: null, receipt: reading() })], [fuel]);
+    expect(result.pairs.size + result.unsure.size).toBe(0);
+    expect(result.unmatched).toEqual([fuel.id]);
+  });
 });
 
 describe('confirmation', () => {

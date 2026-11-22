@@ -31,7 +31,8 @@ export function ledgerRows(entries: ReceiptLogEntry[], pairing: Pairing): Ledger
   const byId = new Map(entries.map((e) => [e.id, e]));
   return entries.map((entry) => {
     const original = entry.refundOf ? (byId.get(entry.refundOf) ?? null) : null;
-    if (entry.scanId && entry.receipt) return { entry, status: 'confirmed', receipt: entry.receipt, scanId: entry.scanId, original };
+    // What was confirmed stays when its scan is deleted (deleteScan): still confirmed, with no image to show.
+    if (entry.receipt) return { entry, status: 'confirmed', receipt: entry.receipt, scanId: entry.scanId ?? null, original };
     const scanId = proposed.get(entry.id) ?? null;
     return { entry, status: scanId ? 'needs_review' : 'no_receipt', receipt: null, scanId, original };
   });

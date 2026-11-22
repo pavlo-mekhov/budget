@@ -44,6 +44,14 @@ describe('ledgerRows', () => {
       ['usd', 'confirmed'],
     ]);
   });
+
+  it('keeps a receipt confirmed, details and all, once its scan is deleted', () => {
+    // deleteScan takes the scan off the entry and leaves what was confirmed from it.
+    const kept = { ...entries[0], scanId: null };
+    const [row] = ledgerRows([kept], pairing);
+    expect(row).toMatchObject({ status: 'confirmed', scanId: null, receipt: { gstNumber: '123456789 RT0001', taxCents: 1300 } });
+    expect(ledgerTotals([row]).receipts.taxCents).toBe(1300);
+  });
 });
 
 describe('filterLedger', () => {
