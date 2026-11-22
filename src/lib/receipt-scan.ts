@@ -371,7 +371,7 @@ export function pairOption(entry: Pick<ReceiptLogEntry, 'id' | 'year' | 'month' 
 /**
  * Every logged receipt the person can say a scan is, in Review: those pairOption fits, best first (the pairing's own
  * choice leading), then any other open one of the receipt's month or either side (its year, with no month to go by),
- * nearest first, with what differs flagged. Pairing stays strict; this is for what it can't see: a receipt in another
+ * or within a year of it at the receipt's total, nearest first, with what differs flagged. Pairing stays strict; this is for what it can't see: a receipt in another
  * currency logged in CAD, an amount mistyped, a scan uploaded under another category. Refunds are offered refunds
  * only, purchases purchases, as pairing does. A scan with no reading (it failed, or was never read) goes by `typed`,
  * the fields as the person types them (amounts signed), and the month it was filed under: its receipt is most likely
@@ -391,8 +391,10 @@ export function reviewOptions(entries: ReceiptLogEntry[], scan: Pick<ReceiptScan
   const foreign = (r.currency ?? 'CAD') !== 'CAD';
   const near = open.flatMap((e) => {
     if (listed.has(e.id) || (refund ? e.cents >= 0 : e.cents <= 0)) return [];
-    const gap = e.month && when.month ? Math.abs(ym(e.year, e.month) - ym(when.year, when.month)) : e.year === when.year ? 0 : 2;
-    if (gap > 1) return [];
+    const gap = e.month && when.month ? Math.abs(ym(e.year, e.month) - ym(when.year, when.month)) : e.year === when.year ? 0 : Infinity;
+    // Further off, within a year, only one logged at the receipt's total: a shoebox logged under the month the Log
+    // was on, months after the receipts' dates.
+    if (gap > 1 && (gap > 12 || foreign || r.totalCents == null || Math.abs(e.cents - r.totalCents) > PAIR_TOLERANCE_CENTS)) return [];
     const flags: ScanFlag[] = [];
     if (foreign) {
       const own = r.totalCents != null ? ` (${(Math.abs(r.totalCents) / 100).toFixed(2)} ${r.currency})` : '';
@@ -400,7 +402,7 @@ export function reviewOptions(entries: ReceiptLogEntry[], scan: Pick<ReceiptScan
     } else if (r.totalCents == null || Math.abs(e.cents - r.totalCents) > PAIR_TOLERANCE_CENTS) {
       flags.push({ code: 'logged_amount', message: `You logged ${dollars(e.cents)}${r.totalCents != null ? `, but the receipt’s total is ${dollars(r.totalCents)}` : ''}: confirming logs the receipt’s total.` });
     }
-    if (gap === 1 && date) flags.push({ code: 'logged_month', message: `Logged under ${monthName(e.month!)} ${e.year}, but the receipt is dated ${date}.` });
+    if (gap >= 1 && date) flags.push({ code: 'logged_month', message: `Logged under ${monthName(e.month!)} ${e.year}, but the receipt is dated ${date}.` });
     const otherCategory = !!scan.hint?.categoryId && scan.hint.categoryId !== e.categoryId;
     if (otherCategory) flags.push({ code: 'logged_category', message: 'Logged under another category than the scan was uploaded under: confirming keeps the logged one.' });
     return [{ option: { entryId: e.id, score: 0, flags }, gap, otherCategory, off: Math.abs(e.cents - (r.totalCents ?? 0)) }];
@@ -484,8 +486,8 @@ export interface ConfirmedEntry {
 /**
  * The writes that confirm a scan onto a log entry, from the fields as the person left them: the entry takes the
  * receipt's details, its total (negative for a refund) and (when the receipt has a date) its month; the scan is marked
- * confirmed. `entry` null adds the receipt to the log, filed under the given category, or the one it was uploaded
- * under; a refund added so goes under its original's category and business. `original`: the logged sale a refund
+ * confirmed. `entry` null adds the receipt to the log, filed under the given category (the person's pick, which starts
+ * at the one it was uploaded under); a refund added so goes under its original's category and business. `original`: the logged sale a refund
  * refunds, linked from it. The log counts CAD, so a receipt in another currency is logged at `cadCents`, what it cost
  * in CAD (the card's charge), or else at what was logged for it; its own amounts stay on the receipt, in its currency.
  */
@@ -521,7 +523,7 @@ export function confirmation(
   if (year == null) return 'Type the receipt’s date before confirming.';
   const refundOf = fields.kind === 'refund' ? (original?.id ?? null) : null;
   const like = entry ?? (refundOf ? original : null);
-  const categoryId = like?.categoryId ?? scan.hint?.categoryId ?? fallback.categoryId;
+  const categoryId = like?.categoryId ?? fallback.categoryId;
   const businessId = like ? like.businessId : fallback.businessId;
   const cents = fields.kind === 'refund' ? -Math.abs(cad) : Math.abs(cad);
   return { entry: { year, month, categoryId, cents, receipt, scanId: scan.id, ...(businessId ? { businessId } : {}), refundOf } };

@@ -149,6 +149,20 @@ describe('reviewOptions', () => {
     expect(options[3].flags.map((f) => f.code)).toEqual(['logged_amount', 'logged_month']);
   });
 
+  it('offers one logged months off, within a year, only at the receipt’s total, flagged', () => {
+    // Last year's shoebox logged in January under December; the receipt is from March.
+    const logged = [entry('dec', { month: 12 }), entry('decOther', { month: 12, cents: 4400 }), entry('lastYear', { year: 2025, month: 2 })];
+    expect(pairOption(logged[0], scan())).toBeNull();
+    const options = reviewOptions(logged, scan());
+    expect(options.map((o) => o.entryId)).toEqual(['dec']);
+    expect(options[0].flags.map((f) => f.code)).toEqual(['logged_month']);
+    expect(options[0].flags[0].message).toBe('Logged under December 2026, but the receipt is dated 2026-03-14.');
+    // Up to a year off, across a new year too, nearest first.
+    expect(reviewOptions(logged, scan({ extracted: reading({ date: '2026-02-10' }) })).map((o) => o.entryId)).toEqual(['dec', 'lastYear']);
+    // A receipt in another currency can't be told by its amount.
+    expect(reviewOptions(logged, scan({ extracted: reading({ currency: 'USD' }) }))).toEqual([]);
+  });
+
   it('keeps the pairing’s own choice first, and offers a refund only refunds', () => {
     const s = scan();
     const paired = { entryId: 'b', score: 130, flags: [] };
@@ -168,8 +182,9 @@ describe('reviewOptions', () => {
     expect(option).toEqual({ entryId: 'gas', score: 0, flags: [] });
     expect(reviewOptions(logged, failed, undefined, { ...typed, totalCents: 4700 })[0].flags.map((f) => f.code)).toEqual(['logged_amount']);
     // A typed date moves it; half a date doesn't.
-    expect(reviewOptions(logged, failed, undefined, { ...typed, date: '2026-05-02' }).map((o) => o.entryId)).toEqual(['may']);
-    expect(reviewOptions(logged, failed, undefined, { ...typed, date: '2026-0' }).map((o) => o.entryId)).toEqual(['gas', 'food']);
+    // (Those of March still listed, after it: logged at the typed total.)
+    expect(reviewOptions(logged, failed, undefined, { ...typed, date: '2026-05-02' }).map((o) => o.entryId)).toEqual(['may', 'gas', 'food']);
+    expect(reviewOptions(logged, failed, undefined, { ...typed, date: '2026-0' }).map((o) => o.entryId)).toEqual(['gas', 'food', 'may']);
     // Confirmed onto the logged receipt, not added as a second one.
     const result = confirmation(failed, typed, logged[0], { categoryId: 'personal' });
     expect(typeof result !== 'string' && result.entry).toMatchObject({ year: 2026, month: 3, categoryId: 'gas', cents: 4500, scanId: failed.id });
@@ -291,8 +306,10 @@ describe('confirmation', () => {
     expect(result).toMatchObject({ entry: { year: 2026, month: 2, cents: 4520, categoryId: 'gas', scanId: s.id } });
   });
 
-  it('adds a new entry under the category it was uploaded with', () => {
-    expect(confirmation(s, fieldsOf(reading()), null, { categoryId: 'personal' })).toMatchObject({ entry: { categoryId: 'gas', month: 3 } });
+  it('adds a new entry under the category picked, which Review starts at the one it was uploaded with', () => {
+    expect(confirmation(s, fieldsOf(reading()), null, { categoryId: 'gas' })).toMatchObject({ entry: { categoryId: 'gas', month: 3 } });
+    // Picked over the one it was uploaded with: a lunch in a batch uploaded as gas.
+    expect(confirmation(s, fieldsOf(reading()), null, { categoryId: 'meals' })).toMatchObject({ entry: { categoryId: 'meals', month: 3 } });
     expect(confirmation(scan(), fieldsOf(reading()), null, { categoryId: 'personal', businessId: 'studio' })).toMatchObject({ entry: { categoryId: 'personal', businessId: 'studio' } });
   });
 

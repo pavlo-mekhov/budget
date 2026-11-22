@@ -185,6 +185,41 @@ describe('a scan paired with a logged sale', () => {
   });
 });
 
+describe('a scan not in the log', () => {
+  const view = (logged: ReceiptLogEntry[], s: ReceiptScan, cats = categories) => <ReviewPanel entries={logged} categories={cats} scans={[s]} pairing={pairScans(logged, [s])} focus={s.id} canScan />;
+  const press = (r: ReactTestRenderer, label: string) => r.root.findAll((n) => n.props.label === label && typeof n.props.onPress === 'function')[0].props.onPress();
+
+  it('is added under the category picked, not the one it was uploaded with', async () => {
+    mockFinance.store.confirmScan.mockClear();
+    const s = scan({ hint: { year: 2026, month: 3, categoryId: 'gas' } });
+    let r!: ReactTestRenderer;
+    await act(async () => {
+      r = create(view([], s, [...categories, { id: 'meals', label: 'Meals', key: 'm' }]));
+    });
+    expect(choice(r, 'This is')).toBe('__new__');
+    expect(choice(r, 'Category')).toBe('gas');
+    await act(async () => r.root.findAll((n) => n.props.label === 'Category' && typeof n.props.onChange === 'function')[0].props.onChange('meals'));
+    await act(async () => press(r, 'Confirm'));
+    expect(mockFinance.store.confirmScan).toHaveBeenCalledWith(s.id, null, expect.objectContaining({ categoryId: 'meals' }));
+  });
+
+  it('starts with nothing picked when its total is logged under another month', async () => {
+    // Logged from the Log with the month on December; the receipt is from March.
+    const logged: ReceiptLogEntry[] = [{ ...entries[0], month: 12 }];
+    const s = scan();
+    let r!: ReactTestRenderer;
+    await act(async () => {
+      r = create(view(logged, s));
+    });
+    expect(reviewQueue([s], pairScans(logged, [s])).map((q) => q.kind)).toEqual(['unmatched']);
+    expect(choice(r, 'This is')).toBe('');
+    // Logged at another total, it's a new one.
+    const other: ReceiptLogEntry[] = [{ ...entries[0], month: 12, cents: 6000 }];
+    await act(async () => r.update(view(other, s)));
+    expect(choice(r, 'This is')).toBe('__new__');
+  });
+});
+
 describe('the review queue', () => {
   const queue = (logged: ReceiptLogEntry[], s: ReceiptScan) => reviewQueue([s], pairScans(logged, [s])).map((q) => q.kind);
   const naming = (s: ReceiptScan): ReceiptLogEntry[] => [{ ...entries[0], scanId: s.id }];

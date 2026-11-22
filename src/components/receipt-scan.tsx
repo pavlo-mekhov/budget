@@ -579,7 +579,7 @@ export function ReviewPanel({
     const done: string[] = [];
     for (const { scan } of clean) {
       const entry = entries.find((e) => e.id === pairing.pairs.get(scan.id)!.entryId);
-      const result = confirmation(scan, fieldsOf(scan.extracted), entry ?? null, { categoryId: categories[0]?.id ?? 'personal' }, saleOf(scan));
+      const result = confirmation(scan, fieldsOf(scan.extracted), entry ?? null, { categoryId: scan.hint?.categoryId ?? categories[0]?.id ?? 'personal' }, saleOf(scan));
       if (typeof result === 'string' || !entry) continue;
       await store.confirmScan(scan.id, entry.id, result.entry);
       done.push(scan.id);
@@ -723,10 +723,12 @@ function ScanReview({
   );
   // What the person picked; until they pick, what the pairing says now, which can change with the form open. One with
   // no reading, or turned to the other kind, is picked by the person when anything logged could be it: it's most
-  // likely logged already.
+  // likely logged already. So is one not paired when something is logged at its total (under another month or
+  // category, say).
   const [picked, setTarget] = useState<string | null>(null);
   const unread = (kind === 'failed' || kind === 'unread') && !scan.extracted;
-  const target = picked ?? confirmedOn?.id ?? (kind === 'paired' && !turned ? (options[0]?.entryId ?? NEW_ENTRY) : kind === 'unsure' || ((unread || turned) && options.length) ? '' : NEW_ENTRY);
+  const atTotal = kind === 'unmatched' && options.some((o) => !o.flags.some((f) => f.code === 'logged_amount' || f.code === 'logged_cad'));
+  const target = picked ?? confirmedOn?.id ?? (kind === 'paired' && !turned ? (options[0]?.entryId ?? NEW_ENTRY) : kind === 'unsure' || atTotal || ((unread || turned) && options.length) ? '' : NEW_ENTRY);
   const [newCategory, setNewCategory] = useState(scan.hint?.categoryId ?? categories[0]?.id ?? '');
   const [newBusiness, setNewBusiness] = useState('');
   // A refund's sale: the one the person picked, else the one that fits clearly ('' for none).
