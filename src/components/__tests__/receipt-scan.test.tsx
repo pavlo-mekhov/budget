@@ -37,6 +37,10 @@ const reading = (over: Partial<ScanReading> = {}): ScanReading => ({
   handwriting: null,
   confidence: 'high',
   confidenceNote: null,
+  documentType: 'receipt',
+  page: 0,
+  pageCount: 0,
+  photoProblem: 'none',
   ...over,
 });
 
@@ -57,6 +61,7 @@ const scan = (over: Partial<ReceiptScan> = {}): ReceiptScan => ({
   review: 'needs_review',
   entryId: null,
   rotation: 0,
+  kept: false,
   createdAt: 0,
   claimedAt: null,
   batchId: null,
@@ -127,6 +132,36 @@ describe('reviewing a scan that is read again', () => {
     await act(async () => field(r, 'Vendor').props.onChangeText('Northway Fuels #12'));
     await act(async () => r.update(view({ ...confirmed, model: 'claude-sonnet-5-5', extracted: reading({ totalCents: 5400 }) })));
     expect(field(r, 'Vendor').props.value).toBe('Northway Fuels #12');
+    expect(field(r, 'Total').props.value).toBe('45.00');
+  });
+});
+
+describe('a photo with a problem', () => {
+  const buttons = (r: ReactTestRenderer) => [...new Set(r.root.findAll((n) => typeof n.props.label === 'string' && typeof n.props.onPress === 'function').map((n) => n.props.label as string))];
+  const press = (r: ReactTestRenderer, label: string) => r.root.findAll((n) => n.props.label === label && typeof n.props.onPress === 'function')[0].props.onPress();
+
+  it('that isn’t a receipt is said so, first in the queue, with Delete, never paired or offered a form', async () => {
+    const mug = scan({ extracted: reading({ photoProblem: 'not_a_receipt', totalCents: null, date: null, confidenceNote: 'A photo of a mug.' }), flags: [{ code: 'not_a_receipt', message: 'This doesn’t look like a receipt: a photo of a mug.' }] });
+    const pairing = pairScans(entries, [mug]);
+    expect(pairing.unmatched).toEqual([]);
+    expect(reviewQueue([mug], pairing).map((q) => q.kind)).toEqual(['problem']);
+    const r = await render(mug);
+    expect(field(r, 'Total')).toBeUndefined();
+    expect(buttons(r)).toEqual(expect.arrayContaining(['Delete it']));
+    expect(r.root.findAll((n) => n.props.children === 'A photo of a mug.').length).toBeGreaterThan(0);
+  });
+
+  it('that’s blurry offers a new photo, a second read, keeping it, or deleting it; kept, it’s paired as any other', async () => {
+    const keepScan = jest.fn();
+    Object.assign(mockFinance.store, { keepScan });
+    const blurry = scan({ extracted: reading({ photoProblem: 'blurry' }), flags: [{ code: 'photo_problem', message: 'The photo is blurry, so parts of it may be misread.' }] });
+    const r = await render(blurry);
+    expect(buttons(r)).toEqual(expect.arrayContaining(['Replace with a new photo', 'Read again with Sonnet', 'Keep it and check what was read', 'Delete']));
+    await act(async () => press(r, 'Keep it and check what was read'));
+    expect(keepScan).toHaveBeenCalledWith(blurry.id);
+    const kept = { ...blurry, kept: true };
+    expect(pairScans(entries, [kept]).pairs.get(kept.id)?.entryId).toBe('gas-1');
+    await act(async () => r.update(panel(kept)));
     expect(field(r, 'Total').props.value).toBe('45.00');
   });
 });

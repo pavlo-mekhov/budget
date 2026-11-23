@@ -1,4 +1,4 @@
-import type { Extraction } from './schema';
+import type { DocumentType, Extraction, PhotoProblem } from './schema';
 
 /**
  * The checks every scan's reading goes through on the server before it's stored (docs/receipt-scanning.md). Each
@@ -23,7 +23,17 @@ export type FlagCode =
   | 'date_ambiguous'
   | 'refund_dates'
   | 'large_purchase_details'
-  | 'foreign_currency';
+  | 'foreign_currency'
+  | 'not_a_receipt'
+  | 'photo_problem';
+
+/** What the app says about a photo the person can take again (photoProblem). */
+export const PHOTO_MESSAGES: Record<Exclude<PhotoProblem, 'none' | 'not_a_receipt'>, string> = {
+  blurry: 'The photo is blurry, so parts of it may be misread.',
+  cut_off: 'Part of the receipt is cut off in the photo.',
+  too_dark: 'The photo is too dark to read all of it.',
+  glare: 'A reflection hides part of the receipt.',
+};
 
 export interface Flag {
   code: FlagCode;
@@ -132,6 +142,8 @@ export interface OtherScan {
   vendorName: string | null;
   date: string | null;
   totalCents: number | null;
+  /** Unset on scans read before it was asked: a receipt. */
+  documentType?: DocumentType;
 }
 
 /** A vendor's name for comparing: lowercase letters and digits only, without store numbers and legal suffixes. */
@@ -151,11 +163,15 @@ export function sameVendor(a: string | null, b: string | null): boolean {
   return x === y || (Math.min(x.length, y.length) >= 4 && (x.includes(y) || y.includes(x)));
 }
 
-/** Another scan (not this file: an exact copy is skipped before reading) with the same vendor, date and total. */
-export function checkDuplicates(e: Pick<Extraction, 'vendorName' | 'date' | 'totalCents'>, others: OtherScan[], selfId: string): Flag[] {
+/**
+ * Another scan (not this file: an exact copy is skipped before reading) with the same vendor, date and total, and of
+ * the same type: an invoice and the card slip that paid it show the same vendor, date and total, and go together.
+ */
+export function checkDuplicates(e: Pick<Extraction, 'vendorName' | 'date' | 'totalCents'> & { documentType?: DocumentType }, others: OtherScan[], selfId: string): Flag[] {
   if (!e.date || e.totalCents == null) return [];
+  const type = e.documentType ?? 'receipt';
   return others
-    .filter((o) => o.id !== selfId && o.date === e.date && o.totalCents === e.totalCents && sameVendor(o.vendorName, e.vendorName))
+    .filter((o) => o.id !== selfId && o.date === e.date && o.totalCents === e.totalCents && sameVendor(o.vendorName, e.vendorName) && (o.documentType ?? 'receipt') === type)
     .slice(0, 3)
     .map((o) => ({ code: 'possible_duplicate' as const, scanId: o.id, message: `Looks like a receipt already scanned: same vendor, date and total (${dollars(e.totalCents!)}).` }));
 }
@@ -269,13 +285,21 @@ export function validateExtraction(
   e: Extraction,
   context: { month: { year: number; month: number } | null; others: OtherScan[]; selfId: string }
 ): Flag[] {
+  // Not a receipt at all: nothing else about it is worth saying.
+  if (e.photoProblem === 'not_a_receipt') return [{ code: 'not_a_receipt', message: `This doesn’t look like a receipt${e.confidenceNote ? `: ${e.confidenceNote.replace(/\.$/, '')}` : ''}.` }];
   const flags: Flag[] = [];
+  if (e.photoProblem !== 'none') flags.push({ code: 'photo_problem', message: PHOTO_MESSAGES[e.photoProblem] });
   if (e.confidence === 'low') flags.push({ code: 'low_confidence', message: e.confidenceNote ? `Hard to read: ${e.confidenceNote}` : 'Parts of this receipt were hard to read. Check every field.' });
-  flags.push(...checkMath(e));
-  if (!e.date && !context.month) flags.push({ code: 'missing_date', message: 'No date was read. Type it in from the receipt.' });
-  flags.push(...checkMonth(e.date, context.month));
+  // A page before an invoice's last has no total, and one after its first often no date: the app puts its pages
+  // together (src/lib/receipt-bundle.ts), and the total and date come from the pages that print them.
+  const earlyPage = e.page > 0 && e.pageCount > e.page;
+  const laterPage = e.page > 1;
+  flags.push(...checkMath(e).filter((f) => !(earlyPage && f.code === 'missing_total')));
+  if (!e.date && !context.month && !laterPage) flags.push({ code: 'missing_date', message: 'No date was read. Type it in from the receipt.' });
+  if (!laterPage || e.date) flags.push(...checkMonth(e.date, context.month));
   flags.push(...checkTaxRate(e));
-  flags.push(...checkCraDocuments(e));
+  // A card slip only shows the payment: the invoice or receipt it paid for carries what CRA asks to see.
+  if (e.documentType !== 'payment_slip') flags.push(...checkCraDocuments(e));
   flags.push(...checkDuplicates(e, context.others, context.selfId));
   if (e.currency !== 'CAD') flags.push({ code: 'foreign_currency', message: `Amounts are in ${e.currency}. The ledger’s totals count CAD only.` });
   return flags;
@@ -311,5 +335,7 @@ export function checkReading(
  */
 const MISREAD: FlagCode[] = ['low_confidence', 'math', 'missing_total', 'missing_date', 'gst_number_check', 'gst_number_format'];
 export function needsEscalation(flags: Flag[]): boolean {
+  // Something that isn't a receipt reads no better with a stronger model.
+  if (flags.some((f) => f.code === 'not_a_receipt')) return false;
   return flags.some((f) => MISREAD.includes(f.code));
 }

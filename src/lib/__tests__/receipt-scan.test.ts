@@ -47,6 +47,10 @@ const reading = (over: Partial<ScanReading> = {}): ScanReading => ({
   handwriting: null,
   confidence: 'high',
   confidenceNote: null,
+  documentType: 'receipt',
+  page: 0,
+  pageCount: 0,
+  photoProblem: 'none',
   ...over,
 });
 
@@ -68,6 +72,7 @@ const scan = (over: Partial<ReceiptScan> = {}): ReceiptScan => ({
   review: 'needs_review',
   entryId: null,
   rotation: 0,
+  kept: false,
   createdAt: 0,
   claimedAt: null,
   batchId: null,

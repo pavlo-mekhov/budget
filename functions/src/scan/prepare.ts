@@ -5,7 +5,7 @@ import type { Rotation } from './schema';
 
 /**
  * A scan made ready to send to a model: an image turned upright (by its EXIF orientation, then by the turn an earlier
- * reading found it needed) at a size a receipt reads well at, or a PDF cut to its first page. The stored file is left
+ * reading found it needed) at a size a receipt reads well at, or a PDF of a few pages (a longer one cut to its first page). The stored file is left
  * as it is.
  *
  * A long, narrow receipt (a gas station's or a hardware store's thermal strip) shrunk to MAX_EDGE on its long side
@@ -107,7 +107,7 @@ async function uprightPixels(bytes: Buffer, type: Exclude<FileType, 'application
 const jpeg = (img: sharp.Sharp) => img.jpeg({ quality: 85, mozjpeg: true }).toBuffer({ resolveWithObject: true });
 
 export async function prepareScan(bytes: Buffer, type: FileType, turn: Rotation = 0): Promise<Prepared> {
-  if (type === 'application/pdf') return firstPage(bytes);
+  if (type === 'application/pdf') return firstPages(bytes);
   // A small upright photo, the usual upload (the app sizes them by scanScale), goes as it is.
   if (type !== 'image/heic' && !turn) {
     let meta: sharp.Metadata;
@@ -186,8 +186,14 @@ async function decodeHeic(bytes: Buffer): Promise<Awaited<ReturnType<HeicDecode>
   }
 }
 
-/** A one-page PDF as it is; a longer one cut to its first page (one receipt per file). */
-async function firstPage(bytes: Buffer): Promise<Prepared> {
+/**
+ * The most pages of a PDF read: an invoice of a few pages prints its total on the last, so a PDF of up to this many
+ * is read whole, as one document. Each page costs about what a photo does.
+ */
+export const MAX_PDF_PAGES = 4;
+
+/** A PDF of up to MAX_PDF_PAGES as it is; a longer one cut to its first page (one receipt per file). */
+async function firstPages(bytes: Buffer): Promise<Prepared> {
   let pdf: PDFDocument;
   try {
     pdf = await PDFDocument.load(bytes, { ignoreEncryption: true });
@@ -196,7 +202,7 @@ async function firstPage(bytes: Buffer): Promise<Prepared> {
   }
   const pages = pdf.getPageCount();
   if (pages === 0) throw new UnreadableFile('That PDF has no pages.');
-  if (pages === 1) return { kind: 'pdf', data: bytes, pages };
+  if (pages <= MAX_PDF_PAGES) return { kind: 'pdf', data: bytes, pages };
   const first = await PDFDocument.create();
   const [page] = await first.copyPages(pdf, [0]);
   first.addPage(page);

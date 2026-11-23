@@ -35,8 +35,12 @@ Amounts are integer cents: $12.34 is 1234. Use null for anything not printed (an
 - currency: the ISO code (CAD, USD...). Null if nothing on the receipt says.
 - rotation: how far the photo must be turned clockwise for the text to be upright: 0, 90, 180 or 270.
 - handwriting: marks made by hand in pen or pencil (circles, ticks, notes), transcribed in a few words; not printed text, even in an italic or script font. Empty if none.
+- documentType: receipt for a store or restaurant receipt (usually a narrow paper slip with the items); invoice for a full-page (A4 or letter) invoice, bill or statement of a sale; payment_slip for a card terminal's slip that only shows a payment (the amount, card, approval or auth code, "APPROVED") and no items. A receipt that lists items and also prints the card payment at the bottom is a receipt.
+- page, pageCount: the page this is and how many pages there are, when printed ("Page 2 of 3": 2 and 3; "Page 2": 2 and 0). 0 for what isn't printed. A file of several pages is one document: give the page and count printed on its first page.
+- For one page of an invoice of several pages, read what this page shows: the total is usually only on the last page, so a page without it has null totals; that's not a reason for low confidence.
 - confidence: high if every amount and the date are clear; medium if something was hard to read but you're fairly sure; low if an amount or the date is unreadable or cut off, or this isn't a receipt. A date printed clearly whose day and month could be either way round (11/06/2026) is not a reason for medium or low: give it, with dateOrder unclear, which is checked separately.
-- confidenceNote: one short sentence on what was hard to read, or null.`;
+- confidenceNote: one short sentence on what was hard to read, or null. For a photo that isn't a receipt, say what it shows instead ("A photo of a dog", "A shopping list").
+- photoProblem: what's wrong with the photo itself, that taking it again would fix: not_a_receipt (no receipt, invoice, bill or payment slip in it at all: a person, a screen, a list, a page of something else; use nulls for what can't be read); blurry (out of focus or shaken, so text is hard to read); cut_off (part of the receipt, such as the total or the top, is outside the photo); too_dark; glare (a reflection hides text). none when the photo is fine, even if the receipt itself is faded or crumpled. Pick the one that matters most.`;
 
 const nullable = (type: 'string' | 'integer') => ({ anyOf: [{ type }, { type: 'null' }] });
 /**
@@ -76,6 +80,10 @@ export const SCAN_SCHEMA = {
     'handwriting',
     'confidence',
     'confidenceNote',
+    'documentType',
+    'page',
+    'pageCount',
+    'photoProblem',
   ],
   properties: {
     kind: { type: 'string', enum: ['purchase', 'refund'] },
@@ -104,6 +112,10 @@ export const SCAN_SCHEMA = {
     handwriting: text_,
     confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
     confidenceNote: text_,
+    documentType: { type: 'string', enum: ['receipt', 'invoice', 'payment_slip'] },
+    page: { type: 'integer' },
+    pageCount: { type: 'integer' },
+    photoProblem: { type: 'string', enum: ['none', 'not_a_receipt', 'blurry', 'cut_off', 'too_dark', 'glare'] },
   },
 };
 
@@ -113,6 +125,12 @@ export type Confidence = 'high' | 'medium' | 'low';
 export type ReceiptKind = 'purchase' | 'refund';
 export type DateOrder = 'ymd' | 'dmy' | 'mdy' | 'unclear';
 export type Rotation = 0 | 90 | 180 | 270;
+/** A store's receipt, a full-page invoice, or a card terminal's slip that shows only the payment. */
+export const DOCUMENT_TYPES = ['receipt', 'invoice', 'payment_slip'] as const;
+export type DocumentType = (typeof DOCUMENT_TYPES)[number];
+/** What's wrong with the photo itself, if anything: what the person can fix by taking it again (or deleting it). */
+export const PHOTO_PROBLEMS = ['none', 'not_a_receipt', 'blurry', 'cut_off', 'too_dark', 'glare'] as const;
+export type PhotoProblem = (typeof PHOTO_PROBLEMS)[number];
 
 /** A scan's reading, cleaned (parseExtraction). Currency is CAD unless the receipt says otherwise. A refund's amounts are negative. */
 export interface Extraction {
@@ -144,9 +162,14 @@ export interface Extraction {
   handwriting: string | null;
   confidence: Confidence;
   confidenceNote: string | null;
+  documentType: DocumentType;
+  /** The page this is and how many there are, as printed; 0 when not printed. */
+  page: number;
+  pageCount: number;
+  photoProblem: PhotoProblem;
 }
 
-const text = (v: unknown, max: number) => (typeof v === 'string' && v.trim() ? v.trim().replace(/\s+/g, ' ').slice(0, max) : null);
+const text =(v: unknown, max: number) => (typeof v === 'string' && v.trim() ? v.trim().replace(/\s+/g, ' ').slice(0, max) : null);
 const cents = (v: unknown) => (typeof v === 'number' && Number.isSafeInteger(v) && Math.abs(v) < 1e11 ? v : null);
 
 /** "YYYY-MM-DD" when it's a real day, else null. */
@@ -168,6 +191,9 @@ export function normalizeGstNumber(v: string | null): string | null {
   if (!m) return v;
   return m[2] ? `${m[1]} RT${m[2]}` : m[1];
 }
+
+/** A printed page number, or 0 for none (or nonsense). */
+const pageNumber = (v: unknown) => (typeof v === 'number' && Number.isInteger(v) && v > 0 && v <= 999 ? v : 0);
 
 const AMOUNTS = ['subtotalCents', 'taxCents', 'otherTaxCents', 'tipCents', 'totalCents'] as const;
 
@@ -208,5 +234,9 @@ export function parseExtraction(value: unknown): Extraction | null {
     handwriting: text(r.handwriting, 200),
     confidence,
     confidenceNote: text(r.confidenceNote, 300),
+    documentType: (DOCUMENT_TYPES as readonly unknown[]).includes(r.documentType) ? (r.documentType as DocumentType) : 'receipt',
+    page: pageNumber(r.page),
+    pageCount: pageNumber(r.pageCount),
+    photoProblem: (PHOTO_PROBLEMS as readonly unknown[]).includes(r.photoProblem) ? (r.photoProblem as PhotoProblem) : 'none',
   };
 }

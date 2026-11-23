@@ -142,6 +142,10 @@ describe('checked', () => {
     handwriting: null,
     confidence: 'high',
     confidenceNote: null,
+    documentType: 'receipt',
+    page: 0,
+    pageCount: 0,
+    photoProblem: 'none',
   };
 
   test('finds a second photo of a receipt by the date as settled, the one the first is stored with', async () => {

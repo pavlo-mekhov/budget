@@ -43,6 +43,10 @@ const hardware: Extraction = {
   handwriting: null,
   confidence: 'high',
   confidenceNote: null,
+  documentType: 'receipt',
+  page: 0,
+  pageCount: 0,
+  photoProblem: 'none',
 };
 
 const codes = (flags: { code: string }[]) => flags.map((f) => f.code);
@@ -177,6 +181,13 @@ describe('duplicates', () => {
     expect(checkDuplicates(hardware, [{ ...other, totalCents: 4521 }], 'a'.repeat(64))).toEqual([]);
     expect(checkDuplicates(hardware, [{ ...other, vendorName: 'Northway Fuels' }], 'a'.repeat(64))).toEqual([]);
   });
+
+  it('doesn’t take an invoice and the card slip that paid it for the same receipt twice', () => {
+    expect(checkDuplicates({ ...hardware, documentType: 'invoice' }, [{ ...other, documentType: 'payment_slip' }], 'a'.repeat(64))).toEqual([]);
+    expect(checkDuplicates({ ...hardware, documentType: 'payment_slip' }, [{ ...other, documentType: 'payment_slip' }], 'a'.repeat(64))).toHaveLength(1);
+    // Scans read before the type was asked are receipts.
+    expect(checkDuplicates(hardware, [other], 'a'.repeat(64))).toHaveLength(1);
+  });
 });
 
 describe('validateExtraction', () => {
@@ -194,6 +205,34 @@ describe('validateExtraction', () => {
 
   it('flags a missing date even with no month to check it against', () => {
     expect(codes(validateExtraction({ ...hardware, date: null }, { ...context, month: null }))).toEqual(['missing_date']);
+  });
+
+  it('lets an invoice’s pages before the last go without a total, and those after the first without a date', () => {
+    const page = { ...hardware, documentType: 'invoice' as const, pageCount: 3, subtotalCents: null, taxCents: null, totalCents: null };
+    expect(codes(validateExtraction({ ...page, page: 1 }, context))).toEqual([]);
+    expect(codes(validateExtraction({ ...page, page: 2, date: null }, { ...context, month: null }))).toEqual([]);
+    expect(codes(validateExtraction({ ...page, page: 3 }, context))).toEqual(['missing_total']);
+    expect(needsEscalation(validateExtraction({ ...page, page: 1 }, context))).toBe(false);
+  });
+
+  it('says a photo isn’t a receipt and nothing else about it, and never reads it again with a stronger model', () => {
+    const flags = validateExtraction({ ...hardware, photoProblem: 'not_a_receipt', confidence: 'low', confidenceNote: 'A photo of a dog.', totalCents: null, date: null }, context);
+    expect(flags).toEqual([{ code: 'not_a_receipt', message: 'This doesn’t look like a receipt: A photo of a dog.' }]);
+    expect(needsEscalation(flags)).toBe(false);
+  });
+
+  it('says what’s wrong with a photo that can be taken again', () => {
+    const flags = validateExtraction({ ...hardware, photoProblem: 'blurry', confidence: 'low' }, context);
+    expect(codes(flags)).toEqual(['photo_problem', 'low_confidence']);
+    expect(flags[0].message).toBe('The photo is blurry, so parts of it may be misread.');
+    // Unsure what it read, Auto still reads it again.
+    expect(needsEscalation(flags)).toBe(true);
+  });
+
+  it('asks a card slip for none of CRA’s paperwork: the invoice it paid carries that', () => {
+    const big = { ...hardware, gstNumber: null, subtotalCents: 100000, taxCents: 13000, totalCents: 113000 };
+    expect(codes(validateExtraction(big, context))).toEqual(['no_gst_number', 'large_purchase_details']);
+    expect(codes(validateExtraction({ ...big, documentType: 'payment_slip' }, context))).toEqual([]);
   });
 });
 

@@ -5,7 +5,7 @@ import { PDFDocument } from 'pdf-lib';
 import sharp from 'sharp';
 import { TextDecoder as NodeTextDecoder } from 'util';
 
-import { MAX_EDGE, MAX_PARTS, prepareScan, scanScale, scanTypeOf, scanTypeOfName, storedImage, STRIP_WIDTH, stripParts, UnreadableFile } from '../scan/prepare';
+import { MAX_EDGE, MAX_PARTS, MAX_PDF_PAGES, prepareScan, scanScale, scanTypeOf, scanTypeOfName, storedImage, STRIP_WIDTH, stripParts, UnreadableFile } from '../scan/prepare';
 
 const photo = (width: number, height: number, orientation?: number) =>
   sharp({ create: { width, height, channels: 3, background: { r: 240, g: 240, b: 230 } } })
@@ -88,9 +88,16 @@ describe('prepareScan', () => {
     expect(prepared.kind === 'pdf' && prepared.data).toBe(bytes);
   });
 
-  it('cuts a longer PDF to its first page', async () => {
-    const prepared = await prepareScan(await pdf(3), 'application/pdf');
+  it('reads an invoice of a few pages whole', async () => {
+    const bytes = await pdf(3);
+    const prepared = await prepareScan(bytes, 'application/pdf');
     expect(prepared).toMatchObject({ kind: 'pdf', pages: 3 });
+    expect(prepared.kind === 'pdf' && prepared.data).toBe(bytes);
+  });
+
+  it('cuts a longer PDF to its first page', async () => {
+    const prepared = await prepareScan(await pdf(MAX_PDF_PAGES + 1), 'application/pdf');
+    expect(prepared).toMatchObject({ kind: 'pdf', pages: MAX_PDF_PAGES + 1 });
     expect(prepared.kind === 'pdf' && (await PDFDocument.load(prepared.data)).getPageCount()).toBe(1);
   });
 

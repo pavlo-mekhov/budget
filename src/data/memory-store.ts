@@ -4,7 +4,7 @@ import { randomId } from '@/lib/hash';
 import type { ReceiptTaxes } from '@/lib/hst';
 import { PROJECT_VALIDATORS, normalizeProjectDoc, type ProjectDocs, type ProjectKind } from '@/lib/projects';
 import { sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
-import type { ReceiptScan } from '@/lib/receipt-scan';
+import { confirmChanges, deletedScanChanges, unconfirmChanges, type ReceiptScan } from '@/lib/receipt-scan';
 import { accountRestore, goesWithImport, importRecord, sidesTakenOver, statementRowsToClear } from '@/lib/imports';
 import { isMirror } from '@/lib/mirrors';
 import { assertRowId } from '@/lib/splits';
@@ -469,21 +469,24 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo', groups: GroupSt
       const id = entryId ?? randomId();
       if (!current) lastCreatedAt = Math.max(Date.now(), lastCreatedAt + 1);
       const next = { ...(current ?? { createdAt: lastCreatedAt }), ...entry, id, scanId } as ReceiptLogEntry;
-      const others = log.filter((e) => e.id !== id).map((e) => (e.scanId === scanId ? { ...e, scanId: null, receipt: null } : e));
+      const changes = confirmChanges(log, id, scanId, entry.linkedScanIds ?? []);
+      const changed = new Map(changes.others.map((e) => [e.id, e]));
       commit({
         ...state,
-        receiptLog: [...others, next],
+        receiptLog: [...log.filter((e) => e.id !== id).map((e) => changed.get(e.id) ?? e), next],
         receiptScans: (state.receiptScans ?? []).map((s) =>
-          s.id === scanId ? { ...s, review: 'confirmed', entryId: id } : s.id === current?.scanId ? { ...s, review: 'needs_review', entryId: null } : s
+          changes.confirmed.includes(s.id) ? { ...s, review: 'confirmed', entryId: id } : changes.released.includes(s.id) ? { ...s, review: 'needs_review', entryId: null } : s
         ),
       });
       return id;
     },
     async unconfirmScan(scanId) {
+      const changes = unconfirmChanges(state.receiptLog ?? [], scanId);
+      const changed = new Map(changes.others.map((e) => [e.id, e]));
       commit({
         ...state,
-        receiptLog: (state.receiptLog ?? []).map((e) => (e.scanId === scanId ? { ...e, scanId: null, receipt: null } : e)),
-        receiptScans: (state.receiptScans ?? []).map((s) => (s.id === scanId ? { ...s, review: 'needs_review', entryId: null } : s)),
+        receiptLog: (state.receiptLog ?? []).map((e) => changed.get(e.id) ?? e),
+        receiptScans: (state.receiptScans ?? []).map((s) => (changes.released.includes(s.id) ? { ...s, review: 'needs_review', entryId: null } : s)),
       });
     },
     async refileScan(scanId, hint) {
@@ -492,10 +495,16 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo', groups: GroupSt
     async turnScan(scanId, rotation) {
       commit({ ...state, receiptScans: (state.receiptScans ?? []).map((s) => (s.id === scanId ? { ...s, rotation } : s)) });
     },
+    async keepScan(scanId) {
+      commit({ ...state, receiptScans: (state.receiptScans ?? []).map((s) => (s.id === scanId ? { ...s, kept: true } : s)) });
+    },
     async deleteScan(scanId) {
       commit({
         ...state,
-        receiptLog: (state.receiptLog ?? []).map((e) => (e.scanId === scanId ? { ...e, scanId: null } : e)),
+        receiptLog: (() => {
+          const changed = new Map(deletedScanChanges(state.receiptLog ?? [], scanId).map((e) => [e.id, e]));
+          return (state.receiptLog ?? []).map((e) => changed.get(e.id) ?? e);
+        })(),
         receiptScans: (state.receiptScans ?? []).filter((s) => s.id !== scanId),
       });
     },

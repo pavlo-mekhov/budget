@@ -1,5 +1,6 @@
 import { formatMoney } from './money';
-import { hasConfirmedReceipt, type ReceiptLogEntry } from './receipt-log';
+import { amountRelation, bundleScans, CLOSE_SCORE, SAME_TOTAL_SCORE, splitUnit, type Unit } from './receipt-bundle';
+import { hasConfirmedReceipt, MAX_LINKED_SCANS, type ReceiptLogEntry } from './receipt-log';
 
 /**
  * Scanned receipts (docs/receipt-scanning.md). The receipt log is the ledger: a receipt is logged with its month,
@@ -22,6 +23,19 @@ export const PAYMENT_LABELS: Record<PaymentMethod, string> = {
 };
 
 export type ReceiptKind = 'purchase' | 'refund';
+/** A store's receipt, a full-page invoice, or a card terminal's slip that shows only the payment (functions/src/scan/schema.ts). */
+export type DocumentType = 'receipt' | 'invoice' | 'payment_slip';
+/** What's wrong with the photo itself, that taking it again would fix (functions/src/scan/schema.ts). */
+export type PhotoProblem = 'none' | 'not_a_receipt' | 'blurry' | 'cut_off' | 'too_dark' | 'glare';
+export const PHOTO_PROBLEMS: PhotoProblem[] = ['none', 'not_a_receipt', 'blurry', 'cut_off', 'too_dark', 'glare'];
+/** What Review says about each, as its heading. */
+export const PHOTO_PROBLEM_TITLES: Record<Exclude<PhotoProblem, 'none'>, string> = {
+  not_a_receipt: 'This doesn’t look like a receipt',
+  blurry: 'This photo is blurry',
+  cut_off: 'Part of the receipt is cut off',
+  too_dark: 'This photo is too dark',
+  glare: 'A reflection hides part of it',
+};
 
 /** What a scan's receipt says, as confirmed onto a log entry. Amounts in integer cents; a refund's are negative. */
 export interface ScannedReceipt {
@@ -92,6 +106,13 @@ export interface ScanReading extends ScannedReceipt {
   dateText: string | null;
   /** Anything handwritten on it, never read as an amount. */
   handwriting: string | null;
+  /** What it is: a receipt for scans read before it was asked. */
+  documentType: DocumentType;
+  /** The page it is and how many there are, as printed; 0 when not printed. */
+  page: number;
+  pageCount: number;
+  /** What's wrong with the photo, if anything; none for scans read before it was asked. */
+  photoProblem: PhotoProblem;
 }
 
 export interface ScanFlag {
@@ -143,6 +164,8 @@ export interface ReceiptScan {
   /** Degrees clockwise to turn the file upright: from its reading, or the person's turn. */
   rotation: 0 | 90 | 180 | 270;
   createdAt: number;
+  /** The person kept it as it is, whatever is wrong with the photo (photoProblem): it's paired as any other. */
+  kept: boolean;
   /** When the server last claimed it for reading, and the batch it was sent in: for telling a read that was cut off. */
   claimedAt: number | null;
   batchId: string | null;
@@ -164,9 +187,12 @@ export function isStuck(scan: Pick<ReceiptScan, 'status' | 'claimedAt' | 'batchI
   return false;
 }
 
-/** The scans a logged receipt names: the confirmed ones (scanStanding). */
-export function namedScans(entries: Pick<ReceiptLogEntry, 'scanId'>[]): Set<string> {
-  return new Set(entries.flatMap((e) => (e.scanId ? [e.scanId] : [])));
+/** Every scan a logged receipt names: its own first, then those linked to it (other pages, invoices, the card slip). */
+export const scansOf = (e: Pick<ReceiptLogEntry, 'scanId' | 'linkedScanIds'>): string[] => [...(e.scanId ? [e.scanId] : []), ...(e.linkedScanIds ?? [])];
+
+/** The scans a logged receipt names, its own and those linked to it: the confirmed ones (scanStanding). */
+export function namedScans(entries: Pick<ReceiptLogEntry, 'scanId' | 'linkedScanIds'>[]): Set<string> {
+  return new Set(entries.flatMap(scansOf));
 }
 
 /**
@@ -177,14 +203,21 @@ export function namedScans(entries: Pick<ReceiptLogEntry, 'scanId'>[]): Set<stri
  * their own, and 'reading' isn't in Review until its read ends.
  */
 export function scanStanding(
-  scan: Pick<ReceiptScan, 'id' | 'status' | 'extracted' | 'claimedAt' | 'batchId'>,
+  scan: Pick<ReceiptScan, 'id' | 'status' | 'extracted' | 'claimedAt' | 'batchId'> & { kept?: boolean },
   named: ReadonlySet<string>,
   now = Date.now()
-): 'confirmed' | 'read' | 'failed' | 'unread' | 'reading' {
+): 'confirmed' | 'read' | 'problem' | 'failed' | 'unread' | 'reading' {
   if (named.has(scan.id)) return 'confirmed';
+  // Not a receipt, or a photo to take again: the person says what to do with it before it's paired with anything.
+  if (scan.status === 'read' && scan.extracted && photoProblemOf(scan) !== 'none') return 'problem';
   if (scan.status === 'read') return scan.extracted ? 'read' : 'failed';
   if (scan.status === 'failed') return 'failed';
   return isStuck(scan, now) ? 'unread' : 'reading';
+}
+
+/** What's wrong with a scan's photo that the person hasn't said to keep: none once they have, or when nothing is. */
+export function photoProblemOf(scan: Pick<ReceiptScan, 'extracted'> & { kept?: boolean }): PhotoProblem {
+  return scan.kept ? 'none' : (scan.extracted?.photoProblem ?? 'none');
 }
 
 export const MODEL_LABELS: Record<string, string> = {
@@ -241,6 +274,8 @@ function parseHint(v: unknown): ScanHint | null {
 }
 
 const STATUSES = ['uploaded', 'reading', 'queued', 'read', 'failed'] as const;
+const DOCUMENT_TYPES: DocumentType[] = ['receipt', 'invoice', 'payment_slip'];
+const pageOf = (v: unknown) => (typeof v === 'number' && Number.isInteger(v) && v > 0 && v <= 999 ? v : 0);
 
 /** A scan's document as the app uses it, or null when it isn't one. */
 export function parseScan(id: string, data: unknown): ReceiptScan | null {
@@ -277,7 +312,13 @@ export function parseScan(id: string, data: unknown): ReceiptScan | null {
     status,
     error: str(d.error, 300),
     hint: parseHint(d.hint),
-    extracted: extracted ? { ...extracted, confidence, confidenceNote: str(x.confidenceNote, 300), dateText: str(x.dateText, 40), handwriting: str(x.handwriting, 200) } : null,
+    extracted: extracted ? { ...extracted, confidence, confidenceNote: str(x.confidenceNote, 300), dateText: str(x.dateText, 40), handwriting: str(x.handwriting, 200),
+          documentType: DOCUMENT_TYPES.includes(x.documentType as DocumentType) ? (x.documentType as DocumentType) : 'receipt',
+          page: pageOf(x.page),
+          pageCount: pageOf(x.pageCount),
+          photoProblem: PHOTO_PROBLEMS.includes(x.photoProblem as PhotoProblem) ? (x.photoProblem as PhotoProblem) : 'none',
+        }
+      : null,
     flags,
     model: str(d.model, 60),
     calls,
@@ -285,6 +326,7 @@ export function parseScan(id: string, data: unknown): ReceiptScan | null {
     review: d.review === 'confirmed' ? 'confirmed' : 'needs_review',
     entryId: str(d.entryId, 128),
     rotation: rotationOf(d.rotation),
+    kept: d.kept === true,
     createdAt: int(d.createdAt) ?? 0,
     claimedAt: int(d.claimedAt),
     batchId: str(d.batchId, 200),
@@ -314,7 +356,30 @@ export interface Pairing {
   missing: string[];
   /** Scans a logged receipt names: the confirmed ones (scanStanding). */
   confirmed: Set<string>;
+  /**
+   * Every receipt waiting, by its lead scan (the key in pairs, unsure and unmatched): one scan, or the scans that are
+   * one receipt, such as an invoice's pages, several invoices and the card slip that paid them (receipt-bundle.ts).
+   */
+  units: Map<string, Unit>;
+  /** A waiting scan → the lead of the receipt it's part of (a card slip shared by several: the first). */
+  leadOf: Map<string, string>;
+  /**
+   * Logged receipts nothing pairs with → waiting receipts whose amounts say what may have been logged instead of
+   * their total (their subtotal, one invoice of several, a slip of the keys), best first: for the person to check.
+   */
+  suggestions: Map<string, Suggestion[]>;
 }
+
+export interface Suggestion {
+  /** The waiting receipt's lead scan. */
+  lead: string;
+  score: number;
+  /** How the logged amount relates to the receipt, in words. */
+  why: string;
+}
+
+/** The most suggestions kept for one logged receipt. */
+const MAX_SUGGESTIONS = 3;
 
 const ym = (year: number, month: number) => year * 12 + (month - 1);
 const dollars = (c: number) => `$${(Math.abs(c) / 100).toFixed(2)}`;
@@ -377,8 +442,9 @@ export function pairOption(entry: Pick<ReceiptLogEntry, 'id' | 'year' | 'month' 
  * the fields as the person types them (amounts signed), and the month it was filed under: its receipt is most likely
  * logged already, and confirming it as a new one would count it twice.
  */
-export function reviewOptions(entries: ReceiptLogEntry[], scan: Pick<ReceiptScan, 'id' | 'extracted' | 'hint'>, paired?: PairOption, typed?: ScannedReceipt): PairOption[] {
-  const open = entries.filter((e) => !hasConfirmedReceipt(e) || e.scanId === scan.id);
+export function reviewOptions(entries: ReceiptLogEntry[], scan: Pick<ReceiptScan, 'id' | 'extracted' | 'hint'>, paired?: PairOption, typed?: ScannedReceipt, unit?: Pick<Unit, 'scanIds' | 'parts'>): PairOption[] {
+  const mine = new Set(unit?.scanIds ?? [scan.id]);
+  const open = entries.filter((e) => !hasConfirmedReceipt(e) || (!!e.scanId && mine.has(e.scanId)));
   const fits = open.flatMap((e) => pairOption(e, scan) ?? []).sort((a, b) => b.score - a.score);
   const scored = paired ? [paired, ...fits.filter((o) => o.entryId !== paired.entryId)] : fits;
   const r = scan.extracted ?? typed ?? fieldsOf(null);
@@ -396,19 +462,24 @@ export function reviewOptions(entries: ReceiptLogEntry[], scan: Pick<ReceiptScan
     // was on, months after the receipts' dates.
     if (gap > 1 && (gap > 12 || foreign || r.totalCents == null || Math.abs(e.cents - r.totalCents) > PAIR_TOLERANCE_CENTS)) return [];
     const flags: ScanFlag[] = [];
+    // What the logged amount may have been instead of the total: its subtotal, one of its invoices, a slip of the keys.
+    const relation = !foreign && r.totalCents != null ? amountRelation(e.cents, { scan: { extracted: r }, parts: unit?.parts ?? [] }) : null;
     if (foreign) {
       const own = r.totalCents != null ? ` (${(Math.abs(r.totalCents) / 100).toFixed(2)} ${r.currency})` : '';
       flags.push({ code: 'logged_cad', message: `You logged ${dollars(e.cents)} CAD; the receipt is in ${r.currency}${own}. Confirming logs the amount in CAD below.` });
     } else if (r.totalCents == null || Math.abs(e.cents - r.totalCents) > PAIR_TOLERANCE_CENTS) {
-      flags.push({ code: 'logged_amount', message: `You logged ${dollars(e.cents)}${r.totalCents != null ? `, but the receipt’s total is ${dollars(r.totalCents)}` : ''}: confirming logs the receipt’s total.` });
+      const total = r.totalCents != null ? dollars(r.totalCents) : null;
+      const said = relation ? `: ${relation.why}${total ? `. The receipt’s total is ${total}` : ''}` : total ? `, but the receipt’s total is ${total}` : '';
+      flags.push({ code: 'logged_amount', message: `You logged ${dollars(e.cents)}${said}: confirming logs the receipt’s total.` });
     }
     if (gap >= 1 && date) flags.push({ code: 'logged_month', message: `Logged under ${monthName(e.month!)} ${e.year}, but the receipt is dated ${date}.` });
     const otherCategory = !!scan.hint?.categoryId && scan.hint.categoryId !== e.categoryId;
     if (otherCategory) flags.push({ code: 'logged_category', message: 'Logged under another category than the scan was uploaded under: confirming keeps the logged one.' });
-    return [{ option: { entryId: e.id, score: 0, flags }, gap, otherCategory, off: Math.abs(e.cents - (r.totalCents ?? 0)) }];
+    return [{ option: { entryId: e.id, score: 0, flags }, gap, otherCategory, related: relation && relation.score > CLOSE_SCORE && relation.score < SAME_TOTAL_SCORE ? relation.score : 0, off: Math.abs(e.cents - (r.totalCents ?? 0)) }];
   });
-  // Below every fit; among themselves the nearest month first, then the category it was uploaded under, then the amount.
-  near.sort((a, b) => a.gap - b.gap || Number(a.otherCategory) - Number(b.otherCategory) || a.off - b.off || (a.option.entryId < b.option.entryId ? -1 : 1));
+  // Below every fit; among themselves the nearest month first, then an amount that says what was logged instead (its
+  // subtotal, one of its invoices, a slip of the keys), then the category it was uploaded under, then the amount.
+  near.sort((a, b) => a.gap - b.gap || b.related - a.related || Number(a.otherCategory) - Number(b.otherCategory) || a.off - b.off || (a.option.entryId < b.option.entryId ? -1 : 1));
   return [...scored, ...near.map((x) => x.option)];
 }
 
@@ -429,8 +500,28 @@ export function pairScans(entries: ReceiptLogEntry[], scans: ReceiptScan[]): Pai
   const open = entries.filter((e) => !hasConfirmedReceipt(e));
   const named = namedScans(entries);
   const waiting = scans.filter((s) => scanStanding(s, named) === 'read');
+  const byScan = new Map(scans.map((s) => [s.id, s]));
+  // A card slip linked to a logged receipt (not its own scan) may have paid for more still waiting: what's left of it.
+  const leads = new Set(entries.flatMap((e) => (e.scanId ? [e.scanId] : [])));
+  const paidSlips = [...named].flatMap((id) => {
+    const s = byScan.get(id);
+    const total = s?.extracted?.documentType === 'payment_slip' ? s.extracted.totalCents : null;
+    if (!s || total == null || leads.has(id)) return [];
+    const covered = entries.filter((e) => e.linkedScanIds?.includes(id)).reduce((sum, e) => sum + (e.receipt?.totalCents ?? e.cents), 0);
+    return [{ scan: s, remainingCents: total - covered }];
+  });
+  // The scans that are one receipt, together. Paid at once but logged one by one: each invoice is its own receipt,
+  // the card slip on each.
+  const units = bundleScans(waiting, paidSlips).flatMap((u) => {
+    if (!u.slips.length || u.documents.length < 2 || open.some((e) => pairOption(e, u.scan))) return [u];
+    const parts = splitUnit(u, byScan);
+    return parts.some((p) => open.some((e) => pairOption(e, p.scan))) ? parts : [u];
+  });
+  const unitOf = new Map(units.map((u) => [u.lead, u]));
+  const leadOf = new Map<string, string>();
+  for (const u of units) for (const id of u.scanIds) if (!leadOf.has(id)) leadOf.set(id, u.lead);
   const options = new Map<string, PairOption[]>();
-  for (const s of waiting) {
+  for (const { scan: s } of units) {
     const list = open.flatMap((e) => pairOption(e, s) ?? []).sort((a, b) => b.score - a.score || (a.entryId < b.entryId ? -1 : 1));
     options.set(s.id, list);
   }
@@ -455,9 +546,44 @@ export function pairScans(entries: ReceiptLogEntry[], scans: ReceiptScan[]): Pai
     pairs.set(o.scanId, { entryId: o.entryId, score: o.score, flags: o.flags });
     taken.add(o.entryId);
   }
-  const unmatched = waiting.filter((s) => !pairs.has(s.id) && !unsure.has(s.id)).map((s) => s.id);
+  const unmatched = units.filter((u) => !pairs.has(u.lead) && !unsure.has(u.lead)).map((u) => u.lead);
   const missing = open.filter((e) => !taken.has(e.id)).map((e) => e.id);
-  return { pairs, unsure, unmatched, missing, confirmed: named };
+  const suggestions = new Map<string, Suggestion[]>();
+  for (const id of missing) {
+    const entry = byId.get(id)!;
+    const list = unmatched
+      .flatMap((lead) => suggestionFor(entry, unitOf.get(lead)!) ?? [])
+      .sort((a, b) => b.score - a.score || (a.lead < b.lead ? -1 : 1))
+      .slice(0, MAX_SUGGESTIONS);
+    if (list.length) suggestions.set(id, list);
+  }
+  return { pairs, unsure, unmatched, missing, confirmed: named, units: unitOf, leadOf, suggestions };
+}
+
+/**
+ * A waiting receipt a logged one could be though their totals differ, or null: the same kind (a refund for a refund),
+ * dated in the logged month or either side (its year, logged with no month), in CAD, and with an amount that says
+ * what was logged instead of its total (amountRelation). Its own month and a note naming the vendor count for it.
+ */
+function suggestionFor(entry: ReceiptLogEntry, unit: Unit): Suggestion | null {
+  const r = unit.scan.extracted;
+  if (!r || r.totalCents == null || (r.currency ?? 'CAD') !== 'CAD') return null;
+  if (r.kind === 'refund' ? entry.cents >= 0 : entry.cents <= 0) return null;
+  const date = r.date && DATE.test(r.date) ? r.date : null;
+  const when = date ? { year: Number(date.slice(0, 4)), month: Number(date.slice(5, 7)) } : unit.scan.hint;
+  if (!when) return null;
+  const gap = entry.month && when.month ? Math.abs(ym(entry.year, entry.month) - ym(when.year, when.month)) : entry.year === when.year ? 0 : Infinity;
+  if (gap > 1) return null;
+  const relation = amountRelation(entry.cents, unit);
+  if (!relation) return null;
+  let score = relation.score + (gap === 0 ? 10 : 0);
+  if (unit.scan.hint?.categoryId && unit.scan.hint.categoryId !== entry.categoryId) score -= 10;
+  const note = words(entry.note);
+  if (note.size) {
+    const seen = words(`${r.vendorName ?? ''} ${r.description ?? ''}`);
+    score += Math.min(20, [...note].filter((w) => seen.has(w)).length * 10);
+  }
+  return { lead: unit.lead, score, why: relation.why };
 }
 
 const AMOUNTS = ['subtotalCents', 'taxCents', 'otherTaxCents', 'tipCents', 'totalCents'] as const;
@@ -479,6 +605,8 @@ export interface ConfirmedEntry {
   cents: number;
   receipt: ScannedReceipt;
   scanId: string;
+  /** The receipt's other scans: its other pages and invoices, the card slip that paid it. */
+  linkedScanIds?: string[] | null;
   businessId?: string | null;
   refundOf?: string | null;
 }
@@ -490,6 +618,7 @@ export interface ConfirmedEntry {
  * at the one it was uploaded under); a refund added so goes under its original's category and business. `original`: the logged sale a refund
  * refunds, linked from it. The log counts CAD, so a receipt in another currency is logged at `cadCents`, what it cost
  * in CAD (the card's charge), or else at what was logged for it; its own amounts stay on the receipt, in its currency.
+ * `linked`: the receipt's other scans (receipt-bundle.ts), named by the entry with it.
  */
 export function confirmation(
   scan: Pick<ReceiptScan, 'id' | 'hint'>,
@@ -497,8 +626,10 @@ export function confirmation(
   entry: Pick<ReceiptLogEntry, 'year' | 'month' | 'categoryId' | 'businessId' | 'cents' | 'scanId'> | null,
   fallback: { categoryId: string; businessId?: string | null },
   original: Pick<ReceiptLogEntry, 'id' | 'categoryId' | 'businessId'> | null = null,
-  cadCents: number | null = null
+  cadCents: number | null = null,
+  linked: string[] = []
 ): { entry: ConfirmedEntry } | string {
+  if (linked.length > MAX_LINKED_SCANS) return `A receipt can have at most ${MAX_LINKED_SCANS + 1} files.`;
   const fields = signed(typed);
   // A refund never goes onto a logged sale, or a purchase onto a logged refund: it would turn the one logged around.
   // The receipt already confirmed onto an entry can be put right, the entry with it.
@@ -526,7 +657,60 @@ export function confirmation(
   const categoryId = like?.categoryId ?? fallback.categoryId;
   const businessId = like ? like.businessId : fallback.businessId;
   const cents = fields.kind === 'refund' ? -Math.abs(cad) : Math.abs(cad);
-  return { entry: { year, month, categoryId, cents, receipt, scanId: scan.id, ...(businessId ? { businessId } : {}), refundOf } };
+  const others = [...new Set(linked)].filter((id) => id !== scan.id);
+  return { entry: { year, month, categoryId, cents, receipt, scanId: scan.id, linkedScanIds: others.length ? others : null, ...(businessId ? { businessId } : {}), refundOf } };
+}
+
+// ——— What confirming, unpairing and deleting a scan change (both stores) ———
+
+export interface ScanLinkChanges {
+  /** Scans now on the receipt confirmed. */
+  confirmed: string[];
+  /** Scans no receipt names any more: back to review. */
+  released: string[];
+  /** Other log entries the change reaches, as they are after it. */
+  others: ReceiptLogEntry[];
+}
+
+const releasedBy = (before: ReceiptLogEntry[], after: ReceiptLogEntry[]) => {
+  const still = namedScans(after);
+  return [...namedScans(before)].filter((s) => !still.has(s));
+};
+
+/**
+ * Confirming `scanId`, with `linked`, onto entry `id`. A scan is one receipt's own: any of these that's another
+ * receipt's own scan comes off it, with what was confirmed from it (and what was linked to it); this one's own scan
+ * comes off any receipt it was linked to. A card slip linked to several receipts it paid for stays on each.
+ */
+export function confirmChanges(log: ReceiptLogEntry[], id: string, scanId: string, linked: string[]): ScanLinkChanges {
+  const mine = new Set([scanId, ...linked]);
+  const others: ReceiptLogEntry[] = [];
+  for (const e of log) {
+    if (e.id === id) continue;
+    if (e.scanId && mine.has(e.scanId)) others.push({ ...e, scanId: null, receipt: null, linkedScanIds: null });
+    else if (e.linkedScanIds?.includes(scanId)) others.push(withoutLinked(e, scanId));
+  }
+  const changed = new Map(others.map((e) => [e.id, e]));
+  const current = log.find((e) => e.id === id);
+  const after = [...log.filter((e) => e.id !== id).map((e) => changed.get(e.id) ?? e), { ...(current ?? ({ id } as ReceiptLogEntry)), scanId, linkedScanIds: linked }];
+  return { confirmed: [...mine], released: releasedBy(log, after), others };
+}
+
+/** Taking `scanId` off the log: off the receipt it's its own scan of, with what was confirmed and linked, and off any it's linked to. */
+export function unconfirmChanges(log: ReceiptLogEntry[], scanId: string): ScanLinkChanges {
+  const others = log.flatMap((e) => (e.scanId === scanId ? [{ ...e, scanId: null, receipt: null, linkedScanIds: null }] : e.linkedScanIds?.includes(scanId) ? [withoutLinked(e, scanId)] : []));
+  const changed = new Map(others.map((e) => [e.id, e]));
+  return { confirmed: [], released: [...new Set([scanId, ...releasedBy(log, log.map((e) => changed.get(e.id) ?? e))])], others };
+}
+
+/** The log entries a deleted scan comes off, as they are after: each keeps what was confirmed from it. */
+export function deletedScanChanges(log: ReceiptLogEntry[], scanId: string): ReceiptLogEntry[] {
+  return log.flatMap((e) => (e.scanId === scanId ? [{ ...e, scanId: null }] : e.linkedScanIds?.includes(scanId) ? [withoutLinked(e, scanId)] : []));
+}
+
+function withoutLinked(e: ReceiptLogEntry, scanId: string): ReceiptLogEntry {
+  const rest = (e.linkedScanIds ?? []).filter((s) => s !== scanId);
+  return { ...e, linkedScanIds: rest.length ? rest : null };
 }
 
 /** The confirmable fields of a scan's reading: what the review form starts from. */
@@ -651,7 +835,7 @@ export function salesOf(entries: ReceiptLogEntry[], scans: ReceiptScan[], pairin
   const byId = new Map(scans.map((s) => [s.id, s]));
   const proposed = new Map<string, ScannedReceipt>();
   for (const [scanId, o] of pairing.pairs) {
-    const read = byId.get(scanId)?.extracted;
+    const read = (pairing.units.get(scanId)?.scan ?? byId.get(scanId))?.extracted;
     if (read) proposed.set(o.entryId, read);
   }
   return entries.flatMap((entry) => {

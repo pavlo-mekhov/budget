@@ -15,6 +15,7 @@ import { useBreakpoint } from '@/hooks/use-breakpoint';
 import { useTheme } from '@/hooks/use-theme';
 import { formatMoney, parseUserMoney } from '@/lib/money';
 import { receiptTypeOf } from '@/lib/pwa';
+import { combine, roleOf, type Unit } from '@/lib/receipt-bundle';
 import { businessLabeler, categoryLabeler, type ReceiptLogCategory, type ReceiptLogEntry } from '@/lib/receipt-log';
 import {
   ANY,
@@ -43,12 +44,16 @@ import {
   MODEL_LABELS,
   monthName,
   PAYMENT_LABELS,
+  PHOTO_PROBLEM_TITLES,
+  photoProblemOf,
   receiptMoney,
   RECEIPT_TEXT_LIMITS as LIMITS,
   refundLink,
   refundOptions,
   reviewOptions,
+  sameVendor,
   salesOf,
+  scansOf,
   scanCosts,
   scanScale,
   scanStanding,
@@ -57,6 +62,7 @@ import {
   signed,
   type Pairing,
   type PaymentMethod,
+  type PhotoProblem,
   type ReceiptKind,
   type ReceiptScan,
   type ScanFlag,
@@ -91,7 +97,7 @@ const MODE_OPTIONS: { value: ScanMode; label: string }[] = [
 interface Upload {
   key: string;
   name: string;
-  phase: 'preparing' | 'uploading' | 'uploaded' | 'duplicate' | 'failed';
+  phase: 'preparing' | 'uploading' | 'uploaded' | 'duplicate' | 'failed' | 'deleted';
   progress: number;
   scanId?: string;
   error?: string;
@@ -99,6 +105,51 @@ interface Upload {
 
 /** A file picked or dropped: the browser's File on the web, or a picked document's URI elsewhere. */
 type Picked = { name: string; type: string; blob: () => Promise<Blob> };
+
+type FinanceStore = ReturnType<typeof useFinance>['store'];
+
+/** Files picked with the system picker (a phone's offers the camera); none when the person cancels. */
+async function pickFiles(multiple: boolean): Promise<Picked[]> {
+  const result = await DocumentPicker.getDocumentAsync({ multiple, type: PICK_TYPES, copyToCacheDirectory: false });
+  if (result.canceled) return [];
+  return result.assets.map((a) => ({
+    name: a.name,
+    type: a.mimeType ?? '',
+    blob: async () => (a.file ? a.file : await (await fetch(a.uri)).blob()),
+  }));
+}
+
+/**
+ * Uploads one file as a scan, sized as the server sends it to the model (scanScale: a long strip keeps its width, to
+ * be read in parts): its ID, and whether it was scanned already. Throws a message for people.
+ */
+async function sendScan(store: FinanceStore, file: Picked, hint: ScanHint | null, onUploading: (progress: number) => void): Promise<{ id: string; duplicate: boolean }> {
+  const original = await file.blob();
+  const sha256 = await sha256Hex(await original.arrayBuffer());
+  // By the name when the browser gives no type (Chrome on Windows, for a .heic photo).
+  const type = receiptTypeOf({ name: file.name, type: file.type || original.type });
+  if (!type) throw new Error('Scans can be photos or PDFs.');
+  const ready = await prepare(original, type, scanScale);
+  if (!(SCAN_TYPES as readonly string[]).includes(ready.contentType)) throw new Error('That image couldn’t be converted. Try a JPEG or PNG.');
+  if (ready.blob.size > MAX_BYTES) throw new Error('That file is over 10 MB.');
+  onUploading(0);
+  const result = await store.uploadScan({ blob: ready.blob, contentType: ready.contentType, name: file.name, sha256 }, hint, onUploading);
+  return { id: sha256, duplicate: result === 'duplicate' };
+}
+
+/**
+ * Swaps a scan whose photo has a problem for a new photo of the same receipt: picks it, uploads it filed as the old
+ * one was, deletes the old one and reads the new one now. The new scan's ID, or null when nothing was picked.
+ */
+async function replaceScan(store: FinanceStore, old: ReceiptScan, model: ScanModelChoice, onUploading: (progress: number) => void = () => undefined): Promise<string | null> {
+  const [file] = await pickFiles(false);
+  if (!file) return null;
+  const sent = await sendScan(store, file, old.hint, onUploading);
+  if (sent.duplicate) throw new Error(sent.id === old.id ? 'That’s the same photo. Take a new one.' : 'That photo was scanned already.');
+  await store.deleteScan(old.id);
+  await store.scanReceipts([sent.id], model, 'live');
+  return sent.id;
+}
 
 /**
  * Upload scans: drop files (on the web) or pick them, file them under a month and category (or leave either for the
@@ -122,6 +173,7 @@ export function UploadSheet({
 }) {
   const { store } = useFinance();
   const theme = useTheme();
+  const [confirmDialog, ask] = useConfirm();
   const [fileMonth, setFileMonth] = useState<'shown' | 'any'>('shown');
   const [categoryId, setCategoryId] = useState<string>('');
   const [model, setModel] = useState<ScanModelChoice>('auto');
@@ -140,23 +192,31 @@ export function UploadSheet({
 
   async function uploadOne(file: Picked, key: string): Promise<string | null> {
     try {
-      const original = await file.blob();
-      const sha256 = await sha256Hex(await original.arrayBuffer());
-      // By the name when the browser gives no type (Chrome on Windows, for a .heic photo).
-      const type = receiptTypeOf({ name: file.name, type: file.type || original.type });
-      if (!type) throw new Error('Scans can be photos or PDFs.');
-      // Sized as the server sends it to the model (scanScale): a long strip keeps its width, to be read in parts.
-      const ready = await prepare(original, type, scanScale);
-      if (!(SCAN_TYPES as readonly string[]).includes(ready.contentType)) throw new Error('That image couldn’t be converted. Try a JPEG or PNG.');
-      if (ready.blob.size > MAX_BYTES) throw new Error('That file is over 10 MB.');
-      patch(key, { phase: 'uploading' });
-      const result = await store.uploadScan({ blob: ready.blob, contentType: ready.contentType, name: file.name, sha256 }, hint, (progress) => patch(key, { progress }));
-      patch(key, { phase: result === 'duplicate' ? 'duplicate' : 'uploaded', scanId: sha256, progress: 1 });
-      return result === 'duplicate' ? null : sha256;
+      const sent = await sendScan(store, file, hint, (progress) => patch(key, { phase: 'uploading', progress }));
+      patch(key, { phase: sent.duplicate ? 'duplicate' : 'uploaded', scanId: sent.id, progress: 1 });
+      return sent.duplicate ? null : sent.id;
     } catch (e) {
       patch(key, { phase: 'failed', error: e instanceof Error ? e.message : 'That file couldn’t be uploaded.' });
       return null;
     }
+  }
+
+  // A photo with a problem (not a receipt, blurry…), right here in the list: take it again, or delete it.
+  async function replace(u: Upload, scan: ReceiptScan) {
+    try {
+      patch(u.key, { error: undefined });
+      const id = await replaceScan(store, scan, model, (progress) => patch(u.key, { phase: 'uploading', progress }));
+      if (id) patch(u.key, { phase: 'uploaded', scanId: id, progress: 1 });
+    } catch (e) {
+      patch(u.key, { phase: 'uploaded', error: e instanceof Error ? e.message : 'The new photo couldn’t be sent.' });
+    }
+  }
+
+  async function remove(u: Upload, scan: ReceiptScan) {
+    const ok = await ask({ title: 'Delete this scan?', message: 'The file and its reading are deleted.', confirmLabel: 'Delete', destructive: true });
+    if (!ok) return;
+    await store.deleteScan(scan.id);
+    patch(u.key, { phase: 'deleted' });
   }
 
   async function addFiles(files: Picked[]) {
@@ -206,15 +266,7 @@ export function UploadSheet({
   }
 
   async function pick() {
-    const result = await DocumentPicker.getDocumentAsync({ multiple: true, type: PICK_TYPES, copyToCacheDirectory: false });
-    if (result.canceled) return;
-    await addFiles(
-      result.assets.map((a) => ({
-        name: a.name,
-        type: a.mimeType ?? '',
-        blob: async () => (a.file ? a.file : await (await fetch(a.uri)).blob()),
-      }))
-    );
+    await addFiles(await pickFiles(true));
   }
 
   // Dropping files anywhere while the sheet is open, on the web: the drop zone shows where, but a near miss onto the
@@ -251,6 +303,7 @@ export function UploadSheet({
   }, [visible]);
 
   const done = uploads.filter((u) => u.scanId && u.phase === 'uploaded').map((u) => scansById.get(u.scanId!));
+  const problems = done.filter((s) => s && s.status === 'read' && photoProblemOf(s) !== 'none').length;
   const spent = done.reduce((s, x) => s + (x?.costMicros ?? 0), 0);
   const perFile = estimateMicros(1, model, mode, scans);
 
@@ -307,7 +360,11 @@ export function UploadSheet({
                         ? `Uploading ${Math.round(u.progress * 100)}%`
                         : u.error
                           ? u.error
-                          : scan?.status === 'read'
+                          : u.phase === 'deleted'
+                            ? 'Deleted'
+                            : scan?.status === 'read' && photoProblemOf(scan) !== 'none'
+                              ? PHOTO_PROBLEM_TITLES[photoProblemOf(scan) as Exclude<PhotoProblem, 'none'>]
+                              : scan?.status === 'read'
                             ? `Read · ${scan.flags.length ? `${scan.flags.length} to check` : 'nothing to check'} · ${formatMicros(scan.costMicros)}`
                             : scan?.status === 'failed'
                               ? (scan.error ?? 'Couldn’t be read')
@@ -316,18 +373,32 @@ export function UploadSheet({
                                 : scan?.status === 'uploaded' && !busy
                                   ? 'Not read: read it from Review'
                                   : 'Reading…';
-              const bad = u.phase === 'failed' || scan?.status === 'failed' || !!u.error;
+              const problem = u.phase === 'uploaded' && scan?.status === 'read' && photoProblemOf(scan) !== 'none';
+              const bad = u.phase === 'failed' || scan?.status === 'failed' || !!u.error || problem;
               return (
-                <View key={u.key} style={styles.uploadRow}>
-                  <ThemedText type="small" numberOfLines={1} style={{ flex: 1, minWidth: 0 }}>
-                    {u.name}
-                  </ThemedText>
-                  <ThemedText type="caption" tabular numberOfLines={2} style={{ maxWidth: '60%', textAlign: 'right', color: bad ? theme.criticalText : theme.textSecondary }}>
-                    {status}
-                  </ThemedText>
+                <View key={u.key} style={{ gap: 2 }}>
+                  <View style={styles.uploadRow}>
+                    <ThemedText type="small" numberOfLines={1} style={{ flex: 1, minWidth: 0 }}>
+                      {u.name}
+                    </ThemedText>
+                    <ThemedText type="caption" tabular numberOfLines={2} style={{ maxWidth: '60%', textAlign: 'right', color: bad ? theme.criticalText : theme.textSecondary }}>
+                      {status}
+                    </ThemedText>
+                  </View>
+                  {problem && scan ? (
+                    <View style={[styles.actions, { justifyContent: 'flex-end' }]}>
+                      {photoProblemOf(scan) !== 'not_a_receipt' ? <Button size="sm" icon="rotate" label="Replace with a new photo" onPress={() => void replace(u, scan)} /> : null}
+                      <Button size="sm" variant={photoProblemOf(scan) === 'not_a_receipt' ? 'danger' : 'ghost'} icon="delete" label="Delete" onPress={() => void remove(u, scan)} />
+                    </View>
+                  ) : null}
                 </View>
               );
             })}
+            {problems ? (
+              <ThemedText type="small" themeColor="textSecondary" accessibilityLiveRegion="polite">
+                {problems === 1 ? 'One photo needs' : `{problems} photos need`} a look: replace or delete it here, or see all the options first thing in Review.
+              </ThemedText>
+            ) : null}
             {spent > 0 ? (
               <ThemedText type="small" tabular>
                 Cost of these readings: {formatMicros(spent)} (estimated {formatMicros(perFile * done.length)})
@@ -336,6 +407,7 @@ export function UploadSheet({
           </View>
         ) : null}
       </View>
+      {confirmDialog}
     </Sheet>
   );
 }
@@ -490,29 +562,47 @@ function TurnedImage({ uri, rotation, label }: { uri: string; rotation: 0 | 90 |
   );
 }
 
-type QueueKind = 'paired' | 'unsure' | 'unmatched' | 'confirmed' | 'failed' | 'unread';
+type QueueKind = 'problem' | 'paired' | 'unsure' | 'unmatched' | 'confirmed' | 'failed' | 'unread';
 interface QueueItem {
+  /** The receipt: a scan, or for one of several files, its lead with what they say together (Pairing.units). */
   scan: ReceiptScan;
   kind: QueueKind;
+  /** How many files it is. */
+  files: number;
 }
 
 /**
  * The queue in the order to work through it: paired first (quickest), then those to pick, then those not logged, then
  * failures, then those nothing is reading (isStuck), so each can be read now or deleted. Each as scanStanding says:
- * one no logged receipt names is here, whatever its `review`.
+ * one no logged receipt names is here, whatever its `review`. A receipt of several files is one item.
  */
 export function reviewQueue(scans: ReceiptScan[], pairing: Pairing, now = Date.now()): QueueItem[] {
   const byId = new Map(scans.map((s) => [s.id, s]));
   const items: QueueItem[] = [];
-  for (const id of pairing.pairs.keys()) items.push({ scan: byId.get(id)!, kind: 'paired' });
-  for (const id of pairing.unsure.keys()) items.push({ scan: byId.get(id)!, kind: 'unsure' });
-  for (const id of pairing.unmatched) items.push({ scan: byId.get(id)!, kind: 'unmatched' });
-  for (const s of scans) if (scanStanding(s, pairing.confirmed, now) === 'failed') items.push({ scan: s, kind: 'failed' });
-  for (const s of scans) if (scanStanding(s, pairing.confirmed, now) === 'unread') items.push({ scan: s, kind: 'unread' });
+  const item = (id: string, kind: QueueKind): QueueItem => {
+    const unit = pairing.units.get(id);
+    return { scan: unit?.scan ?? byId.get(id)!, kind, files: unit?.scanIds.length ?? 1 };
+  };
+  // A photo that isn't a receipt, or one to take again, first: it's quick to settle, and nothing pairs it until then.
+  for (const s of scans) if (scanStanding(s, pairing.confirmed, now) === 'problem') items.push({ scan: s, kind: 'problem', files: 1 });
+  for (const id of pairing.pairs.keys()) items.push(item(id, 'paired'));
+  for (const id of pairing.unsure.keys()) items.push(item(id, 'unsure'));
+  for (const id of pairing.unmatched) items.push(item(id, 'unmatched'));
+  for (const s of scans) if (scanStanding(s, pairing.confirmed, now) === 'failed') items.push({ scan: s, kind: 'failed', files: 1 });
+  for (const s of scans) if (scanStanding(s, pairing.confirmed, now) === 'unread') items.push({ scan: s, kind: 'unread', files: 1 });
   return items.filter((i) => i.scan);
 }
 
 const NEW_ENTRY = '__new__';
+
+/** What to do about each photo problem, under its heading in Review. */
+const PHOTO_PROBLEM_ADVICE: Record<Exclude<PhotoProblem, 'none'>, string> = {
+  not_a_receipt: 'If it was picked by mistake, delete it. If it is a receipt, read it again with the stronger model, or keep it and type in what it says.',
+  blurry: 'If you still have the paper, take the photo again: Replace swaps this one for the new photo and reads it. If not, keep it and check every field against what you can make out.',
+  cut_off: 'If you still have the paper, take the photo again with the whole receipt in it: Replace swaps this one for the new photo and reads it. If not, keep it and type in what’s missing.',
+  too_dark: 'If you still have the paper, take the photo again in better light: Replace swaps this one for the new photo and reads it. If not, keep it and check every field.',
+  glare: 'If you still have the paper, take the photo again at an angle, away from the light: Replace swaps this one for the new photo and reads it. If not, keep it and check every field.',
+};
 
 /**
  * The review queue: each scan waiting with its receipt beside its fields (stacked on a phone), its flags shown and
@@ -524,7 +614,8 @@ export function ReviewPanel({
   categories,
   scans,
   pairing,
-  focus,
+  focus: focusScan,
+  focusEntry = null,
   canScan,
 }: {
   entries: ReceiptLogEntry[];
@@ -532,12 +623,17 @@ export function ReviewPanel({
   scans: ReceiptScan[];
   pairing: Pairing;
   focus: string | null;
+  /** The logged receipt to pick for the focused scan (a suggestion from the ledger). */
+  focusEntry?: string | null;
   canScan: boolean;
 }) {
   const { store, businesses } = useFinance();
   // Ticks while a read is under way, so one cut off moves from "being read" into the queue without a reload.
   const now = useNow(scans.some((s) => s.status === 'reading' || s.status === 'queued'), 60_000);
   const queue = useMemo(() => reviewQueue(scans, pairing, now), [scans, pairing, now]);
+  const byId = useMemo(() => new Map(scans.map((s) => [s.id, s])), [scans]);
+  // A scan that's part of a receipt of several files opens as that receipt.
+  const focus = focusScan ? (pairing.leadOf.get(focusScan) ?? focusScan) : null;
   const [selected, setSelected] = useState<string | null>(focus);
   const [checking, setChecking] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -546,7 +642,7 @@ export function ReviewPanel({
   if (refocus) setSelected(focus);
 
   const waiting = scans.filter((s) => (s.status === 'queued' || s.status === 'reading') && !isStuck(s, now));
-  const current = scans.find((s) => s.id === selected) ?? queue[0]?.scan ?? null;
+  const current = (selected ? (pairing.units.get(selected)?.scan ?? byId.get(selected)) : undefined) ?? queue[0]?.scan ?? null;
   // The one shown stays until the person moves on: a reading landing first in the queue mustn't swap the form, and
   // what's typed in it, for another receipt.
   if (!refocus && current && current.id !== selected) setSelected(current.id);
@@ -575,11 +671,38 @@ export function ReviewPanel({
     }
   }
 
+  // The receipt shown as its files: those the pairing put together, or for one confirmed, those its logged receipt names.
+  const confirmedOn = current && kind === 'confirmed' ? entries.find((e) => scansOf(e).includes(current.id)) : undefined;
+  const unit: Unit | null = current
+    ? (pairing.units.get(current.id) ??
+      (confirmedOn ? combine(scansOf(confirmedOn).flatMap((id) => byId.get(id) ?? [])) : combine([current])))
+    : null;
+  // Other receipts waiting, for linking to this one: the same vendor first, then the nearest in date.
+  const linkable = useMemo(() => {
+    if (!current) return [];
+    const mine = new Set(unit?.scanIds ?? [current.id]);
+    const r = current.extracted;
+    const near = (u: Unit) => {
+      const x = u.scan.extracted;
+      const vendor = r?.vendorName && x?.vendorName && sameVendor(r.vendorName, x.vendorName) ? 0 : 1;
+      const gap = r?.date && x?.date ? Math.abs(Date.parse(r.date) - Date.parse(x.date)) : Number.MAX_SAFE_INTEGER;
+      return { vendor, gap };
+    };
+    return [...pairing.units.values()]
+      .filter((u) => !u.scanIds.some((id) => mine.has(id)))
+      .map((u) => ({ u, ...near(u) }))
+      .sort((a, b) => a.vendor - b.vendor || a.gap - b.gap || (a.u.lead < b.u.lead ? -1 : 1))
+      .slice(0, 12)
+      .map((x) => x.u);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `unit` follows `current` and `pairing`.
+  }, [current, pairing]);
+
   async function confirmClean() {
     const done: string[] = [];
     for (const { scan } of clean) {
       const entry = entries.find((e) => e.id === pairing.pairs.get(scan.id)!.entryId);
-      const result = confirmation(scan, fieldsOf(scan.extracted), entry ?? null, { categoryId: scan.hint?.categoryId ?? categories[0]?.id ?? 'personal' }, saleOf(scan));
+      const linked = pairing.units.get(scan.id)?.scanIds.filter((id) => id !== scan.id) ?? [];
+      const result = confirmation(scan, fieldsOf(scan.extracted), entry ?? null, { categoryId: scan.hint?.categoryId ?? categories[0]?.id ?? 'personal' }, saleOf(scan), null, linked);
       if (typeof result === 'string' || !entry) continue;
       await store.confirmScan(scan.id, entry.id, result.entry);
       done.push(scan.id);
@@ -623,6 +746,10 @@ export function ReviewPanel({
           // what was confirmed, which reading it again never changes.
           key={current.id + (kind === 'confirmed' ? ':c' : `:${JSON.stringify(current.extracted)}`)}
           scan={current}
+          unit={unit ?? combine([current])}
+          linkable={linkable}
+          byId={byId}
+          initialTarget={focusEntry && focusScan && (current.id === focusScan || unit?.scanIds.includes(focusScan)) ? focusEntry : null}
           kind={kind}
           entries={entries}
           categories={categories}
@@ -632,6 +759,7 @@ export function ReviewPanel({
           canScan={canScan}
           stuck={isStuck(current, now)}
           onDone={() => setSelected(queue[index + 1]?.scan.id ?? queue[index - 1]?.scan.id ?? null)}
+          onReplaced={setSelected}
         />
       ) : waiting.length ? null : (
         <EmptyState icon="receipt" title="Nothing to review" body="Scan receipts and they’ll be paired with what you’ve logged. Each waits here until you confirm it." />
@@ -643,13 +771,13 @@ export function ReviewPanel({
 function QueueChip({ item, n, on, onPress }: { item: QueueItem; n: number; on: boolean; onPress: () => void }) {
   const theme = useTheme();
   const e = item.scan.extracted;
-  const color = item.kind === 'failed' ? theme.critical : item.kind === 'paired' && !item.scan.flags.length ? theme.good : theme.warning;
+  const color = item.kind === 'failed' || item.kind === 'problem' ? theme.critical : item.kind === 'paired' && !item.scan.flags.length ? theme.good : theme.warning;
   return (
     <Pressable
       onPress={onPress}
       accessibilityRole="tab"
       accessibilityState={{ selected: on }}
-      accessibilityLabel={`Receipt ${n}: ${e?.vendorName ?? item.scan.fileName}, ${e?.totalCents != null ? receiptMoney(e.totalCents, e.currency) : 'no total'}, ${KIND_LABELS[item.kind]}`}
+      accessibilityLabel={`Receipt ${n}: ${e?.vendorName ?? item.scan.fileName}, ${e?.totalCents != null ? receiptMoney(e.totalCents, e.currency) : 'no total'}${item.files > 1 ? `, ${item.files} files` : ''}, ${KIND_LABELS[item.kind]}`}
       style={({ hovered }: { hovered?: boolean }) => [
         styles.queueChip,
         { borderColor: on ? theme.text : theme.border, backgroundColor: on ? theme.backgroundSelected : hovered ? theme.backgroundElement : theme.surfaceRaised },
@@ -661,6 +789,11 @@ function QueueChip({ item, n, on, onPress }: { item: QueueItem; n: number; on: b
       <ThemedText type="small" tabular themeColor="textSecondary">
         {e?.totalCents != null ? receiptMoney(e.totalCents, e.currency) : '—'}
       </ThemedText>
+      {item.files > 1 ? (
+        <ThemedText type="caption" themeColor="textMuted">
+          {item.files} files
+        </ThemedText>
+      ) : null}
     </Pressable>
   );
 }
@@ -672,10 +805,15 @@ const KIND_LABELS: Record<QueueKind, string> = {
   confirmed: 'confirmed',
   failed: 'couldn’t be read',
   unread: 'not read yet',
+  problem: 'the photo needs a look',
 };
 
 function ScanReview({
-  scan,
+  scan: current,
+  unit,
+  linkable,
+  byId,
+  initialTarget,
   kind,
   entries,
   categories,
@@ -685,8 +823,17 @@ function ScanReview({
   canScan,
   stuck,
   onDone,
+  onReplaced,
 }: {
+  /** The receipt as the queue shows it: a scan, or a receipt of several files as one (Unit.scan). */
   scan: ReceiptScan;
+  /** Its files. */
+  unit: Unit;
+  /** Other receipts waiting, which the person can link to this one. */
+  linkable: Unit[];
+  byId: ReadonlyMap<string, ReceiptScan>;
+  /** A logged receipt to pick to start with (a suggestion from the ledger). */
+  initialTarget: string | null;
   kind: QueueKind;
   entries: ReceiptLogEntry[];
   categories: ReceiptLogCategory[];
@@ -698,15 +845,26 @@ function ScanReview({
   /** Nothing is reading it (isStuck): uploaded and never claimed, or its read was cut off. */
   stuck: boolean;
   onDone: () => void;
+  /** Its photo was swapped for a new one (Replace): show that. */
+  onReplaced: (scanId: string) => void;
 }) {
   const { store } = useFinance();
   const theme = useTheme();
   const { isWide } = useBreakpoint();
   const [confirmDialog, ask] = useConfirm();
-  const confirmedOn = kind === 'confirmed' ? entries.find((e) => e.scanId === scan.id) : undefined;
+  const confirmedOn = kind === 'confirmed' ? entries.find((e) => scansOf(e).includes(current.id)) : undefined;
+  // The receipt's files: as the pairing put them together (or its logged receipt names them), or as linked here.
+  const [members, setMembers] = useState<string[] | null>(null);
+  const together = useMemo(() => (members ? combine(members.flatMap((id) => byId.get(id) ?? [])) : unit), [members, unit, byId]);
+  // The receipt as one: what's read off all its files.
+  const scan = members ? together.scan : current;
+  // The file shown (and turned, read again or deleted).
+  const [shownId, setShownId] = useState(current.id);
+  const shown = byId.get(together.scanIds.includes(shownId) ? shownId : together.lead) ?? current;
+  const [linking, setLinking] = useState(false);
   const [form, setForm] = useState<Form>(() => formOf(confirmedOn?.receipt ?? fieldsOf(scan.extracted)));
-  // undefined while the link is fetched; null when there is no file to show (the demo has none).
-  const [url, setUrl] = useState<string | null | undefined>(undefined);
+  // The shown file's link; null when there is no file to show (the demo has none).
+  const [link, setLink] = useState<{ id: string; url: string | null } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [rereading, setRereading] = useState(false);
   const labelOf = useMemo(() => categoryLabeler(categories), [categories]);
@@ -715,17 +873,35 @@ function ScanReview({
   // With no reading, those near what's typed and the month it was filed under.
   const typed = useMemo(() => (scan.extracted ? undefined : signedReceipt(receiptOf(form))), [scan.extracted, form]);
   // A reading the person says is the other kind (a purchase read off a return slip) is offered that kind's logged
-  // receipts, not the pairing's: a refund never goes onto the sale it refunds, nor a purchase onto a refund.
+  // receipts, not the pairing's: a refund never goes onto the sale it refunds, nor a purchase onto a refund. Files
+  // linked or unlinked here are offered what fits them now.
   const turned = !!scan.extracted && form.kind !== scan.extracted.kind;
   const options = useMemo(
-    () => reviewOptions(entries, turned && scan.extracted ? { ...scan, extracted: { ...scan.extracted, ...signed({ ...scan.extracted, kind: form.kind }) } } : scan, turned ? undefined : pairing.pairs.get(scan.id), typed),
-    [entries, scan, pairing, typed, turned, form.kind]
+    () =>
+      reviewOptions(
+        entries,
+        turned && scan.extracted ? { ...scan, extracted: { ...scan.extracted, ...signed({ ...scan.extracted, kind: form.kind }) } } : scan,
+        turned || members ? undefined : pairing.pairs.get(scan.id),
+        typed,
+        together
+      ),
+    [entries, scan, pairing, typed, turned, form.kind, members, together]
   );
   // What the person picked; until they pick, what the pairing says now, which can change with the form open. One with
   // no reading, or turned to the other kind, is picked by the person when anything logged could be it: it's most
   // likely logged already. So is one not paired when something is logged at its total (under another month or
   // category, say).
-  const [picked, setTarget] = useState<string | null>(null);
+  const [picked, setTarget] = useState<string | null>(initialTarget);
+
+  /** Links or unlinks files: the receipt is what they say together, and the form starts over from that. */
+  function relink(next: string[]) {
+    const c = combine(next.flatMap((id) => byId.get(id) ?? []));
+    setMembers(next);
+    setForm(formOf(fieldsOf(c.scan.extracted)));
+    setCadText(null);
+    setLinking(false);
+    if (!next.includes(shownId)) setShownId(c.lead);
+  }
   const unread = (kind === 'failed' || kind === 'unread') && !scan.extracted;
   const atTotal = kind === 'unmatched' && options.some((o) => !o.flags.some((f) => f.code === 'logged_amount' || f.code === 'logged_cad'));
   const target = picked ?? confirmedOn?.id ?? (kind === 'paired' && !turned ? (options[0]?.entryId ?? NEW_ENTRY) : kind === 'unsure' || atTotal || ((unread || turned) && options.length) ? '' : NEW_ENTRY);
@@ -738,11 +914,13 @@ function ScanReview({
 
   useEffect(() => {
     let live = true;
-    store.scanUrl(scan.id).then((u) => live && setUrl(u));
+    store.scanUrl(shown.id).then((u) => live && setLink({ id: shown.id, url: u }));
     return () => {
       live = false;
     };
-  }, [store, scan.id]);
+  }, [store, shown.id]);
+  // undefined while the shown file's link is fetched.
+  const url = link?.id === shown.id ? link.url : undefined;
 
   const receipt = receiptOf(form);
   const chosen = target && target !== NEW_ENTRY ? entries.find((e) => e.id === target) : undefined;
@@ -769,19 +947,22 @@ function ScanReview({
   const marked = new Set(flags.flatMap((f) => FLAG_FIELDS[f.code] ?? []));
   const set = (k: keyof Form) => (v: string) => setForm((f) => ({ ...f, [k]: v }));
   const mark = (k: keyof Form) => (marked.has(k) ? 'Check this' : undefined);
-  const pdf = scan.contentType === 'application/pdf';
+  const pdf = shown.contentType === 'application/pdf';
 
   // Being read again: its place in the queue (and so what it's paired with) is known once the reading lands, and the
   // form starts over from it then.
-  const midRead = kind !== 'confirmed' && (rereading || ((scan.status === 'reading' || scan.status === 'queued') && !stuck));
+  const midRead = kind !== 'confirmed' && (rereading || (together.scanIds.some((id) => byId.get(id)?.status === 'reading' || byId.get(id)?.status === 'queued') && !stuck));
 
   function confirm() {
     setError(null);
     if (midRead) return;
     if (!target) return setError('Pick which logged receipt this is, or add it as a new one.');
-    const result = confirmation(scan, receipt, chosen ?? null, { categoryId: newCategory, businessId: newBusiness || null }, refund ? sale : null, foreign ? moneyOrNull(cad) : null);
+    // A receipt of several files is confirmed by its lead, the others linked to it.
+    const lead = members ? together.lead : current.id;
+    const linked = together.scanIds.filter((id) => id !== lead);
+    const result = confirmation({ ...scan, id: lead }, receipt, chosen ?? null, { categoryId: newCategory, businessId: newBusiness || null }, refund ? sale : null, foreign ? moneyOrNull(cad) : null, linked);
     if (typeof result === 'string') return setError(result);
-    store.confirmScan(scan.id, chosen?.id ?? null, result.entry).catch((e: unknown) => setError(e instanceof Error ? e.message : 'That didn’t save.'));
+    store.confirmScan(lead, chosen?.id ?? null, result.entry).catch((e: unknown) => setError(e instanceof Error ? e.message : 'That didn’t save.'));
     onDone();
   }
 
@@ -790,7 +971,7 @@ function ScanReview({
     setError(null);
     try {
       // One nothing ever read gets the usual first reading; one read already, a second look from Sonnet.
-      await store.scanReceipts([scan.id], stuck && !scan.extracted ? 'auto' : 'sonnet', 'live');
+      await store.scanReceipts([shown.id], stuck && !shown.extracted ? 'auto' : 'sonnet', 'live');
     } catch (e) {
       setError(e instanceof Error ? e.message : 'It couldn’t be read again.');
     } finally {
@@ -800,20 +981,76 @@ function ScanReview({
 
   async function remove() {
     const ok = await ask({
-      title: 'Delete this scan?',
-      message: confirmedOn ? 'The receipt’s file is deleted. The logged receipt keeps what you confirmed, but CRA may ask to see the receipt itself.' : 'The receipt’s file and its reading are deleted.',
+      title: together.scanIds.length > 1 ? 'Delete this file?' : 'Delete this scan?',
+      message: together.scanIds.length > 1 ? 'This file and its reading are deleted. The receipt’s other files stay.' : confirmedOn ? 'The receipt’s file is deleted. The logged receipt keeps what you confirmed, but CRA may ask to see the receipt itself.' : 'The receipt’s file and its reading are deleted.',
       confirmLabel: 'Delete',
       destructive: true,
     });
     if (!ok) return;
-    await store.deleteScan(scan.id);
-    onDone();
+    await store.deleteScan(shown.id);
+    if (together.scanIds.length > 1) relink(together.scanIds.filter((id) => id !== shown.id));
+    else onDone();
   }
 
+  // A receipt of several files: one tab each, to show it.
+  const fileTabs =
+    together.scanIds.length > 1 ? (
+      <View style={styles.queue} accessibilityRole="tablist" accessibilityLabel="This receipt’s files">
+        {together.scanIds.map((id, i) => {
+          const r = byId.get(id)?.extracted;
+          const on = id === shown.id;
+          return (
+            <Pressable
+              key={id}
+              onPress={() => setShownId(id)}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: on }}
+              style={({ hovered }: { hovered?: boolean }) => [styles.queueChip, { borderColor: on ? theme.text : theme.border, backgroundColor: on ? theme.backgroundSelected : hovered ? theme.backgroundElement : theme.surfaceRaised }]}>
+              <ThemedText type="small" numberOfLines={1} style={{ maxWidth: 220 }}>
+                {i + 1}. {roleOf(together, id, byId)}
+              </ThemedText>
+              <ThemedText type="small" tabular themeColor="textSecondary">
+                {r?.totalCents != null ? receiptMoney(r.totalCents, r.currency) : '—'}
+              </ThemedText>
+            </Pressable>
+          );
+        })}
+      </View>
+    ) : null;
+
+  // Files the pairing didn't put with this one (the other pages, invoices or card slip of the same purchase), and any
+  // of its own unlinked here.
+  const offers = [
+    ...unit.scanIds.filter((id) => !together.scanIds.includes(id)).flatMap((id) => (byId.get(id) ? [combine([byId.get(id)!])] : [])),
+    ...linkable.filter((u) => !u.scanIds.some((id) => together.scanIds.includes(id))),
+  ];
+  const linkSection =
+    offers.length || together.notes.length ? (
+      <View style={{ gap: Spacing.two }}>
+        {together.notes.map((n) => (
+          <ThemedText key={n} type="small" themeColor="textSecondary">
+            {n}
+          </ThemedText>
+        ))}
+        {offers.length ? (
+          <Button size="sm" icon={linking ? undefined : 'add'} label={linking ? 'Done linking' : 'Link another file of this purchase'} onPress={() => setLinking((v) => !v)} />
+        ) : null}
+        {linking ? (
+          <View style={styles.actions}>
+            {offers.map((u) => {
+              const r = u.scan.extracted;
+              const label = [r?.vendorName ?? u.scan.fileName, r?.date, r?.totalCents != null ? receiptMoney(r.totalCents, r.currency) : null, u.scanIds.length > 1 ? `${u.scanIds.length} files` : roleOf(u, u.lead, byId)].filter(Boolean).join(' · ');
+              return <Button key={u.lead} size="sm" variant="ghost" icon="add" label={label} accessibilityLabel={`Link ${label}`} onPress={() => relink([...together.scanIds, ...u.scanIds])} />;
+            })}
+          </View>
+        ) : null}
+      </View>
+    ) : null;
+
   const image = (
-    <View style={[styles.imageBox, { borderColor: theme.border, backgroundColor: theme.backgroundElement }, isWide && { flexBasis: 0, flexGrow: 1 }]}>
+    <View style={[styles.imageBox, { borderColor: theme.border, backgroundColor: theme.backgroundElement }]}>
       {url && !pdf ? (
-        <TurnedImage uri={url} rotation={scan.rotation} label={`Receipt: ${scan.fileName}`} />
+        <TurnedImage uri={url} rotation={shown.rotation} label={`Receipt: ${shown.fileName}`} />
       ) : (
         <View style={styles.imagePlaceholder}>
           <ThemedText type="small" themeColor="textSecondary">
@@ -823,25 +1060,81 @@ function ScanReview({
       )}
       <View style={styles.imageBar}>
         <ThemedText type="caption" themeColor="textMuted" numberOfLines={1} style={{ flex: 1 }}>
-          {scan.fileName}
+          {shown.fileName}
         </ThemedText>
         {url && !pdf ? (
-          <Button size="sm" variant="ghost" icon="rotate" label="Turn" accessibilityLabel="Turn the receipt a quarter turn" onPress={() => void store.turnScan(scan.id, (((scan.rotation + 90) % 360) as 0 | 90 | 180 | 270))} />
+          <Button size="sm" variant="ghost" icon="rotate" label="Turn" accessibilityLabel="Turn the receipt a quarter turn" onPress={() => void store.turnScan(shown.id, (((shown.rotation + 90) % 360) as 0 | 90 | 180 | 270))} />
         ) : null}
+        {together.scanIds.length > 1 ? <Button size="sm" variant="ghost" label="Unlink" accessibilityLabel="Take this file off the receipt" onPress={() => relink(together.scanIds.filter((id) => id !== shown.id))} /> : null}
         {url ? <Button size="sm" variant="ghost" label={pdf ? 'Open PDF' : 'Full size'} onPress={() => void Linking.openURL(url)} /> : null}
       </View>
     </View>
   );
+
+  // A photo that isn't a receipt, or one to take again: say so, and offer what fits.
+  const problem = photoProblemOf(current);
+  const [replacing, setReplacing] = useState(false);
+  async function replace() {
+    setReplacing(true);
+    setError(null);
+    try {
+      const id = await replaceScan(store, current, 'auto');
+      if (id) onReplaced(id);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'The new photo couldn’t be sent.');
+    } finally {
+      setReplacing(false);
+    }
+  }
+  const sonnetRead = scan.model === 'claude-sonnet-5-5';
+  const problemPanel =
+    problem !== 'none' ? (
+      <View style={{ gap: Spacing.three }}>
+        <View style={[styles.flags, { borderColor: theme.critical }]} accessibilityLiveRegion="polite">
+          <ThemedText type="smallBold">{PHOTO_PROBLEM_TITLES[problem]}</ThemedText>
+          {/* What the reading saw: what the photo shows instead, or what was hard to read. */}
+          {current.extracted?.confidenceNote ? <ThemedText type="small">{current.extracted.confidenceNote}</ThemedText> : null}
+          <ThemedText type="small" themeColor="textSecondary">
+            {PHOTO_PROBLEM_ADVICE[problem]}
+          </ThemedText>
+        </View>
+        <InlineError message={error} />
+        {midRead || replacing ? (
+          <ThemedText type="small" themeColor="textSecondary" accessibilityLiveRegion="polite">
+            {replacing ? 'Sending the new photo…' : 'Reading again…'}
+          </ThemedText>
+        ) : null}
+        <View style={styles.actions}>
+          {problem === 'not_a_receipt' ? (
+            <>
+              <Button variant="danger" icon="delete" label="Delete it" onPress={() => void remove()} />
+              {canScan && !sonnetRead ? <Button label="It is a receipt: read it again" loading={rereading} disabled={replacing} onPress={() => void reread()} /> : null}
+              <Button label="Keep it and type it in" onPress={() => void store.keepScan(current.id)} />
+            </>
+          ) : (
+            <>
+              {canScan ? <Button variant="primary" icon="add" label="Replace with a new photo" loading={replacing} disabled={rereading} onPress={() => void replace()} /> : null}
+              {canScan && !sonnetRead ? <Button label="Read again with Sonnet" loading={rereading} disabled={replacing} onPress={() => void reread()} /> : null}
+              <Button label="Keep it and check what was read" onPress={() => void store.keepScan(current.id)} />
+              <Button variant="ghost" icon="delete" label="Delete" onPress={() => void remove()} />
+            </>
+          )}
+        </View>
+      </View>
+    ) : null;
 
   const moneyField = (label: string, k: keyof Form) => <TextField label={label} value={form[k]} onChangeText={set(k)} prefix="$" inputMode="decimal" error={mark(k)} style={styles.half} />;
 
   return (
     <Card>
       <View style={[styles.reviewColumns, isWide && { flexDirection: 'row' }]}>
-        {image}
+        <View style={[{ gap: Spacing.two }, isWide && { flexBasis: 0, flexGrow: 1 }]}>
+          {fileTabs}
+          {image}
+        </View>
         <View style={[{ gap: Spacing.three }, isWide && { flexBasis: 0, flexGrow: 1 }]}>
           <View style={styles.toolbar}>
-            <Badge label={KIND_LABELS[kind]} status={kind === 'failed' ? 'critical' : kind === 'paired' && !flags.length ? 'good' : kind === 'confirmed' ? 'good' : 'warning'} />
+            <Badge label={KIND_LABELS[kind]} status={kind === 'failed' || kind === 'problem' ? 'critical' : kind === 'paired' && !flags.length ? 'good' : kind === 'confirmed' ? 'good' : 'warning'} />
             {scan.extracted ? (
               <ThemedText type="caption" themeColor="textMuted" tabular>
                 {MODEL_LABELS[scan.model ?? ''] ?? scan.model} · {scan.extracted.confidence} confidence · {formatMicros(scan.costMicros)}
@@ -849,6 +1142,10 @@ function ScanReview({
             ) : null}
           </View>
           {scan.error ? <InlineError message={scan.error} /> : null}
+          {kind === 'problem' ? (
+            problemPanel
+          ) : (
+          <>
           {flags.length ? (
             <View style={[styles.flags, { borderColor: theme.warning }]} accessibilityLiveRegion="polite">
               {flags.map((f, i) => (
@@ -895,6 +1192,7 @@ function ScanReview({
               Confirmed onto {confirmedOn ? `${labelOf(confirmedOn.categoryId)} · ${entryPeriod(confirmedOn)}` : 'a receipt no longer in the log'}.
             </ThemedText>
           )}
+          {linkSection}
           {refund ? (
             <>
               <ChipGroup<string>
@@ -976,6 +1274,8 @@ function ScanReview({
             ) : null}
             <Button variant="ghost" icon="delete" label="Delete scan" onPress={() => void remove()} />
           </View>
+          </>
+          )}
         </View>
       </View>
       {confirmDialog}
@@ -1008,7 +1308,8 @@ export function LedgerPanel({
   categories: ReceiptLogCategory[];
   scans: ReceiptScan[];
   pairing: Pairing;
-  onOpenScan: (scanId: string) => void;
+  /** Opens a scan in Review: with entryId, that logged receipt picked for it (a suggestion). */
+  onOpenScan: (scanId: string, entryId?: string) => void;
 }) {
   const { store, businesses } = useFinance();
   const theme = useTheme();
@@ -1039,9 +1340,11 @@ export function LedgerPanel({
       const images = new Map<string, { url: string; pdf: boolean; rotation: number }>();
       const byId = new Map(scans.map((s) => [s.id, s]));
       for (const r of rows) {
-        if (r.status !== 'confirmed' || !r.scanId) continue;
-        const url = await store.scanUrl(r.scanId);
-        if (url) images.set(r.scanId, { url, pdf: byId.get(r.scanId)?.contentType === 'application/pdf', rotation: byId.get(r.scanId)?.rotation ?? 0 });
+        if (r.status !== 'confirmed') continue;
+        for (const id of r.scanIds) {
+          const url = await store.scanUrl(id);
+          if (url) images.set(id, { url, pdf: byId.get(id)?.contentType === 'application/pdf', rotation: byId.get(id)?.rotation ?? 0 });
+        }
       }
       w.document.open();
       w.document.write(ledgerHtml(rows, title, labels, images, new Date().toISOString().slice(0, 10)));
@@ -1132,7 +1435,8 @@ export function LedgerPanel({
             // The receipt's amounts are in its currency; with no total on it, what's logged, in CAD.
             const own = (c: number) => receiptMoney(c, rc?.currency);
             const total = rc?.totalCents != null ? own(rc.totalCents) : formatMoney(r.entry.cents);
-            const badge =<Badge label={STATUS_LABELS[r.status]} status={r.status === 'confirmed' ? 'good' : r.status === 'needs_review' ? 'warning' : 'info'} />;
+            const suggested = r.status === 'no_receipt' ? (pairing.suggestions.get(r.entry.id) ?? []) : [];
+            const badge = <Badge label={STATUS_LABELS[r.status]} status={r.status === 'confirmed' ? 'good' : r.status === 'needs_review' ? 'warning' : 'info'} />;
             return (
               <View key={r.entry.id}>
                 {i > 0 ? <Divider /> : null}
@@ -1194,6 +1498,27 @@ export function LedgerPanel({
                     </View>
                   )}
                 </Pressable>
+                {suggested.length ? (
+                  // Nothing paired with it, but scans waiting say what may have been logged instead of their total.
+                  <View style={styles.suggestions}>
+                    <ThemedText type="caption" themeColor="textMuted">
+                      You logged {formatMoney(r.entry.cents)}. Could it be:
+                    </ThemedText>
+                    {suggested.map((sg) => {
+                      const u = pairing.units.get(sg.lead);
+                      const x = u?.scan.extracted;
+                      const label = [x?.vendorName ?? u?.scan.fileName ?? 'A scan', x?.date, x?.totalCents != null ? receiptMoney(x.totalCents, x.currency) : null, u && u.scanIds.length > 1 ? `${u.scanIds.length} files` : null].filter(Boolean).join(' · ');
+                      return (
+                        <View key={sg.lead} style={styles.suggestion}>
+                          <Button size="sm" variant="ghost" icon="receipt" label={label} accessibilityLabel={`Check ${label} in Review`} onPress={() => onOpenScan(sg.lead, r.entry.id)} />
+                          <ThemedText type="caption" themeColor="textMuted" style={{ flexShrink: 1 }}>
+                            {formatMoney(r.entry.cents)} is {sg.why}
+                          </ThemedText>
+                        </View>
+                      );
+                    })}
+                  </View>
+                ) : null}
               </View>
             );
           })
@@ -1246,4 +1571,6 @@ const styles = StyleSheet.create({
   ledgerRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, minHeight: 52, paddingHorizontal: Spacing.three, paddingVertical: Spacing.one },
   moneyCell: { width: 88, textAlign: 'right' },
   stackedAmounts: { flexShrink: 0, alignItems: 'flex-end', gap: 2 },
+  suggestions: { gap: 2, paddingHorizontal: Spacing.three, paddingBottom: Spacing.two },
+  suggestion: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', columnGap: Spacing.two },
 });

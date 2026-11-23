@@ -194,6 +194,8 @@ export interface FinanceStore {
   refileScan(scanId: string, hint: ScanHint | null): Promise<void>;
   /** Sets how far a scan's file turns to be upright (degrees clockwise): how it's shown, and sent when read again. */
   turnScan(scanId: string, rotation: 0 | 90 | 180 | 270): Promise<void>;
+  /** Keeps a scan whose photo has a problem (not a receipt, blurry…) as it is: it's paired and reviewed as any other. */
+  keepScan(scanId: string): Promise<void>;
   /** Deletes a scan and its file (an entry it was confirmed onto keeps what was confirmed). */
   deleteScan(scanId: string): Promise<void>;
   /** A link to view a scan's file, or null where there is none. */

@@ -1,0 +1,278 @@
+import { amountRelation, bundleScans, combine, documentsOf, roleOf } from '../receipt-bundle';
+import { isValidEntry, type ReceiptLogEntry } from '../receipt-log';
+import { confirmation, confirmChanges, deletedScanChanges, fieldsOf, namedScans, pairScans, reviewOptions, unconfirmChanges, type ReceiptScan, type ScanReading } from '../receipt-scan';
+
+const reading = (over: Partial<ScanReading> = {}): ScanReading => ({
+  kind: 'purchase',
+  date: '2026-11-03',
+  dateText: null,
+  vendorName: 'Lakeshore Building Supply',
+  vendorAddress: '12 Mill Rd, Kingston ON',
+  description: null,
+  subtotalCents: null,
+  taxCents: null,
+  otherTaxCents: null,
+  tipCents: null,
+  totalCents: null,
+  gstNumber: null,
+  recipientName: null,
+  paymentMethod: null,
+  cardType: null,
+  cardLast4: null,
+  currency: 'CAD',
+  documentNumber: null,
+  originalReference: null,
+  originalDate: null,
+  handwriting: null,
+  confidence: 'high',
+  confidenceNote: null,
+  documentType: 'invoice',
+  page: 0,
+  pageCount: 0,
+  photoProblem: 'none',
+  ...over,
+});
+
+let n = 0;
+const scan = (over: Partial<ScanReading> = {}, more: Partial<ReceiptScan> = {}): ReceiptScan => ({
+  id: (++n).toString(16).padStart(64, '0'),
+  fileName: `IMG_${n}.jpg`,
+  path: '',
+  contentType: 'image/jpeg',
+  bytes: 1,
+  status: 'read',
+  error: null,
+  hint: null,
+  extracted: reading(over),
+  flags: [],
+  model: 'claude-haiku-5-5',
+  calls: [],
+  costMicros: 1000,
+  review: 'needs_review',
+  entryId: null,
+  rotation: 0,
+  kept: false,
+  createdAt: n,
+  claimedAt: null,
+  batchId: null,
+  ...more,
+});
+
+const invoice = (number: string, subtotal: number, over: Partial<ScanReading> = {}) =>
+  scan({ documentNumber: number, subtotalCents: subtotal, taxCents: Math.round(subtotal * 0.13), totalCents: subtotal + Math.round(subtotal * 0.13), gstNumber: '123456782 RT0001', description: `Invoice ${number} items`, ...over });
+const slip = (total: number, over: Partial<ScanReading> = {}) =>
+  scan({ documentType: 'payment_slip', vendorName: 'LAKESHORE BLDG SUPPLY', vendorAddress: null, totalCents: total, paymentMethod: 'card', cardType: 'Visa', cardLast4: '4242', documentNumber: 'AUTH 0711', ...over });
+const entry = (id: string, cents: number, over: Partial<ReceiptLogEntry> = {}): ReceiptLogEntry => ({ id, year: 2026, month: 11, categoryId: 'materials', cents, createdAt: 0, ...over });
+
+describe('pages of one invoice', () => {
+  it('go together by their number, the amounts from the page that prints the total', () => {
+    const p1 = scan({ documentNumber: 'INV-1043', page: 1, pageCount: 2, gstNumber: '123456782 RT0001', description: 'Lumber' }, { flags: [{ code: 'missing_total', message: 'No total was read.' }] });
+    const p2 = scan({ documentNumber: 'INV 1043', page: 2, pageCount: 2, vendorName: null, date: null, subtotalCents: 20000, taxCents: 2600, totalCents: 22600 });
+    const docs = documentsOf([p2, p1]);
+    expect(docs.map((d) => d.map((s) => s.id))).toEqual([[p1.id, p2.id]]);
+    const unit = combine([p2, p1]);
+    expect(unit.lead).toBe(p1.id);
+    expect(unit.scan.extracted).toMatchObject({ totalCents: 22600, taxCents: 2600, gstNumber: '123456782 RT0001', date: '2026-11-03', vendorName: 'Lakeshore Building Supply' });
+    // The other page answers the first's missing total.
+    expect(unit.scan.flags).toEqual([]);
+    expect(unit.scan.costMicros).toBe(2000);
+    const byId = new Map([p1, p2].map((s) => [s.id, s]));
+    expect(roleOf(unit, p2.id, byId)).toBe('Invoice INV 1043 · page 2 of 2');
+  });
+
+  it('go together without a number by “Page 1 of 2” of the same vendor and day', () => {
+    const p1 = scan({ page: 1, pageCount: 2 });
+    const p2 = scan({ page: 2, pageCount: 2, totalCents: 5650 });
+    const other = scan({ page: 1, pageCount: 2, date: '2026-11-04' });
+    expect(documentsOf([p1, p2, other]).map((d) => d.length)).toEqual([2, 1]);
+  });
+
+  it('are not the same receipt scanned twice, or the same page twice', () => {
+    const a = invoice('1043', 10000);
+    const b = invoice('1043', 10000);
+    expect(documentsOf([a, b])).toHaveLength(2);
+    const p = scan({ documentNumber: '77', page: 1, pageCount: 2 });
+    const q = scan({ documentNumber: '77', page: 1, pageCount: 2 });
+    expect(documentsOf([p, q])).toHaveLength(2);
+  });
+});
+
+describe('a card slip with what it paid for', () => {
+  it('bundles invoices whose totals come to the slip’s amount: their tax added up, its card on the receipt', () => {
+    const a = invoice('1043', 10000);
+    const b = invoice('1044', 20000);
+    const s = slip(33900);
+    const [unit, ...rest] = bundleScans([s, b, a]);
+    expect(rest).toEqual([]);
+    expect(unit.scanIds).toEqual([a.id, b.id, s.id]);
+    expect(unit.scan.extracted).toMatchObject({
+      subtotalCents: 30000,
+      taxCents: 3900,
+      totalCents: 33900,
+      gstNumber: '123456782 RT0001',
+      vendorName: 'Lakeshore Building Supply',
+      paymentMethod: 'card',
+      cardLast4: '4242',
+      documentNumber: '1043, 1044',
+    });
+  });
+
+  it('bundles a restaurant bill with the slip that adds the tip', () => {
+    const bill = scan({ documentType: 'receipt', vendorName: 'Corner Bistro', subtotalCents: 5000, taxCents: 650, totalCents: 5650 });
+    const s = slip(6650, { vendorName: 'Corner Bistro', tipCents: 1000 });
+    const [unit] = bundleScans([bill, s]);
+    expect(unit.scanIds).toEqual([bill.id, s.id]);
+    expect(unit.scan.extracted).toMatchObject({ subtotalCents: 5000, taxCents: 650, tipCents: 1000, totalCents: 6650 });
+  });
+
+  it('leaves the slip to the person when two sets of invoices come to its amount', () => {
+    const units = bundleScans([invoice('1', 10000, { date: '2026-11-01' }), invoice('2', 10000, { date: '2026-11-02' }), slip(11300)]);
+    expect(units.map((u) => u.scanIds.length)).toEqual([1, 1, 1]);
+  });
+
+  it('never takes another vendor’s invoice, one dated after it, or one too long before', () => {
+    expect(bundleScans([invoice('1', 10000, { vendorName: 'Rona' }), slip(11300)])).toHaveLength(2);
+    expect(bundleScans([invoice('1', 10000, { date: '2026-11-09' }), slip(11300)])).toHaveLength(2);
+    expect(bundleScans([invoice('1', 10000, { date: '2026-08-01' }), slip(11300)])).toHaveLength(2);
+    expect(bundleScans([invoice('1', 10000, { date: '2026-10-20' }), slip(11300)])).toHaveLength(1);
+  });
+
+  it('flags a slip for less than what it’s linked to, and notes one that paid for more', () => {
+    const less = combine([invoice('1', 10000), slip(5000)]);
+    expect(less.scan.extracted?.totalCents).toBe(11300);
+    expect(less.scan.flags.map((f) => f.code)).toEqual(['slip_amount']);
+    const more = combine([invoice('1', 10000), slip(20000)]);
+    expect(more.scan.extracted?.totalCents).toBe(11300);
+    expect(more.scan.flags).toEqual([]);
+    expect(more.notes[0]).toMatch(/paid for other receipts too/);
+  });
+
+  it('drops a duplicate flag between files of one receipt', () => {
+    const a = invoice('1', 10000);
+    const s = slip(11300, {}, );
+    s.flags = [{ code: 'possible_duplicate', message: 'Looks like a receipt already scanned', scanId: a.id }];
+    expect(combine([a, s]).scan.flags).toEqual([]);
+  });
+});
+
+describe('pairing receipts of several files', () => {
+  it('pairs the bundle with the one logged at what was paid, its other files linked on confirming', () => {
+    const a = invoice('1043', 10000);
+    const b = invoice('1044', 20000);
+    const s = slip(33900);
+    const pairing = pairScans([entry('paid', 33900)], [a, b, s]);
+    expect([...pairing.pairs.keys()]).toEqual([a.id]);
+    expect(pairing.pairs.get(a.id)?.entryId).toBe('paid');
+    expect(pairing.leadOf.get(s.id)).toBe(a.id);
+    expect(pairing.unmatched).toEqual([]);
+    const unit = pairing.units.get(a.id)!;
+    const result = confirmation(unit.scan, fieldsOf(unit.scan.extracted), entry('paid', 33900), { categoryId: 'materials' }, null, null, unit.scanIds.slice(1));
+    expect(typeof result !== 'string' && result.entry).toMatchObject({ scanId: a.id, linkedScanIds: [b.id, s.id], cents: 33900 });
+  });
+
+  it('pairs each invoice with its own logged receipt when they were logged one by one, the slip on each', () => {
+    const a = invoice('1043', 10000);
+    const b = invoice('1044', 20000);
+    const s = slip(33900);
+    const pairing = pairScans([entry('a', 11300), entry('b', 22600)], [a, b, s]);
+    expect(pairing.pairs.get(a.id)?.entryId).toBe('a');
+    expect(pairing.pairs.get(b.id)?.entryId).toBe('b');
+    expect(pairing.units.get(a.id)?.scanIds).toEqual([a.id, s.id]);
+    expect(pairing.units.get(b.id)?.scanIds).toEqual([b.id, s.id]);
+    expect(pairing.units.get(a.id)?.scan.extracted).toMatchObject({ totalCents: 11300, cardLast4: '4242' });
+  });
+
+  it('keeps a slip already on one invoice’s receipt for the invoice still waiting', () => {
+    const a = invoice('1043', 10000);
+    const b = invoice('1044', 20000);
+    const s = slip(33900);
+    const log = [entry('a', 11300, { scanId: a.id, linkedScanIds: [s.id], receipt: { ...fieldsOf(a.extracted), totalCents: 11300 } }), entry('b', 22600)];
+    const pairing = pairScans(log, [a, b, s]);
+    expect(pairing.pairs.get(b.id)?.entryId).toBe('b');
+    expect(pairing.units.get(b.id)?.scanIds).toEqual([b.id, s.id]);
+  });
+
+  it('counts a receipt confirmed by any of its files', () => {
+    const a = invoice('1043', 10000);
+    const s = slip(11300);
+    const log = [entry('a', 11300, { scanId: a.id, linkedScanIds: [s.id], receipt: fieldsOf(a.extracted) })];
+    expect(namedScans(log)).toEqual(new Set([a.id, s.id]));
+    const pairing = pairScans(log, [a, s]);
+    expect(pairing.units.size).toBe(0);
+  });
+});
+
+describe('a logged amount that isn’t the total', () => {
+  it('says what it may be instead', () => {
+    const r = { totalCents: 11300, subtotalCents: 10000, taxCents: 1300, tipCents: null, otherTaxCents: null };
+    const unit = { scan: { extracted: r }, parts: [] };
+    expect(amountRelation(10000, unit)?.why).toBe('its subtotal, before tax');
+    expect(amountRelation(13100, unit)?.why).toBe('its total’s digits in another order');
+    expect(amountRelation(1130, unit)?.why).toBe('a decimal place off its total');
+    expect(amountRelation(11400, unit)?.why).toBe('one digit off its total');
+    expect(amountRelation(11050, unit)?.why).toBe('close to its total');
+    expect(amountRelation(5000, unit)).toBeNull();
+  });
+
+  it('names the invoice of several it was the total of, or the few together', () => {
+    const units = bundleScans([invoice('1', 10000), invoice('2', 20000), invoice('3', 5000), slip(39550)]);
+    expect(units).toHaveLength(1);
+    expect(amountRelation(22600, units[0])?.why).toBe('the total of Invoice 2, one of the 3 on it');
+    expect(amountRelation(28250, units[0])?.why).toBe('Invoice 2 and Invoice 3 together, 2 of the 3 on it');
+  });
+
+  it('suggests the waiting receipts a logged one could be, best first', () => {
+    const a = invoice('1043', 10000);
+    const b = invoice('2000', 40000, { vendorName: 'Rona' });
+    const pairing = pairScans([entry('typo', 13100, { note: 'lakeshore lumber' })], [a, b]);
+    expect(pairing.missing).toEqual(['typo']);
+    expect(pairing.suggestions.get('typo')).toEqual([{ lead: a.id, score: expect.any(Number), why: 'its total’s digits in another order' }]);
+  });
+
+  it('ranks in Review the logged receipts whose amount says what it was instead of the total', () => {
+    const a = invoice('1043', 10000);
+    const options = reviewOptions([entry('far', 9000), entry('sub', 10000)], a);
+    // The subtotal pairs outright, flagged; the other is only near.
+    expect(options.map((o) => o.entryId)).toEqual(['sub', 'far']);
+    const typo = reviewOptions([entry('far', 9000), entry('typo', 13100)], a);
+    expect(typo.map((o) => o.entryId)).toEqual(['typo', 'far']);
+    expect(typo[0].flags[0].message).toBe('You logged $131.00: its total’s digits in another order. The receipt’s total is $113.00: confirming logs the receipt’s total.');
+  });
+});
+
+describe('what confirming and unpairing change', () => {
+  const A = 'a'.repeat(64);
+  const B = 'b'.repeat(64);
+  const S = 'c'.repeat(64);
+
+  it('keeps a card slip on every receipt it paid for, but a scan is one receipt’s own', () => {
+    const log = [entry('one', 11300, { scanId: A, linkedScanIds: [S] }), entry('old', 22600, { scanId: B, receipt: fieldsOf(null) }), entry('two', 22600)];
+    const changes = confirmChanges(log, 'two', B, [S]);
+    expect(changes.confirmed).toEqual([B, S]);
+    expect(changes.others).toEqual([{ ...log[1], scanId: null, receipt: null, linkedScanIds: null }]);
+    expect(changes.released).toEqual([]);
+  });
+
+  it('sends back to review what no receipt names after unpairing', () => {
+    const log = [entry('one', 11300, { scanId: A, linkedScanIds: [B, S] }), entry('two', 5000, { scanId: 'd'.repeat(64), linkedScanIds: [S] })];
+    const changes = unconfirmChanges(log, A);
+    expect(changes.others).toEqual([{ ...log[0], scanId: null, receipt: null, linkedScanIds: null }]);
+    expect(changes.released.sort()).toEqual([A, B]);
+    // Unlinking one file takes it off only.
+    expect(unconfirmChanges(log, S).others.map((e) => e.linkedScanIds)).toEqual([[B], null]);
+  });
+
+  it('takes a deleted file off its receipts, which keep what was confirmed', () => {
+    const log = [entry('one', 11300, { scanId: A, linkedScanIds: [S], receipt: fieldsOf(null) })];
+    expect(deletedScanChanges(log, A)).toEqual([{ ...log[0], scanId: null }]);
+    expect(deletedScanChanges(log, S)).toEqual([{ ...log[0], linkedScanIds: null }]);
+  });
+
+  it('saves only a short list of file hashes, not repeating its own', () => {
+    expect(isValidEntry(entry('x', 100, { scanId: A, linkedScanIds: [B, S] }))).toBe(true);
+    expect(isValidEntry(entry('x', 100, { scanId: A, linkedScanIds: [A] }))).toBe(false);
+    expect(isValidEntry(entry('x', 100, { linkedScanIds: [B, B] }))).toBe(false);
+    expect(isValidEntry(entry('x', 100, { linkedScanIds: ['nope'] }))).toBe(false);
+    expect(isValidEntry(entry('x', 100, { linkedScanIds: [] }))).toBe(false);
+  });
+});

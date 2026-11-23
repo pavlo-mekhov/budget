@@ -35,6 +35,11 @@ export interface ReceiptLogEntry {
   note?: string | null;
   /** The scan confirmed onto it (receipt-scan.ts), and what the person confirmed from it. */
   scanId?: string | null;
+  /**
+   * The receipt's other scans, when it's more than one file (receipt-bundle.ts): its other pages and invoices, and the
+   * card slip that paid it, which may be on several receipts it paid for together.
+   */
+  linkedScanIds?: string[] | null;
   receipt?: ScannedReceipt | null;
   /** A refund's: the logged sale it refunds (its entry's ID). */
   refundOf?: string | null;
@@ -176,8 +181,15 @@ export function amountToCents(amount: string): number | null {
 /** firestore.rules rejects a longer note. */
 export const MAX_RECEIPT_NOTE = 200;
 
-export function isValidEntry(e: Pick<ReceiptLogEntry, 'year' | 'categoryId' | 'cents' | 'businessId' | 'month' | 'note' | 'scanId'> & { refundOf?: string | null }): boolean {
+/** firestore.rules rejects more scans linked to one receipt. */
+export const MAX_LINKED_SCANS = 20;
+const SCAN_ID = /^[0-9a-f]{64}$/;
+
+export function isValidEntry(e: Pick<ReceiptLogEntry, 'year' | 'categoryId' | 'cents' | 'businessId' | 'month' | 'note' | 'scanId'> & { refundOf?: string | null; linkedScanIds?: unknown }): boolean {
+  const linked = e.linkedScanIds;
   return (
+    (linked == null ||
+      (Array.isArray(linked) && linked.length >= 1 && linked.length <= MAX_LINKED_SCANS && linked.every((id) => typeof id === 'string' && SCAN_ID.test(id) && id !== e.scanId) && new Set(linked).size === linked.length)) &&
     (e.refundOf == null || (typeof e.refundOf === 'string' && e.refundOf.length > 0 && e.refundOf.length <= 128 && e.cents < 0)) &&
     (e.month == null || (Number.isInteger(e.month) && e.month >= 1 && e.month <= 12)) &&
     (e.note == null || (typeof e.note === 'string' && e.note.length <= MAX_RECEIPT_NOTE)) &&

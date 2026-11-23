@@ -77,7 +77,7 @@ async function main() {
     calls.push(...used);
     const seconds = ((Date.now() - started) / 1000).toFixed(1);
     const cost = used.reduce((s, c) => s + c.costMicros, 0);
-    if (reading.ok) seen.push({ id: String(i), vendorName: reading.extraction.vendorName, date: reading.extraction.date, totalCents: reading.extraction.totalCents });
+    if (reading.ok) seen.push({ id: String(i), vendorName: reading.extraction.vendorName, date: reading.extraction.date, totalCents: reading.extraction.totalCents, documentType: reading.extraction.documentType });
     if (json) {
       console.log(JSON.stringify({ file, ok: reading.ok, reading: reading.ok ? reading.extraction : reading.error, flags, calls: used, seconds: Number(seconds) }));
       continue;

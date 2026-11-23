@@ -100,7 +100,7 @@ async function othersLike(db: Firestore, uid: string, e: Extraction): Promise<Ot
     .where('extracted.totalCents', '==', e.totalCents)
     .limit(10)
     .get();
-  return snap.docs.map((d) => ({ id: d.id, vendorName: d.get('extracted.vendorName') ?? null, date: d.get('extracted.date') ?? null, totalCents: d.get('extracted.totalCents') ?? null }));
+  return snap.docs.map((d) => ({ id: d.id, vendorName: d.get('extracted.vendorName') ?? null, date: d.get('extracted.date') ?? null, totalCents: d.get('extracted.totalCents') ?? null, documentType: d.get('extracted.documentType') ?? undefined }));
 }
 
 /** A read the API refused or failed, with what it said (the scan shows the person a plain message). */
