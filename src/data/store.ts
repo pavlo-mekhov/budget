@@ -185,9 +185,10 @@ export interface FinanceStore {
   checkScanBatches(): Promise<void>;
   /**
    * Confirms a scan onto a receipt log entry (`entryId`), or onto a new one (null), with the receipt's fields as the
-   * person left them. Returns the entry's ID. Reading the scan again later never changes the entry.
+   * person left them. Returns the entry's ID. Reading the scan again later never changes the entry. `scanId` null:
+   * an entry whose own scan was deleted, saved again with its files all in `entry.linkedScanIds` (confirmChanges).
    */
-  confirmScan(scanId: string, entryId: string | null, entry: ConfirmedEntry): Promise<string>;
+  confirmScan(scanId: string | null, entryId: string | null, entry: ConfirmedEntry): Promise<string>;
   /**
    * Takes a confirmed scan off its entry: the entry keeps its total and month, and loses the receipt's details.
    * `entryId`: unpairs that entry's receipt whole, all its files, whichever one `scanId` is (unconfirmChanges).
