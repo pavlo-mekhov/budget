@@ -318,12 +318,15 @@ export function settleDates(e: Extraction, context: { month: YearMonth | null; s
 /**
  * The reading with its date settled (settleDates), and every flag on it: what's stored on the scan. `scannedAt`: when
  * the file was uploaded, which a receipt can't postdate. `others`: the user's other scans like it, by the settled date.
+ * `pages`: how many the file has (filePages). A PDF of several is a whole document, read whole or cut to its first
+ * page, not one page of an invoice whose others come as files of their own: its printed page goes, so it's checked
+ * (a missing total flagged) and put together in the app as a document of its own.
  */
 export function checkReading(
   e: Extraction,
-  context: { month: YearMonth | null; others: OtherScan[]; selfId: string; scannedAt: number }
+  context: { month: YearMonth | null; others: OtherScan[]; selfId: string; scannedAt: number; pages?: number }
 ): { extraction: Extraction; flags: Flag[] } {
-  const settled = settleDates(e, context);
+  const settled = settleDates((context.pages ?? 1) > 1 ? { ...e, page: 0, pageCount: 0 } : e, context);
   return { extraction: settled.extraction, flags: [...settled.flags, ...validateExtraction(settled.extraction, context)] };
 }
 

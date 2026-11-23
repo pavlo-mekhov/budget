@@ -17,7 +17,7 @@ import Anthropic from '@anthropic-ai/sdk';
 
 import { fromTurned, readLive, type Reading } from '../scan/extract';
 import { hintFromPath, takenAt } from '../scan/folders';
-import { prepareScan, scanTypeOfName } from '../scan/prepare';
+import { filePages, prepareScan, scanTypeOfName } from '../scan/prepare';
 import { SCAN_MODELS, type ScanCall, type ScanModelChoice } from '../scan/pricing';
 import { checkReading, needsEscalation, type Flag, type OtherScan } from '../scan/validate';
 
@@ -59,7 +59,7 @@ async function main() {
     const scannedAt = takenAt(file) ?? (await fs.stat(file)).mtimeMs;
     const check = (r: Reading): { reading: Reading; flags: Flag[] } => {
       if (!r.ok) return { reading: r, flags: [] };
-      const { extraction, flags } = checkReading(r.extraction, { month, others: seen, selfId: String(i), scannedAt });
+      const { extraction, flags } = checkReading(r.extraction, { month, others: seen, selfId: String(i), scannedAt, pages: filePages(prepared) });
       return { reading: { ...r, extraction }, flags };
     };
     const started = Date.now();

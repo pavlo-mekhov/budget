@@ -1290,7 +1290,7 @@ function ScanReview({
           ) : null}
           <View style={styles.actions}>
             <Button variant="primary" icon="check" label={kind === 'confirmed' ? 'Save changes' : 'Confirm'} disabled={midRead} onPress={confirm} />
-            {kind === 'confirmed' ? <Button label="Unpair" onPress={() => void store.unconfirmScan(scan.id).then(onDone)} /> : null}
+            {kind === 'confirmed' ? <Button label="Unpair" onPress={() => void store.unconfirmScan(scan.id, confirmedOn?.id).then(onDone)} /> : null}
             {canScan && (stuck || (scan.model !== 'claude-sonnet-5-5' && scan.status !== 'reading' && scan.status !== 'queued')) ? (
               <Button label={stuck && !scan.extracted ? 'Read it now' : 'Read again with Sonnet'} loading={rereading} onPress={() => void reread()} />
             ) : null}

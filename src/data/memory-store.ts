@@ -480,8 +480,8 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo', groups: GroupSt
       });
       return id;
     },
-    async unconfirmScan(scanId) {
-      const changes = unconfirmChanges(state.receiptLog ?? [], scanId);
+    async unconfirmScan(scanId, entryId) {
+      const changes = unconfirmChanges(state.receiptLog ?? [], scanId, entryId);
       const changed = new Map(changes.others.map((e) => [e.id, e]));
       commit({
         ...state,

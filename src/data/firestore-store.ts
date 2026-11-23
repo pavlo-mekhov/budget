@@ -930,8 +930,8 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       for (const e of changes.others) overlayLog(e.id, e, write);
       return id;
     },
-    async unconfirmScan(scanId) {
-      const changes = unconfirmChanges(currentLog(), scanId);
+    async unconfirmScan(scanId, entryId) {
+      const changes = unconfirmChanges(currentLog(), scanId, entryId);
       const batch = writeBatch(db);
       for (const s of changes.released) batch.update(doc(col('receiptScans'), s), { review: 'needs_review', entryId: null });
       for (const e of changes.others) batch.update(doc(col('receiptLog'), e.id), logPatch(e));

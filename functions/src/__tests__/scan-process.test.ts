@@ -2,6 +2,7 @@ import { PDFDocument } from 'pdf-lib';
 
 import { checked, claimable, submitBatch } from '../scan/process';
 import type { Extraction } from '../scan/schema';
+import { needsEscalation } from '../scan/validate';
 
 describe('claimable', () => {
   const now = 100 * 60 * 60 * 1000;
@@ -93,7 +94,8 @@ describe('submitBatch', () => {
     await expect(submitBatch(fakeDb(docs) as never, bucket as never, client as never, 'u1', ids, 'claude-haiku', 'auto')).resolves.toEqual(['msgbatch_1']);
     expect(create).toHaveBeenCalledTimes(1);
     expect(docs.get('users/u1/scanBatches/msgbatch_1')).toMatchObject({ uid: 'u1', scanIds: ids, done: false });
-    expect(docs.get(path(ids[0]))).toMatchObject({ status: 'queued', batchId: 'msgbatch_1' });
+    // With its file's pages, which its reading is checked with when the batch ends.
+    expect(docs.get(path(ids[0]))).toMatchObject({ status: 'queued', batchId: 'msgbatch_1', pages: 1 });
     expect(docs.get(path(ids[2]))).toMatchObject({ status: 'queued', batchId: 'msgbatch_1' });
     expect(docs.has(path(ids[1]))).toBe(false);
   });
@@ -155,8 +157,18 @@ describe('checked', () => {
     const scan = { hint: { year: 2026, month: 11, categoryId: null }, createdAt: Date.UTC(2026, 10, 21) };
     const call = { model: 'claude-haiku-5-5', batch: false, inputTokens: 1, outputTokens: 1, costMicros: 1, at: 0 };
     // The second photo read the other way round, as June 11.
-    const { reading, flags } = await checked(scansDb(docs) as never, 'u1', 'b'.repeat(64), scan, { ok: true, extraction: { ...receipt, date: '2026-06-11' }, call });
+    const { reading, flags } = await checked(scansDb(docs) as never, 'u1', 'b'.repeat(64), scan, { ok: true, extraction: { ...receipt, date: '2026-06-11' }, call }, 1);
     expect(reading.ok && reading.extraction.date).toBe('2026-11-06');
     expect(flags).toEqual([expect.objectContaining({ code: 'possible_duplicate', scanId: first })]);
+  });
+
+  test('checks a PDF of several pages as a whole document: a missing total is flagged, and Auto reads it again', async () => {
+    const scan = { hint: null, createdAt: Date.UTC(2026, 10, 21) };
+    const call = { model: 'claude-haiku-5-5', batch: false, inputTokens: 1, outputTokens: 1, costMicros: 1, at: 0 };
+    const firstPage = { ...receipt, documentType: 'invoice' as const, page: 1, pageCount: 3, subtotalCents: null, taxCents: null, totalCents: null };
+    const { reading, flags } = await checked(scansDb(new Map()) as never, 'u1', 'b'.repeat(64), scan, { ok: true, extraction: firstPage, call }, 3);
+    expect(reading.ok && [reading.extraction.page, reading.extraction.pageCount]).toEqual([0, 0]);
+    expect(flags.map((f) => f.code)).toContain('missing_total');
+    expect(needsEscalation(flags)).toBe(true);
   });
 });

@@ -46,6 +46,9 @@ export type Prepared =
   | { kind: 'image'; parts: ImagePart[]; width: number; height: number }
   | { kind: 'pdf'; data: Buffer; pages: number };
 
+/** How many pages the file has: a PDF's, cut or not; 1 for a photo. */
+export const filePages = (p: Prepared) => (p.kind === 'pdf' ? p.pages : 1);
+
 export function scanTypeOf(contentType: string): ScanType | null {
   const t = contentType.toLowerCase().split(';')[0].trim();
   return t === 'image/jpeg' || t === 'image/png' || t === 'image/webp' || t === 'application/pdf' ? t : null;

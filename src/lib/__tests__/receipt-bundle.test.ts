@@ -278,6 +278,19 @@ describe('what confirming and unpairing change', () => {
     expect(unconfirmChanges(log, S).others.map((e) => e.linkedScanIds)).toEqual([[B], null]);
   });
 
+  it('unpairs a logged receipt whole, whichever of its files is shown, its own deleted or not', () => {
+    const P = 'd'.repeat(64);
+    const log = [entry('one', 11300, { scanId: A, linkedScanIds: [B, S], receipt: fieldsOf(null) }), entry('two', 5000, { scanId: P, linkedScanIds: [S], receipt: fieldsOf(null) })];
+    const whole = unconfirmChanges(log, B, 'one');
+    expect(whole.others).toEqual([{ ...log[0], scanId: null, receipt: null, linkedScanIds: null }]);
+    expect(whole.released.sort()).toEqual([A, B]);
+    // Its own scan deleted: what was confirmed comes off with every file, and the card slip stays on the other.
+    const gone = deletedScanChanges(log, A)[0];
+    const changes = unconfirmChanges([gone, log[1]], B, 'one');
+    expect(changes.others).toEqual([{ ...gone, receipt: null, linkedScanIds: null }]);
+    expect(changes.released).toEqual([B]);
+  });
+
   it('takes a deleted file off its receipts, which keep what was confirmed', () => {
     const log = [entry('one', 11300, { scanId: A, linkedScanIds: [S], receipt: fieldsOf(null) })];
     expect(deletedScanChanges(log, A)).toEqual([{ ...log[0], scanId: null }]);

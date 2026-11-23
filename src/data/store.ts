@@ -188,8 +188,11 @@ export interface FinanceStore {
    * person left them. Returns the entry's ID. Reading the scan again later never changes the entry.
    */
   confirmScan(scanId: string, entryId: string | null, entry: ConfirmedEntry): Promise<string>;
-  /** Takes a confirmed scan off its entry: the entry keeps its total and month, and loses the receipt's details. */
-  unconfirmScan(scanId: string): Promise<void>;
+  /**
+   * Takes a confirmed scan off its entry: the entry keeps its total and month, and loses the receipt's details.
+   * `entryId`: unpairs that entry's receipt whole, all its files, whichever one `scanId` is (unconfirmChanges).
+   */
+  unconfirmScan(scanId: string, entryId?: string): Promise<void>;
   /** Changes the month and category a scan was filed under. */
   refileScan(scanId: string, hint: ScanHint | null): Promise<void>;
   /** Sets how far a scan's file turns to be upright (degrees clockwise): how it's shown, and sent when read again. */

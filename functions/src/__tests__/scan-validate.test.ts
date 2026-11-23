@@ -215,6 +215,21 @@ describe('validateExtraction', () => {
     expect(needsEscalation(validateExtraction({ ...page, page: 1 }, context))).toBe(false);
   });
 
+  it('checks a PDF of several pages as one whole document, not as an early page of one coming in pieces', () => {
+    const page = { ...hardware, documentType: 'invoice' as const, page: 1, pageCount: 3, subtotalCents: null, taxCents: null, totalCents: null };
+    const at = { month: march, others: [], selfId: 'a'.repeat(64), scannedAt: Date.UTC(2026, 3, 1) };
+    // Read whole (up to 4 pages) or cut to its first: its other pages never come as files of their own.
+    for (const pages of [3, 6]) {
+      const { extraction, flags } = checkReading(page, { ...at, pages });
+      expect([extraction.page, extraction.pageCount]).toEqual([0, 0]);
+      expect(codes(flags)).toEqual(['missing_total']);
+      expect(needsEscalation(flags)).toBe(true);
+    }
+    // A photo of page 1, or a one-page PDF, waits for the page that prints the total.
+    expect(codes(checkReading(page, { ...at, pages: 1 }).flags)).toEqual([]);
+    expect(codes(checkReading(page, at).flags)).toEqual([]);
+  });
+
   it('says a photo isn’t a receipt and nothing else about it, and never reads it again with a stronger model', () => {
     const flags = validateExtraction({ ...hardware, photoProblem: 'not_a_receipt', confidence: 'low', confidenceNote: 'A photo of a dog.', totalCents: null, date: null }, context);
     expect(flags).toEqual([{ code: 'not_a_receipt', message: 'This doesn’t look like a receipt: A photo of a dog.' }]);

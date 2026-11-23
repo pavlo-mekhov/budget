@@ -696,8 +696,18 @@ export function confirmChanges(log: ReceiptLogEntry[], id: string, scanId: strin
   return { confirmed: [...mine], released: releasedBy(log, after), others };
 }
 
-/** Taking `scanId` off the log: off the receipt it's its own scan of, with what was confirmed and linked, and off any it's linked to. */
-export function unconfirmChanges(log: ReceiptLogEntry[], scanId: string): ScanLinkChanges {
+/**
+ * Taking `scanId` off the log: off the receipt it's its own scan of, with what was confirmed and linked, and off any it's linked to.
+ * `entryId`: unpairing that logged receipt whole instead (Unpair), whichever of its files is shown. One whose own scan was
+ * deleted loses what was confirmed and every file it names; a card slip it shares stays on the others.
+ */
+export function unconfirmChanges(log: ReceiptLogEntry[], scanId: string, entryId?: string): ScanLinkChanges {
+  const entry = entryId ? log.find((e) => e.id === entryId) : undefined;
+  if (entry?.scanId) scanId = entry.scanId;
+  else if (entry) {
+    const cleared = { ...entry, receipt: null, linkedScanIds: null };
+    return { confirmed: [], released: releasedBy(log, log.map((e) => (e.id === entry.id ? cleared : e))), others: [cleared] };
+  }
   const others = log.flatMap((e) => (e.scanId === scanId ? [{ ...e, scanId: null, receipt: null, linkedScanIds: null }] : e.linkedScanIds?.includes(scanId) ? [withoutLinked(e, scanId)] : []));
   const changed = new Map(others.map((e) => [e.id, e]));
   return { confirmed: [], released: [...new Set([scanId, ...releasedBy(log, log.map((e) => changed.get(e.id) ?? e))])], others };
