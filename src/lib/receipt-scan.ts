@@ -190,6 +190,16 @@ export function isStuck(scan: Pick<ReceiptScan, 'status' | 'claimedAt' | 'batchI
 /** Every scan a logged receipt names: its own first, then those linked to it (other pages, invoices, the card slip). */
 export const scansOf = (e: Pick<ReceiptLogEntry, 'scanId' | 'linkedScanIds'>): string[] => [...(e.scanId ? [e.scanId] : []), ...(e.linkedScanIds ?? [])];
 
+/**
+ * The logged receipt a confirmed scan shows as: `entryId`'s when it names the scan (opened from its ledger row), else
+ * the one it's the own scan of, else the first it's linked to. A card slip can be linked to several receipts, so one
+ * opened through its slip is opened by its entry.
+ */
+export function confirmedEntryOf<E extends Pick<ReceiptLogEntry, 'id' | 'scanId' | 'linkedScanIds'>>(entries: E[], scanId: string, entryId?: string | null): E | undefined {
+  const naming = entries.filter((e) => scansOf(e).includes(scanId));
+  return naming.find((e) => e.id === entryId) ?? naming.find((e) => e.scanId === scanId) ?? naming[0];
+}
+
 /** The scans a logged receipt names, its own and those linked to it: the confirmed ones (scanStanding). */
 export function namedScans(entries: Pick<ReceiptLogEntry, 'scanId' | 'linkedScanIds'>[]): Set<string> {
   return new Set(entries.flatMap(scansOf));

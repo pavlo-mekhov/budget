@@ -5,12 +5,22 @@ import { pairScans, type ReceiptScan, type ScanReading } from '@/lib/receipt-sca
 
 import { LedgerPanel, ReviewPanel, reviewQueue } from '../receipt-scan';
 
-const mockFinance = { store: { scanUrl: () => Promise.resolve(null), scanReceipts: jest.fn(), confirmScan: jest.fn(() => Promise.resolve('gas-1')) }, businesses: [] };
+const mockFinance = {
+  store: {
+    scanUrl: () => Promise.resolve(null),
+    scanReceipts: jest.fn(),
+    confirmScan: jest.fn(() => Promise.resolve('gas-1')),
+    unconfirmScan: jest.fn(() => Promise.resolve()),
+    deleteScan: jest.fn(() => Promise.resolve()),
+  },
+  businesses: [],
+};
 jest.mock('@/data/finance', () => ({ useFinance: () => mockFinance }));
 jest.mock('../receipt', () => ({ PICK_TYPES: [], prepare: jest.fn() }));
 jest.mock('../save-csv', () => ({ saveCsv: jest.fn() }));
-// Deleting a scan asks first, in a sheet: nothing here deletes.
-jest.mock('../confirm', () => ({ useConfirm: () => [null, jest.fn()], useSheetConfirm: () => [null, jest.fn()] }));
+// Deleting a scan asks first, in a sheet: nothing here deletes unless a test says yes.
+const mockAsk = jest.fn();
+jest.mock('../confirm', () => ({ useConfirm: () => [null, mockAsk], useSheetConfirm: () => [null, jest.fn()] }));
 jest.mock('@/global.css', () => ({}));
 
 const reading = (over: Partial<ScanReading> = {}): ScanReading => ({
@@ -262,6 +272,58 @@ describe('a receipt of several files', () => {
     await act(async () => r.update(view([p2, p1])));
     await act(async () => r.root.findAll((n) => n.props.label === 'Confirm' && typeof n.props.onPress === 'function')[0].props.onPress());
     expect(mockFinance.store.confirmScan).toHaveBeenCalledWith(p1.id, 'gas-1', expect.objectContaining({ linkedScanIds: [p2.id] }));
+  });
+
+  it('stays on its other files when the one it opened on is deleted', async () => {
+    mockFinance.store.confirmScan.mockClear();
+    const p1 = scan({ id: 'c'.repeat(64), extracted: reading({ documentType: 'invoice', documentNumber: 'INV-9', page: 1, pageCount: 2, totalCents: null }) });
+    const p2 = scan({ id: 'b'.repeat(64), extracted: reading({ documentType: 'invoice', documentNumber: 'INV-9', page: 2, pageCount: 2 }) });
+    const view = (scans: ReceiptScan[]) => <ReviewPanel entries={entries} categories={categories} scans={scans} pairing={pairScans(entries, scans)} focus={p1.id} canScan />;
+    // Another receipt, first in the queue.
+    const blurry = scan({ id: 'd'.repeat(64), extracted: reading({ vendorName: 'Rona', totalCents: 999, photoProblem: 'blurry' }) });
+    let r!: ReactTestRenderer;
+    await act(async () => {
+      r = mount(view([p1, p2, blurry]));
+    });
+    mockAsk.mockResolvedValueOnce(true);
+    await act(async () => r.root.findAll((n) => n.props.label === 'Delete scan' && typeof n.props.onPress === 'function')[0].props.onPress());
+    expect(mockFinance.store.deleteScan).toHaveBeenCalledWith(p1.id);
+    await act(async () => r.update(view([p2, blurry])));
+    await act(async () => r.root.findAll((n) => n.props.label === 'Confirm' && typeof n.props.onPress === 'function')[0].props.onPress());
+    expect(mockFinance.store.confirmScan).toHaveBeenCalledWith(p2.id, 'gas-1', expect.anything());
+  });
+});
+
+describe('a confirmed receipt sharing its card slip', () => {
+  const year = new Date().getFullYear();
+  const { confidence: _c, confidenceNote: _n, dateText: _d, handwriting: _h, ...receipt } = reading({ date: `${year}-03-14` });
+  const a = scan({ id: 'a'.repeat(64), review: 'confirmed', entryId: 'x' });
+  const slip = scan({ id: 'e'.repeat(64), review: 'confirmed', entryId: 'x', extracted: reading({ documentType: 'payment_slip', totalCents: 9000 }) });
+  // Paid for both by one slip; y's own file deleted since.
+  const logged: ReceiptLogEntry[] = [
+    { id: 'x', year, month: 3, categoryId: 'gas', cents: 4500, createdAt: 0, scanId: a.id, linkedScanIds: [slip.id], receipt },
+    { id: 'y', year, month: 3, categoryId: 'gas', cents: 4500, createdAt: 1, scanId: null, linkedScanIds: [slip.id], receipt: { ...receipt, vendorName: 'Rona' } },
+  ];
+
+  it('opens from its ledger row as its own logged receipt', async () => {
+    const onOpenScan = jest.fn();
+    let r!: ReactTestRenderer;
+    await act(async () => {
+      r = mount(<LedgerPanel entries={logged} categories={categories} scans={[a, slip]} pairing={pairScans(logged, [a, slip])} onOpenScan={onOpenScan} />);
+    });
+    await act(async () => r.root.findAll((n) => typeof n.props.accessibilityLabel === 'string' && n.props.accessibilityLabel.startsWith('Rona') && typeof n.props.onPress === 'function')[0].props.onPress());
+    expect(onOpenScan).toHaveBeenCalledWith(slip.id, 'y');
+  });
+
+  it('unpairs that one, not the other the slip is on', async () => {
+    mockFinance.store.unconfirmScan.mockClear();
+    let r!: ReactTestRenderer;
+    await act(async () => {
+      r = mount(<ReviewPanel entries={logged} categories={categories} scans={[a, slip]} pairing={pairScans(logged, [a, slip])} focus={slip.id} focusEntry="y" canScan />);
+    });
+    expect(field(r, 'Vendor').props.value).toBe('Rona');
+    await act(async () => r.root.findAll((n) => n.props.label === 'Unpair' && typeof n.props.onPress === 'function')[0].props.onPress());
+    expect(mockFinance.store.unconfirmScan).toHaveBeenCalledWith(slip.id, 'y');
   });
 });
 

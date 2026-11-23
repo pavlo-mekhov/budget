@@ -187,6 +187,10 @@ describe('duplicates', () => {
     expect(checkDuplicates({ ...hardware, documentType: 'payment_slip' }, [{ ...other, documentType: 'payment_slip' }], 'a'.repeat(64))).toHaveLength(1);
     // Scans read before the type was asked are receipts.
     expect(checkDuplicates(hardware, [other], 'a'.repeat(64))).toHaveLength(1);
+    expect(checkDuplicates({ ...hardware, documentType: 'payment_slip' }, [other], 'a'.repeat(64))).toEqual([]);
+    // A receipt and an invoice can be two readings of one paper.
+    expect(checkDuplicates({ ...hardware, documentType: 'invoice' }, [other], 'a'.repeat(64))).toHaveLength(1);
+    expect(checkDuplicates({ ...hardware, documentType: 'invoice' }, [{ ...other, documentType: 'receipt' }], 'a'.repeat(64))).toHaveLength(1);
   });
 });
 

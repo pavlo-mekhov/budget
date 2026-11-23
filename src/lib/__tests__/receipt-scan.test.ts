@@ -2,6 +2,7 @@ import { scanScale as serverScanScale } from '../../../functions/src/scan/prepar
 import type { ReceiptLogEntry } from '../receipt-log';
 import {
   confirmation,
+  confirmedEntryOf,
   estimateMicros,
   fieldsOf,
   formatMicros,
@@ -304,6 +305,20 @@ describe('scanStanding', () => {
       expect(scanStanding(s, none)).toBe(waiting);
     }
     expect(scanStanding(scan({ status: 'reading', extracted: null, claimedAt: 1000 }), none, 2000)).toBe('reading');
+  });
+});
+
+describe('confirmedEntryOf', () => {
+  it('opens a card slip shared by two receipts as the one asked for, else the one it’s the own scan of', () => {
+    const x = { id: 'x', scanId: 'a', linkedScanIds: ['slip'] };
+    // Its own scan deleted: only the shared slip is left.
+    const y = { id: 'y', scanId: null, linkedScanIds: ['slip'] };
+    expect(confirmedEntryOf([x, y], 'slip', 'y')).toBe(y);
+    expect(confirmedEntryOf([x, y], 'slip', 'x')).toBe(x);
+    expect(confirmedEntryOf([y, { ...x, linkedScanIds: null }, { id: 'z', scanId: 'slip', linkedScanIds: null }], 'slip')?.id).toBe('z');
+    // One that doesn't name it isn't taken for it.
+    expect(confirmedEntryOf([x, y], 'a', 'y')).toBe(x);
+    expect(confirmedEntryOf([x, y], 'gone', 'y')).toBeUndefined();
   });
 });
 

@@ -37,6 +37,7 @@ import {
 import {
   averageTokens,
   confirmation,
+  confirmedEntryOf,
   estimateMicros,
   fieldsOf,
   formatMicros,
@@ -633,7 +634,7 @@ export function ReviewPanel({
   scans: ReceiptScan[];
   pairing: Pairing;
   focus: string | null;
-  /** The logged receipt to pick for the focused scan (a suggestion from the ledger). */
+  /** The logged receipt to pick for the focused scan (a suggestion from the ledger), or the confirmed one it's opened as. */
   focusEntry?: string | null;
   canScan: boolean;
 }) {
@@ -642,9 +643,15 @@ export function ReviewPanel({
   const now = useNow(scans.some((s) => s.status === 'reading' || s.status === 'queued'), 60_000);
   const queue = useMemo(() => reviewQueue(scans, pairing, now), [scans, pairing, now]);
   const byId = useMemo(() => new Map(scans.map((s) => [s.id, s])), [scans]);
+  // A confirmed receipt opened from its ledger row shows as that logged receipt: a card slip it shares with others, or
+  // whose rest waits with another receipt, opens as its file, not theirs.
+  const opened = focusEntry ? entries.find((e) => e.id === focusEntry && !!e.receipt) : undefined;
   // A scan that's part of a receipt of several files opens as that receipt.
-  const focus = focusScan ? (pairing.leadOf.get(focusScan) ?? focusScan) : null;
+  const leadFor = (id: string) => (opened && scansOf(opened).includes(id) ? id : (pairing.leadOf.get(id) ?? id));
+  const focus = focusScan ? leadFor(focusScan) : null;
   const [selected, setSelected] = useState<string | null>(focus);
+  // The file a receipt of several opened on, deleted (ScanReview): the receipt is what's left of it.
+  const [heirs, setHeirs] = useState<{ of: string; ids: string[] } | null>(null);
   const [checking, setChecking] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const showUndo = useUndo();
@@ -653,7 +660,8 @@ export function ReviewPanel({
 
   const waiting = scans.filter((s) => (s.status === 'queued' || s.status === 'reading') && !isStuck(s, now));
   // The one shown may have become one file of a receipt led by another since (its other page read after it): that receipt.
-  const shownLead = selected ? (pairing.leadOf.get(selected) ?? selected) : null;
+  const heir = selected && heirs?.of === selected && !byId.has(selected) ? heirs.ids.find((id) => byId.has(id)) : undefined;
+  const shownLead = selected ? leadFor(heir ?? selected) : null;
   const current = (shownLead ? (pairing.units.get(shownLead)?.scan ?? byId.get(shownLead)) : undefined) ?? queue[0]?.scan ?? null;
   // The one shown stays until the person moves on: a reading landing first in the queue mustn't swap the form, and
   // what's typed in it, for another receipt.
@@ -684,7 +692,7 @@ export function ReviewPanel({
   }
 
   // The receipt shown as its files: those the pairing put together, or for one confirmed, those its logged receipt names.
-  const confirmedOn = current && kind === 'confirmed' ? entries.find((e) => scansOf(e).includes(current.id)) : undefined;
+  const confirmedOn = current && kind === 'confirmed' ? confirmedEntryOf(entries, current.id, focusEntry) : undefined;
   const unit: Unit | null = current
     ? (pairing.units.get(current.id) ??
       (confirmedOn ? combine(scansOf(confirmedOn).flatMap((id) => byId.get(id) ?? [])) : combine([current])))
@@ -763,6 +771,7 @@ export function ReviewPanel({
           byId={byId}
           initialTarget={focusEntry && focusScan && (current.id === focusScan || unit?.scanIds.includes(focusScan)) ? focusEntry : null}
           kind={kind}
+          confirmedOn={confirmedOn}
           entries={entries}
           categories={categories}
           pairing={pairing}
@@ -771,6 +780,7 @@ export function ReviewPanel({
           canScan={canScan}
           stuck={isStuck(current, now)}
           onDone={() => setSelected(queue[index + 1]?.scan.id ?? queue[index - 1]?.scan.id ?? null)}
+          onFileDeleted={(id, rest) => setHeirs({ of: id, ids: rest })}
           onReplaced={setSelected}
           onReplaceFailed={setNotice}
         />
@@ -828,6 +838,7 @@ function ScanReview({
   byId,
   initialTarget,
   kind,
+  confirmedOn,
   entries,
   categories,
   pairing,
@@ -836,6 +847,7 @@ function ScanReview({
   canScan,
   stuck,
   onDone,
+  onFileDeleted,
   onReplaced,
   onReplaceFailed,
 }: {
@@ -849,6 +861,8 @@ function ScanReview({
   /** A logged receipt to pick to start with (a suggestion from the ledger). */
   initialTarget: string | null;
   kind: QueueKind;
+  /** Confirmed: the logged receipt it's confirmed onto (confirmedEntryOf). */
+  confirmedOn: ReceiptLogEntry | undefined;
   entries: ReceiptLogEntry[];
   categories: ReceiptLogCategory[];
   pairing: Pairing;
@@ -859,6 +873,8 @@ function ScanReview({
   /** Nothing is reading it (isStuck): uploaded and never claimed, or its read was cut off. */
   stuck: boolean;
   onDone: () => void;
+  /** One file of several deleted: the receipt stays on the rest. */
+  onFileDeleted: (scanId: string, rest: string[]) => void;
   /** Its photo was swapped for a new one (Replace): show that. */
   onReplaced: (scanId: string) => void;
   /** Deleting the old photo or reading the new one failed, after the new one was shown in its place. */
@@ -868,7 +884,6 @@ function ScanReview({
   const theme = useTheme();
   const { isWide } = useBreakpoint();
   const [confirmDialog, ask] = useConfirm();
-  const confirmedOn = kind === 'confirmed' ? entries.find((e) => scansOf(e).includes(current.id)) : undefined;
   // The receipt's files: as the pairing put them together (or its logged receipt names them), or as linked here.
   const [members, setMembers] = useState<string[] | null>(null);
   const together = useMemo(() => (members ? combine(members.flatMap((id) => byId.get(id) ?? [])) : unit), [members, unit, byId]);
@@ -1006,8 +1021,11 @@ function ScanReview({
     });
     if (!ok) return;
     await store.deleteScan(shown.id);
-    if (together.scanIds.length > 1) relink(together.scanIds.filter((id) => id !== shown.id));
-    else onDone();
+    if (together.scanIds.length > 1) {
+      const rest = together.scanIds.filter((id) => id !== shown.id);
+      onFileDeleted(shown.id, rest);
+      relink(rest);
+    } else onDone();
   }
 
   // A receipt of several files: one tab each, to show it.
@@ -1466,7 +1484,7 @@ export function LedgerPanel({
                 {i > 0 ? <Divider /> : null}
                 <Pressable
                   disabled={!r.scanId}
-                  onPress={() => r.scanId && onOpenScan(r.scanId)}
+                  onPress={() => r.scanId && onOpenScan(r.scanId, r.status === 'confirmed' ? r.entry.id : undefined)}
                   accessibilityRole={r.scanId ? 'button' : undefined}
                   accessibilityLabel={`${rc?.vendorName ?? labels.category(r.entry.categoryId)}, ${total}, ${STATUS_LABELS[r.status]}`}
                   style={({ hovered }: { hovered?: boolean }) => [styles.ledgerRow, hovered && r.scanId ? { backgroundColor: theme.backgroundElement } : null]}>

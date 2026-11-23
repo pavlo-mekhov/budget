@@ -27,7 +27,7 @@ export default function ReceiptsScreen() {
   // A new key each time the categories sheet opens, so it starts from what's saved.
   const [sheetKey, setSheetKey] = useState(0);
   const [focusScan, setFocusScan] = useState<string | null>(null);
-  // A logged receipt to pick for the focused scan: a suggestion from the ledger.
+  // A logged receipt to pick for the focused scan (a suggestion from the ledger), or the confirmed one opened from it.
   const [focusEntry, setFocusEntry] = useState<string | null>(null);
 
   const allScans = scans ?? NO_SCANS;

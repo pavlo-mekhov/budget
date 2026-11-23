@@ -164,14 +164,15 @@ export function sameVendor(a: string | null, b: string | null): boolean {
 }
 
 /**
- * Another scan (not this file: an exact copy is skipped before reading) with the same vendor, date and total, and of
- * the same type: an invoice and the card slip that paid it show the same vendor, date and total, and go together.
+ * Another scan (not this file: an exact copy is skipped before reading) with the same vendor, date and total, both
+ * card slips or neither: an invoice and the card slip that paid it show the same vendor, date and total, and go
+ * together. A receipt and an invoice are still compared: two photos of one paper can be read as either.
  */
 export function checkDuplicates(e: Pick<Extraction, 'vendorName' | 'date' | 'totalCents'> & { documentType?: DocumentType }, others: OtherScan[], selfId: string): Flag[] {
   if (!e.date || e.totalCents == null) return [];
-  const type = e.documentType ?? 'receipt';
+  const slip = e.documentType === 'payment_slip';
   return others
-    .filter((o) => o.id !== selfId && o.date === e.date && o.totalCents === e.totalCents && sameVendor(o.vendorName, e.vendorName) && (o.documentType ?? 'receipt') === type)
+    .filter((o) => o.id !== selfId && o.date === e.date && o.totalCents === e.totalCents && sameVendor(o.vendorName, e.vendorName) && (o.documentType === 'payment_slip') === slip)
     .slice(0, 3)
     .map((o) => ({ code: 'possible_duplicate' as const, scanId: o.id, message: `Looks like a receipt already scanned: same vendor, date and total (${dollars(e.totalCents!)}).` }));
 }
