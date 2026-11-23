@@ -41,6 +41,7 @@ export type SpaceStore = Omit<
   | 'unconfirmScan'
   | 'refileScan'
   | 'turnScan'
+  | 'keepScan'
   | 'deleteScan'
   | 'scanUrl'
   | 'watchProjectDocs'

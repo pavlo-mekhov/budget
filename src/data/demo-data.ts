@@ -124,6 +124,10 @@ export function buildDemoData(now: Date = new Date()): Seed {
     // This year's are logged under this month, as the log does now; last year's by year only, as Tracktable did.
     receiptLog.push({ id: `demo-receipt-${receiptLog.length}`, year: y, ...(y === year ? { month: thisMonth } : {}), categoryId, cents: between(min, max), ...(businessId ? { businessId } : {}), createdAt: created + receiptLog.length });
   }
+  // A purchase paid at once for two invoices (demoScans), and the bakery's $32.90 logged with two digits swapped, which
+  // the ledger suggests it could be.
+  receiptLog.push({ id: 'demo-receipt-deck', year, month: thisMonth, categoryId: 'materials', cents: BUNDLE_CENTS, note: 'Deck lumber', businessId: 'demo-studio', createdAt: created + receiptLog.length });
+  receiptLog.push({ id: 'demo-receipt-bakery', year, month: thisMonth, categoryId: 'food', cents: 2390, createdAt: created + receiptLog.length });
   const receiptScans = demoScans(receiptLog, year, thisMonth, created);
 
   const business = demoBusiness(now, created);
@@ -246,6 +250,10 @@ function demoScans(log: ReceiptLogEntry[], year: number, month: number, created:
       handwriting: null,
       confidence: 'high',
       confidenceNote: null,
+      documentType: 'receipt',
+      page: 0,
+      pageCount: 0,
+      photoProblem: 'none',
       ...reading,
     },
     flags,
@@ -255,6 +263,7 @@ function demoScans(log: ReceiptLogEntry[], year: number, month: number, created:
     review: 'needs_review',
     entryId: null,
     rotation: 0,
+    kept: false,
     createdAt: created + n,
     claimedAt: null,
     batchId: null,
@@ -285,5 +294,17 @@ function demoScans(log: ReceiptLogEntry[], year: number, month: number, created:
       [call(2290, 620)]
     ),
     scan(3, 'IMG_0418.jpg', { date: day(8), vendorName: 'Corner Bakery', description: 'Bread, coffee, sandwiches', subtotalCents: 3150, taxCents: 140, totalCents: 3290, paymentMethod: 'cash', confidence: 'medium', confidenceNote: 'The tax line is faint.' }, [{ code: 'tax_rate', message: 'GST/HST is 4.4% of the subtotal, not 13% or 5%. Some items may be exempt or zero-rated: check before claiming it.' }], [call(2150, 590)]),
+    // One purchase of several files (BUNDLE_CENTS logged for it): an invoice of two pages, another invoice, and the
+    // card slip that paid for both. Review shows them as one receipt.
+    scan(5, 'Invoice 8812 p1.jpg', { ...timber, date: day(6), documentNumber: 'INV-8812', description: 'Deck boards, joists', page: 1, pageCount: 2 }, [], [call(2600, 640)]),
+    scan(6, 'Invoice 8812 p2.jpg', { ...timber, date: day(6), documentNumber: 'INV-8812', page: 2, pageCount: 2, subtotalCents: 20000, taxCents: 2600, totalCents: 22600 }, [], [call(2500, 600)]),
+    scan(7, 'Invoice 8813.jpg', { ...timber, date: day(6), documentNumber: 'INV-8813', description: 'Post anchors', subtotalCents: 10000, taxCents: 1300, totalCents: 11300 }, [], [call(2450, 610)]),
+    scan(8, 'Card slip.jpg', { documentType: 'payment_slip', date: day(6), vendorName: 'KINGSTON TIMBER MART', totalCents: BUNDLE_CENTS, paymentMethod: 'card', cardType: 'Visa', cardLast4: '4242', documentNumber: 'AUTH 071144' }, [], [call(1900, 420)]),
+    // A photo picked by mistake: Review says so first, with Delete.
+    scan(9, 'IMG_0430.jpg', { documentType: 'receipt', photoProblem: 'not_a_receipt', confidence: 'low', confidenceNote: 'A photo of a coffee mug on a desk.', currency: 'CAD' }, [{ code: 'not_a_receipt', message: 'This doesn’t look like a receipt: a photo of a coffee mug on a desk.' }], [call(1800, 300)]),
   ];
 }
+
+/** What the demo's purchase of several files came to, as logged (demoScans). */
+const BUNDLE_CENTS = 33900;
+const timber: Partial<ScanReading> = { documentType: 'invoice', vendorName: 'Kingston Timber Mart', vendorAddress: '400 Princess St, Kingston ON', gstNumber: '123456782 RT0001' };

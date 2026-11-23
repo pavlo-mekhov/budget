@@ -30,7 +30,7 @@ import { webhookUrl } from '@/lib/invoice-sync';
 import { isMirror } from '@/lib/mirrors';
 import { PROJECT_VALIDATORS, normalizeProjectDoc, projectDocData, type ProjectDocs, type ProjectKind } from '@/lib/projects';
 import { isValidEntry, sortEntries, type ReceiptLogEntry } from '@/lib/receipt-log';
-import { isStuck, overlongField, parseScan } from '@/lib/receipt-scan';
+import { confirmChanges, deletedScanChanges, isStuck, overlongField, parseScan, unconfirmChanges } from '@/lib/receipt-scan';
 import { parseReceiptResult, parseSavedReceipt, receiptErrorMessage } from '@/lib/receipts';
 import { assertRowId } from '@/lib/splits';
 import { freePartners, partnerIdsOutside, SIDE_TAKEN } from '@/lib/transfers';
@@ -350,10 +350,15 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
   }
 
   function trackLog(id: string, entry: ReceiptLogEntry | null, write: Promise<unknown>, action: string) {
+    inBackground(write, action);
+    overlayLog(id, entry, write);
+  }
+
+  /** Shows the entry as `write` leaves it until the write is done (trackLog, for a write whose failure is reported elsewhere). */
+  function overlayLog(id: string, entry: ReceiptLogEntry | null, write: Promise<unknown>) {
     const token = {};
     logOverlay.set(id, { entry, token });
     publishLog();
-    inBackground(write, action);
     write
       .catch(() => undefined)
       .finally(() => {
@@ -380,9 +385,19 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       ...(e.month ? { month: e.month } : {}),
       ...(e.note?.trim() ? { note: e.note.trim() } : {}),
       ...(e.scanId ? { scanId: e.scanId } : {}),
+      ...(e.linkedScanIds?.length ? { linkedScanIds: e.linkedScanIds } : {}),
       ...(e.receipt ? { receipt: e.receipt } : {}),
       ...(e.refundOf ? { refundOf: e.refundOf } : {}),
       createdAt: e.createdAt,
+    };
+  }
+
+  /** An entry's scans and what was confirmed from them, as `e` has them (unset when it has none): for an updateDoc. */
+  function logPatch(e: ReceiptLogEntry) {
+    return {
+      scanId: e.scanId ?? deleteField(),
+      linkedScanIds: e.linkedScanIds?.length ? e.linkedScanIds : deleteField(),
+      receipt: e.receipt ?? deleteField(),
     };
   }
 
@@ -784,7 +799,7 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       // updateDoc: an entry deleted meanwhile (in another tab) stays deleted. A month, note, scan, receipt or refund
       // link only when the patch changes it: written back from this tab's copy, a stale one would wipe a receipt
       // confirmed on another device.
-      const optional = ['month', 'note', 'scanId', 'receipt', 'refundOf'] as const;
+      const optional = ['month', 'note', 'scanId', 'linkedScanIds', 'receipt', 'refundOf'] as const;
       const fields = {
         year: data.year,
         categoryId: data.categoryId,
@@ -897,31 +912,32 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
       await callScan('checkScanBatches', {});
     },
     async confirmScan(scanId, entryId, entry) {
-      const current = entryId ? currentLog().find((e) => e.id === entryId) : null;
+      const log = currentLog();
+      const current = entryId ? log.find((e) => e.id === entryId) : null;
       if (entryId && !current) throw new Error('That receipt isn’t in the log any more.');
       const id = entryId ?? doc(col('receiptLog')).id;
       const createdAt = current?.createdAt ?? Math.max(Date.now(), lastCreatedAt + 1);
       if (!current) lastCreatedAt = createdAt;
       const data = receiptLogData({ ...(current ?? {}), ...entry, scanId, createdAt });
+      const changes = confirmChanges(log, id, scanId, entry.linkedScanIds ?? []);
       const batch = writeBatch(db);
       batch.set(doc(col('receiptLog'), id), data);
-      batch.update(doc(col('receiptScans'), scanId), { review: 'confirmed', entryId: id });
-      // A scan confirmed onto this entry before goes back to the review queue; this scan comes off an entry it was on.
-      if (current?.scanId && current.scanId !== scanId) batch.update(doc(col('receiptScans'), current.scanId), { review: 'needs_review', entryId: null });
-      const earlier = currentLog().find((e) => e.scanId === scanId && e.id !== id);
-      if (earlier) batch.update(doc(col('receiptLog'), earlier.id), { scanId: deleteField(), receipt: deleteField() });
-      trackLog(id, { id, ...data }, batch.commit(), 'confirm the receipt');
+      for (const s of changes.confirmed) batch.update(doc(col('receiptScans'), s), { review: 'confirmed', entryId: id });
+      for (const s of changes.released) batch.update(doc(col('receiptScans'), s), { review: 'needs_review', entryId: null });
+      for (const e of changes.others) batch.update(doc(col('receiptLog'), e.id), logPatch(e));
+      const write = batch.commit();
+      trackLog(id, { id, ...data }, write, 'confirm the receipt');
+      for (const e of changes.others) overlayLog(e.id, e, write);
       return id;
     },
-    async unconfirmScan(scanId) {
-      const entry = currentLog().find((e) => e.scanId === scanId);
+    async unconfirmScan(scanId, entryId) {
+      const changes = unconfirmChanges(currentLog(), scanId, entryId);
       const batch = writeBatch(db);
-      batch.update(doc(col('receiptScans'), scanId), { review: 'needs_review', entryId: null });
-      if (entry) {
-        batch.update(doc(col('receiptLog'), entry.id), { scanId: deleteField(), receipt: deleteField() });
-        const kept: ReceiptLogEntry = { ...entry, scanId: null, receipt: null };
-        trackLog(entry.id, kept, batch.commit(), 'take the scan off the receipt');
-      } else inBackground(batch.commit(), 'take the scan off the receipt');
+      for (const s of changes.released) batch.update(doc(col('receiptScans'), s), { review: 'needs_review', entryId: null });
+      for (const e of changes.others) batch.update(doc(col('receiptLog'), e.id), logPatch(e));
+      const write = batch.commit();
+      inBackground(write, 'take the scan off the receipt');
+      for (const e of changes.others) overlayLog(e.id, e, write);
     },
     async refileScan(scanId, hint) {
       inBackground(updateDoc(doc(col('receiptScans'), scanId), { hint: hint ?? null }), 'refile the scan');
@@ -929,11 +945,13 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
     async turnScan(scanId, rotation) {
       inBackground(updateDoc(doc(col('receiptScans'), scanId), { rotation }), 'turn the receipt');
     },
+    async keepScan(scanId) {
+      inBackground(updateDoc(doc(col('receiptScans'), scanId), { kept: true }), 'keep the scan');
+    },
     async deleteScan(scanId) {
       if (!app) return;
-      const entry = currentLog().find((e) => e.scanId === scanId);
-      // The entry keeps what was confirmed from it.
-      if (entry) trackLog(entry.id, { ...entry, scanId: null }, updateDoc(doc(col('receiptLog'), entry.id), { scanId: deleteField() }), 'save the receipt');
+      // The entries keep what was confirmed from it.
+      for (const e of deletedScanChanges(currentLog(), scanId)) trackLog(e.id, e, updateDoc(doc(col('receiptLog'), e.id), logPatch(e)), 'save the receipt');
       const { deleteObject, getStorage, ref } = await loadStorage();
       await deleteObject(ref(getStorage(app), `users/${uid}/receiptScans/${scanId}`)).catch(() => undefined);
       inBackground(deleteDoc(doc(col('receiptScans'), scanId)), 'delete the scan');

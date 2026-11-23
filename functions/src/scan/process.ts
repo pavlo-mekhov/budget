@@ -4,7 +4,7 @@ import type { getStorage } from 'firebase-admin/storage';
 import { logger } from 'firebase-functions/logger';
 
 import { fromTurned, readingOfBatchResult, readLive, scanRequest, type Reading } from './extract';
-import { MAX_SCAN_BYTES, prepareScan, preparedBytes, scanTypeOf, UnreadableFile, type Prepared, type ScanType } from './prepare';
+import { filePages, MAX_SCAN_BYTES, prepareScan, preparedBytes, scanTypeOf, UnreadableFile, type Prepared, type ScanType } from './prepare';
 import { SCAN_MODELS, type ScanCall, type ScanModelChoice, type ScanMode } from './pricing';
 import type { Extraction, Rotation } from './schema';
 import { checkReading, needsEscalation, settleDates, type Flag, type OtherScan } from './validate';
@@ -49,6 +49,8 @@ export interface StoredScan {
    * the photo), or the person's turn in Review. Each read sends the file turned so, which reads better.
    */
   rotation?: Rotation;
+  /** How many pages its file has (filePages), set when it's sent in a batch: the batch's reading is checked with it. */
+  pages?: number;
 }
 
 /** A read left 'reading' this long was cut off (the function's limit is 9 minutes); it can be claimed again. */
@@ -100,7 +102,7 @@ async function othersLike(db: Firestore, uid: string, e: Extraction): Promise<Ot
     .where('extracted.totalCents', '==', e.totalCents)
     .limit(10)
     .get();
-  return snap.docs.map((d) => ({ id: d.id, vendorName: d.get('extracted.vendorName') ?? null, date: d.get('extracted.date') ?? null, totalCents: d.get('extracted.totalCents') ?? null }));
+  return snap.docs.map((d) => ({ id: d.id, vendorName: d.get('extracted.vendorName') ?? null, date: d.get('extracted.date') ?? null, totalCents: d.get('extracted.totalCents') ?? null, documentType: d.get('extracted.documentType') ?? undefined }));
 }
 
 /** A read the API refused or failed, with what it said (the scan shows the person a plain message). */
@@ -142,9 +144,9 @@ async function saveReading(
 /**
  * A reading with its date settled, and its flags (checkReading). Other scans are stored with their dates settled, so
  * they're looked up by this one's settled date: by the date as read, a second photo of a receipt whose date was put
- * right finds nothing.
+ * right finds nothing. `pages`: how many its file has (filePages).
  */
-export async function checked(db: Firestore, uid: string, scanId: string, scan: Pick<StoredScan, 'hint' | 'takenAt' | 'createdAt'>, reading: Reading): Promise<{ reading: Reading; flags: Flag[] }> {
+export async function checked(db: Firestore, uid: string, scanId: string, scan: Pick<StoredScan, 'hint' | 'takenAt' | 'createdAt'>, reading: Reading, pages: number): Promise<{ reading: Reading; flags: Flag[] }> {
   if (!reading.ok) return { reading, flags: [] };
   const month = filedMonth(scan.hint);
   const scannedAt = scan.takenAt ?? scan.createdAt ?? Date.now();
@@ -153,6 +155,7 @@ export async function checked(db: Firestore, uid: string, scanId: string, scan: 
     others: await othersLike(db, uid, settleDates(reading.extraction, { month, scannedAt }).extraction),
     selfId: scanId,
     scannedAt,
+    pages,
   });
   return { reading: { ...reading, extraction }, flags };
 }
@@ -189,7 +192,7 @@ export async function readScanNow(
   if (first.call) calls.push(first.call);
   logCall(uid, scanId, first.call);
   logFailure(scanId, first);
-  let { reading, flags } = await checked(db, uid, scanId, scan, first);
+  let { reading, flags } = await checked(db, uid, scanId, scan, first, filePages(prepared));
   if (choice === 'auto' && (!reading.ok ? reading.retryable : needsEscalation(flags))) {
     // Sonnet gets the photo the right way up, when Haiku found it wasn't.
     const upright = reading.ok ? reading.extraction.rotation : turn;
@@ -198,7 +201,7 @@ export async function readScanNow(
     if (second.call) calls.push(second.call);
     logCall(uid, scanId, second.call);
     logFailure(scanId, second);
-    if (second.ok || !reading.ok) ({ reading, flags } = await checked(db, uid, scanId, scan, second));
+    if (second.ok || !reading.ok) ({ reading, flags } = await checked(db, uid, scanId, scan, second, filePages(again)));
   }
   await saveReading(ref, reading, flags, calls, { status: 'reading' });
   return { status: reading.ok ? 'read' : 'failed', flags, costMicros: calls.reduce((s, c) => s + c.costMicros, 0) };
@@ -233,6 +236,8 @@ export async function submitBatch(
 ): Promise<string[]> {
   const ids: string[] = [];
   let requests: Anthropic.Messages.BatchCreateParams.Request[] = [];
+  // Each scan's file's pages, kept on it for checking the batch's reading (checked).
+  const pages = new Map<string, number>();
   let size = 0;
   const flush = async () => {
     if (!requests.length) return;
@@ -246,7 +251,7 @@ export async function submitBatch(
       const refs = scanIdsInBatch.slice(i, i + 100).map((id) => scanRef(db, uid, id));
       await db.runTransaction(async (tx) => {
         const snaps = await tx.getAll(...refs);
-        for (const s of snaps) if (s.exists && s.get('status') === 'queued') tx.update(s.ref, { batchId: batch.id });
+        for (const s of snaps) if (s.exists && s.get('status') === 'queued') tx.update(s.ref, { batchId: batch.id, pages: pages.get(s.id) ?? 1 });
       });
     }
     ids.push(batch.id);
@@ -268,6 +273,7 @@ export async function submitBatch(
     const bytes = Math.ceil((preparedBytes(prepared) * 4) / 3) + 4096;
     if (size + bytes > MAX_BATCH_BODY || requests.length >= MAX_BATCH_REQUESTS) await flush();
     requests.push({ custom_id: scanId, params: scanRequest(model, prepared) });
+    pages.set(scanId, filePages(prepared));
     size += bytes;
   }
   await flush();
@@ -306,7 +312,7 @@ export async function collectBatch(bucket: Bucket, client: Anthropic, docRef: Do
     const ref = scanRef(db, uid, scanId);
     const scan = (await ref.get()).data() as StoredScan | undefined;
     if (!scan || scan.status !== 'queued' || scan.batchId !== batchId) continue;
-    const { reading, flags } = await checked(db, uid, scanId, scan, fromTurned(readingOfBatchResult(item.result), turnOf(scan)));
+    const { reading, flags } = await checked(db, uid, scanId, scan, fromTurned(readingOfBatchResult(item.result), turnOf(scan)), scan.pages ?? 1);
     logCall(uid, scanId, reading.call);
     logFailure(scanId, reading);
     const escalating = choice === 'auto' && claimed.model === SCAN_MODELS.haiku && (!reading.ok ? reading.retryable : needsEscalation(flags));

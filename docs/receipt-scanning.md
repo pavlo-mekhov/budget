@@ -10,14 +10,14 @@ App: pick or drop files            Server (Cloud Functions, northamerica-northea
   shrink by scanScale (JPEG)       Storage: users/{uid}/receiptScans/{sha256}
   upload + create the scan
   call scanReceipts ─────────────▶ claim (transaction, daily allowance)
-                                   prepare: EXIF upright, ≤1600 px (a strip in parts); PDF → first page
+                                   prepare: EXIF upright, ≤1600 px (a strip in parts); PDF of ≤4 pages whole, else page 1
                                    read: Haiku 5.5 → Sonnet 5.5 if the reading looks wrong  (structured JSON output)
                                    check: math, tax rate, month, duplicates, CRA paperwork
                                    save the reading, flags, model, tokens and cost on the scan
 App: pair scans with the log (code, not a model) → Review → Confirm copies the fields onto the log entry
 ```
 
-- **Files.** One receipt per file: a photo (JPEG, PNG, WebP or an iPhone's HEIC) or a PDF, of which only the first page is read. HEIC photos are made JPEGs before anything else: in the app by the browser (Safari opens them itself; elsewhere `heic-to`, libheif built to WebAssembly, is loaded the first time one is picked, about 3 MB), and in the scripts by `heic-decode`. Storage only ever holds JPEG, PNG, WebP and PDF, which every browser shows.
+- **Files.** A photo (JPEG, PNG, WebP or an iPhone's HEIC) or a PDF. A PDF of up to 4 pages is read whole, as one document (an invoice whose total is on its last page); a longer one only its first page. A receipt of several files (pages photographed one by one, several invoices, the card slip) is put together in the app: see **Receipts of several files**. HEIC photos are made JPEGs before anything else: in the app by the browser (Safari opens them itself; elsewhere `heic-to`, libheif built to WebAssembly, is loaded the first time one is picked, about 3 MB), and in the scripts by `heic-decode`. Storage only ever holds JPEG, PNG, WebP and PDF, which every browser shows.
 - **The API key stays on the server.** It's the Functions secret `ANTHROPIC_API_KEY`, also used by `readReceipt`. The app never sees it.
 - **Models.** Upload has a switch. **Auto** (the default) reads with `claude-haiku-5-5`, then again with `claude-sonnet-5-5` only when the first reading looks wrong: low confidence, a total that doesn't add up, or a missing total or date. Tax-rate, month and duplicate flags don't trigger a second read, because they're usually a correct reading of an unusual receipt. **Haiku** or **Sonnet** use that one model only. The model that made the final reading is stored on the scan (`model`).
 - **Now or batch.** **Now** reads each file as it's uploaded (seconds each). **Batch** sends them to the Message Batches API at half price. The readings land within the hour, usually minutes: `collectScanBatches` collects them every 10 minutes, or Review → "Check batches now".
@@ -59,6 +59,7 @@ Any flag sends the scan to Review with the reason shown. The form marks the fiel
 | GST/HST number check digit | the number fails the business number's check digit (Luhn): a digit was misread |
 | Date order | a date like `11/06/2026` that nothing on the receipt or its filing settles |
 | Reading | low confidence; no total; no date |
+| Photo | not a receipt (`not_a_receipt`, the only flag then); blurry, cut off, too dark or glare (`photo_problem`) |
 
 Auto reads again with Sonnet only for a reading that looks wrong: low confidence, a total that doesn't add up, a missing total or date, or a GST/HST number that fails its check digit.
 
@@ -80,6 +81,35 @@ A scan that's waiting on nothing (`isStuck`: uploaded but its read was refused, 
 **Confirm** copies the fields, as you left them, onto the log entry (`receipt`, `scanId`), along with the receipt's total and month. Reading the scan again later, for example with Sonnet, only updates the scan. **What you confirmed is never overwritten.** "Confirm N with nothing to check" confirms every clean pair at once, with Undo.
 
 The log counts CAD. A receipt in another currency asks for what it cost in CAD (the card's charge), filled in with what you logged for it, and the log entry takes that; the receipt keeps its own amounts in its currency.
+
+### Photos that need a look
+
+Each reading also says what's wrong with the photo itself, if anything (`photoProblem`): `not_a_receipt` (no receipt, invoice or payment slip in it at all: what it shows instead goes in `confidenceNote`), `blurry`, `cut_off`, `too_dark` or `glare`. A faded or crumpled receipt in a good photo is `none`.
+
+- **Server:** a photo that isn't a receipt gets one flag, `not_a_receipt`, and nothing else, and Auto never reads it again with Sonnet (a stronger model reads a dog no better). Any other problem adds a `photo_problem` flag; Auto still reads again when the reading itself looks wrong (low confidence and so on).
+- **Upload:** the file's line says so (`This photo is blurry`…), with **Replace with a new photo** and **Delete** right there, and a line under the list says how many need a look.
+- **Review:** these come first in the queue (red), and nothing pairs them with the log until you say what to do. Not a receipt: **Delete it**, **It is a receipt: read it again** (Sonnet), or **Keep it and type it in**. A bad photo: **Replace with a new photo** (picks one, uploads it filed as the old one was, deletes the old one and reads the new one now), **Read again with Sonnet**, **Keep it and check what was read**, or **Delete**.
+- **Keep** sets `kept` on the scan (the app may write it; `firestore.rules`): from then on it's paired and confirmed like any other, its flag still shown as a reminder. One kept that wasn't read as a receipt (or read with no total or date) is offered what's logged as one that couldn't be read is: near what you type and the month it was filed under, with none picked for you, so it isn't added to the log a second time.
+
+### Receipts of several files
+
+A big purchase can come as an invoice of several pages, several A4 invoices, and one small slip from the card terminal that paid for them all. Scan each as a file of its own; the app puts them together (`src/lib/receipt-bundle.ts`), and Review shows them as one receipt with a tab per file.
+
+- **What's read.** Each file is also read for what it is (`documentType`: receipt, invoice, or `payment_slip` for a terminal's slip that shows only the payment) and its page (`page`, `pageCount`: `Page 2 of 3`, 0 when not printed). A PDF of several pages is a whole document (read whole, or cut to its first page), never one page of these: its page is stored as 0, and it's checked as a whole.
+- **Pages** go together by the invoice's number (`INV-1043` and `INV 1043` match), or with none, by `Page 1 of 2` and `Page 2 of 2` of the same vendor and day. The same number twice with a total on each and no page printed is the same receipt scanned twice, not pages. The amounts come from the page that prints the total; everything else from the first page that has it.
+- **A card slip** goes with the invoices or receipts it paid for when exactly one set of them comes to its amount (or to its amount less the tip it prints: a restaurant bill and its slip). They have to be from the same vendor (the slip's short name will do: `LAKESHORE BLDG SUPPLY`), dated up to 60 days before it, and uploaded under the same category if any. If two sets fit, the one dated the slip's own day is taken when it's the only such; otherwise the slip waits for you to link it.
+- **Together**, the invoices' subtotals, GST/HST and totals add up; the receipt is dated the slip's day; the card comes off the slip; the invoice numbers are listed together. A slip for more than the invoices (it paid for others too) is noted and the invoices' total is logged; a slip for less is flagged.
+- **Pairing.** If you logged what was paid (the slip's total), the whole receipt pairs with that. If you logged each invoice on its own, each pairs with its own and the slip goes on every one of them. If nothing is logged, confirming adds one receipt at what was paid.
+- **Confirming** saves the receipt on one log entry: its lead scan in `scanId`, the others in `linkedScanIds` (up to 20). A card slip can be on several entries; any other scan is on one. **Unpair** takes the whole receipt off its entry, every file with it (a card slip it shares stays on the others), whichever file is shown. **Unlink** in Review takes the file shown off; **Link another file of this purchase** adds one the app didn't put with it. Linking or unlinking starts the form over from the files' readings.
+- **Checks** on the server stop flagging what belongs to such a receipt: a page before the last with no total, a page after the first with no date, a card slip without CRA's paperwork, and an invoice and its slip as duplicates.
+- **Ledger.** The PDF has a page per file, numbered; the CSV lists every file.
+
+### A logged amount that isn't the total
+
+If what you logged isn't the receipt's total, it won't pair. Two places help:
+
+- **Ledger.** A logged receipt with no receipt on file lists, under it, up to 3 receipts waiting in Review that it could be, each with why: the amount is its subtotal, its total before the tip or before tax, the total of one of its invoices (or a few together), its digits in another order, a decimal place or one digit off, or close to it. They have to be the same kind (a refund for a refund), in CAD, and dated in the logged month or either side. Tapping one opens it in Review with that logged receipt picked; confirming logs the receipt's total.
+- **Review.** **This is** lists the logged receipts near the receipt's date with such an amount first, and says what the amount is.
 
 ### Refunds
 
@@ -174,6 +204,7 @@ node functions/lib/scripts/import-receipts.js --uid <your uid> --dir "D:/Receipt
 | Folder → month/category | `functions/src/scan/folders.ts` |
 | Scripts | `functions/src/scripts/try-receipts.ts`, `import-receipts.ts` |
 | Pairing, estimates | `src/lib/receipt-scan.ts` |
+| Receipts of several files, amount suggestions | `src/lib/receipt-bundle.ts` |
 | Ledger, CSV, PDF | `src/lib/receipt-ledger.ts` |
 | Screens | `src/components/receipt-scan.tsx`, `src/app/(app)/receipts.tsx` |
 | Rules | `firestore.rules` (`receiptScans`, `scanBatches`, `receiptLog`), `storage.rules` |

@@ -2,6 +2,7 @@ import { scanScale as serverScanScale } from '../../../functions/src/scan/prepar
 import type { ReceiptLogEntry } from '../receipt-log';
 import {
   confirmation,
+  confirmedEntryOf,
   estimateMicros,
   fieldsOf,
   formatMicros,
@@ -47,6 +48,10 @@ const reading = (over: Partial<ScanReading> = {}): ScanReading => ({
   handwriting: null,
   confidence: 'high',
   confidenceNote: null,
+  documentType: 'receipt',
+  page: 0,
+  pageCount: 0,
+  photoProblem: 'none',
   ...over,
 });
 
@@ -68,6 +73,7 @@ const scan = (over: Partial<ReceiptScan> = {}): ReceiptScan => ({
   review: 'needs_review',
   entryId: null,
   rotation: 0,
+  kept: false,
   createdAt: 0,
   claimedAt: null,
   batchId: null,
@@ -195,6 +201,10 @@ describe('reviewOptions', () => {
     expect(confirmation(failed, usd, logged[0], { categoryId: 'personal' })).toMatchObject({ entry: { cents: 4500, receipt: { currency: 'USD', totalCents: 3300 } } });
     // With nothing to go by, nothing is offered.
     expect(reviewOptions(logged, { ...failed, hint: null })).toEqual([]);
+    // A reading with nothing to go by (a photo kept that wasn't read as a receipt) goes by what's typed too.
+    const mug = scan({ hint: null, extracted: reading({ photoProblem: 'not_a_receipt', totalCents: null, date: null }) });
+    expect(reviewOptions(logged, mug)).toEqual([]);
+    expect(reviewOptions(logged, mug, undefined, typed).map((o) => o.entryId)).toEqual(['food', 'gas', 'may']);
   });
 });
 
@@ -295,6 +305,20 @@ describe('scanStanding', () => {
       expect(scanStanding(s, none)).toBe(waiting);
     }
     expect(scanStanding(scan({ status: 'reading', extracted: null, claimedAt: 1000 }), none, 2000)).toBe('reading');
+  });
+});
+
+describe('confirmedEntryOf', () => {
+  it('opens a card slip shared by two receipts as the one asked for, else the one it’s the own scan of', () => {
+    const x = { id: 'x', scanId: 'a', linkedScanIds: ['slip'] };
+    // Its own scan deleted: only the shared slip is left.
+    const y = { id: 'y', scanId: null, linkedScanIds: ['slip'] };
+    expect(confirmedEntryOf([x, y], 'slip', 'y')).toBe(y);
+    expect(confirmedEntryOf([x, y], 'slip', 'x')).toBe(x);
+    expect(confirmedEntryOf([y, { ...x, linkedScanIds: null }, { id: 'z', scanId: 'slip', linkedScanIds: null }], 'slip')?.id).toBe('z');
+    // One that doesn't name it isn't taken for it.
+    expect(confirmedEntryOf([x, y], 'a', 'y')).toBe(x);
+    expect(confirmedEntryOf([x, y], 'gone', 'y')).toBeUndefined();
   });
 });
 

@@ -27,6 +27,8 @@ export default function ReceiptsScreen() {
   // A new key each time the categories sheet opens, so it starts from what's saved.
   const [sheetKey, setSheetKey] = useState(0);
   const [focusScan, setFocusScan] = useState<string | null>(null);
+  // A logged receipt to pick for the focused scan (a suggestion from the ledger), or the confirmed one opened from it.
+  const [focusEntry, setFocusEntry] = useState<string | null>(null);
 
   const allScans = scans ?? NO_SCANS;
   // Not until the log is in: a confirmed scan whose receipt isn't in the log is back in review.
@@ -78,6 +80,7 @@ export default function ReceiptsScreen() {
           value={view}
           onChange={(v) => {
             setFocusScan(null);
+            setFocusEntry(null);
             setView(v);
           }}
         />
@@ -92,13 +95,13 @@ export default function ReceiptsScreen() {
         <>
           {/* Log stays mounted, so a half-typed amount and the picked category survive a look elsewhere. */}
           <View style={view === 'log' ? undefined : styles.hidden}>
-            <LogPanel year={period.year} month={period.month} entries={entries} categories={categories} active={view === 'log' && sheet === null} />
+            <LogPanel year={period.year} month={period.month} entries={entries} categories={categories} scans={allScans} active={view === 'log' && sheet === null} />
           </View>
           {view === 'review' ? (
             scans === null ? (
               <ScanSkeleton />
             ) : (
-              <ReviewPanel entries={entries} categories={categories} scans={allScans} pairing={pairing} focus={focusScan} canScan={!!canScan} />
+              <ReviewPanel entries={entries} categories={categories} scans={allScans} pairing={pairing} focus={focusScan} focusEntry={focusEntry} canScan={!!canScan} />
             )
           ) : null}
           {view === 'ledger' ? (
@@ -107,8 +110,9 @@ export default function ReceiptsScreen() {
               categories={categories}
               scans={allScans}
               pairing={pairing}
-              onOpenScan={(id) => {
+              onOpenScan={(id, entryId) => {
                 setFocusScan(id);
+                setFocusEntry(entryId ?? null);
                 setView('review');
               }}
             />

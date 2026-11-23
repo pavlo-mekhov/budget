@@ -1,5 +1,5 @@
 import type { ReceiptLogEntry } from './receipt-log';
-import { monthName, PAYMENT_LABELS, type Pairing, type ReceiptScan, type ScannedReceipt } from './receipt-scan';
+import { monthName, PAYMENT_LABELS, scansOf, type Pairing, type ReceiptScan, type ScannedReceipt } from './receipt-scan';
 
 /**
  * The receipt ledger: the receipt log with what was confirmed from each receipt's scan, filtered, totalled and
@@ -18,8 +18,10 @@ export interface LedgerRow {
   status: LedgerStatus;
   /** What was confirmed from its scan. */
   receipt: ScannedReceipt | null;
-  /** Its confirmed scan, or the one paired with it waiting for review. */
+  /** Its confirmed scan, or the one paired with it waiting for review (a receipt of several files: its lead). */
   scanId: string | null;
+  /** Every scan of its receipt: its own, then its other pages, invoices and card slip. */
+  scanIds: string[];
   /** A refund's sale, when it's linked to one still in the log. */
   original: ReceiptLogEntry | null;
 }
@@ -32,9 +34,13 @@ export function ledgerRows(entries: ReceiptLogEntry[], pairing: Pairing): Ledger
   return entries.map((entry) => {
     const original = entry.refundOf ? (byId.get(entry.refundOf) ?? null) : null;
     // What was confirmed stays when its scan is deleted (deleteScan): still confirmed, with no image to show.
-    if (entry.receipt) return { entry, status: 'confirmed', receipt: entry.receipt, scanId: entry.scanId ?? null, original };
+    if (entry.receipt) {
+      const scanIds = scansOf(entry);
+      return { entry, status: 'confirmed', receipt: entry.receipt, scanId: entry.scanId ?? scanIds[0] ?? null, scanIds, original };
+    }
     const scanId = proposed.get(entry.id) ?? null;
-    return { entry, status: scanId ? 'needs_review' : 'no_receipt', receipt: null, scanId, original };
+    const scanIds = scanId ? (pairing.units.get(scanId)?.scanIds ?? [scanId]) : [];
+    return { entry, status: scanId ? 'needs_review' : 'no_receipt', receipt: null, scanId, scanIds, original };
   });
 }
 
@@ -196,7 +202,7 @@ export const LEDGER_COLUMNS = [
 export function ledgerCsv(rows: LedgerRow[], labels: LedgerLabels): string {
   const lines: (string | number | null)[][] = [LEDGER_COLUMNS];
   for (const row of sortLedger(rows)) {
-    const { entry, receipt: r, status, scanId, original } = row;
+    const { entry, receipt: r, status, scanIds, original } = row;
     const payment = r?.paymentMethod ? [PAYMENT_LABELS[r.paymentMethod], r.cardType, r.cardLast4 ? `…${r.cardLast4}` : null].filter(Boolean).join(' ') : '';
     lines.push([
       r?.date ?? '',
@@ -220,7 +226,8 @@ export function ledgerCsv(rows: LedgerRow[], labels: LedgerLabels): string {
       r?.recipientName ?? '',
       STATUS_LABELS[status],
       entry.note ?? '',
-      status === 'confirmed' && scanId ? (labels.fileName(scanId) ?? '') : '',
+      // Every file of a receipt of several (an invoice's pages, the card slip).
+      status === 'confirmed' ? scanIds.flatMap((id) => labels.fileName(id) ?? []).join('; ') : '',
       entry.id,
     ]);
   }
@@ -278,12 +285,17 @@ export function ledgerHtml(rows: LedgerRow[], title: string, labels: LedgerLabel
     })
     .join('\n');
   const pages = sorted
-    .filter((r) => r.status === 'confirmed' && r.scanId && images.has(r.scanId))
-    .map(({ entry, receipt: r, scanId }) => {
-      const image = images.get(scanId!)!;
-      const caption = `${html(r?.date ?? periodOf(entry))} · ${html(r?.vendorName ?? labels.category(entry.categoryId))} · ${money(r?.totalCents ?? entry.cents)}`;
+    .filter((r) => r.status === 'confirmed')
+    // A receipt of several files: each on a page of its own, numbered.
+    .flatMap(({ entry, receipt: r, scanIds }) => {
+      const files = scanIds.filter((id) => images.has(id));
+      return files.map((scanId, i) => ({ entry, r, scanId, part: files.length > 1 ? ` · file ${i + 1} of ${files.length}` : '' }));
+    })
+    .map(({ entry, r, scanId, part }) => {
+      const image = images.get(scanId)!;
+      const caption = `${html(r?.date ?? periodOf(entry))} · ${html(r?.vendorName ?? labels.category(entry.categoryId))} · ${money(r?.totalCents ?? entry.cents)}${part}`;
       return image.pdf
-        ? `<section class="receipt"><p>${caption}</p><p class="muted">PDF receipt: ${html(labels.fileName(scanId!) ?? '')} (kept in the app)</p></section>`
+        ? `<section class="receipt"><p>${caption}</p><p class="muted">PDF receipt: ${html(labels.fileName(scanId) ?? '')} (kept in the app)</p></section>`
         : image.rotation
           ? // Turned as in Review (the photo was taken sideways): a sideways image fills the page's height.
             `<section class="receipt"><p>${caption}</p><div class="turned"><img class="r${image.rotation}" src="${html(image.url)}" alt="Receipt: ${caption}"></div></section>`

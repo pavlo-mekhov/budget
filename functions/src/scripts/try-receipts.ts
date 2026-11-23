@@ -17,7 +17,7 @@ import Anthropic from '@anthropic-ai/sdk';
 
 import { fromTurned, readLive, type Reading } from '../scan/extract';
 import { hintFromPath, takenAt } from '../scan/folders';
-import { prepareScan, scanTypeOfName } from '../scan/prepare';
+import { filePages, prepareScan, scanTypeOfName } from '../scan/prepare';
 import { SCAN_MODELS, type ScanCall, type ScanModelChoice } from '../scan/pricing';
 import { checkReading, needsEscalation, type Flag, type OtherScan } from '../scan/validate';
 
@@ -59,7 +59,7 @@ async function main() {
     const scannedAt = takenAt(file) ?? (await fs.stat(file)).mtimeMs;
     const check = (r: Reading): { reading: Reading; flags: Flag[] } => {
       if (!r.ok) return { reading: r, flags: [] };
-      const { extraction, flags } = checkReading(r.extraction, { month, others: seen, selfId: String(i), scannedAt });
+      const { extraction, flags } = checkReading(r.extraction, { month, others: seen, selfId: String(i), scannedAt, pages: filePages(prepared) });
       return { reading: { ...r, extraction }, flags };
     };
     const started = Date.now();
@@ -77,7 +77,7 @@ async function main() {
     calls.push(...used);
     const seconds = ((Date.now() - started) / 1000).toFixed(1);
     const cost = used.reduce((s, c) => s + c.costMicros, 0);
-    if (reading.ok) seen.push({ id: String(i), vendorName: reading.extraction.vendorName, date: reading.extraction.date, totalCents: reading.extraction.totalCents });
+    if (reading.ok) seen.push({ id: String(i), vendorName: reading.extraction.vendorName, date: reading.extraction.date, totalCents: reading.extraction.totalCents, documentType: reading.extraction.documentType });
     if (json) {
       console.log(JSON.stringify({ file, ok: reading.ok, reading: reading.ok ? reading.extraction : reading.error, flags, calls: used, seconds: Number(seconds) }));
       continue;

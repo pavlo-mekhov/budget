@@ -609,6 +609,9 @@ describe('receipt log', () => {
     ['a refund’s original dated wrong', { cents: -1498, receipt: { kind: 'refund', originalDate: '26/10/2026' } }],
     ['a purchase that says it refunds a sale', { refundOf: 'sale' }],
     ['a refund of something that isn’t an ID', { cents: -1498, refundOf: 7 }],
+    ['linked scans that aren’t a list', { scanId: 'a'.repeat(64), linkedScanIds: 'b'.repeat(64) }],
+    ['an empty list of linked scans', { linkedScanIds: [] }],
+    ['more than 20 linked scans', { linkedScanIds: Array.from({ length: 21 }, (_, i) => String(i).padStart(64, '0')) }],
   ])('%s is refused', async (_, patch) => {
     await assertFails(setDoc(doc(db, path('receiptLog', 'e')), { ...entry, ...patch }));
   });
@@ -622,6 +625,11 @@ describe('receipt log', () => {
     await assertSucceeds(setDoc(doc(db, path('receiptLog', 'm')), { ...entry, month: 3, note: 'Lumber for the deck' }));
     await assertSucceeds(updateDoc(doc(db, path('receiptLog', 'm')), { scanId: 'a'.repeat(64), receipt: scanned, cents: 4520 }));
     await assertSucceeds(updateDoc(doc(db, path('receiptLog', 'm')), { scanId: null, receipt: null }));
+  });
+
+  test('a receipt of several files names its other scans', async () => {
+    await assertSucceeds(setDoc(doc(db, path('receiptLog', 'k')), { ...entry, scanId: 'a'.repeat(64), linkedScanIds: ['b'.repeat(64), 'c'.repeat(64)] }));
+    await assertSucceeds(updateDoc(doc(db, path('receiptLog', 'k')), { linkedScanIds: deleteField() }));
   });
 
   test('a refund is a negative amount, and may name the sale it refunds', async () => {
@@ -679,6 +687,9 @@ describe('receipt scans', () => {
     await assertSucceeds(updateDoc(doc(db, path('receiptScans', ID)), { rotation: 0 }));
     await assertFails(updateDoc(doc(db, path('receiptScans', ID)), { rotation: 45 }));
     await assertFails(updateDoc(doc(db, path('receiptScans', ID)), { rotation: '90' }));
+    // Kept as it is, whatever's wrong with the photo.
+    await assertSucceeds(updateDoc(doc(db, path('receiptScans', ID)), { kept: true }));
+    await assertFails(updateDoc(doc(db, path('receiptScans', ID)), { kept: 'yes' }));
   });
 
   test('scan batches are read-only to their owner', async () => {

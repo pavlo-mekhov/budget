@@ -374,7 +374,7 @@ service cloud.firestore {
     // business it's for (unset: not assigned yet).
     function isValidReceiptLogEntry(d) {
       return d.keys().hasAll(['year', 'categoryId', 'cents', 'createdAt'])
-        && d.keys().hasOnly(['year', 'categoryId', 'cents', 'createdAt', 'businessId', 'month', 'note', 'scanId', 'receipt', 'refundOf'])
+        && d.keys().hasOnly(['year', 'categoryId', 'cents', 'createdAt', 'businessId', 'month', 'note', 'scanId', 'linkedScanIds', 'receipt', 'refundOf'])
         && isIdOrNull(d.get('businessId', null))
         && d.year is int && d.year >= 1900 && d.year <= 2100
         && d.categoryId is string && d.categoryId.matches('^[a-z0-9-]{1,40}$')
@@ -385,6 +385,9 @@ service cloud.firestore {
         && (d.get('month', null) == null || (d.month is int && d.month >= 1 && d.month <= 12))
         && isTextOrNull(d.get('note', null), 200)
         && (d.get('scanId', null) == null || isScanId(d.scanId))
+        // A receipt of several files: its other scans (pages, invoices, the card slip; receipt-bundle.ts). The rules can't
+        // check each ID, so the app does (isValidEntry); here, a short list.
+        && (d.get('linkedScanIds', null) == null || (d.linkedScanIds is list && d.linkedScanIds.size() >= 1 && d.linkedScanIds.size() <= 20))
         && (d.get('receipt', null) == null || isValidScannedReceipt(d.receipt));
     }
 
@@ -616,7 +619,8 @@ service cloud.firestore {
       }
 
       // Scanned receipts (docs/receipt-scanning.md): the app creates one per file uploaded, and confirms or unpairs it
-      // (review, entryId), changes what it was filed under (hint) or turns it upright (rotation); a reading's fields are
+      // (review, entryId), changes what it was filed under (hint), turns it upright (rotation) or keeps a photo with a
+      // problem as it is (kept); a reading's fields are
       // the functions' only.
       // Creating one needs the user's receiptReaders document, as uploading its file does.
       match /receiptScans/{scanId} {
@@ -624,7 +628,8 @@ service cloud.firestore {
         allow create: if isOwner(uid) && isValidNewScan(request.resource.data, uid, scanId)
           && exists(/databases/$(database)/documents/receiptReaders/$(uid));
         allow update: if isOwner(uid)
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['review', 'entryId', 'hint', 'rotation'])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['review', 'entryId', 'hint', 'rotation', 'kept'])
+          && request.resource.data.get('kept', false) is bool
           && request.resource.data.review in ['needs_review', 'confirmed']
           && request.resource.data.get('rotation', 0) in [0, 90, 180, 270]
           && isIdOrNull(request.resource.data.get('entryId', null))

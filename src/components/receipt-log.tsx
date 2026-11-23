@@ -13,7 +13,7 @@ import { useTheme } from '@/hooks/use-theme';
 import { formatMoney } from '@/lib/money';
 import { decodeBankFile } from '@/lib/ofx';
 import { Icon } from '@/components/icon';
-import { monthName } from '@/lib/receipt-scan';
+import { monthName, restoredEntry, type ReceiptScan } from '@/lib/receipt-scan';
 import {
   MAX_RECEIPT_CATEGORIES,
   MAX_RECEIPT_NOTE,
@@ -113,6 +113,7 @@ export function LogPanel({
   month,
   entries,
   categories,
+  scans,
   active,
 }: {
   year: number;
@@ -120,6 +121,8 @@ export function LogPanel({
   month: number;
   entries: ReceiptLogEntry[];
   categories: ReceiptLogCategory[];
+  /** The receipt scans, for what an Undo of a delete puts back on the receipt (restoredEntry). */
+  scans: ReceiptScan[];
   active: boolean;
 }) {
   const { store } = useFinance();
@@ -260,9 +263,8 @@ export function LogPanel({
   }
 
   function undoDelete(entry: ReceiptLogEntry) {
-    // Its scan went back to review with the delete (pairScans); one confirmed onto another receipt since stays there.
-    const moved = !!entry.scanId && entries.some((e) => e.scanId === entry.scanId);
-    store.putReceiptLogEntries([moved ? { ...entry, scanId: null, receipt: null } : entry]).catch(failed);
+    // Its scans went back to review with the delete (pairScans); those confirmed onto another receipt since stay there.
+    store.putReceiptLogEntries([restoredEntry(entry, entries, scans)]).catch(failed);
     say(`Put back ${labelOf(entry.categoryId)} ${formatMoney(entry.cents)}`);
   }
 

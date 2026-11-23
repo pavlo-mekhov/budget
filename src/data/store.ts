@@ -188,12 +188,17 @@ export interface FinanceStore {
    * person left them. Returns the entry's ID. Reading the scan again later never changes the entry.
    */
   confirmScan(scanId: string, entryId: string | null, entry: ConfirmedEntry): Promise<string>;
-  /** Takes a confirmed scan off its entry: the entry keeps its total and month, and loses the receipt's details. */
-  unconfirmScan(scanId: string): Promise<void>;
+  /**
+   * Takes a confirmed scan off its entry: the entry keeps its total and month, and loses the receipt's details.
+   * `entryId`: unpairs that entry's receipt whole, all its files, whichever one `scanId` is (unconfirmChanges).
+   */
+  unconfirmScan(scanId: string, entryId?: string): Promise<void>;
   /** Changes the month and category a scan was filed under. */
   refileScan(scanId: string, hint: ScanHint | null): Promise<void>;
   /** Sets how far a scan's file turns to be upright (degrees clockwise): how it's shown, and sent when read again. */
   turnScan(scanId: string, rotation: 0 | 90 | 180 | 270): Promise<void>;
+  /** Keeps a scan whose photo has a problem (not a receipt, blurry…) as it is: it's paired and reviewed as any other. */
+  keepScan(scanId: string): Promise<void>;
   /** Deletes a scan and its file (an entry it was confirmed onto keeps what was confirmed). */
   deleteScan(scanId: string): Promise<void>;
   /** A link to view a scan's file, or null where there is none. */
