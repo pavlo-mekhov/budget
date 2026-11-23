@@ -886,8 +886,10 @@ function ScanReview({
   const labelOf = useMemo(() => categoryLabeler(categories), [categories]);
 
   // Every logged receipt this scan could be, best first: the pairing's own choice leads, then others near its date.
-  // With no reading, those near what's typed and the month it was filed under.
-  const typed = useMemo(() => (scan.extracted ? undefined : signedReceipt(receiptOf(form))), [scan.extracted, form]);
+  // With no reading, those near what's typed and the month it was filed under. So for one whose reading has nothing to
+  // go by: a photo kept that wasn't read as a receipt, or one read with no total or date.
+  const blank = !scan.extracted || scan.extracted.photoProblem === 'not_a_receipt' || (scan.extracted.totalCents == null && !scan.extracted.date);
+  const typed = useMemo(() => (blank ? signedReceipt(receiptOf(form)) : undefined), [blank, form]);
   // A reading the person says is the other kind (a purchase read off a return slip) is offered that kind's logged
   // receipts, not the pairing's: a refund never goes onto the sale it refunds, nor a purchase onto a refund. Files
   // linked or unlinked here are offered what fits them now.
@@ -904,7 +906,7 @@ function ScanReview({
     [entries, scan, pairing, typed, turned, form.kind, members, together]
   );
   // What the person picked; until they pick, what the pairing says now, which can change with the form open. One with
-  // no reading, or turned to the other kind, is picked by the person when anything logged could be it: it's most
+  // no reading (or nothing read to go by), or turned to the other kind, is picked by the person when anything logged could be it: it's most
   // likely logged already. So is one not paired when something is logged at its total (under another month or
   // category, say).
   const [picked, setTarget] = useState<string | null>(initialTarget);
@@ -918,7 +920,7 @@ function ScanReview({
     setLinking(false);
     if (!next.includes(shownId)) setShownId(c.lead);
   }
-  const unread = (kind === 'failed' || kind === 'unread') && !scan.extracted;
+  const unread = (kind === 'failed' || kind === 'unread' || kind === 'unmatched') && blank;
   const atTotal = kind === 'unmatched' && options.some((o) => !o.flags.some((f) => f.code === 'logged_amount' || f.code === 'logged_cad'));
   const target = picked ?? confirmedOn?.id ?? (kind === 'paired' && !turned ? (options[0]?.entryId ?? NEW_ENTRY) : kind === 'unsure' || atTotal || ((unread || turned) && options.length) ? '' : NEW_ENTRY);
   const [newCategory, setNewCategory] = useState(scan.hint?.categoryId ?? categories[0]?.id ?? '');

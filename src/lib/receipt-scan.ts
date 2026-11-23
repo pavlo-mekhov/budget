@@ -438,16 +438,17 @@ export function pairOption(entry: Pick<ReceiptLogEntry, 'id' | 'year' | 'month' 
  * choice leading), then any other open one of the receipt's month or either side (its year, with no month to go by),
  * or within a year of it at the receipt's total, nearest first, with what differs flagged. Pairing stays strict; this is for what it can't see: a receipt in another
  * currency logged in CAD, an amount mistyped, a scan uploaded under another category. Refunds are offered refunds
- * only, purchases purchases, as pairing does. A scan with no reading (it failed, or was never read) goes by `typed`,
- * the fields as the person types them (amounts signed), and the month it was filed under: its receipt is most likely
- * logged already, and confirming it as a new one would count it twice.
+ * only, purchases purchases, as pairing does. A scan with no reading (it failed, or was never read), or one whose
+ * reading has nothing to go by (a photo kept that wasn't read as a receipt), goes by `typed`, the fields as the person
+ * types them (amounts signed), and the month it was filed under: its receipt is most likely logged already, and
+ * confirming it as a new one would count it twice.
  */
 export function reviewOptions(entries: ReceiptLogEntry[], scan: Pick<ReceiptScan, 'id' | 'extracted' | 'hint'>, paired?: PairOption, typed?: ScannedReceipt, unit?: Pick<Unit, 'scanIds' | 'parts'>): PairOption[] {
   const mine = new Set(unit?.scanIds ?? [scan.id]);
   const open = entries.filter((e) => !hasConfirmedReceipt(e) || (!!e.scanId && mine.has(e.scanId)));
   const fits = open.flatMap((e) => pairOption(e, scan) ?? []).sort((a, b) => b.score - a.score);
   const scored = paired ? [paired, ...fits.filter((o) => o.entryId !== paired.entryId)] : fits;
-  const r = scan.extracted ?? typed ?? fieldsOf(null);
+  const r = typed ?? scan.extracted ?? fieldsOf(null);
   // A typed date counts once it's a whole one.
   const date = r.date && DATE.test(r.date) ? r.date : null;
   const when = date ? { year: Number(date.slice(0, 4)), month: Number(date.slice(5, 7)) } : scan.hint;

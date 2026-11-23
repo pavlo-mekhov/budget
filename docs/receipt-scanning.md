@@ -89,7 +89,7 @@ Each reading also says what's wrong with the photo itself, if anything (`photoPr
 - **Server:** a photo that isn't a receipt gets one flag, `not_a_receipt`, and nothing else, and Auto never reads it again with Sonnet (a stronger model reads a dog no better). Any other problem adds a `photo_problem` flag; Auto still reads again when the reading itself looks wrong (low confidence and so on).
 - **Upload:** the file's line says so (`This photo is blurry`…), with **Replace with a new photo** and **Delete** right there, and a line under the list says how many need a look.
 - **Review:** these come first in the queue (red), and nothing pairs them with the log until you say what to do. Not a receipt: **Delete it**, **It is a receipt: read it again** (Sonnet), or **Keep it and type it in**. A bad photo: **Replace with a new photo** (picks one, uploads it filed as the old one was, deletes the old one and reads the new one now), **Read again with Sonnet**, **Keep it and check what was read**, or **Delete**.
-- **Keep** sets `kept` on the scan (the app may write it; `firestore.rules`): from then on it's paired and confirmed like any other, its flag still shown as a reminder.
+- **Keep** sets `kept` on the scan (the app may write it; `firestore.rules`): from then on it's paired and confirmed like any other, its flag still shown as a reminder. One kept that wasn't read as a receipt (or read with no total or date) is offered what's logged as one that couldn't be read is: near what you type and the month it was filed under, with none picked for you, so it isn't added to the log a second time.
 
 ### Receipts of several files
 

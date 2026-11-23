@@ -200,6 +200,10 @@ describe('reviewOptions', () => {
     expect(confirmation(failed, usd, logged[0], { categoryId: 'personal' })).toMatchObject({ entry: { cents: 4500, receipt: { currency: 'USD', totalCents: 3300 } } });
     // With nothing to go by, nothing is offered.
     expect(reviewOptions(logged, { ...failed, hint: null })).toEqual([]);
+    // A reading with nothing to go by (a photo kept that wasn't read as a receipt) goes by what's typed too.
+    const mug = scan({ hint: null, extracted: reading({ photoProblem: 'not_a_receipt', totalCents: null, date: null }) });
+    expect(reviewOptions(logged, mug)).toEqual([]);
+    expect(reviewOptions(logged, mug, undefined, typed).map((o) => o.entryId)).toEqual(['food', 'gas', 'may']);
   });
 });
 

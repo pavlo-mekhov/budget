@@ -164,6 +164,22 @@ describe('a photo with a problem', () => {
     await act(async () => r.update(panel(kept)));
     expect(field(r, 'Total').props.value).toBe('45.00');
   });
+
+  it('that isn’t a receipt, kept and typed in, is offered the receipt logged for it, not added again', async () => {
+    mockFinance.store.confirmScan.mockClear();
+    Object.assign(mockFinance.store, { keepScan: jest.fn() });
+    // Filed under no month: nothing is offered until a date is typed.
+    const mug = scan({ hint: null, kept: true, extracted: reading({ photoProblem: 'not_a_receipt', totalCents: null, date: null }), flags: [{ code: 'not_a_receipt', message: 'This doesn’t look like a receipt.' }] });
+    const r = await render(mug);
+    await act(async () => field(r, 'Date').props.onChangeText('2026-03-14'));
+    await act(async () => field(r, 'Total').props.onChangeText('45.00'));
+    const options = r.root.findAll((n) => n.props.label === 'This is' && typeof n.props.onChange === 'function')[0].props.options as { value: string }[];
+    expect(options.map((o) => o.value)).toEqual(['gas-1', '__new__']);
+    // Most likely logged already: the person picks.
+    expect(choice(r, 'This is')).toBe('');
+    await act(async () => press(r, 'Confirm'));
+    expect(mockFinance.store.confirmScan).not.toHaveBeenCalled();
+  });
 });
 
 describe('a scan that couldn’t be read', () => {
