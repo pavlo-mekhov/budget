@@ -325,6 +325,17 @@ describe('a confirmed receipt sharing its card slip', () => {
     await act(async () => r.root.findAll((n) => n.props.label === 'Unpair' && typeof n.props.onPress === 'function')[0].props.onPress());
     expect(mockFinance.store.unconfirmScan).toHaveBeenCalledWith(slip.id, 'y');
   });
+
+  it('saves that one with the slip still only linked, so it stays on the other too', async () => {
+    mockFinance.store.confirmScan.mockClear();
+    let r!: ReactTestRenderer;
+    await act(async () => {
+      r = mount(<ReviewPanel entries={logged} categories={categories} scans={[a, slip]} pairing={pairScans(logged, [a, slip])} focus={slip.id} focusEntry="y" canScan />);
+    });
+    await act(async () => field(r, 'Vendor').props.onChangeText('Rona #12'));
+    await act(async () => r.root.findAll((n) => n.props.label === 'Save changes' && typeof n.props.onPress === 'function')[0].props.onPress());
+    expect(mockFinance.store.confirmScan).toHaveBeenCalledWith(null, 'y', expect.objectContaining({ scanId: null, linkedScanIds: [slip.id] }));
+  });
 });
 
 describe('a scan not in the log', () => {

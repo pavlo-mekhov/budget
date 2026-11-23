@@ -269,6 +269,17 @@ describe('what confirming and unpairing change', () => {
     expect(changes.released).toEqual([]);
   });
 
+  it('saves a receipt whose own scan was deleted without making a shared card slip its own', () => {
+    // Two invoices paid by one slip, logged apart; the second's invoice file was deleted.
+    const log = [entry('x', 11300, { scanId: A, linkedScanIds: [S] }), entry('y', 22600, { scanId: null, linkedScanIds: [S], receipt: fieldsOf(null) })];
+    const changes = confirmChanges(log, 'y', null, [S]);
+    expect(changes.others).toEqual([]);
+    expect(changes.released).toEqual([]);
+    expect(changes.confirmed).toEqual([S]);
+    // Made its own, the slip would come off the other receipt it paid for.
+    expect(confirmChanges(log, 'y', S, []).others).toEqual([{ ...log[0], linkedScanIds: null }]);
+  });
+
   it('sends back to review what no receipt names after unpairing', () => {
     const log = [entry('one', 11300, { scanId: A, linkedScanIds: [B, S] }), entry('two', 5000, { scanId: 'd'.repeat(64), linkedScanIds: [S] })];
     const changes = unconfirmChanges(log, A);

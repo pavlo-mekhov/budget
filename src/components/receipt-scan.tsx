@@ -995,7 +995,11 @@ function ScanReview({
     const linked = together.scanIds.filter((id) => id !== lead);
     const result = confirmation({ ...scan, id: lead }, receipt, chosen ?? null, { categoryId: newCategory, businessId: newBusiness || null }, refund ? sale : null, foreign ? moneyOrNull(cad) : null, linked);
     if (typeof result === 'string') return setError(result);
-    store.confirmScan(lead, chosen?.id ?? null, result.entry).catch((e: unknown) => setError(e instanceof Error ? e.message : 'That didn’t save.'));
+    // A confirmed receipt whose own scan was deleted stays without one, its files all linked: made its own, a card slip
+    // it shares would come off the other receipt it paid for.
+    const ownless = !!confirmedOn && chosen?.id === confirmedOn.id && !confirmedOn.scanId;
+    const entry = ownless ? { ...result.entry, scanId: null, linkedScanIds: together.scanIds.length ? together.scanIds : null } : result.entry;
+    store.confirmScan(ownless ? null : lead, chosen?.id ?? null, entry).catch((e: unknown) => setError(e instanceof Error ? e.message : 'That didn’t save.'));
     onDone();
   }
 

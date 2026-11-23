@@ -615,7 +615,7 @@ export interface ConfirmedEntry {
   categoryId: string;
   cents: number;
   receipt: ScannedReceipt;
-  scanId: string;
+  scanId: string | null;
   /** The receipt's other scans: its other pages and invoices, the card slip that paid it. */
   linkedScanIds?: string[] | null;
   businessId?: string | null;
@@ -692,14 +692,16 @@ const releasedBy = (before: ReceiptLogEntry[], after: ReceiptLogEntry[]) => {
  * Confirming `scanId`, with `linked`, onto entry `id`. A scan is one receipt's own: any of these that's another
  * receipt's own scan comes off it, with what was confirmed from it (and what was linked to it); this one's own scan
  * comes off any receipt it was linked to. A card slip linked to several receipts it paid for stays on each.
+ * `scanId` null: a receipt whose own scan was deleted, saved again with what's left all linked, so a card slip it
+ * shares with another receipt stays on that one too.
  */
-export function confirmChanges(log: ReceiptLogEntry[], id: string, scanId: string, linked: string[]): ScanLinkChanges {
-  const mine = new Set([scanId, ...linked]);
+export function confirmChanges(log: ReceiptLogEntry[], id: string, scanId: string | null, linked: string[]): ScanLinkChanges {
+  const mine = new Set([...(scanId ? [scanId] : []), ...linked]);
   const others: ReceiptLogEntry[] = [];
   for (const e of log) {
     if (e.id === id) continue;
     if (e.scanId && mine.has(e.scanId)) others.push({ ...e, scanId: null, receipt: null, linkedScanIds: null });
-    else if (e.linkedScanIds?.includes(scanId)) others.push(withoutLinked(e, scanId));
+    else if (scanId && e.linkedScanIds?.includes(scanId)) others.push(withoutLinked(e, scanId));
   }
   const changed = new Map(others.map((e) => [e.id, e]));
   const current = log.find((e) => e.id === id);
