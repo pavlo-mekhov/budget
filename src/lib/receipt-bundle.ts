@@ -104,12 +104,34 @@ export function samePages(a: ReceiptScan, b: ReceiptScan): boolean {
   return paged && x.pageCount > 1 && x.pageCount === y.pageCount && datesAgree(x.date, y.date) && !!(x.vendorName && y.vendorName) && sameVendor(x.vendorName, y.vendorName);
 }
 
-/** Documents of the scans given (slips left out): pages of one together (samePages), each in page order. */
+/** Whether pages can be one document: no two numbers, no page twice and (`dated`) no two dates. */
+function oneDocument(pages: ReceiptScan[], dated: boolean): boolean {
+  const numbers = new Set(pages.map((p) => numberKey(p.extracted!.documentNumber)).filter(Boolean));
+  const paged = pages.map((p) => p.extracted!.page).filter((n) => n > 0);
+  const dates = new Set(pages.map((p) => p.extracted!.date).filter(Boolean));
+  return numbers.size <= 1 && new Set(paged).size === paged.length && (!dated || dates.size <= 1);
+}
+
+/**
+ * Documents of the scans given (slips left out): pages of one together (samePages), each in page order. Pages that
+ * print the number go together first. A page without one then goes with the pages it fits only when they can all be
+ * one document: a continuation page that fits page 1 of two invoices (no number, no date on it) goes with neither,
+ * and the person links it.
+ */
 export function documentsOf(scans: ReceiptScan[]): ReceiptScan[][] {
   const docs = scans.filter((s) => s.extracted && !isSlip(s));
   const parent = docs.map((_, i) => i);
   const root = (i: number): number => (parent[i] === i ? i : (parent[i] = root(parent[i])));
-  for (let i = 0; i < docs.length; i++) for (let j = i + 1; j < docs.length; j++) if (samePages(docs[i], docs[j])) parent[root(j)] = root(i);
+  const members = (r: number) => docs.filter((_, k) => root(k) === r);
+  const join = (i: number, j: number, dated: boolean) => {
+    const [a, b] = [root(i), root(j)];
+    if (a !== b && oneDocument([...members(a), ...members(b)], dated)) parent[b] = a;
+  };
+  const numbered = docs.map((s) => !!numberKey(s.extracted!.documentNumber));
+  const fits = docs.map((s, i) => docs.flatMap((t, j) => (i !== j && samePages(s, t) ? [j] : [])));
+  for (let i = 0; i < docs.length; i++) for (const j of fits[i]) if (j > i && numbered[i] && numbered[j]) join(i, j, false);
+  const clear = docs.map((s, i) => numbered[i] || oneDocument([s, ...new Set(fits[i].flatMap((j) => members(root(j))))], true));
+  for (let i = 0; i < docs.length; i++) for (const j of fits[i]) if (j > i && !(numbered[i] && numbered[j]) && clear[i] && clear[j]) join(i, j, true);
   const groups = new Map<number, ReceiptScan[]>();
   docs.forEach((s, i) => groups.set(root(i), [...(groups.get(root(i)) ?? []), s]));
   const order = (s: ReceiptScan) => s.extracted!.page || Number.MAX_SAFE_INTEGER;

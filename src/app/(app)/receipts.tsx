@@ -95,7 +95,7 @@ export default function ReceiptsScreen() {
         <>
           {/* Log stays mounted, so a half-typed amount and the picked category survive a look elsewhere. */}
           <View style={view === 'log' ? undefined : styles.hidden}>
-            <LogPanel year={period.year} month={period.month} entries={entries} categories={categories} active={view === 'log' && sheet === null} />
+            <LogPanel year={period.year} month={period.month} entries={entries} categories={categories} scans={allScans} active={view === 'log' && sheet === null} />
           </View>
           {view === 'review' ? (
             scans === null ? (

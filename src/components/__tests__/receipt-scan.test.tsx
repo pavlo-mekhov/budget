@@ -10,7 +10,7 @@ jest.mock('@/data/finance', () => ({ useFinance: () => mockFinance }));
 jest.mock('../receipt', () => ({ PICK_TYPES: [], prepare: jest.fn() }));
 jest.mock('../save-csv', () => ({ saveCsv: jest.fn() }));
 // Deleting a scan asks first, in a sheet: nothing here deletes.
-jest.mock('../confirm', () => ({ useConfirm: () => [null, jest.fn()] }));
+jest.mock('../confirm', () => ({ useConfirm: () => [null, jest.fn()], useSheetConfirm: () => [null, jest.fn()] }));
 jest.mock('@/global.css', () => ({}));
 
 const reading = (over: Partial<ScanReading> = {}): ScanReading => ({
@@ -229,6 +229,23 @@ describe('a scan paired with a logged sale', () => {
     await act(async () => r.update(view([first, second])));
     expect(field(r, 'Vendor').props.value).toBe('Northway Fuels #12');
     expect(field(r, 'Total').props.value).toBe('45.00');
+  });
+});
+
+describe('a receipt of several files', () => {
+  it('shows the receipt a page became part of once its other page is read', async () => {
+    mockFinance.store.confirmScan.mockClear();
+    const view = (scans: ReceiptScan[]) => <ReviewPanel entries={entries} categories={categories} scans={scans} pairing={pairScans(entries, scans)} focus={null} canScan />;
+    // Page 2, with the total, read first: shown on its own.
+    const p2 = scan({ id: 'b'.repeat(64), extracted: reading({ documentType: 'invoice', documentNumber: 'INV-9', page: 2, pageCount: 2 }) });
+    let r!: ReactTestRenderer;
+    await act(async () => {
+      r = mount(view([p2]));
+    });
+    const p1 = scan({ id: 'c'.repeat(64), extracted: reading({ documentType: 'invoice', documentNumber: 'INV-9', page: 1, pageCount: 2, totalCents: null }) });
+    await act(async () => r.update(view([p2, p1])));
+    await act(async () => r.root.findAll((n) => n.props.label === 'Confirm' && typeof n.props.onPress === 'function')[0].props.onPress());
+    expect(mockFinance.store.confirmScan).toHaveBeenCalledWith(p1.id, 'gas-1', expect.objectContaining({ linkedScanIds: [p2.id] }));
   });
 });
 

@@ -703,6 +703,20 @@ export function unconfirmChanges(log: ReceiptLogEntry[], scanId: string): ScanLi
   return { confirmed: [], released: [...new Set([scanId, ...releasedBy(log, log.map((e) => changed.get(e.id) ?? e))])], others };
 }
 
+/**
+ * A deleted log entry put back (Undo) into `log`. Its scans went back to review with the delete (pairScans): those
+ * confirmed onto another receipt since stay there. Its own scan gone so, the entry comes back with no receipt and none
+ * linked; a linked one gone so comes off it. A card slip (`scans` says) stays on every receipt it paid for.
+ */
+export function restoredEntry(entry: ReceiptLogEntry, log: ReceiptLogEntry[], scans: Pick<ReceiptScan, 'id' | 'extracted'>[]): ReceiptLogEntry {
+  const named = namedScans(log);
+  if (entry.scanId && named.has(entry.scanId)) return { ...entry, scanId: null, receipt: null, linkedScanIds: null };
+  if (!entry.linkedScanIds?.length) return entry;
+  const slips = new Set(scans.filter((s) => s.extracted?.documentType === 'payment_slip').map((s) => s.id));
+  const linked = entry.linkedScanIds.filter((id) => !named.has(id) || slips.has(id));
+  return linked.length === entry.linkedScanIds.length ? entry : { ...entry, linkedScanIds: linked.length ? linked : null };
+}
+
 /** The log entries a deleted scan comes off, as they are after: each keeps what was confirmed from it. */
 export function deletedScanChanges(log: ReceiptLogEntry[], scanId: string): ReceiptLogEntry[] {
   return log.flatMap((e) => (e.scanId === scanId ? [{ ...e, scanId: null }] : e.linkedScanIds?.includes(scanId) ? [withoutLinked(e, scanId)] : []));

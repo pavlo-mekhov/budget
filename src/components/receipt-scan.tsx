@@ -2,7 +2,7 @@ import * as DocumentPicker from 'expo-document-picker';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Image, Linking, Platform, Pressable, StyleSheet, View } from 'react-native';
 
-import { useConfirm } from '@/components/confirm';
+import { useConfirm, useSheetConfirm } from '@/components/confirm';
 import { PICK_TYPES, prepare } from '@/components/receipt';
 import { saveCsv } from '@/components/save-csv';
 import { ThemedText } from '@/components/themed-text';
@@ -140,12 +140,21 @@ async function sendScan(store: FinanceStore, file: Picked, hint: ScanHint | null
 /**
  * Swaps a scan whose photo has a problem for a new photo of the same receipt: picks it, uploads it filed as the old
  * one was, deletes the old one and reads the new one now. The new scan's ID, or null when nothing was picked.
+ * `onSent`: the new scan is up, before the old one goes, so whatever shows the old one can show the new one instead
+ * (being read) rather than whatever comes next.
  */
-async function replaceScan(store: FinanceStore, old: ReceiptScan, model: ScanModelChoice, onUploading: (progress: number) => void = () => undefined): Promise<string | null> {
+async function replaceScan(
+  store: FinanceStore,
+  old: ReceiptScan,
+  model: ScanModelChoice,
+  onUploading: (progress: number) => void = () => undefined,
+  onSent: (scanId: string) => void = () => undefined
+): Promise<string | null> {
   const [file] = await pickFiles(false);
   if (!file) return null;
   const sent = await sendScan(store, file, old.hint, onUploading);
   if (sent.duplicate) throw new Error(sent.id === old.id ? 'That’s the same photo. Take a new one.' : 'That photo was scanned already.');
+  onSent(sent.id);
   await store.deleteScan(old.id);
   await store.scanReceipts([sent.id], model, 'live');
   return sent.id;
@@ -173,7 +182,7 @@ export function UploadSheet({
 }) {
   const { store } = useFinance();
   const theme = useTheme();
-  const [confirmDialog, ask] = useConfirm();
+  const [confirmFooter, ask] = useSheetConfirm();
   const [fileMonth, setFileMonth] = useState<'shown' | 'any'>('shown');
   const [categoryId, setCategoryId] = useState<string>('');
   const [model, setModel] = useState<ScanModelChoice>('auto');
@@ -313,9 +322,11 @@ export function UploadSheet({
       onClose={onClose}
       title="Scan receipts"
       footer={
-        <View style={styles.footer}>
-          <Button label={busy ? 'Working…' : 'Done'} variant="primary" onPress={onClose} disabled={busy} />
-        </View>
+        confirmFooter ?? (
+          <View style={styles.footer}>
+            <Button label={busy ? 'Working…' : 'Done'} variant="primary" onPress={onClose} disabled={busy} />
+          </View>
+        )
       }>
       <View style={{ gap: Spacing.three }}>
         <ChipGroup<'shown' | 'any'>
@@ -396,7 +407,7 @@ export function UploadSheet({
             })}
             {problems ? (
               <ThemedText type="small" themeColor="textSecondary" accessibilityLiveRegion="polite">
-                {problems === 1 ? 'One photo needs' : `{problems} photos need`} a look: replace or delete it here, or see all the options first thing in Review.
+                {problems === 1 ? 'One photo needs' : `${problems} photos need`} a look: replace or delete it here, or see all the options first thing in Review.
               </ThemedText>
             ) : null}
             {spent > 0 ? (
@@ -407,7 +418,6 @@ export function UploadSheet({
           </View>
         ) : null}
       </View>
-      {confirmDialog}
     </Sheet>
   );
 }
@@ -642,7 +652,9 @@ export function ReviewPanel({
   if (refocus) setSelected(focus);
 
   const waiting = scans.filter((s) => (s.status === 'queued' || s.status === 'reading') && !isStuck(s, now));
-  const current = (selected ? (pairing.units.get(selected)?.scan ?? byId.get(selected)) : undefined) ?? queue[0]?.scan ?? null;
+  // The one shown may have become one file of a receipt led by another since (its other page read after it): that receipt.
+  const shownLead = selected ? (pairing.leadOf.get(selected) ?? selected) : null;
+  const current = (shownLead ? (pairing.units.get(shownLead)?.scan ?? byId.get(shownLead)) : undefined) ?? queue[0]?.scan ?? null;
   // The one shown stays until the person moves on: a reading landing first in the queue mustn't swap the form, and
   // what's typed in it, for another receipt.
   if (!refocus && current && current.id !== selected) setSelected(current.id);
@@ -760,6 +772,7 @@ export function ReviewPanel({
           stuck={isStuck(current, now)}
           onDone={() => setSelected(queue[index + 1]?.scan.id ?? queue[index - 1]?.scan.id ?? null)}
           onReplaced={setSelected}
+          onReplaceFailed={setNotice}
         />
       ) : waiting.length ? null : (
         <EmptyState icon="receipt" title="Nothing to review" body="Scan receipts and they’ll be paired with what you’ve logged. Each waits here until you confirm it." />
@@ -824,6 +837,7 @@ function ScanReview({
   stuck,
   onDone,
   onReplaced,
+  onReplaceFailed,
 }: {
   /** The receipt as the queue shows it: a scan, or a receipt of several files as one (Unit.scan). */
   scan: ReceiptScan;
@@ -847,6 +861,8 @@ function ScanReview({
   onDone: () => void;
   /** Its photo was swapped for a new one (Replace): show that. */
   onReplaced: (scanId: string) => void;
+  /** Deleting the old photo or reading the new one failed, after the new one was shown in its place. */
+  onReplaceFailed: (message: string) => void;
 }) {
   const { store } = useFinance();
   const theme = useTheme();
@@ -1077,13 +1093,19 @@ function ScanReview({
   async function replace() {
     setReplacing(true);
     setError(null);
+    // The new photo is shown as soon as it's up, while it's read: this form goes with the old one.
+    let sent = false;
     try {
-      const id = await replaceScan(store, current, 'auto');
-      if (id) onReplaced(id);
+      await replaceScan(store, current, 'auto', undefined, (id) => {
+        sent = true;
+        onReplaced(id);
+      });
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'The new photo couldn’t be sent.');
+      const message = e instanceof Error ? e.message : 'The new photo couldn’t be sent.';
+      if (sent) onReplaceFailed(message);
+      else setError(message);
     } finally {
-      setReplacing(false);
+      if (!sent) setReplacing(false);
     }
   }
   const sonnetRead = scan.model === 'claude-sonnet-5-5';

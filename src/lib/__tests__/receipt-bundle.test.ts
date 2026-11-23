@@ -1,6 +1,6 @@
 import { amountRelation, bundleScans, combine, documentsOf, roleOf } from '../receipt-bundle';
 import { isValidEntry, type ReceiptLogEntry } from '../receipt-log';
-import { confirmation, confirmChanges, deletedScanChanges, fieldsOf, namedScans, pairScans, reviewOptions, unconfirmChanges, type ReceiptScan, type ScanReading } from '../receipt-scan';
+import { confirmation, confirmChanges, deletedScanChanges, fieldsOf, namedScans, pairScans, restoredEntry, reviewOptions, unconfirmChanges, type ReceiptScan, type ScanReading } from '../receipt-scan';
 
 const reading = (over: Partial<ScanReading> = {}): ScanReading => ({
   kind: 'purchase',
@@ -85,6 +85,22 @@ describe('pages of one invoice', () => {
     const p2 = scan({ page: 2, pageCount: 2, totalCents: 5650 });
     const other = scan({ page: 1, pageCount: 2, date: '2026-11-04' });
     expect(documentsOf([p1, p2, other]).map((d) => d.length)).toEqual([2, 1]);
+  });
+
+  it('never put two invoices together through a page that prints neither’s number or date', () => {
+    const p1 = scan({ documentNumber: 'INV-1', page: 1, pageCount: 2 });
+    const p2 = scan({ page: 2, pageCount: 2, date: null, totalCents: 10000 });
+    const q1 = scan({ documentNumber: 'INV-2', page: 1, pageCount: 2, date: '2026-11-10' });
+    const q2 = scan({ page: 2, pageCount: 2, date: null, totalCents: 20000 });
+    // Either page 2 fits either page 1: the person links them.
+    expect(documentsOf([p1, p2, q1, q2]).map((d) => d.length)).toEqual([1, 1, 1, 1]);
+    // With only its own invoice waiting, it goes with that.
+    expect(documentsOf([p1, p2]).map((d) => d.map((s) => s.id))).toEqual([[p1.id, p2.id]]);
+    // Printing its date, it goes with the invoice of that day.
+    const dated = scan({ page: 2, pageCount: 2, totalCents: 10000 });
+    const docs = documentsOf([p1, dated, q1, q2]).map((d) => d.map((s) => s.id));
+    expect(docs).toHaveLength(3);
+    expect(docs).toEqual(expect.arrayContaining([[p1.id, dated.id], [q1.id], [q2.id]]));
   });
 
   it('are not the same receipt scanned twice, or the same page twice', () => {
@@ -266,6 +282,22 @@ describe('what confirming and unpairing change', () => {
     const log = [entry('one', 11300, { scanId: A, linkedScanIds: [S], receipt: fieldsOf(null) })];
     expect(deletedScanChanges(log, A)).toEqual([{ ...log[0], scanId: null }]);
     expect(deletedScanChanges(log, S)).toEqual([{ ...log[0], linkedScanIds: null }]);
+  });
+
+  it('puts back a deleted receipt without the files confirmed onto another since, a card slip aside', () => {
+    const P = 'd'.repeat(64);
+    const deleted = entry('one', 11300, { scanId: A, linkedScanIds: [B], receipt: fieldsOf(null) });
+    expect(restoredEntry(deleted, [], [])).toBe(deleted);
+    // Both files confirmed onto another receipt: unpairing that one sends both back to review.
+    const moved = restoredEntry(deleted, [entry('two', 11300, { scanId: A, linkedScanIds: [B] })], []);
+    expect(moved).toEqual({ ...deleted, scanId: null, receipt: null, linkedScanIds: null });
+    expect(unconfirmChanges([moved, entry('two', 11300, { scanId: A, linkedScanIds: [B] })], A).released.sort()).toEqual([A, B]);
+    // One of its files moved: that one comes off it.
+    expect(restoredEntry(deleted, [entry('two', 5000, { scanId: P, linkedScanIds: [B] })], [])).toEqual({ ...deleted, linkedScanIds: null });
+    // A card slip stays on each receipt it paid for.
+    const paid = entry('one', 11300, { scanId: A, linkedScanIds: [S], receipt: fieldsOf(null) });
+    const slipScan = { id: S, extracted: reading({ documentType: 'payment_slip' }) };
+    expect(restoredEntry(paid, [entry('two', 22600, { scanId: B, linkedScanIds: [S] })], [slipScan])).toBe(paid);
   });
 
   it('saves only a short list of file hashes, not repeating its own', () => {
