@@ -189,6 +189,23 @@ const realDay = (y: number, m: number, d: number) => {
   return !Number.isNaN(t.getTime()) && t.toISOString().slice(0, 10) === iso ? iso : null;
 };
 
+/**
+ * The order the dates printed on a receipt prove: day first when one has a first number over 12 ("17/08/26"), month
+ * first when one has a second over 12 ("10/26/2026"); null when none does, or they disagree. Only for a receipt not
+ * read year first (settleDate has settled those), whose "26/11/10" would be taken for day first.
+ */
+export function provenOrder(texts: (string | null | undefined)[]): 'dmy' | 'mdy' | null {
+  const found = new Set<'dmy' | 'mdy'>();
+  for (const t of texts) {
+    const m = /(?<!\d)(\d{1,2})[/.-](\d{1,2})[/.-](\d{2}|\d{4})(?!\d)/.exec(t ?? '');
+    if (!m) continue;
+    const [a, b] = [Number(m[1]), Number(m[2])];
+    if (a > 12 && b <= 12) found.add('dmy');
+    else if (b > 12 && a <= 12) found.add('mdy');
+  }
+  return found.size === 1 ? [...found][0] : null;
+}
+
 /** The ways a printed date like "06/11/26" can be read: day first and month first (the same day when they agree). */
 export function readingsOf(dateText: string | null): { dmy: string | null; mdy: string | null } | null {
   const m = /^\s*(\d{1,2})[/.-](\d{1,2})[/.-](\d{2}|\d{4})(?!\d)/.exec(dateText ?? '');
@@ -271,13 +288,18 @@ export function settleDate(e: Extraction, context: { month: YearMonth | null; sc
   const options = [...new Set([ways.dmy, ways.mdy].filter((d): d is string => d != null))];
   if (!options.length) return { extraction: e, flags: [] };
   if (options.length === 1) return pick(options[0]);
-  if (e.dateOrder === 'dmy' && ways.dmy) return pick(ways.dmy);
-  if (e.dateOrder === 'mdy' && ways.mdy) return pick(ways.mdy);
-  if (context.month) {
-    const filed = `${context.month.year}-${String(context.month.month).padStart(2, '0')}`;
-    const inMonth = options.filter((d) => d.startsWith(filed));
-    if (inMonth.length === 1) return pick(inMonth[0]);
+  const filed = context.month ? `${context.month.year}-${String(context.month.month).padStart(2, '0')}` : null;
+  const inMonth = filed ? options.filter((d) => d.startsWith(filed)) : [];
+  // A date printed on it whose day is over 12 proves the order; the model's word alone gives way to the month it was
+  // filed under (Copp's "08/05/2026", filed under August, with "8/5/26" and "08/06/2026" beside it: 5 August).
+  const proven = provenOrder([e.dateText, ...(e.otherDates ?? '').split(';')]);
+  const order = proven ?? (e.dateOrder === 'dmy' || e.dateOrder === 'mdy' ? e.dateOrder : null);
+  const said = order === 'dmy' ? ways.dmy : order === 'mdy' ? ways.mdy : null;
+  if (said) {
+    if (proven || inMonth.length !== 1 || inMonth[0] === said) return pick(said);
+    return pick(inMonth[0], [{ code: 'date_ambiguous', date: said, message: `“${e.dateText}” could be ${longDate(inMonth[0])} or ${longDate(said)}. Read as ${longDate(inMonth[0])}, in the month it was filed under: check it.` }]);
   }
+  if (inMonth.length === 1) return pick(inMonth[0]);
   const past = options.filter((d) => d <= scanned).sort();
   const chosen = past.length ? past[past.length - 1] : [...options].sort()[0];
   const other = options.find((d) => d !== chosen)!;

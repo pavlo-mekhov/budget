@@ -388,6 +388,21 @@ describe('dates', () => {
     expect(settleRefundDates(refund, nov21).extraction).toMatchObject({ date: '2026-11-03', originalDate: '2026-10-31' });
   });
 
+  it('takes the month it was filed under over a date order nothing printed proves', () => {
+    // Copp's: "08/05/2026", "8/5/26 8:40" and "08/06/2026", filed under August, read day first: 5 August.
+    const copps = { ...hardware, dateText: '08/05/2026', dateOrder: 'dmy' as const, date: '2026-05-08', otherDates: '8/5/26 8:40; 08/06/2026' };
+    expect(settleDate(copps, { month: { year: 2026, month: 8 }, scannedAt: nov21 })).toEqual({
+      extraction: expect.objectContaining({ date: '2026-08-05' }),
+      flags: [expect.objectContaining({ code: 'date_ambiguous', date: '2026-05-08' })],
+    });
+    // With no month filed under, the model's order stands.
+    expect(settleDate(copps, { month: null, scannedAt: nov21 })).toEqual({ extraction: expect.objectContaining({ date: '2026-05-08' }), flags: [] });
+    // A date printed with its day over 12 proves day first, whatever the filing.
+    expect(settleDate({ ...copps, otherDates: '13/05/2026' }, { month: { year: 2026, month: 8 }, scannedAt: nov21 }).extraction.date).toBe('2026-05-08');
+    // And proves month first over what the model said.
+    expect(settleDate({ ...copps, otherDates: '08/13/2026' }, { month: null, scannedAt: nov21 }).extraction.date).toBe('2026-08-05');
+  });
+
   it('reads DD/MM/YY day first when year first is years before the scan', () => {
     // Home Depot's "17/08/26" is 17 August 2026, not 26 August 2017.
     const depot = { ...hardware, dateText: '17/08/26 03:29', dateOrder: 'ymd' as const, date: '2017-08-26', otherDates: null };
