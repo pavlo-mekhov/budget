@@ -1,5 +1,5 @@
 import { formatMoney } from './money';
-import { amountRelation, bundleScans, CLOSE_SCORE, SAME_TOTAL_SCORE, sameReceipt, splitUnit, type Unit } from './receipt-bundle';
+import { amountRelation, bundleScans, CLOSE_SCORE, SAME_TOTAL_SCORE, sameReceipt, slipVendorAgrees, splitUnit, subsetsSumming, type Unit } from './receipt-bundle';
 import { hasConfirmedReceipt, MAX_LINKED_SCANS, type ReceiptLogEntry } from './receipt-log';
 
 /**
@@ -407,6 +407,12 @@ export interface Pairing {
 export interface PhotoOf {
   entryId: string;
   scanId: string;
+  /**
+   * What says it's the same paper: the same time printed on both, to the minute ('time'), else the same receipt or
+   * invoice number ('number'), or nothing ('alike': the same vendor, date and total, with no time or number on both to
+   * tell them apart). An 'alike' one is for the person to look at, never added in bulk.
+   */
+  by: 'time' | 'number' | 'alike';
 }
 
 export interface Suggestion {
@@ -523,6 +529,76 @@ export function reviewOptions(entries: ReceiptLogEntry[], scan: Pick<ReceiptScan
   return [...scored, ...near.map((x) => x.option)];
 }
 
+/** The most logged receipts one payment is offered as paying for, of how many nearest it, and how many such sets. */
+const MAX_PAID_TOGETHER = 4;
+const MAX_PAID_TOGETHER_CANDIDATES = 24;
+const MAX_PAID_TOGETHER_SETS = 3;
+
+export interface PaidTogether {
+  /** The logged receipts, in the log's order. */
+  entryIds: string[];
+  /** Every one of them is the scan's vendor's (by its receipt, or the scan paired with it): likely, not a coincidence of sums. */
+  sure: boolean;
+}
+
+/**
+ * Sets of logged receipts that a scan may be the one payment for, logged one by one: a card slip that paid two
+ * invoices logged as two entries. Two to MAX_PAID_TOGETHER of them, of the scan's kind (a refund's, refunds), whose
+ * logged amounts come to its total, logged in its month or either side (its year, with no month), none another
+ * vendor's (`vendorOf`: what its receipt, or the scan paired with it, says) or paid by another card slip already.
+ * Sure sets first, then those of its own month, then the fewest. For Review: confirming one puts the scan's files on
+ * each of them (withPhotos), each keeping its own amount. None for a receipt in another currency (the log is CAD).
+ * `files`: the scan's files, which the logged receipts mustn't have already.
+ */
+export function paidTogether(
+  entries: ReceiptLogEntry[],
+  scan: Pick<ReceiptScan, 'id' | 'extracted' | 'hint'>,
+  byId: ReadonlyMap<string, Pick<ReceiptScan, 'extracted'>>,
+  files: string[] = [scan.id],
+  vendorOf: (e: ReceiptLogEntry) => string | null = (e) => e.receipt?.vendorName ?? null
+): PaidTogether[] {
+  const r = scan.extracted;
+  if (!r || r.totalCents == null || r.totalCents === 0 || (r.currency ?? 'CAD') !== 'CAD') return [];
+  const date = r.date && DATE.test(r.date) ? r.date : null;
+  const when = date ? { year: Number(date.slice(0, 4)), month: Number(date.slice(5, 7)) } : scan.hint;
+  if (!when) return [];
+  const total = Math.abs(r.totalCents);
+  const refund = r.kind === 'refund';
+  const mine = new Set(files);
+  const slipOn = (e: ReceiptLogEntry) => scansOf(e).some((id) => !mine.has(id) && byId.get(id)?.extracted?.documentType === 'payment_slip');
+  const candidates = entries
+    .flatMap((e) => {
+      if ((refund ? e.cents >= 0 : e.cents <= 0) || Math.abs(e.cents) >= total || scansOf(e).some((id) => mine.has(id)) || slipOn(e)) return [];
+      const gap = e.month && when.month ? Math.abs(ym(e.year, e.month) - ym(when.year, when.month)) : e.year === when.year ? 0 : Infinity;
+      if (gap > 1) return [];
+      const vendor = vendorOf(e);
+      if (vendor && r.vendorName && !slipVendorAgrees(r.vendorName, vendor)) return [];
+      return [{ e, gap, ours: !!vendor && !!r.vendorName }];
+    })
+    // The scan's vendor's first, then the nearest month: they're the likeliest, kept when there are many.
+    .sort((a, b) => Number(b.ours) - Number(a.ours) || a.gap - b.gap || a.e.createdAt - b.e.createdAt || (a.e.id < b.e.id ? -1 : 1))
+    .slice(0, MAX_PAID_TOGETHER_CANDIDATES);
+  const sets = subsetsSumming(
+    candidates.map((c) => Math.abs(c.e.cents)),
+    total,
+    MAX_PAID_TOGETHER,
+    MAX_PAID_TOGETHER_SETS * 4
+  ).filter((set) => set.length >= 2);
+  const order = new Map(entries.map((e, i) => [e.id, i]));
+  return sets
+    .map((set) => {
+      const picked = set.map((k) => candidates[k]);
+      return {
+        entryIds: picked.map((c) => c.e.id).sort((a, b) => order.get(a)! - order.get(b)!),
+        sure: picked.every((c) => c.ours),
+        gap: picked.reduce((s, c) => s + c.gap, 0),
+      };
+    })
+    .sort((a, b) => Number(b.sure) - Number(a.sure) || a.gap - b.gap || a.entryIds.length - b.entryIds.length)
+    .slice(0, MAX_PAID_TOGETHER_SETS)
+    .map(({ entryIds, sure }) => ({ entryIds, sure }));
+}
+
 /** How close two options' scores may be before the person is asked to pick. */
 const UNSURE_MARGIN = 5;
 
@@ -569,7 +645,10 @@ export function pairScans(entries: ReceiptLogEntry[], scans: ReceiptScan[]): Pai
     for (const c of logged) {
       if (!sameReceipt(c, lead, loose)) continue;
       const e = confirmedEntryOf(entries, c.id);
-      if (e && hasConfirmedReceipt(e) && scansOf(e).length + u.scanIds.length <= MAX_LINKED_SCANS + 1) return { entryId: e.id, scanId: c.id };
+      if (!e || !hasConfirmedReceipt(e) || scansOf(e).length + u.scanIds.length > MAX_LINKED_SCANS + 1) continue;
+      const [x, y] = [c.extracted!, lead.extracted!];
+      const by = x.time && x.time === y.time ? 'time' : x.documentNumber && sameReceipt(c, lead) ? 'number' : 'alike';
+      return { entryId: e.id, scanId: c.id, by };
     }
     return null;
   };
@@ -661,9 +740,10 @@ export function signed(r: ScannedReceipt): ScannedReceipt {
 }
 
 /**
- * A logged receipt with more files of it (another photo of its paper: Pairing.photos), as confirmScan takes it: all
- * else as confirmed, its own scan kept. Files past what a receipt can have are left off. With none, it's as it was
- * (for undoing the add).
+ * A logged receipt with more files of it (another photo of its paper: Pairing.photos; the card slip that paid for it
+ * and others: paidTogether), as confirmScan takes it: all else as it was, its own scan kept, and one with no receipt
+ * confirmed yet still without one. Files past what a receipt can have are left off. With none, it's as it was (for
+ * undoing the add).
  */
 export function withPhotos(entry: ReceiptLogEntry, scanIds: string[]): ConfirmedEntry {
   const linked = [...(entry.linkedScanIds ?? [])];
@@ -673,7 +753,7 @@ export function withPhotos(entry: ReceiptLogEntry, scanIds: string[]): Confirmed
     month: entry.month ?? null,
     categoryId: entry.categoryId,
     cents: entry.cents,
-    receipt: entry.receipt!,
+    receipt: entry.receipt ?? null,
     scanId: entry.scanId ?? null,
     linkedScanIds: linked.length ? linked : null,
     businessId: entry.businessId ?? null,
@@ -686,7 +766,8 @@ export interface ConfirmedEntry {
   month: number | null;
   categoryId: string;
   cents: number;
-  receipt: ScannedReceipt;
+  /** What was confirmed: null on a logged receipt given only a file (its card slip) before its own receipt. */
+  receipt: ScannedReceipt | null;
   scanId: string | null;
   /** The receipt's other scans: its other pages and invoices, the card slip that paid it. */
   linkedScanIds?: string[] | null;
@@ -701,12 +782,13 @@ export interface ConfirmedEntry {
  * at the one it was uploaded under); a refund added so goes under its original's category and business. `original`: the logged sale a refund
  * refunds, linked from it. The log counts CAD, so a receipt in another currency is logged at `cadCents`, what it cost
  * in CAD (the card's charge), or else at what was logged for it; its own amounts stay on the receipt, in its currency.
- * `linked`: the receipt's other scans (receipt-bundle.ts), named by the entry with it.
+ * `linked`: the receipt's other scans (receipt-bundle.ts), named by the entry with it, and any already on an entry with
+ * no receipt yet (its card slip, put there by paidTogether).
  */
 export function confirmation(
   scan: Pick<ReceiptScan, 'id' | 'hint'>,
   typed: ScannedReceipt,
-  entry: Pick<ReceiptLogEntry, 'year' | 'month' | 'categoryId' | 'businessId' | 'cents' | 'scanId'> | null,
+  entry: Pick<ReceiptLogEntry, 'year' | 'month' | 'categoryId' | 'businessId' | 'cents' | 'scanId' | 'linkedScanIds' | 'receipt'> | null,
   fallback: { categoryId: string; businessId?: string | null },
   original: Pick<ReceiptLogEntry, 'id' | 'categoryId' | 'businessId'> | null = null,
   cadCents: number | null = null,
@@ -740,7 +822,10 @@ export function confirmation(
   const categoryId = like?.categoryId ?? fallback.categoryId;
   const businessId = like ? like.businessId : fallback.businessId;
   const cents = fields.kind === 'refund' ? -Math.abs(cad) : Math.abs(cad);
-  const others = [...new Set(linked)].filter((id) => id !== scan.id);
+  // A logged receipt with no receipt yet keeps the files already on it: the card slip of a payment for it and others.
+  const kept = entry && !entry.scanId && !entry.receipt ? (entry.linkedScanIds ?? []) : [];
+  const others = [...new Set([...linked, ...kept])].filter((id) => id !== scan.id);
+  if (others.length > MAX_LINKED_SCANS) return `A receipt can have at most ${MAX_LINKED_SCANS + 1} files.`;
   return { entry: { year, month, categoryId, cents, receipt, scanId: scan.id, linkedScanIds: others.length ? others : null, ...(businessId ? { businessId } : {}), refundOf } };
 }
 
@@ -820,6 +905,48 @@ export function deletedScanChanges(log: ReceiptLogEntry[], scanId: string): Rece
 function withoutLinked(e: ReceiptLogEntry, scanId: string): ReceiptLogEntry {
   const rest = (e.linkedScanIds ?? []).filter((s) => s !== scanId);
   return { ...e, linkedScanIds: rest.length ? rest : null };
+}
+
+/** A check shown in Review; `addToSubtotal`: a fee before tax to put into the subtotal, in one tap. */
+export type LiveFlag = ScanFlag & { addToSubtotal?: number };
+
+/** The checks the reading's own flags give that go by the amounts: shown as the amounts are now (liveFlags), not as read. */
+export const AMOUNT_FLAGS = new Set(['math', 'tax_rate']);
+
+/** GST/HST is 13% (HST) or 5% (GST alone) of `base`, give or take rounding per line (functions/src/scan/validate.ts checkTaxRate). */
+const taxFits = (tax: number, base: number) => base > 0 && [0.13, 0.05].some((rate) => Math.abs(tax - Math.round(base * rate)) <= Math.max(2, Math.round(base * 0.002)));
+
+/**
+ * The checks that can change as the person types: the sum, the GST/HST rate, and CRA's paperwork. A total that's more
+ * than the parts by what the GST/HST is charged on too is a fee before tax (delivery, freight) printed after the
+ * subtotal: `addToSubtotal` says how much, for one tap to put it in.
+ */
+export function liveFlags(r: ScannedReceipt): LiveFlag[] {
+  const flags: LiveFlag[] = [];
+  const subtotal = r.subtotalCents == null ? null : Math.abs(r.subtotalCents);
+  const tax = Math.abs(r.taxCents ?? 0);
+  let fee = 0;
+  if (subtotal != null && r.totalCents != null) {
+    const parts = subtotal + tax + Math.abs(r.otherTaxCents ?? 0) + Math.abs(r.tipCents ?? 0);
+    const gap = Math.abs(r.totalCents) - parts;
+    if (Math.abs(gap) > 2) {
+      fee = gap > 0 && tax > 0 && taxFits(tax, subtotal + gap) ? gap : 0;
+      flags.push(
+        fee
+          ? { code: 'math', addToSubtotal: fee, message: `The total is ${receiptMoney(fee, r.currency)} more than the subtotal and tax: a delivery, freight or other fee charged before tax, taxed with the rest. It belongs in the subtotal.` }
+          : { code: 'math', message: `The parts add up to ${receiptMoney(parts, r.currency)}, not the total of ${receiptMoney(Math.abs(r.totalCents), r.currency)}.` }
+      );
+    }
+  }
+  // As checkTaxRate: of the subtotal, or with none printed, of the total less the taxes and tip.
+  const base = subtotal != null ? subtotal + fee : r.totalCents != null ? Math.abs(r.totalCents) - tax - Math.abs(r.otherTaxCents ?? 0) - Math.abs(r.tipCents ?? 0) : null;
+  if (tax > 0 && base != null && base > 0 && !taxFits(tax, base)) {
+    flags.push({ code: 'tax_rate', message: `GST/HST is ${((tax / base) * 100).toFixed(1)}% of the subtotal, not 13% or 5%. Some items may be exempt or zero-rated: check before claiming it.` });
+  }
+  if (r.kind !== 'refund' && (r.currency ?? 'CAD') === 'CAD' && (r.taxCents ?? 0) > 0 && (r.totalCents ?? 0) >= 10000 && !r.gstNumber) {
+    flags.push({ code: 'no_gst_number', message: 'CRA needs the vendor’s GST/HST number to allow the HST on $100 or more.' });
+  }
+  return flags;
 }
 
 /** The confirmable fields of a scan's reading: what the review form starts from. */

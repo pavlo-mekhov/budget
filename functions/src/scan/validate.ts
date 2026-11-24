@@ -218,6 +218,27 @@ const longDate = (iso: string) => {
   return `${d} ${MONTHS_SHORT[m - 1]} ${y}`;
 };
 
+/** How long before its scan a date read year first is still taken as one: further back, it's likely day first. */
+const YEAR_FIRST_STALE_DAYS = 400;
+const days = (a: string, b: string) => Math.round((Date.parse(`${a}T00:00:00Z`) - Date.parse(`${b}T00:00:00Z`)) / 86_400_000);
+
+/** The dates among those printed (`otherDates`, "; " between) that print the year in full, both ways a day and month could go. */
+function fullYearDates(text: string | null): Set<string> {
+  const out = new Set<string>();
+  for (const part of (text ?? '').split(';')) {
+    const iso = /(\d{4})-(\d{1,2})-(\d{1,2})/.exec(part);
+    if (iso) {
+      const d = realDay(Number(iso[1]), Number(iso[2]), Number(iso[3]));
+      if (d) out.add(d);
+      continue;
+    }
+    const m = /(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})(?!\d)/.exec(part);
+    if (!m) continue;
+    for (const d of [realDay(Number(m[3]), Number(m[2]), Number(m[1])), realDay(Number(m[3]), Number(m[1]), Number(m[2]))]) if (d) out.add(d);
+  }
+  return out;
+}
+
 /**
  * Settles a date printed with day and month both 12 or under ("06/11/26": 6 November or June 11?). Canadian receipts
  * use both orders. What this receipt shows wins (the model's dateOrder: another date on it, or a month in words);
@@ -226,12 +247,29 @@ const longDate = (iso: string) => {
  * printed year first ("26/11/10") is read that way: neither of the others applies.
  */
 export function settleDate(e: Extraction, context: { month: YearMonth | null; scannedAt: number }): { extraction: Extraction; flags: Flag[] } {
-  if (isYearFirst(e)) return { extraction: { ...e, date: yearFirstOf(e.dateText) }, flags: [] };
+  const scanned = new Date(context.scannedAt).toISOString().slice(0, 10);
   const ways = readingsOf(e.dateText);
+  const pick = (date: string, flags: Flag[] = []) => ({ extraction: { ...e, date }, flags });
+  const yearFirst = yearFirstOf(e.dateText);
+  const others = [ways?.dmy, ways?.mdy].filter((d): d is string => d != null && d !== yearFirst);
+  // The same date printed again with its year in full ("17/08/2026" under the barcode, for "17/08/26") settles it.
+  const full = fullYearDates(e.otherDates);
+  const confirmed = [...new Set([yearFirst, ...others].filter((d): d is string => d != null && full.has(d)))];
+  if (confirmed.length === 1) return pick(confirmed[0]);
+  if (isYearFirst(e)) {
+    // Year first only when that's a day it could be: not after it was scanned, nor years before when the other way
+    // round is in the month it was filed under, or not long before it was scanned ("17/08/26" is 2026, not 2017).
+    const filed = context.month ? `${context.month.year}-${String(context.month.month).padStart(2, '0')}` : null;
+    const likely = (d: string) => d <= scanned && ((filed != null && d.startsWith(filed)) || days(scanned, d) <= YEAR_FIRST_STALE_DAYS);
+    const instead = others.filter(likely);
+    if (likely(yearFirst!) || !instead.length) return pick(yearFirst!);
+    if (instead.length === 1) {
+      return pick(instead[0], [{ code: 'date_ambiguous', date: yearFirst!, message: `“${e.dateText}” read as ${longDate(instead[0])}, not ${longDate(yearFirst!)} (year first): check it.` }]);
+    }
+  }
   if (!ways) return { extraction: e, flags: [] };
   const options = [...new Set([ways.dmy, ways.mdy].filter((d): d is string => d != null))];
   if (!options.length) return { extraction: e, flags: [] };
-  const pick = (date: string, flags: Flag[] = []) => ({ extraction: { ...e, date }, flags });
   if (options.length === 1) return pick(options[0]);
   if (e.dateOrder === 'dmy' && ways.dmy) return pick(ways.dmy);
   if (e.dateOrder === 'mdy' && ways.mdy) return pick(ways.mdy);
@@ -240,7 +278,6 @@ export function settleDate(e: Extraction, context: { month: YearMonth | null; sc
     const inMonth = options.filter((d) => d.startsWith(filed));
     if (inMonth.length === 1) return pick(inMonth[0]);
   }
-  const scanned = new Date(context.scannedAt).toISOString().slice(0, 10);
   const past = options.filter((d) => d <= scanned).sort();
   const chosen = past.length ? past[past.length - 1] : [...options].sort()[0];
   const other = options.find((d) => d !== chosen)!;

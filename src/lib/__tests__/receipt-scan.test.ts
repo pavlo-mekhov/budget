@@ -7,8 +7,11 @@ import {
   fieldsOf,
   formatMicros,
   isStuck,
+  liveFlags,
   pairOption,
   pairScans,
+  paidTogether,
+  withPhotos,
   parseScan,
   receiptMoney,
   refundLink,
@@ -558,5 +561,58 @@ describe('scanScale', () => {
     expect(scanScale(512, 3139)).toBe(1);
     expect(Math.round(1800 * scanScale(1800, 6000))).toBe(900);
     expect(Math.round(4000 * scanScale(4000, 3000))).toBe(1600);
+  });
+});
+
+describe('paidTogether', () => {
+  // A card slip of $358.72 for two invoices logged one by one: $231.03 and $127.69.
+  const slip = (over: Partial<ScanReading> = {}) => scan({ extracted: reading({ vendorName: 'Fanshawe Motors Tirecraft', date: '2026-08-31', totalCents: 35872, subtotalCents: null, taxCents: null, ...over }) });
+  const a = entry('a', { month: 8, categoryId: 'vehicles', cents: 23103, createdAt: 1 });
+  const b = entry('b', { month: 8, categoryId: 'vehicles', cents: 12769, createdAt: 2 });
+  const none = new Map<string, ReceiptScan>();
+
+  it('offers the logged receipts whose amounts come to its total', () => {
+    const s = slip();
+    expect(paidTogether([a, b, entry('c', { month: 8, cents: 5000 })], s, none)).toEqual([{ entryIds: ['a', 'b'], sure: false }]);
+  });
+
+  it('is sure when they are its vendor’s', () => {
+    const s = slip();
+    expect(paidTogether([a, b], s, none, [s.id], () => 'FANSHAWE MOTORS')).toEqual([{ entryIds: ['a', 'b'], sure: true }]);
+  });
+
+  it('leaves out another vendor’s, another month’s, the other kind, and one with a card slip already', () => {
+    const s = slip();
+    const other = scan({ extracted: reading({ documentType: 'payment_slip', totalCents: 23103 }) });
+    expect(paidTogether([a, b], s, none, [s.id], (e) => (e.id === 'a' ? 'Home Depot' : null))).toEqual([]);
+    expect(paidTogether([a, { ...b, month: 10 }], s, none)).toEqual([]);
+    expect(paidTogether([a, b], slip({ kind: 'refund', totalCents: -35872 }), none)).toEqual([]);
+    expect(paidTogether([{ ...a, linkedScanIds: [other.id] }, b], s, new Map([[other.id, other]]))).toEqual([]);
+    expect(paidTogether([a, b], slip({ currency: 'USD' }), none)).toEqual([]);
+  });
+
+  it('puts the slip on a logged receipt with none yet, which keeps it when its own is confirmed', () => {
+    const s = slip();
+    const put = withPhotos(b, [s.id]);
+    expect(put).toMatchObject({ scanId: null, receipt: null, linkedScanIds: [s.id], cents: 12769 });
+    const invoice = scan({ extracted: reading({ vendorName: 'Fanshawe Motors Tirecraft', date: '2026-08-26', totalCents: 12769 }) });
+    const result = confirmation(invoice, fieldsOf(invoice.extracted), { ...b, ...put, receipt: null }, { categoryId: 'vehicles' });
+    expect(typeof result !== 'string' && result.entry).toMatchObject({ scanId: invoice.id, linkedScanIds: [s.id], cents: 12769 });
+  });
+});
+
+describe('liveFlags', () => {
+  const fields = (over: Partial<ScanReading>) => fieldsOf(reading({ gstNumber: '123456789 RT0001', ...over }));
+
+  it('says a fee before tax printed after the subtotal is one, and how much to put in', () => {
+    // SiteOne: subtotal $3,749.36, HST $508.86, freight $165.00, total $4,423.22.
+    const flags = liveFlags(fields({ subtotalCents: 374936, taxCents: 50886, totalCents: 442322 }));
+    expect(flags).toEqual([expect.objectContaining({ code: 'math', addToSubtotal: 16500 })]);
+    expect(liveFlags(fields({ subtotalCents: 374936 + 16500, taxCents: 50886, totalCents: 442322 }))).toEqual([]);
+  });
+
+  it('flags a sum that is off otherwise, and a GST/HST rate that is neither 13% nor 5%', () => {
+    expect(liveFlags(fields({ subtotalCents: 4000, taxCents: 520, totalCents: 4720 })).map((f) => [f.code, f.addToSubtotal])).toEqual([['math', undefined]]);
+    expect(liveFlags(fields({ subtotalCents: 4000, taxCents: 300, totalCents: 4300 })).map((f) => f.code)).toEqual(['tax_rate']);
   });
 });

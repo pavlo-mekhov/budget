@@ -387,6 +387,20 @@ describe('dates', () => {
     const refund = { ...terminal, kind: 'refund' as const, dateText: '26/10/31', date: '2026-10-31', otherDates: '26/11/03 18:55' };
     expect(settleRefundDates(refund, nov21).extraction).toMatchObject({ date: '2026-11-03', originalDate: '2026-10-31' });
   });
+
+  it('reads DD/MM/YY day first when year first is years before the scan', () => {
+    // Home Depot's "17/08/26" is 17 August 2026, not 26 August 2017.
+    const depot = { ...hardware, dateText: '17/08/26 03:29', dateOrder: 'ymd' as const, date: '2017-08-26', otherDates: null };
+    expect(settleDate(depot, { month: { year: 2026, month: 8 }, scannedAt: nov21 })).toEqual({
+      extraction: expect.objectContaining({ date: '2026-08-17' }),
+      flags: [expect.objectContaining({ code: 'date_ambiguous', date: '2017-08-26' })],
+    });
+    expect(settleDate(depot, { month: null, scannedAt: nov21 }).extraction.date).toBe('2026-08-17');
+    // The same date printed with its year in full settles it outright.
+    expect(settleDate({ ...depot, otherDates: '17/08/2026 9559' }, { month: null, scannedAt: nov21 })).toEqual({ extraction: expect.objectContaining({ date: '2026-08-17' }), flags: [] });
+    // A year-first date of this year stays year first.
+    expect(settleDate({ ...depot, dateText: '26/08/17', date: '2026-08-17' }, { month: null, scannedAt: nov21 }).extraction.date).toBe('2026-08-17');
+  });
 });
 
 /**
