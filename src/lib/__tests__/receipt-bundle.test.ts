@@ -306,7 +306,7 @@ describe('another photo of the same receipt', () => {
       const a = coffee();
       const b = coffee();
       const pairing = pairScans([logged(a), entry('other', 1450)], [a, b]);
-      expect(pairing.photos.get(b.id)).toEqual({ entryId: 'bistro', scanId: a.id });
+      expect(pairing.photos.get(b.id)).toEqual({ entryId: 'bistro', scanId: a.id, by: 'time' });
       expect(pairing.pairs.has(b.id)).toBe(false);
       expect(pairing.unmatched).toEqual([]);
       expect(pairing.units.get(b.id)?.scanIds).toEqual([b.id]);
@@ -315,7 +315,14 @@ describe('another photo of the same receipt', () => {
     it('with nothing printed to tell, only when nothing else logged fits it', () => {
       const a = coffee({ time: null });
       const b = coffee({ time: null });
-      expect(pairScans([logged(a)], [a, b]).photos.get(b.id)?.entryId).toBe('bistro');
+      expect(pairScans([logged(a)], [a, b]).photos.get(b.id)).toMatchObject({ entryId: 'bistro', by: 'alike' });
+      // A time read off one photo only isn't the same time on both.
+      const timed = coffee();
+      expect(pairScans([logged(timed)], [timed, b]).photos.get(b.id)?.by).toBe('alike');
+      // The same number with no time on either tells it.
+      const c = coffee({ time: null, documentNumber: '88' });
+      const d = coffee({ time: null, documentNumber: '88' });
+      expect(pairScans([logged(c)], [c, d]).photos.get(d.id)?.by).toBe('number');
       const other = pairScans([logged(a), entry('other', 1450)], [a, b]);
       expect(other.photos.size).toBe(0);
       expect(other.pairs.get(b.id)?.entryId).toBe('other');

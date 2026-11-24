@@ -75,7 +75,7 @@ const nameWords = (s: string) =>
  * Whether a card slip's merchant is the invoice's vendor. The terminal prints the name short ("LAKESHORE BLDG SUPPLY"
  * for Lakeshore Building Supply), so a word they share that isn't a common one will do; so will no name on either.
  */
-function slipVendorAgrees(slipName: string | null, vendor: string | null): boolean {
+export function slipVendorAgrees(slipName: string | null, vendor: string | null): boolean {
   if (vendorsAgree(slipName, vendor)) return true;
   const theirs = new Set(nameWords(vendor!));
   return nameWords(slipName!).some((w) => theirs.has(w));
@@ -368,7 +368,7 @@ export function combine(scans: ReceiptScan[]): Unit {
 }
 
 /** Sets of up to `max` of the candidates whose totals come to `target` (within PAIR_TOLERANCE_CENTS), at most `limit` of them. */
-function subsetsSumming(totals: number[], target: number, max: number, limit: number): number[][] {
+export function subsetsSumming(totals: number[], target: number, max: number, limit: number): number[][] {
   const found: number[][] = [];
   const walk = (start: number, picked: number[], sum: number) => {
     if (found.length >= limit) return;

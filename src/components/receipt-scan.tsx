@@ -51,6 +51,9 @@ import {
   RECEIPT_TEXT_LIMITS as LIMITS,
   refundLink,
   refundOptions,
+  AMOUNT_FLAGS,
+  liveFlags,
+  paidTogether,
   reviewOptions,
   sameVendor,
   salesOf,
@@ -66,6 +69,7 @@ import {
   type PhotoProblem,
   type ReceiptKind,
   type ReceiptScan,
+  type LiveFlag,
   type ScanFlag,
   type ScanHint,
   type ScanMode,
@@ -504,7 +508,6 @@ function receiptOf(f: Form): ScannedReceipt {
 /** The fields each flag is about, so the form marks them. */
 const FLAG_FIELDS: Record<string, (keyof Form)[]> = {
   math: ['subtotal', 'tax', 'otherTax', 'tip', 'total'],
-  live_math: ['subtotal', 'tax', 'otherTax', 'tip', 'total'],
   missing_total: ['total'],
   logged_subtotal: ['total'],
   logged_amount: ['total'],
@@ -522,18 +525,6 @@ const FLAG_FIELDS: Record<string, (keyof Form)[]> = {
   foreign_currency: ['currency'],
 };
 
-/** The checks that can change as the person types: the sum, and CRA's paperwork. */
-function liveFlags(r: ScannedReceipt): ScanFlag[] {
-  const flags: ScanFlag[] = [];
-  if (r.subtotalCents != null && r.totalCents != null) {
-    const parts = r.subtotalCents + (r.taxCents ?? 0) + (r.otherTaxCents ?? 0) + (r.tipCents ?? 0);
-    if (Math.abs(parts - r.totalCents) > 2) flags.push({ code: 'live_math', message: `The parts add up to ${receiptMoney(parts, r.currency)}, not the total of ${receiptMoney(r.totalCents, r.currency)}.` });
-  }
-  if (r.kind !== 'refund' && (r.currency ?? 'CAD') === 'CAD' && (r.taxCents ?? 0) > 0 && (r.totalCents ?? 0) >= 10000 && !r.gstNumber) {
-    flags.push({ code: 'no_gst_number', message: 'CRA needs the vendor’s GST/HST number to allow the HST on $100 or more.' });
-  }
-  return flags;
-}
 
 /** The receipt as typed, with its amounts signed by its kind (a refund's negative), for matching. */
 const signedReceipt = (r: ScannedReceipt): ScannedReceipt => ({ ...r, totalCents: r.totalCents == null ? null : r.kind === 'refund' ? -Math.abs(r.totalCents) : Math.abs(r.totalCents) });
@@ -608,6 +599,8 @@ export function reviewQueue(scans: ReceiptScan[], pairing: Pairing, now = Date.n
 }
 
 const NEW_ENTRY = '__new__';
+/** "This is" for a payment of several logged receipts (paidTogether): this, then their IDs joined by commas. */
+const TOGETHER = '__together__:';
 
 /** What to do about each photo problem, under its heading in Review. */
 const PHOTO_PROBLEM_ADVICE: Record<Exclude<PhotoProblem, 'none'>, string> = {
@@ -752,7 +745,32 @@ export function ReviewPanel({
       undo: async () => void (await Promise.all(before.map((e) => store.confirmScan(e.scanId ?? null, e.id, withPhotos(e, []))))),
     });
   }
-  const photoLeads = queue.filter((q) => q.kind === 'photo').map((q) => q.scan.id);
+  // Added in bulk only when a time or number printed on both says it's the same paper: one only alike is looked at.
+  const photoLeads = queue.filter((q) => q.kind === 'photo' && pairing.photos.get(q.scan.id)?.by !== 'alike').map((q) => q.scan.id);
+
+  /**
+   * Puts one payment's files (a card slip) on each of the logged receipts it paid for (paidTogether), each keeping its
+   * own amount and any receipt confirmed onto it. Undo puts each back as it was, and the files back here.
+   */
+  async function payFor(entryIds: string[], files: string[]) {
+    const before: ReceiptLogEntry[] = [];
+    try {
+      for (const id of entryIds) {
+        const e = entries.find((x) => x.id === id);
+        if (!e) continue;
+        await store.confirmScan(e.scanId ?? null, e.id, withPhotos(e, files));
+        before.push(e);
+      }
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'The card slip couldn’t be put on every receipt it paid for.');
+    }
+    if (!before.length) return;
+    setSelected((s) => (s && files.includes(s) ? null : s));
+    showUndo({
+      message: `Put on the ${before.length} logged receipts it paid for`,
+      undo: async () => void (await Promise.all(before.map((e) => store.confirmScan(e.scanId ?? null, e.id, withPhotos(e, []))))),
+    });
+  }
 
   async function confirmClean() {
     const done: string[] = [];
@@ -822,6 +840,7 @@ export function ReviewPanel({
           onReplaced={setSelected}
           onReplaceFailed={setNotice}
           onAddPhoto={() => void addPhotos([current.id])}
+          onPayFor={(ids, files) => void payFor(ids, files)}
         />
       ) : waiting.length ? null : (
         <EmptyState icon="receipt" title="Nothing to review" body="Scan receipts and they’ll be paired with what you’ve logged. Each waits here until you confirm it." />
@@ -891,6 +910,7 @@ function ScanReview({
   onReplaced,
   onReplaceFailed,
   onAddPhoto,
+  onPayFor,
 }: {
   /** The receipt as the queue shows it: a scan, or a receipt of several files as one (Unit.scan). */
   scan: ReceiptScan;
@@ -922,6 +942,8 @@ function ScanReview({
   onReplaceFailed: (message: string) => void;
   /** Another photo of a logged receipt (kind 'photo'): add it there. */
   onAddPhoto: () => void;
+  /** One payment of several logged receipts (paidTogether): put its files on each. */
+  onPayFor: (entryIds: string[], files: string[]) => void;
 }) {
   const { store } = useFinance();
   const theme = useTheme();
@@ -952,17 +974,21 @@ function ScanReview({
   // receipts, not the pairing's: a refund never goes onto the sale it refunds, nor a purchase onto a refund. Files
   // linked or unlinked here are offered what fits them now.
   const turned = !!scan.extracted && form.kind !== scan.extracted.kind;
+  const asRead = useMemo(() => (turned && scan.extracted ? { ...scan, extracted: { ...scan.extracted, ...signed({ ...scan.extracted, kind: form.kind }) } } : scan), [scan, turned, form.kind]);
   const options = useMemo(
-    () =>
-      reviewOptions(
-        entries,
-        turned && scan.extracted ? { ...scan, extracted: { ...scan.extracted, ...signed({ ...scan.extracted, kind: form.kind }) } } : scan,
-        turned || members ? undefined : pairing.pairs.get(scan.id),
-        typed,
-        together
-      ),
-    [entries, scan, pairing, typed, turned, form.kind, members, together]
+    () => reviewOptions(entries, asRead, turned || members ? undefined : pairing.pairs.get(scan.id), typed, together),
+    [entries, asRead, scan.id, pairing, typed, turned, members, together]
   );
+  // Logged one by one, paid at once: the logged receipts this may be the card slip of. Only when no logged receipt is
+  // at its total, which is then what it is.
+  const exact = options.some((o) => !o.flags.some((f) => f.code === 'logged_amount' || f.code === 'logged_cad' || f.code === 'logged_subtotal'));
+  const paidSets = useMemo(() => {
+    if (kind === 'confirmed' || kind === 'photo' || exact) return [];
+    // A logged receipt not confirmed yet goes by the vendor of the scan paired with it.
+    const waitingVendor = new Map<string, string | null>();
+    for (const [lead, o] of pairing.pairs) waitingVendor.set(o.entryId, pairing.units.get(lead)?.scan.extracted?.vendorName ?? null);
+    return paidTogether(entries, asRead, byId, together.scanIds, (e) => e.receipt?.vendorName ?? waitingVendor.get(e.id) ?? null);
+  }, [kind, exact, entries, asRead, byId, together.scanIds, pairing]);
   // What the person picked; until they pick, what the pairing says now, which can change with the form open. One with
   // no reading (or nothing read to go by), or turned to the other kind, is picked by the person when anything logged could be it: it's most
   // likely logged already. So is one not paired when something is logged at its total (under another month or
@@ -980,7 +1006,25 @@ function ScanReview({
   }
   const unread = (kind === 'failed' || kind === 'unread' || kind === 'unmatched') && blank;
   const atTotal = kind === 'unmatched' && options.some((o) => !o.flags.some((f) => f.code === 'logged_amount' || f.code === 'logged_cad'));
-  const target = picked ?? confirmedOn?.id ?? (kind === 'paired' && !turned ? (options[0]?.entryId ?? NEW_ENTRY) : kind === 'unsure' || kind === 'photo' || atTotal || ((unread || turned) && options.length) ? '' : NEW_ENTRY);
+  // One payment of logged receipts of its vendor is picked; any other such set, the person picks: confirming it as new
+  // would count it twice.
+  const sureTogether = kind === 'unmatched' && paidSets.length === 1 && paidSets[0].sure ? TOGETHER + paidSets[0].entryIds.join(',') : null;
+  const target =
+    picked ??
+    confirmedOn?.id ??
+    (kind === 'paired' && !turned
+      ? (options[0]?.entryId ?? NEW_ENTRY)
+      : (sureTogether ?? (kind === 'unsure' || kind === 'photo' || atTotal || paidSets.length || ((unread || turned) && options.length) ? '' : NEW_ENTRY)));
+  const payingFor = target.startsWith(TOGETHER) ? target.slice(TOGETHER.length).split(',') : null;
+  // Confirmed only as the card slip of logged receipts with none of their own yet: nothing of its own to save.
+  const slipOnly = kind === 'confirmed' && !!confirmedOn && !confirmedOn.receipt && !confirmedOn.scanId;
+  const slipEntries = slipOnly ? entries.filter((e) => scansOf(e).includes(current.id)) : [];
+  const formless = !!payingFor || slipOnly;
+  const payingLabel = (ids: string[]) =>
+    ids
+      .map((id) => entries.find((x) => x.id === id))
+      .map((e) => (e ? `${labelOf(e.categoryId)} · ${formatMoney(e.cents)}` : 'a receipt no longer in the log'))
+      .join(' + ');
   const [newCategory, setNewCategory] = useState(scan.hint?.categoryId ?? categories[0]?.id ?? '');
   const [newBusiness, setNewBusiness] = useState('');
   // A refund's sale: the one the person picked, else the one that fits clearly ('' for none).
@@ -1019,7 +1063,9 @@ function ScanReview({
     refund && !sale
       ? [{ code: 'refund_unlinked', message: saleOptions.length ? 'Pick the sale this refunds, or confirm it without one.' : `The sale this refunds${receipt.originalReference ? ` (${receipt.originalReference})` : ''} isn’t in the log. Log or scan it to link them, or confirm the refund on its own.` }]
       : [];
-  const flags = [...scan.flags, ...pairFlags, ...refundFlags, ...liveFlags(receipt).filter((f) => !scan.flags.some((g) => g.code === f.code))];
+  // The sum and the GST/HST rate as the amounts are now: a fee put into the subtotal clears them.
+  const live = liveFlags(receipt);
+  const flags: LiveFlag[] = [...scan.flags.filter((f) => !AMOUNT_FLAGS.has(f.code) && !live.some((g) => g.code === f.code)), ...pairFlags, ...refundFlags, ...live];
   const marked = new Set(flags.flatMap((f) => FLAG_FIELDS[f.code] ?? []));
   const set = (k: keyof Form) => (v: string) => setForm((f) => ({ ...f, [k]: v }));
   const mark = (k: keyof Form) => (marked.has(k) ? 'Check this' : undefined);
@@ -1033,6 +1079,10 @@ function ScanReview({
     setError(null);
     if (midRead) return;
     if (!target) return setError('Pick which logged receipt this is, or add it as a new one.');
+    if (payingFor) {
+      onPayFor(payingFor, together.scanIds);
+      return onDone();
+    }
     // A receipt of several files is confirmed by its lead, the others linked to it.
     const lead = members ? together.lead : current.id;
     const linked = together.scanIds.filter((id) => id !== lead);
@@ -1180,12 +1230,17 @@ function ScanReview({
   const photoEntry = photoOf ? entries.find((e) => e.id === photoOf.entryId) : undefined;
   const photoPanel = photoEntry ? (
     <View style={[styles.flags, { borderColor: theme.good }]} accessibilityLiveRegion="polite">
-      <ThemedText type="smallBold">Another photo of a receipt you’ve logged</ThemedText>
+      <ThemedText type="smallBold">{photoOf!.by === 'alike' ? 'Maybe another photo of a receipt you’ve logged' : 'Another photo of a receipt you’ve logged'}</ThemedText>
       <ThemedText type="small">
         {[photoEntry.receipt?.vendorName, photoEntry.receipt?.date ?? entryPeriod(photoEntry), formatMoney(photoEntry.cents), labelOf(photoEntry.categoryId)].filter(Boolean).join(' · ')}
       </ThemedText>
       <ThemedText type="small" themeColor="textSecondary">
-        Same vendor, date{scan.extracted?.time ? ', time' : ''} and total. Add it to that receipt to keep both photos, counted once. If it’s a purchase of its own, confirm it below instead.
+        {photoOf!.by === 'time'
+          ? `Same vendor, date, total and time printed (${scan.extracted?.time}).`
+          : photoOf!.by === 'number'
+            ? `Same vendor, date, total and receipt number (${scan.extracted?.documentNumber}).`
+            : 'Same vendor, date and total, but no time or number printed on both to tell it’s the same paper: compare the two photos first. Two sales of the same amount the same day look like this too.'}{' '}
+        Add it to that receipt to keep both photos, counted once. If it’s a purchase of its own, confirm it below instead.
       </ThemedText>
       <View style={styles.actions}>
         <Button icon="add" label="Add to that receipt" onPress={onAddPhoto} />
@@ -1261,6 +1316,9 @@ function ScanReview({
                     • {f.message}
                   </ThemedText>
                   {f.code === 'date_ambiguous' && f.date && form.date !== f.date ? <Button size="sm" label={`Use ${f.date}`} onPress={() => set('date')(f.date!)} /> : null}
+                  {f.addToSubtotal ? (
+                    <Button size="sm" label={`Add ${receiptMoney(f.addToSubtotal, receipt.currency)} to the subtotal`} onPress={() => set('subtotal')(centsText(Math.abs(receipt.subtotalCents ?? 0) + f.addToSubtotal!))} />
+                  ) : null}
                 </View>
               ))}
             </View>
@@ -1289,6 +1347,10 @@ function ScanReview({
                   const e = entries.find((x) => x.id === id)!;
                   return { value: id, label: `${labelOf(e.categoryId)} · ${entryPeriod(e)} · ${formatMoney(e.cents)}${e.note ? ` · ${e.note}` : ''}` };
                 }),
+                ...[...paidSets.map((t) => t.entryIds), ...(payingFor && !paidSets.some((t) => t.entryIds.join(',') === payingFor.join(',')) ? [payingFor] : [])].map((ids) => ({
+                  value: TOGETHER + ids.join(','),
+                  label: `Paid together: ${payingLabel(ids)}`,
+                })),
                 { value: NEW_ENTRY, label: 'A receipt not in the log' },
               ]}
               value={target}
@@ -1300,72 +1362,82 @@ function ScanReview({
             </ThemedText>
           )}
           {linkSection}
-          {refund ? (
-            <>
-              <ChipGroup<string>
-                label="Refund of"
-                options={[
-                  ...saleOptions.map((o) => ({ value: o.entryId, label: saleText(o.entryId) })),
-                  ...(sale && !saleOptions.some((o) => o.entryId === sale.id) ? [{ value: sale.id, label: saleText(sale.id) }] : []),
-                  { value: '', label: 'A sale not in the log' },
-                ]}
-                value={saleId}
-                onChange={setPickedSale}
-              />
-              {sale && saleOptions.find((o) => o.entryId === sale.id) ? (
-                <ThemedText type="caption" themeColor="textMuted">
-                  Matched by {saleOptions.find((o) => o.entryId === sale.id)!.why.join(', ')}.
-                </ThemedText>
-              ) : null}
-              <View style={styles.fieldGrid}>
-                <TextField label="Original receipt or invoice no." value={form.originalReference} onChangeText={set('originalReference')} maxLength={LIMITS.originalReference} error={mark('originalReference')} style={styles.half} />
-                <DateField label="Original sale’s date" value={form.originalDate} onChange={set('originalDate')} style={styles.half} />
-              </View>
-            </>
-          ) : null}
-          {target === NEW_ENTRY && refund && sale ? (
+          {formless ? (
             <ThemedText type="small" themeColor="textSecondary">
-              Logged as a refund under the sale’s category, {labelOf(sale.categoryId)}.
+              {slipOnly
+                ? `The card slip of ${payingLabel(slipEntries.map((e) => e.id))}. What it paid for is confirmed from each one’s own receipt.`
+                : `One payment for ${payingFor!.length} logged receipts: ${payingFor!.length > 1 ? 'its files go' : 'it goes'} on each of them as the card slip, and each keeps its own amount. Confirm each one’s own receipt (the invoice) as usual.`}
             </ThemedText>
-          ) : target === NEW_ENTRY ? (
-            <>
-              <ChipGroup<string> label="Category" scroll options={categories.map((c) => ({ value: c.id, label: c.label }))} value={newCategory} onChange={setNewCategory} />
-              {ownBusinesses.length ? (
-                <ChipGroup<string> label="For" scroll options={[{ value: '', label: 'Not assigned' }, ...ownBusinesses.map((b) => ({ value: b.id, label: b.name }))]} value={newBusiness} onChange={setNewBusiness} />
-              ) : null}
-            </>
-          ) : null}
-
-          <View style={styles.fieldGrid}>
-            <DateField label="Date" value={form.date} onChange={set('date')} error={mark('date')} style={styles.half} />
-            <TextField label="Vendor" value={form.vendorName} onChangeText={set('vendorName')} maxLength={LIMITS.vendorName} style={styles.half} />
-            <TextField label="Vendor address" value={form.vendorAddress} onChangeText={set('vendorAddress')} maxLength={LIMITS.vendorAddress} style={styles.full} />
-            <TextField label="What was bought" value={form.description} onChangeText={set('description')} maxLength={LIMITS.description} error={mark('description')} style={styles.full} />
-            {moneyField('Subtotal', 'subtotal')}
-            {moneyField('GST/HST', 'tax')}
-            {moneyField('Other tax (PST, QST)', 'otherTax')}
-            {moneyField('Tip', 'tip')}
-            {moneyField(refund ? 'Total refunded' : 'Total', 'total')}
-            <TextField label="Currency" value={form.currency} onChangeText={set('currency')} autoCapitalize="characters" maxLength={LIMITS.currency} error={mark('currency')} style={styles.half} />
-            {foreign ? (
-              <TextField label={refund ? 'Refunded in CAD' : 'Cost in CAD'} value={cad} onChangeText={setCadText} prefix="$" inputMode="decimal" placeholder="As charged to your card" style={styles.half} />
+          ) : (
+          <>
+            {refund ? (
+              <>
+                <ChipGroup<string>
+                  label="Refund of"
+                  options={[
+                    ...saleOptions.map((o) => ({ value: o.entryId, label: saleText(o.entryId) })),
+                    ...(sale && !saleOptions.some((o) => o.entryId === sale.id) ? [{ value: sale.id, label: saleText(sale.id) }] : []),
+                    { value: '', label: 'A sale not in the log' },
+                  ]}
+                  value={saleId}
+                  onChange={setPickedSale}
+                />
+                {sale && saleOptions.find((o) => o.entryId === sale.id) ? (
+                  <ThemedText type="caption" themeColor="textMuted">
+                    Matched by {saleOptions.find((o) => o.entryId === sale.id)!.why.join(', ')}.
+                  </ThemedText>
+                ) : null}
+                <View style={styles.fieldGrid}>
+                  <TextField label="Original receipt or invoice no." value={form.originalReference} onChangeText={set('originalReference')} maxLength={LIMITS.originalReference} error={mark('originalReference')} style={styles.half} />
+                  <DateField label="Original sale’s date" value={form.originalDate} onChange={set('originalDate')} style={styles.half} />
+                </View>
+              </>
             ) : null}
-            <TextField label="Vendor’s GST/HST number" value={form.gstNumber} onChangeText={set('gstNumber')} maxLength={LIMITS.gstNumber} placeholder="123456789 RT0001" error={mark('gstNumber')} style={styles.half} />
-            <TextField label="Your name on it (from $500)" value={form.recipientName} onChangeText={set('recipientName')} maxLength={LIMITS.recipientName} error={mark('recipientName')} style={styles.half} />
-            <TextField label="Receipt or invoice no." value={form.documentNumber} onChangeText={set('documentNumber')} maxLength={LIMITS.documentNumber} style={styles.half} />
-          </View>
-          <ChipGroup<PaymentMethod | ''>
-            label="Paid by"
-            options={[{ value: '', label: 'Not shown' }, ...(Object.keys(PAYMENT_LABELS) as PaymentMethod[]).map((m) => ({ value: m, label: PAYMENT_LABELS[m] }))]}
-            value={form.paymentMethod}
-            onChange={(v) => setForm((f) => ({ ...f, paymentMethod: v }))}
-          />
-          {form.paymentMethod === 'card' || form.paymentMethod === 'debit' ? (
+            {target === NEW_ENTRY && refund && sale ? (
+              <ThemedText type="small" themeColor="textSecondary">
+                Logged as a refund under the sale’s category, {labelOf(sale.categoryId)}.
+              </ThemedText>
+            ) : target === NEW_ENTRY ? (
+              <>
+                <ChipGroup<string> label="Category" scroll options={categories.map((c) => ({ value: c.id, label: c.label }))} value={newCategory} onChange={setNewCategory} />
+                {ownBusinesses.length ? (
+                  <ChipGroup<string> label="For" scroll options={[{ value: '', label: 'Not assigned' }, ...ownBusinesses.map((b) => ({ value: b.id, label: b.name }))]} value={newBusiness} onChange={setNewBusiness} />
+                ) : null}
+              </>
+            ) : null}
+
             <View style={styles.fieldGrid}>
-              <TextField label="Card" value={form.cardType} onChangeText={set('cardType')} maxLength={LIMITS.cardType} placeholder="Visa" style={styles.half} />
-              <TextField label="Last 4" value={form.cardLast4} onChangeText={(v) => set('cardLast4')(v.replace(/\D/g, '').slice(0, 4))} inputMode="numeric" style={styles.half} />
+              <DateField label="Date" value={form.date} onChange={set('date')} error={mark('date')} style={styles.half} />
+              <TextField label="Vendor" value={form.vendorName} onChangeText={set('vendorName')} maxLength={LIMITS.vendorName} style={styles.half} />
+              <TextField label="Vendor address" value={form.vendorAddress} onChangeText={set('vendorAddress')} maxLength={LIMITS.vendorAddress} style={styles.full} />
+              <TextField label="What was bought" value={form.description} onChangeText={set('description')} maxLength={LIMITS.description} error={mark('description')} style={styles.full} />
+              {moneyField('Subtotal', 'subtotal')}
+              {moneyField('GST/HST', 'tax')}
+              {moneyField('Other tax (PST, QST)', 'otherTax')}
+              {moneyField('Tip', 'tip')}
+              {moneyField(refund ? 'Total refunded' : 'Total', 'total')}
+              <TextField label="Currency" value={form.currency} onChangeText={set('currency')} autoCapitalize="characters" maxLength={LIMITS.currency} error={mark('currency')} style={styles.half} />
+              {foreign ? (
+                <TextField label={refund ? 'Refunded in CAD' : 'Cost in CAD'} value={cad} onChangeText={setCadText} prefix="$" inputMode="decimal" placeholder="As charged to your card" style={styles.half} />
+              ) : null}
+              <TextField label="Vendor’s GST/HST number" value={form.gstNumber} onChangeText={set('gstNumber')} maxLength={LIMITS.gstNumber} placeholder="123456789 RT0001" error={mark('gstNumber')} style={styles.half} />
+              <TextField label="Your name on it (from $500)" value={form.recipientName} onChangeText={set('recipientName')} maxLength={LIMITS.recipientName} error={mark('recipientName')} style={styles.half} />
+              <TextField label="Receipt or invoice no." value={form.documentNumber} onChangeText={set('documentNumber')} maxLength={LIMITS.documentNumber} style={styles.half} />
             </View>
-          ) : null}
+            <ChipGroup<PaymentMethod | ''>
+              label="Paid by"
+              options={[{ value: '', label: 'Not shown' }, ...(Object.keys(PAYMENT_LABELS) as PaymentMethod[]).map((m) => ({ value: m, label: PAYMENT_LABELS[m] }))]}
+              value={form.paymentMethod}
+              onChange={(v) => setForm((f) => ({ ...f, paymentMethod: v }))}
+            />
+            {form.paymentMethod === 'card' || form.paymentMethod === 'debit' ? (
+              <View style={styles.fieldGrid}>
+                <TextField label="Card" value={form.cardType} onChangeText={set('cardType')} maxLength={LIMITS.cardType} placeholder="Visa" style={styles.half} />
+                <TextField label="Last 4" value={form.cardLast4} onChangeText={(v) => set('cardLast4')(v.replace(/\D/g, '').slice(0, 4))} inputMode="numeric" style={styles.half} />
+              </View>
+            ) : null}
+          </>
+          )}
 
           <InlineError message={error} />
           {midRead ? (
@@ -1374,8 +1446,12 @@ function ScanReview({
             </ThemedText>
           ) : null}
           <View style={styles.actions}>
-            <Button variant="primary" icon="check" label={kind === 'confirmed' ? 'Save changes' : 'Confirm'} disabled={midRead} onPress={confirm} />
-            {kind === 'confirmed' ? <Button label="Unpair" onPress={() => void store.unconfirmScan(scan.id, confirmedOn?.id).then(onDone)} /> : null}
+            {slipOnly ? null : <Button variant="primary" icon="check" label={kind === 'confirmed' ? 'Save changes' : 'Confirm'} disabled={midRead} onPress={confirm} />}
+            {slipOnly ? (
+              <Button label="Take it off them" onPress={() => void store.unconfirmScan(current.id).then(onDone)} />
+            ) : kind === 'confirmed' ? (
+              <Button label="Unpair" onPress={() => void store.unconfirmScan(scan.id, confirmedOn?.id).then(onDone)} />
+            ) : null}
             {canScan && (stuck || (scan.model !== 'claude-sonnet-5-5' && scan.status !== 'reading' && scan.status !== 'queued')) ? (
               <Button label={stuck && !scan.extracted ? 'Read it now' : 'Read again with Sonnet'} loading={rereading} onPress={() => void reread()} />
             ) : null}
