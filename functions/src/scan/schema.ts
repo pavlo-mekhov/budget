@@ -14,6 +14,7 @@ Amounts are integer cents: $12.34 is 1234. Use null for anything not printed (an
 - For a refund, give every amount as a negative number, however it's printed: -24.92, (24.92) and "24.92 CR" are all -2492.
 - date: the date of this receipt, YYYY-MM-DD. A refund prints two dates: its own (with the time, or at the top or bottom like any receipt) and the original sale's (next to ORIG, Orig Str, Original receipt or the original invoice). date is the refund's own; the sale's goes in originalDate.
 - dateText: that date exactly as printed (e.g. "06/11/26", "11/03/2026 18:55", "2026-11-10").
+- time: the time of this sale (or refund) as printed with its date, in 24-hour HH:MM ("6:55 PM" is "18:55"). Empty if no time is printed.
 - otherDates: every other date printed for a transaction (the original sale's, a refund's, a transaction line's like "387 82641 3 03 11/03/26 18:55"), exactly as printed, separated by "; ". Leave out survey deadlines, return-by and expiry dates. Empty if none.
 - dateOrder: how this receipt writes dates: ymd, dmy or mdy, judged from this receipt only (another date on it whose day is over 12, a month written as a word), or unclear when nothing on it settles whether 06/11 is the 6th of November or June 11.
 - vendorName: the business's name (the trade name at the top, or in the logo if that's the only place it is, or the legal name in the footer when the top is cut off; not the card processor).
@@ -57,6 +58,7 @@ export const SCAN_SCHEMA = {
     'kind',
     'date',
     'dateText',
+    'time',
     'otherDates',
     'dateOrder',
     'vendorName',
@@ -89,6 +91,7 @@ export const SCAN_SCHEMA = {
     kind: { type: 'string', enum: ['purchase', 'refund'] },
     date: nullable('string'),
     dateText: text_,
+    time: text_,
     otherDates: text_,
     dateOrder: { type: 'string', enum: ['ymd', 'dmy', 'mdy', 'unclear'] },
     vendorName: nullable('string'),
@@ -137,6 +140,8 @@ export interface Extraction {
   kind: ReceiptKind;
   date: string | null;
   dateText: string | null;
+  /** The time of the sale as printed, "HH:MM" (24-hour); null when none is. Tells two photos of one receipt from two sales. */
+  time: string | null;
   /** Other transaction dates printed, as printed, "; " between them: what settles a refund's own date. */
   otherDates: string | null;
   dateOrder: DateOrder;
@@ -192,6 +197,19 @@ export function normalizeGstNumber(v: string | null): string | null {
   return m[2] ? `${m[1]} RT${m[2]}` : m[1];
 }
 
+/** "HH:MM" from a time as the model gave it ("18:55", "6:55 PM", "18:55:07"), or null when it isn't one. */
+export function clockTime(v: unknown): string | null {
+  const m = typeof v === 'string' ? /^\s*(\d{1,2})[:h.](\d{2})(?::\d{2})?\s*([ap]\.?m\.?)?\s*$/i.exec(v) : null;
+  if (!m) return null;
+  let h = Number(m[1]);
+  const min = Number(m[2]);
+  const half = m[3]?.[0].toLowerCase();
+  if (half && (h < 1 || h > 12)) return null;
+  if (half === 'p' && h < 12) h += 12;
+  if (half === 'a' && h === 12) h = 0;
+  return h <= 23 && min <= 59 ? `${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}` : null;
+}
+
 /** A printed page number, or 0 for none (or nonsense). */
 const pageNumber = (v: unknown) => (typeof v === 'number' && Number.isInteger(v) && v > 0 && v <= 999 ? v : 0);
 
@@ -215,6 +233,7 @@ export function parseExtraction(value: unknown): Extraction | null {
     kind,
     date: isoDate(r.date),
     dateText: text(r.dateText, 40),
+    time: clockTime(r.time),
     otherDates: text(r.otherDates, 200),
     dateOrder,
     vendorName: text(r.vendorName, 120),

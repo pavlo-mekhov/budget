@@ -11,6 +11,8 @@ import { PAIR_TOLERANCE_CENTS, sameVendor, type ReceiptScan, type ScanFlag, type
  * - Several invoices: their amounts add up.
  * - The card slip: put with the invoices or receipts it paid for when its amount is their total (with or without a
  *   tip the slip prints), from the same vendor, dated with them. Its card goes on the receipt.
+ * - Another photo of the same paper (sameReceipt: its vendor, date, time and total): kept on the receipt as a file,
+ *   counted once. What one photo couldn't read is taken from the other.
  *
  * Pure: pairScans (receipt-scan.ts) runs it over the scans waiting each time the log or the scans change, and Review
  * puts any scans the person links together with combine.
@@ -26,6 +28,8 @@ export interface Unit {
   documents: string[][];
   /** Its card slips. */
   slips: string[];
+  /** Other photos of its documents' pages and slips (sameReceipt), each by the one it's a photo of: in scanIds, not counted. */
+  copies: Record<string, string>;
   /**
    * The receipt as one: the lead scan with the reading put together from all of them, their flags (less those the
    * others answer: a page with no total, two files of one receipt taken for duplicates) and their cost. The lead
@@ -104,6 +108,51 @@ export function samePages(a: ReceiptScan, b: ReceiptScan): boolean {
   return paged && x.pageCount > 1 && x.pageCount === y.pageCount && datesAgree(x.date, y.date) && !!(x.vendorName && y.vendorName) && sameVendor(x.vendorName, y.vendorName);
 }
 
+/**
+ * Whether two scans are photos of the same paper: the same kind of paper (a card slip or not), kind, currency, vendor,
+ * page, date and total, no two times or numbers printed, and either the same time printed on both (to the minute) or
+ * the same number. Same-priced sales of one day at one place print different times; with no time or number to go by,
+ * they're taken for two. `loose`: with nothing printed to tell them apart, they may be one (for offering, not deciding).
+ */
+export function sameReceipt(a: ReceiptScan, b: ReceiptScan, loose = false): boolean {
+  const x = a.extracted;
+  const y = b.extracted;
+  if (!x || !y || isSlip(a) !== isSlip(b) || x.kind !== y.kind || currencyOf(x) !== currencyOf(y) || !hintsAgree(a, b) || !vendorsAgree(x.vendorName, y.vendorName)) return false;
+  if (!x.date || x.date !== y.date || x.totalCents == null || x.totalCents !== y.totalCents || x.page !== y.page) return false;
+  const [tx, ty] = [x.time, y.time];
+  const [nx, ny] = [numberKey(x.documentNumber), numberKey(y.documentNumber)];
+  if ((tx && ty && tx !== ty) || (nx && ny && nx !== ny)) return false;
+  return loose || (!!tx && tx === ty) || (!!nx && nx === ny);
+}
+
+const CONFIDENCE = ['low', 'medium', 'high'] as const;
+
+/**
+ * The scans that are another photo of one of the others (sameReceipt), each by the one it's a photo of: the best read
+ * of them (the surest, then the first scanned), which the receipt is read from.
+ */
+export function copiesOf(scans: ReceiptScan[]): Map<string, string> {
+  const best = [...scans.filter((s) => s.extracted)].sort(
+    (a, b) => CONFIDENCE.indexOf(b.extracted!.confidence) - CONFIDENCE.indexOf(a.extracted!.confidence) || a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1)
+  );
+  const originals: ReceiptScan[] = [];
+  const copies = new Map<string, string>();
+  for (const s of best) {
+    const of = originals.find((o) => sameReceipt(o, s));
+    if (of) copies.set(s.id, of.id);
+    else originals.push(s);
+  }
+  return copies;
+}
+
+/** Fields of a scan's reading it couldn't read, filled from its other photos' readings (copiesOf). */
+function withCopies(scan: ReceiptScan, others: ReceiptScan[]): ReceiptScan {
+  if (!others.length || !scan.extracted) return scan;
+  const r = { ...scan.extracted } as Record<string, unknown>;
+  for (const o of others) for (const [k, v] of Object.entries(o.extracted ?? {})) if ((r[k] == null || r[k] === '') && v != null && v !== '') r[k] = v;
+  return { ...scan, extracted: r as unknown as ScanReading };
+}
+
 /** Whether pages can be one document: no two numbers, no page twice and (`dated`) no two dates. */
 function oneDocument(pages: ReceiptScan[], dated: boolean): boolean {
   const numbers = new Set(pages.map((p) => numberKey(p.extracted!.documentNumber)).filter(Boolean));
@@ -145,7 +194,6 @@ export function documentsOf(scans: ReceiptScan[]): ReceiptScan[][] {
   });
 }
 
-const CONFIDENCE = ['low', 'medium', 'high'] as const;
 const worst = (rs: ScanReading[]) => CONFIDENCE[Math.min(...rs.map((r) => CONFIDENCE.indexOf(r.confidence)))] ?? 'low';
 const first = <K extends keyof ScanReading>(rs: ScanReading[], k: K): ScanReading[K] | null => rs.find((r) => r[k] != null && r[k] !== '')?.[k] ?? null;
 const joined = (values: (string | null)[], sep: string, max: number) => {
@@ -196,7 +244,9 @@ function documentLabel(r: ScanReading): string {
 }
 
 /** What each scan of a unit is, for showing beside its image: "Invoice 1043 · page 2 of 3", "Card slip · Visa …1234". */
-export function roleOf(unit: Pick<Unit, 'documents' | 'slips'>, scanId: string, byId: ReadonlyMap<string, ReceiptScan>): string {
+export function roleOf(unit: Pick<Unit, 'documents' | 'slips'> & { copies?: Record<string, string> }, scanId: string, byId: ReadonlyMap<string, ReceiptScan>): string {
+  const original = unit.copies?.[scanId];
+  if (original) return `${roleOf(unit, original, byId)} · another photo`;
   const r = byId.get(scanId)?.extracted;
   if (!r) return 'Receipt';
   if (unit.slips.includes(scanId)) return [TYPE_LABELS.payment_slip, r.cardType || r.cardLast4 ? `${r.cardType ?? 'card'}${r.cardLast4 ? ` …${r.cardLast4}` : ''}` : null].filter(Boolean).join(' · ');
@@ -210,23 +260,27 @@ export function roleOf(unit: Pick<Unit, 'documents' | 'slips'>, scanId: string, 
  * The scans given as one receipt. A single scan is itself. Otherwise each document's pages are merged (mergePages)
  * and the documents added up. Card slips set how it was paid, and what was: their amount when it's the documents'
  * total (or that and the tip the slip prints), the documents' total when the slip paid for more than these (other
- * invoices besides: noted), and the documents' total, flagged, when the slip is for less.
+ * invoices besides: noted), and the documents' total, flagged, when the slip is for less. Another photo of a page or
+ * slip (copiesOf) is one of its files, counted once.
  */
 export function combine(scans: ReceiptScan[]): Unit {
-  const read = scans.filter((s) => s.extracted);
+  const copyOf = copiesOf(scans);
+  const copies = Object.fromEntries(copyOf);
+  const photosOf = (id: string) => scans.filter((s) => copyOf.get(s.id) === id);
+  const read = scans.filter((s) => s.extracted && !copyOf.has(s.id)).map((s) => withCopies(s, photosOf(s.id)));
   const docs = documentsOf(read);
   const slips = read.filter(isSlip);
   const docReadings = docs.map(mergePages);
   const slipReadings = slips.map((s) => s.extracted!);
   const leadScan = docs[0]?.[0] ?? slips[0] ?? scans[0];
-  const scanIds = [...docs.flat().map((s) => s.id), ...slips.map((s) => s.id)];
+  const scanIds = [...docs.flat(), ...slips].flatMap((s) => [s.id, ...photosOf(s.id).map((c) => c.id)]);
   const parts: Part[] = [
     ...docs.map((pages, i) => ({ scanIds: pages.map((p) => p.id), label: documentLabel(docReadings[i]), cents: docReadings[i].totalCents, slip: false })),
     ...slips.map((s) => ({ scanIds: [s.id], label: TYPE_LABELS.payment_slip, cents: s.extracted!.totalCents, slip: true })),
   ];
   const documents = docs.map((d) => d.map((s) => s.id));
   const slipIds = slips.map((s) => s.id);
-  if (scans.length === 1 || read.length <= 1) return { lead: leadScan.id, scanIds: scanIds.length ? scanIds : [leadScan.id], documents, slips: slipIds, scan: leadScan, parts, notes: [] };
+  if (scans.length === 1 || (read.length <= 1 && !copyOf.size)) return { lead: leadScan.id, scanIds: scanIds.length ? scanIds : [leadScan.id], documents, slips: slipIds, copies, scan: leadScan, parts, notes: [] };
 
   const amounts = docReadings.length ? docReadings : slipReadings;
   const docTotal = sumOf(docReadings, 'totalCents');
@@ -292,19 +346,22 @@ export function combine(scans: ReceiptScan[]): Unit {
     (f.code === 'no_gst_number' && !!reading.gstNumber) ||
     (f.code === 'large_purchase_details' && !!reading.recipientName);
   const seen = new Set<string>();
-  const flags = [...read.flatMap((s) => s.flags.filter((f) => !answered(f))), ...own].filter((f) => {
+  // Every photo's: those of a page's other photos too, and what reading them cost.
+  const photos = scans.filter((s) => s.extracted);
+  const flags = [...photos.flatMap((s) => s.flags.filter((f) => !answered(f))), ...own].filter((f) => {
     const key = `${f.code}:${f.message}`;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
   });
-  const calls = read.flatMap((s) => s.calls);
+  const calls = photos.flatMap((s) => s.calls);
   return {
     lead: leadScan.id,
     scanIds,
     documents,
     slips: slipIds,
-    scan: { ...leadScan, extracted: reading, flags, calls, costMicros: read.reduce((s, x) => s + x.costMicros, 0) },
+    copies,
+    scan: { ...leadScan, extracted: reading, flags, calls, costMicros: photos.reduce((s, x) => s + x.costMicros, 0) },
     parts,
     notes,
   };
@@ -335,7 +392,10 @@ function subsetsSumming(totals: number[], target: number, max: number, limit: nu
  * `paidSlips`: slips already on a logged receipt that paid for more, with what's left of their amount.
  */
 export function bundleScans(waiting: ReceiptScan[], paidSlips: { scan: ReceiptScan; remainingCents: number }[] = []): Unit[] {
-  const read = waiting.filter((s) => s.extracted);
+  // Another photo of a page or slip goes where that one goes.
+  const copyOf = copiesOf(waiting);
+  const withPhotos = (scans: ReceiptScan[]) => [...scans, ...waiting.filter((c) => scans.some((s) => copyOf.get(c.id) === s.id))];
+  const read = waiting.filter((s) => s.extracted && !copyOf.has(s.id));
   const docs = documentsOf(read).map((pages) => ({ pages, r: mergePages(pages) }));
   const used = new Set<number>();
   const units: Unit[] = [];
@@ -348,11 +408,11 @@ export function bundleScans(waiting: ReceiptScan[], paidSlips: { scan: ReceiptSc
     const matched = slip.target == null || slip.target === 0 ? null : slipDocuments(slip.target, s, slip.scan, docs, used);
     if (matched) {
       matched.forEach((i) => used.add(i));
-      units.push(combine([...matched.flatMap((i) => docs[i].pages), slip.scan]));
-    } else if (!slip.paid) units.push(combine([slip.scan]));
+      units.push(combine(withPhotos([...matched.flatMap((i) => docs[i].pages), slip.scan])));
+    } else if (!slip.paid) units.push(combine(withPhotos([slip.scan])));
   }
   docs.forEach((d, i) => {
-    if (!used.has(i)) units.push(combine(d.pages));
+    if (!used.has(i)) units.push(combine(withPhotos(d.pages)));
   });
   return units;
 }
@@ -385,9 +445,10 @@ function slipDocuments(target: number, s: ScanReading, slipScan: ReceiptScan, do
  * A unit paid for by one card slip and logged one invoice at a time: each document as its own receipt, with the slip
  * on it (combine notes the slip paid for more).
  */
-export function splitUnit(unit: Pick<Unit, 'documents' | 'slips'>, byId: ReadonlyMap<string, ReceiptScan>): Unit[] {
-  const slips = unit.slips.flatMap((id) => byId.get(id) ?? []);
-  return unit.documents.map((d) => combine([...d.flatMap((id) => byId.get(id) ?? []), ...slips]));
+export function splitUnit(unit: Pick<Unit, 'documents' | 'slips' | 'copies'>, byId: ReadonlyMap<string, ReceiptScan>): Unit[] {
+  const photos = (ids: string[]) => [...ids, ...Object.keys(unit.copies).filter((c) => ids.includes(unit.copies[c]))].flatMap((id) => byId.get(id) ?? []);
+  const slips = photos(unit.slips);
+  return unit.documents.map((d) => combine([...photos(d), ...slips]));
 }
 
 // ——— What a logged amount may be instead of a total ———

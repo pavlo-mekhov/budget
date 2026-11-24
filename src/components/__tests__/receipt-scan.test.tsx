@@ -1,7 +1,7 @@
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 
 import type { ReceiptLogCategory, ReceiptLogEntry } from '@/lib/receipt-log';
-import { pairScans, type ReceiptScan, type ScanReading } from '@/lib/receipt-scan';
+import { fieldsOf, pairScans, type ReceiptScan, type ScanReading } from '@/lib/receipt-scan';
 
 import { LedgerPanel, ReviewPanel, reviewQueue } from '../receipt-scan';
 
@@ -27,6 +27,7 @@ const reading = (over: Partial<ScanReading> = {}): ScanReading => ({
   kind: 'purchase',
   date: '2026-03-14',
   dateText: null,
+  time: null,
   vendorName: 'Northway Fuels',
   vendorAddress: null,
   description: null,
@@ -132,7 +133,7 @@ describe('reviewing a scan that is read again', () => {
 
   it('keeps a confirmed scan’s form on what was confirmed', async () => {
     const confirmed = scan({ review: 'confirmed', entryId: 'gas-1' });
-    const { confidence: _c, confidenceNote: _n, dateText: _d, handwriting: _h, ...receipt } = reading();
+    const { confidence: _c, confidenceNote: _n, dateText: _d, time: _t, handwriting: _h, ...receipt } = reading();
     const logged = [{ ...entries[0], scanId: confirmed.id, receipt }];
     const view = (s: ReceiptScan) => <ReviewPanel entries={logged} categories={categories} scans={[s]} pairing={pairScans(logged, [s])} focus={s.id} canScan />;
     let r!: ReactTestRenderer;
@@ -296,7 +297,7 @@ describe('a receipt of several files', () => {
 
 describe('a confirmed receipt sharing its card slip', () => {
   const year = new Date().getFullYear();
-  const { confidence: _c, confidenceNote: _n, dateText: _d, handwriting: _h, ...receipt } = reading({ date: `${year}-03-14` });
+  const { confidence: _c, confidenceNote: _n, dateText: _d, time: _t, handwriting: _h, ...receipt } = reading({ date: `${year}-03-14` });
   const a = scan({ id: 'a'.repeat(64), review: 'confirmed', entryId: 'x' });
   const slip = scan({ id: 'e'.repeat(64), review: 'confirmed', entryId: 'x', extracted: reading({ documentType: 'payment_slip', totalCents: 9000 }) });
   // Paid for both by one slip; y's own file deleted since.
@@ -371,6 +372,20 @@ describe('a scan not in the log', () => {
     await act(async () => r.update(view(other, s)));
     expect(choice(r, 'This is')).toBe('__new__');
   });
+
+  it('lists another photo of a logged receipt, added to it in one tap', async () => {
+    mockFinance.store.confirmScan.mockClear();
+    const a = scan({ extracted: reading({ time: '08:14' }) });
+    const b = scan({ id: 'b'.repeat(64), extracted: reading({ time: '08:14' }), createdAt: 2 });
+    const logged: ReceiptLogEntry[] = [{ id: 'gas', year: 2026, month: 3, categoryId: 'vehicle', cents: 4500, createdAt: 0, scanId: a.id, receipt: fieldsOf(a.extracted) }];
+    expect(reviewQueue([a, b], pairScans(logged, [a, b])).map((q) => [q.kind, q.scan.id])).toEqual([['photo', b.id]]);
+    let r!: ReactTestRenderer;
+    await act(async () => {
+      r = mount(<ReviewPanel entries={logged} categories={categories} scans={[a, b]} pairing={pairScans(logged, [a, b])} focus={null} canScan />);
+    });
+    await act(async () => press(r, 'Add to that receipt'));
+    expect(mockFinance.store.confirmScan).toHaveBeenCalledWith(a.id, 'gas', expect.objectContaining({ scanId: a.id, linkedScanIds: [b.id], cents: 4500 }));
+  });
 });
 
 describe('the review queue', () => {
@@ -414,7 +429,7 @@ describe('a receipt in another currency', () => {
 
   it('shows its own amounts in its currency in the ledger, the log’s in CAD', async () => {
     const year = new Date().getFullYear();
-    const { confidence: _c, confidenceNote: _n, dateText: _d, handwriting: _h, ...receipt } = reading({ currency: 'USD', date: `${year}-03-14`, taxCents: 300 });
+    const { confidence: _c, confidenceNote: _n, dateText: _d, time: _t, handwriting: _h, ...receipt } = reading({ currency: 'USD', date: `${year}-03-14`, taxCents: 300 });
     const logged: ReceiptLogEntry[] = [{ id: 'gas-1', year, month: 3, categoryId: 'gas', cents: 6150, createdAt: 0, scanId: 'a'.repeat(64), receipt }];
     let r!: ReactTestRenderer;
     await act(async () => {

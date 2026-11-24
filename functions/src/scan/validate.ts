@@ -144,6 +144,8 @@ export interface OtherScan {
   totalCents: number | null;
   /** Unset on scans read before it was asked: a receipt. */
   documentType?: DocumentType;
+  /** The time printed, "HH:MM"; null or unset when none is (or it was read before times were asked). */
+  time?: string | null;
 }
 
 /** A vendor's name for comparing: lowercase letters and digits only, without store numbers and legal suffixes. */
@@ -166,13 +168,15 @@ export function sameVendor(a: string | null, b: string | null): boolean {
 /**
  * Another scan (not this file: an exact copy is skipped before reading) with the same vendor, date and total, both
  * card slips or neither: an invoice and the card slip that paid it show the same vendor, date and total, and go
- * together. A receipt and an invoice are still compared: two photos of one paper can be read as either.
+ * together. A receipt and an invoice are still compared: two photos of one paper can be read as either. Two that
+ * print different times are two sales (the same coffee twice a day). The app puts two photos of one receipt together
+ * (src/lib/receipt-bundle.ts copiesOf), which answers this flag.
  */
-export function checkDuplicates(e: Pick<Extraction, 'vendorName' | 'date' | 'totalCents'> & { documentType?: DocumentType }, others: OtherScan[], selfId: string): Flag[] {
+export function checkDuplicates(e: Pick<Extraction, 'vendorName' | 'date' | 'totalCents'> & { documentType?: DocumentType; time?: string | null }, others: OtherScan[], selfId: string): Flag[] {
   if (!e.date || e.totalCents == null) return [];
   const slip = e.documentType === 'payment_slip';
   return others
-    .filter((o) => o.id !== selfId && o.date === e.date && o.totalCents === e.totalCents && sameVendor(o.vendorName, e.vendorName) && (o.documentType === 'payment_slip') === slip)
+    .filter((o) => o.id !== selfId && o.date === e.date && o.totalCents === e.totalCents && sameVendor(o.vendorName, e.vendorName) && (o.documentType === 'payment_slip') === slip && !(o.time && e.time && o.time !== e.time))
     .slice(0, 3)
     .map((o) => ({ code: 'possible_duplicate' as const, scanId: o.id, message: `Looks like a receipt already scanned: same vendor, date and total (${dollars(e.totalCents!)}).` }));
 }

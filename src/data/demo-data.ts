@@ -230,6 +230,7 @@ function demoScans(log: ReceiptLogEntry[], year: number, month: number, created:
       kind: 'purchase',
       date: null,
       dateText: null,
+      time: null,
       vendorName: null,
       vendorAddress: null,
       description: null,

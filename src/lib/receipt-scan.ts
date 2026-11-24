@@ -1,5 +1,5 @@
 import { formatMoney } from './money';
-import { amountRelation, bundleScans, CLOSE_SCORE, SAME_TOTAL_SCORE, splitUnit, type Unit } from './receipt-bundle';
+import { amountRelation, bundleScans, CLOSE_SCORE, SAME_TOTAL_SCORE, sameReceipt, splitUnit, type Unit } from './receipt-bundle';
 import { hasConfirmedReceipt, MAX_LINKED_SCANS, type ReceiptLogEntry } from './receipt-log';
 
 /**
@@ -104,6 +104,8 @@ export interface ScanReading extends ScannedReceipt {
   confidenceNote: string | null;
   /** The date as printed ("06/11/26"). */
   dateText: string | null;
+  /** The time of the sale as printed, "HH:MM" (24-hour), or null: for telling two photos of one receipt (receipt-bundle.ts sameReceipt). */
+  time: string | null;
   /** Anything handwritten on it, never read as an amount. */
   handwriting: string | null;
   /** What it is: a receipt for scans read before it was asked. */
@@ -285,6 +287,22 @@ function parseHint(v: unknown): ScanHint | null {
 
 const STATUSES = ['uploaded', 'reading', 'queued', 'read', 'failed'] as const;
 const DOCUMENT_TYPES: DocumentType[] = ['receipt', 'invoice', 'payment_slip'];
+/**
+ * "HH:MM" (24-hour) from the first time in some text ("18:55", "11/03/2026 6:55 PM"), or null. A scan read before times
+ * were asked has one only in its dateText, when printed with the date.
+ */
+export function clockTime(v: unknown): string | null {
+  const m = typeof v === 'string' ? /(?:^|[^\d:])(\d{1,2}):(\d{2})(?::\d{2})?(?:\s*([ap])\.?m\b\.?)?/i.exec(v) : null;
+  if (!m) return null;
+  let h = Number(m[1]);
+  const min = Number(m[2]);
+  const half = m[3]?.toLowerCase();
+  if (half && (h < 1 || h > 12)) return null;
+  if (half === 'p' && h < 12) h += 12;
+  if (half === 'a' && h === 12) h = 0;
+  return h <= 23 && min <= 59 ? `${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}` : null;
+}
+
 const pageOf = (v: unknown) => (typeof v === 'number' && Number.isInteger(v) && v > 0 && v <= 999 ? v : 0);
 
 /** A scan's document as the app uses it, or null when it isn't one. */
@@ -322,7 +340,7 @@ export function parseScan(id: string, data: unknown): ReceiptScan | null {
     status,
     error: str(d.error, 300),
     hint: parseHint(d.hint),
-    extracted: extracted ? { ...extracted, confidence, confidenceNote: str(x.confidenceNote, 300), dateText: str(x.dateText, 40), handwriting: str(x.handwriting, 200),
+    extracted: extracted ? { ...extracted, confidence, confidenceNote: str(x.confidenceNote, 300), dateText: str(x.dateText, 40), time: clockTime(x.time) ?? clockTime(x.dateText), handwriting: str(x.handwriting, 200),
           documentType: DOCUMENT_TYPES.includes(x.documentType as DocumentType) ? (x.documentType as DocumentType) : 'receipt',
           page: pageOf(x.page),
           pageCount: pageOf(x.pageCount),
@@ -378,6 +396,17 @@ export interface Pairing {
    * their total (their subtotal, one invoice of several, a slip of the keys), best first: for the person to check.
    */
   suggestions: Map<string, Suggestion[]>;
+  /**
+   * Waiting receipts that are another photo of a file a logged receipt names (sameReceipt), by their lead: for adding
+   * to it (withPhotos). Not in pairs, unsure or unmatched.
+   */
+  photos: Map<string, PhotoOf>;
+}
+
+/** The logged receipt a waiting one is another photo of, and the file of it that it's a photo of. */
+export interface PhotoOf {
+  entryId: string;
+  scanId: string;
 }
 
 export interface Suggestion {
@@ -531,8 +560,26 @@ export function pairScans(entries: ReceiptLogEntry[], scans: ReceiptScan[]): Pai
   const unitOf = new Map(units.map((u) => [u.lead, u]));
   const leadOf = new Map<string, string>();
   for (const u of units) for (const id of u.scanIds) if (!leadOf.has(id)) leadOf.set(id, u.lead);
+  // Another photo of a logged receipt's paper. Telling by the time or number printed, it's that, not paired with
+  // anything; alike in all else (read before times were asked, say), it's offered only when nothing logged fits it.
+  const logged = [...named].flatMap((id) => (byScan.get(id)?.extracted ? [byScan.get(id)!] : []));
+  const photoOf = (u: Unit, loose: boolean): PhotoOf | null => {
+    const lead = byScan.get(u.lead);
+    if (!lead || u.documents.length + u.slips.length !== 1) return null;
+    for (const c of logged) {
+      if (!sameReceipt(c, lead, loose)) continue;
+      const e = confirmedEntryOf(entries, c.id);
+      if (e && hasConfirmedReceipt(e) && scansOf(e).length + u.scanIds.length <= MAX_LINKED_SCANS + 1) return { entryId: e.id, scanId: c.id };
+    }
+    return null;
+  };
+  const photos = new Map<string, PhotoOf>();
+  for (const u of units) {
+    const p = photoOf(u, false);
+    if (p) photos.set(u.lead, p);
+  }
   const options = new Map<string, PairOption[]>();
-  for (const { scan: s } of units) {
+  for (const { scan: s } of units.filter((u) => !photos.has(u.lead))) {
     const list = open.flatMap((e) => pairOption(e, s) ?? []).sort((a, b) => b.score - a.score || (a.entryId < b.entryId ? -1 : 1));
     options.set(s.id, list);
   }
@@ -557,7 +604,11 @@ export function pairScans(entries: ReceiptLogEntry[], scans: ReceiptScan[]): Pai
     pairs.set(o.scanId, { entryId: o.entryId, score: o.score, flags: o.flags });
     taken.add(o.entryId);
   }
-  const unmatched = units.filter((u) => !pairs.has(u.lead) && !unsure.has(u.lead)).map((u) => u.lead);
+  for (const u of units) {
+    const p = photos.has(u.lead) || pairs.has(u.lead) || unsure.has(u.lead) ? null : photoOf(u, true);
+    if (p) photos.set(u.lead, p);
+  }
+  const unmatched = units.filter((u) => !pairs.has(u.lead) && !unsure.has(u.lead) && !photos.has(u.lead)).map((u) => u.lead);
   const missing = open.filter((e) => !taken.has(e.id)).map((e) => e.id);
   const suggestions = new Map<string, Suggestion[]>();
   for (const id of missing) {
@@ -568,7 +619,7 @@ export function pairScans(entries: ReceiptLogEntry[], scans: ReceiptScan[]): Pai
       .slice(0, MAX_SUGGESTIONS);
     if (list.length) suggestions.set(id, list);
   }
-  return { pairs, unsure, unmatched, missing, confirmed: named, units: unitOf, leadOf, suggestions };
+  return { pairs, unsure, unmatched, missing, confirmed: named, units: unitOf, leadOf, suggestions, photos };
 }
 
 /**
@@ -607,6 +658,27 @@ export function signed(r: ScannedReceipt): ScannedReceipt {
   const out = { ...r };
   for (const k of AMOUNTS) if (out[k] != null) out[k] = r.kind === 'refund' ? -Math.abs(out[k]!) || 0 : Math.abs(out[k]!);
   return out;
+}
+
+/**
+ * A logged receipt with more files of it (another photo of its paper: Pairing.photos), as confirmScan takes it: all
+ * else as confirmed, its own scan kept. Files past what a receipt can have are left off. With none, it's as it was
+ * (for undoing the add).
+ */
+export function withPhotos(entry: ReceiptLogEntry, scanIds: string[]): ConfirmedEntry {
+  const linked = [...(entry.linkedScanIds ?? [])];
+  for (const id of scanIds) if (id !== entry.scanId && !linked.includes(id) && linked.length < MAX_LINKED_SCANS) linked.push(id);
+  return {
+    year: entry.year,
+    month: entry.month ?? null,
+    categoryId: entry.categoryId,
+    cents: entry.cents,
+    receipt: entry.receipt!,
+    scanId: entry.scanId ?? null,
+    linkedScanIds: linked.length ? linked : null,
+    businessId: entry.businessId ?? null,
+    refundOf: entry.refundOf ?? null,
+  };
 }
 
 export interface ConfirmedEntry {
