@@ -256,6 +256,8 @@ describe('another photo of the same receipt', () => {
     expect(sameReceipt(coffee(), coffee({ totalCents: 1550 }))).toBe(false);
     expect(sameReceipt(coffee(), coffee({ date: '2026-11-04' }))).toBe(false);
     expect(sameReceipt(coffee(), coffee({ vendorName: 'Northway Fuels' }))).toBe(false);
+    // A name misread on one photo still shares a word that isn't a common one.
+    expect(sameReceipt(coffee({ vendorName: 'Sittone Landscape Supply' }), coffee({ vendorName: 'SiteOne Landscape Supply' }))).toBe(true);
     expect(sameReceipt(coffee(), coffee({ documentType: 'payment_slip' }))).toBe(false);
   });
 

@@ -616,3 +616,16 @@ describe('liveFlags', () => {
     expect(liveFlags(fields({ subtotalCents: 4000, taxCents: 300, totalCents: 4300 })).map((f) => f.code)).toEqual(['tax_rate']);
   });
 });
+
+describe('withPhotos', () => {
+  it('fills in what the confirmed receipt lacks from the other photo, and changes nothing it has', () => {
+    const first = scan({ extracted: reading({ vendorName: 'Sittone Landscape Supply', gstNumber: null, documentNumber: null, date: '2026-08-31' }) });
+    const second = scan({ extracted: reading({ vendorName: 'SiteOne Landscape Supply', gstNumber: '137797312', documentNumber: '169072924-001', date: '2026-07-22' }) });
+    const e = entry('a', { scanId: first.id, receipt: fieldsOf(first.extracted) });
+    const next = withPhotos(e, [second.id], [second.extracted]);
+    expect(next.linkedScanIds).toEqual([second.id]);
+    expect(next.receipt).toMatchObject({ vendorName: 'Sittone Landscape Supply', date: '2026-08-31', gstNumber: '137797312', documentNumber: '169072924-001' });
+    // Undo: as it was.
+    expect(withPhotos(e, []).receipt).toMatchObject({ gstNumber: null, documentNumber: null });
+  });
+});

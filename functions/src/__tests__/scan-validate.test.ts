@@ -397,10 +397,25 @@ describe('dates', () => {
     });
     // With no month filed under, the model's order stands.
     expect(settleDate(copps, { month: null, scannedAt: nov21 })).toEqual({ extraction: expect.objectContaining({ date: '2026-05-08' }), flags: [] });
-    // A date printed with its day over 12 proves day first, whatever the filing.
-    expect(settleDate({ ...copps, otherDates: '13/05/2026' }, { month: { year: 2026, month: 8 }, scannedAt: nov21 }).extraction.date).toBe('2026-05-08');
+    // A date printed with its day over 12 proves day first, but the month it's filed under still comes first.
+    expect(settleDate({ ...copps, otherDates: '13/05/2026' }, { month: { year: 2026, month: 8 }, scannedAt: nov21 }).extraction.date).toBe('2026-08-05');
+    expect(settleDate({ ...copps, otherDates: '13/05/2026' }, { month: { year: 2026, month: 5 }, scannedAt: nov21 })).toEqual({ extraction: expect.objectContaining({ date: '2026-05-08' }), flags: [] });
     // And proves month first over what the model said.
     expect(settleDate({ ...copps, otherDates: '08/13/2026' }, { month: null, scannedAt: nov21 }).extraction.date).toBe('2026-08-05');
+  });
+
+  it('takes the date it prints in the month it was filed under', () => {
+    // SiteOne's order summary: Ordered 07/22/2026, Delivery 08/25/2026, Printed 08/31/2026, filed under August.
+    const order = { ...hardware, dateText: '07/22/2026', dateOrder: 'mdy' as const, date: '2026-07-22', otherDates: '08/31/2026; 08/25/2026' };
+    expect(settleDate(order, { month: { year: 2026, month: 8 }, scannedAt: nov21 })).toEqual({
+      extraction: expect.objectContaining({ date: '2026-08-31' }),
+      flags: [expect.objectContaining({ code: 'date_ambiguous', date: '2026-07-22' })],
+    });
+    // Filed under July, or nowhere, it's the date it was read as.
+    expect(settleDate(order, { month: { year: 2026, month: 7 }, scannedAt: nov21 })).toEqual({ extraction: expect.objectContaining({ date: '2026-07-22' }), flags: [] });
+    expect(settleDate(order, { month: null, scannedAt: nov21 }).extraction.date).toBe('2026-07-22');
+    // Never one after it was scanned.
+    expect(settleDate(order, { month: { year: 2026, month: 8 }, scannedAt: Date.parse('2026-08-28T12:00:00Z') }).extraction.date).toBe('2026-08-25');
   });
 
   it('reads DD/MM/YY day first when year first is years before the scan', () => {

@@ -739,21 +739,33 @@ export function signed(r: ScannedReceipt): ScannedReceipt {
   return out;
 }
 
+/** The details another photo can fill in on a confirmed receipt that lacks them: not its date or amounts. */
+const FILLABLE = ['vendorAddress', 'description', 'gstNumber', 'recipientName', 'documentNumber', 'paymentMethod', 'cardType', 'cardLast4'] as const;
+
 /**
  * A logged receipt with more files of it (another photo of its paper: Pairing.photos; the card slip that paid for it
- * and others: paidTogether), as confirmScan takes it: all else as it was, its own scan kept, and one with no receipt
+ * and others: paidTogether), as confirmScan takes it: what its receipt lacks filled in from `readings` (the photos'), all else as it was, its own scan kept, and one with no receipt
  * confirmed yet still without one. Files past what a receipt can have are left off. With none, it's as it was (for
  * undoing the add).
  */
-export function withPhotos(entry: ReceiptLogEntry, scanIds: string[]): ConfirmedEntry {
+export function withPhotos(entry: ReceiptLogEntry, scanIds: string[], readings: (ScanReading | null | undefined)[] = []): ConfirmedEntry {
   const linked = [...(entry.linkedScanIds ?? [])];
   for (const id of scanIds) if (id !== entry.scanId && !linked.includes(id) && linked.length < MAX_LINKED_SCANS) linked.push(id);
+  // What the confirmed receipt lacks, the other photo may have read (its GST/HST number, say): filled in, never changed.
+  const receipt = entry.receipt ? { ...entry.receipt } : null;
+  if (receipt) {
+    for (const k of FILLABLE) {
+      if (receipt[k] != null && receipt[k] !== '') continue;
+      const v = readings.find((r) => r?.[k] != null && r[k] !== '')?.[k];
+      if (v != null) (receipt as Record<string, unknown>)[k] = v;
+    }
+  }
   return {
     year: entry.year,
     month: entry.month ?? null,
     categoryId: entry.categoryId,
     cents: entry.cents,
-    receipt: entry.receipt ?? null,
+    receipt,
     scanId: entry.scanId ?? null,
     linkedScanIds: linked.length ? linked : null,
     businessId: entry.businessId ?? null,
