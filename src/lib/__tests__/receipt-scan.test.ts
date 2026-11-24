@@ -28,6 +28,7 @@ const reading = (over: Partial<ScanReading> = {}): ScanReading => ({
   kind: 'purchase',
   date: '2026-03-14',
   dateText: null,
+  time: null,
   vendorName: 'Northway Fuels',
   vendorAddress: null,
   description: 'Regular gas 41.2 L',

@@ -71,6 +71,7 @@ import {
   type ScanMode,
   type ScanModelChoice,
   type ScannedReceipt,
+  withPhotos,
 } from '@/lib/receipt-scan';
 
 import { entryPeriod } from './receipt-log';
@@ -573,7 +574,7 @@ function TurnedImage({ uri, rotation, label }: { uri: string; rotation: 0 | 90 |
   );
 }
 
-type QueueKind = 'problem' | 'paired' | 'unsure' | 'unmatched' | 'confirmed' | 'failed' | 'unread';
+type QueueKind = 'problem' | 'photo' | 'paired' | 'unsure' | 'unmatched' | 'confirmed' | 'failed' | 'unread';
 interface QueueItem {
   /** The receipt: a scan, or for one of several files, its lead with what they say together (Pairing.units). */
   scan: ReceiptScan;
@@ -596,6 +597,8 @@ export function reviewQueue(scans: ReceiptScan[], pairing: Pairing, now = Date.n
   };
   // A photo that isn't a receipt, or one to take again, first: it's quick to settle, and nothing pairs it until then.
   for (const s of scans) if (scanStanding(s, pairing.confirmed, now) === 'problem') items.push({ scan: s, kind: 'problem', files: 1 });
+  // Another photo of a receipt logged already: one tap adds it there.
+  for (const id of pairing.photos.keys()) items.push(item(id, 'photo'));
   for (const id of pairing.pairs.keys()) items.push(item(id, 'paired'));
   for (const id of pairing.unsure.keys()) items.push(item(id, 'unsure'));
   for (const id of pairing.unmatched) items.push(item(id, 'unmatched'));
@@ -717,6 +720,40 @@ export function ReviewPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `unit` follows `current` and `pairing`.
   }, [current, pairing]);
 
+  /**
+   * Adds waiting photos to the logged receipts they're another photo of (Pairing.photos): each logged receipt once,
+   * with all of its. Undo puts each back as it was, and the photos back here.
+   */
+  async function addPhotos(leads: string[]) {
+    const byEntry = new Map<string, string[]>();
+    for (const lead of leads) {
+      const p = pairing.photos.get(lead);
+      const u = pairing.units.get(lead);
+      if (p && u) byEntry.set(p.entryId, [...(byEntry.get(p.entryId) ?? []), ...u.scanIds]);
+    }
+    const before: ReceiptLogEntry[] = [];
+    let added = 0;
+    try {
+      for (const [entryId, ids] of byEntry) {
+        const e = entries.find((x) => x.id === entryId);
+        if (!e?.receipt) continue;
+        const next = withPhotos(e, ids);
+        await store.confirmScan(e.scanId ?? null, e.id, next);
+        before.push(e);
+        added += (next.linkedScanIds?.length ?? 0) - (e.linkedScanIds?.length ?? 0);
+      }
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'A photo couldn’t be added to its receipt.');
+    }
+    if (!before.length) return;
+    setSelected((s) => (s && leads.includes(s) ? null : s));
+    showUndo({
+      message: added === 1 ? 'Photo added to its receipt' : `${added} photos added to their receipts`,
+      undo: async () => void (await Promise.all(before.map((e) => store.confirmScan(e.scanId ?? null, e.id, withPhotos(e, []))))),
+    });
+  }
+  const photoLeads = queue.filter((q) => q.kind === 'photo').map((q) => q.scan.id);
+
   async function confirmClean() {
     const done: string[] = [];
     for (const { scan } of clean) {
@@ -734,7 +771,7 @@ export function ReviewPanel({
 
   return (
     <View style={{ gap: Spacing.three }}>
-      {waiting.length || clean.length ? (
+      {waiting.length || clean.length || photoLeads.length > 1 ? (
         <View style={styles.toolbar}>
           {waiting.length ? (
             <ThemedText type="small" themeColor="textSecondary">
@@ -743,6 +780,7 @@ export function ReviewPanel({
           ) : null}
           {waiting.some((s) => s.status === 'queued') && canScan ? <Button size="sm" label="Check batches now" loading={checking} onPress={() => void checkBatches()} /> : null}
           {clean.length > 1 ? <Button size="sm" icon="check" label={`Confirm ${clean.length} with nothing to check`} onPress={() => void confirmClean()} /> : null}
+          {photoLeads.length > 1 ? <Button size="sm" icon="add" label={`Add ${photoLeads.length} photos to their receipts`} onPress={() => void addPhotos(photoLeads)} /> : null}
         </View>
       ) : null}
       {notice ? (
@@ -783,6 +821,7 @@ export function ReviewPanel({
           onFileDeleted={(id, rest) => setHeirs({ of: id, ids: rest })}
           onReplaced={setSelected}
           onReplaceFailed={setNotice}
+          onAddPhoto={() => void addPhotos([current.id])}
         />
       ) : waiting.length ? null : (
         <EmptyState icon="receipt" title="Nothing to review" body="Scan receipts and they’ll be paired with what you’ve logged. Each waits here until you confirm it." />
@@ -829,6 +868,7 @@ const KIND_LABELS: Record<QueueKind, string> = {
   failed: 'couldn’t be read',
   unread: 'not read yet',
   problem: 'the photo needs a look',
+  photo: 'another photo of a logged receipt',
 };
 
 function ScanReview({
@@ -850,6 +890,7 @@ function ScanReview({
   onFileDeleted,
   onReplaced,
   onReplaceFailed,
+  onAddPhoto,
 }: {
   /** The receipt as the queue shows it: a scan, or a receipt of several files as one (Unit.scan). */
   scan: ReceiptScan;
@@ -879,6 +920,8 @@ function ScanReview({
   onReplaced: (scanId: string) => void;
   /** Deleting the old photo or reading the new one failed, after the new one was shown in its place. */
   onReplaceFailed: (message: string) => void;
+  /** Another photo of a logged receipt (kind 'photo'): add it there. */
+  onAddPhoto: () => void;
 }) {
   const { store } = useFinance();
   const theme = useTheme();
@@ -937,7 +980,7 @@ function ScanReview({
   }
   const unread = (kind === 'failed' || kind === 'unread' || kind === 'unmatched') && blank;
   const atTotal = kind === 'unmatched' && options.some((o) => !o.flags.some((f) => f.code === 'logged_amount' || f.code === 'logged_cad'));
-  const target = picked ?? confirmedOn?.id ?? (kind === 'paired' && !turned ? (options[0]?.entryId ?? NEW_ENTRY) : kind === 'unsure' || atTotal || ((unread || turned) && options.length) ? '' : NEW_ENTRY);
+  const target = picked ?? confirmedOn?.id ?? (kind === 'paired' && !turned ? (options[0]?.entryId ?? NEW_ENTRY) : kind === 'unsure' || kind === 'photo' || atTotal || ((unread || turned) && options.length) ? '' : NEW_ENTRY);
   const [newCategory, setNewCategory] = useState(scan.hint?.categoryId ?? categories[0]?.id ?? '');
   const [newBusiness, setNewBusiness] = useState('');
   // A refund's sale: the one the person picked, else the one that fits clearly ('' for none).
@@ -1132,6 +1175,23 @@ function ScanReview({
       if (!sent) setReplacing(false);
     }
   }
+  // Another photo of a receipt logged already: add it there, or confirm it below as a receipt of its own.
+  const photoOf = kind === 'photo' ? pairing.photos.get(current.id) : undefined;
+  const photoEntry = photoOf ? entries.find((e) => e.id === photoOf.entryId) : undefined;
+  const photoPanel = photoEntry ? (
+    <View style={[styles.flags, { borderColor: theme.good }]} accessibilityLiveRegion="polite">
+      <ThemedText type="smallBold">Another photo of a receipt you’ve logged</ThemedText>
+      <ThemedText type="small">
+        {[photoEntry.receipt?.vendorName, photoEntry.receipt?.date ?? entryPeriod(photoEntry), formatMoney(photoEntry.cents), labelOf(photoEntry.categoryId)].filter(Boolean).join(' · ')}
+      </ThemedText>
+      <ThemedText type="small" themeColor="textSecondary">
+        Same vendor, date{scan.extracted?.time ? ', time' : ''} and total. Add it to that receipt to keep both photos, counted once. If it’s a purchase of its own, confirm it below instead.
+      </ThemedText>
+      <View style={styles.actions}>
+        <Button icon="add" label="Add to that receipt" onPress={onAddPhoto} />
+      </View>
+    </View>
+  ) : null;
   const sonnetRead = scan.model === 'claude-sonnet-5-5';
   const problemPanel =
     problem !== 'none' ? (
@@ -1192,6 +1252,7 @@ function ScanReview({
             problemPanel
           ) : (
           <>
+          {photoPanel}
           {flags.length ? (
             <View style={[styles.flags, { borderColor: theme.warning }]} accessibilityLiveRegion="polite">
               {flags.map((f, i) => (

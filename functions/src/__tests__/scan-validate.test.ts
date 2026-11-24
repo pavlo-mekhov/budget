@@ -1,4 +1,4 @@
-import { normalizeGstNumber, parseExtraction, type Extraction } from '../scan/schema';
+import { clockTime, normalizeGstNumber, parseExtraction, type Extraction } from '../scan/schema';
 import {
   checkCraDocuments,
   checkDuplicates,
@@ -20,6 +20,7 @@ const hardware: Extraction = {
   kind: 'purchase',
   date: '2026-03-14',
   dateText: '2026-03-14',
+  time: null,
   otherDates: null,
   dateOrder: 'ymd',
   vendorName: 'Lakeshore Building Supply #12',
@@ -182,6 +183,12 @@ describe('duplicates', () => {
     expect(checkDuplicates(hardware, [{ ...other, vendorName: 'Northway Fuels' }], 'a'.repeat(64))).toEqual([]);
   });
 
+  it('doesn’t flag a sale alike but at another time printed', () => {
+    expect(checkDuplicates({ ...hardware, time: '09:10' }, [{ ...other, time: '16:45' }], 'a'.repeat(64))).toEqual([]);
+    expect(checkDuplicates({ ...hardware, time: '09:10' }, [{ ...other, time: '09:10' }], 'a'.repeat(64))).toHaveLength(1);
+    expect(checkDuplicates({ ...hardware, time: '09:10' }, [{ ...other, time: null }], 'a'.repeat(64))).toHaveLength(1);
+  });
+
   it('doesn’t take an invoice and the card slip that paid it for the same receipt twice', () => {
     expect(checkDuplicates({ ...hardware, documentType: 'invoice' }, [{ ...other, documentType: 'payment_slip' }], 'a'.repeat(64))).toEqual([]);
     expect(checkDuplicates({ ...hardware, documentType: 'payment_slip' }, [{ ...other, documentType: 'payment_slip' }], 'a'.repeat(64))).toHaveLength(1);
@@ -267,6 +274,19 @@ describe('needsEscalation', () => {
   it('doesn’t for flags another model would read the same', () => {
     expect(needsEscalation([{ code: 'tax_rate', message: '' }, { code: 'date_outside_month', message: '' }, { code: 'possible_duplicate', message: '' }, { code: 'no_gst_number', message: '' }])).toBe(false);
     expect(needsEscalation([])).toBe(false);
+  });
+});
+
+describe('clockTime', () => {
+  it('reads a time as HH:MM, 24-hour', () => {
+    expect(clockTime('18:55')).toBe('18:55');
+    expect(clockTime('6:55 PM')).toBe('18:55');
+    expect(clockTime('12:05 am')).toBe('00:05');
+    expect(clockTime('08:14:33')).toBe('08:14');
+    expect(clockTime('18h55')).toBe('18:55');
+    expect(clockTime('')).toBeNull();
+    expect(clockTime('13:00 PM')).toBeNull();
+    expect(clockTime('24:10')).toBeNull();
   });
 });
 

@@ -1,11 +1,12 @@
-import { amountRelation, bundleScans, combine, documentsOf, roleOf } from '../receipt-bundle';
+import { amountRelation, bundleScans, combine, documentsOf, roleOf, sameReceipt, splitUnit } from '../receipt-bundle';
 import { isValidEntry, type ReceiptLogEntry } from '../receipt-log';
-import { confirmation, confirmChanges, deletedScanChanges, fieldsOf, namedScans, pairScans, restoredEntry, reviewOptions, unconfirmChanges, type ReceiptScan, type ScanReading } from '../receipt-scan';
+import { clockTime, confirmation, confirmChanges, deletedScanChanges, fieldsOf, namedScans, pairScans, restoredEntry, reviewOptions, unconfirmChanges, withPhotos, type ReceiptScan, type ScanReading } from '../receipt-scan';
 
 const reading = (over: Partial<ScanReading> = {}): ScanReading => ({
   kind: 'purchase',
   date: '2026-11-03',
   dateText: null,
+  time: null,
   vendorName: 'Lakeshore Building Supply',
   vendorAddress: '12 Mill Rd, Kingston ON',
   description: null,
@@ -215,6 +216,139 @@ describe('pairing receipts of several files', () => {
     expect(namedScans(log)).toEqual(new Set([a.id, s.id]));
     const pairing = pairScans(log, [a, s]);
     expect(pairing.units.size).toBe(0);
+  });
+});
+
+describe('another photo of the same receipt', () => {
+  const coffee = (over: Partial<ScanReading> = {}, more: Partial<ReceiptScan> = {}) =>
+    scan({ documentType: 'receipt', vendorName: 'Corner Bistro', date: '2026-11-03', time: '08:14', totalCents: 1450, subtotalCents: 1283, taxCents: 167, ...over }, more);
+
+  it('is one receipt with both files, counted once, what one photo missed read off the other', () => {
+    const a = coffee({ gstNumber: '123456782 RT0001', confidence: 'medium' });
+    const b = coffee({ gstNumber: null }, { flags: [{ code: 'possible_duplicate', message: 'Looks like a receipt already scanned', scanId: a.id }] });
+    expect(sameReceipt(a, b)).toBe(true);
+    const units = bundleScans([a, b]);
+    expect(units).toHaveLength(1);
+    const [unit] = units;
+    // The surer reading leads.
+    expect(unit.lead).toBe(b.id);
+    expect(unit.scanIds).toEqual([b.id, a.id]);
+    expect(unit.copies).toEqual({ [a.id]: b.id });
+    expect(unit.parts).toHaveLength(1);
+    expect(unit.scan.extracted).toMatchObject({ totalCents: 1450, taxCents: 167, gstNumber: '123456782 RT0001' });
+    expect(unit.scan.flags).toEqual([]);
+    expect(unit.scan.costMicros).toBe(2000);
+    const byId = new Map([a, b].map((s) => [s.id, s]));
+    expect(roleOf(unit, a.id, byId)).toBe('Receipt · another photo');
+    expect(roleOf(unit, b.id, byId)).toBe('Receipt');
+  });
+
+  it('takes the same number for the same paper when neither prints a time', () => {
+    expect(sameReceipt(invoice('1043', 10000), invoice('1043', 10000))).toBe(true);
+    expect(combine([invoice('1043', 10000), invoice('1043', 10000)]).scan.extracted?.totalCents).toBe(11300);
+  });
+
+  it('keeps apart two sales alike in all but the time, or with nothing printed to tell', () => {
+    expect(sameReceipt(coffee(), coffee({ time: '15:40' }))).toBe(false);
+    expect(bundleScans([coffee(), coffee({ time: '15:40' })])).toHaveLength(2);
+    expect(sameReceipt(coffee({ time: null }), coffee({ time: null }))).toBe(false);
+    expect(sameReceipt(coffee({ documentNumber: '88' }), coffee({ documentNumber: '89' }))).toBe(false);
+    expect(sameReceipt(coffee(), coffee({ totalCents: 1550 }))).toBe(false);
+    expect(sameReceipt(coffee(), coffee({ date: '2026-11-04' }))).toBe(false);
+    expect(sameReceipt(coffee(), coffee({ vendorName: 'Northway Fuels' }))).toBe(false);
+    expect(sameReceipt(coffee(), coffee({ documentType: 'payment_slip' }))).toBe(false);
+  });
+
+  it('pairs both photos with the one logged receipt, the second linked on confirming', () => {
+    const a = coffee();
+    const b = coffee();
+    const pairing = pairScans([entry('bistro', 1450)], [a, b]);
+    expect(pairing.pairs.get(a.id)?.entryId).toBe('bistro');
+    expect(pairing.unmatched).toEqual([]);
+    expect(pairing.leadOf.get(b.id)).toBe(a.id);
+    const unit = pairing.units.get(a.id)!;
+    const result = confirmation(unit.scan, fieldsOf(unit.scan.extracted), entry('bistro', 1450), { categoryId: 'materials' }, null, null, unit.scanIds.slice(1));
+    expect(typeof result !== 'string' && result.entry).toMatchObject({ scanId: a.id, linkedScanIds: [b.id], cents: 1450 });
+  });
+
+  it('keeps a second photo of a card slip with the slip, paid once', () => {
+    const inv = invoice('1043', 10000);
+    const s1 = slip(11300, { time: '14:02' });
+    const s2 = slip(11300, { time: '14:02' });
+    const [unit, ...rest] = bundleScans([inv, s1, s2]);
+    expect(rest).toEqual([]);
+    expect(unit.scanIds).toEqual([inv.id, s1.id, s2.id]);
+    expect(unit.scan.extracted?.totalCents).toBe(11300);
+    expect(unit.scan.flags).toEqual([]);
+  });
+
+  it('keeps a photo with its invoice when a slip’s receipt is split per invoice', () => {
+    const a = invoice('1043', 10000);
+    const a2 = invoice('1043', 10000);
+    const b = invoice('1044', 20000);
+    const s = slip(33900);
+    const unit = combine([a, a2, b, s]);
+    expect(unit.scan.extracted?.totalCents).toBe(33900);
+    const byId = new Map([a, a2, b, s].map((x) => [x.id, x]));
+    expect(splitUnit(unit, byId).map((u) => u.scanIds)).toEqual([[a.id, a2.id, s.id], [b.id, s.id]]);
+  });
+
+  it('counts once a photo linked later to the receipt it is of', () => {
+    const a = coffee();
+    const later = coffee({}, { createdAt: 999 });
+    expect(combine([a, later]).scan.extracted?.totalCents).toBe(1450);
+  });
+
+  describe('of one logged already', () => {
+    const logged = (a: ReceiptScan, over: Partial<ReceiptLogEntry> = {}) => entry('bistro', 1450, { scanId: a.id, receipt: fieldsOf(a.extracted), ...over });
+
+    it('is offered for adding to it, not paired with another logged at its total', () => {
+      const a = coffee();
+      const b = coffee();
+      const pairing = pairScans([logged(a), entry('other', 1450)], [a, b]);
+      expect(pairing.photos.get(b.id)).toEqual({ entryId: 'bistro', scanId: a.id });
+      expect(pairing.pairs.has(b.id)).toBe(false);
+      expect(pairing.unmatched).toEqual([]);
+      expect(pairing.units.get(b.id)?.scanIds).toEqual([b.id]);
+    });
+
+    it('with nothing printed to tell, only when nothing else logged fits it', () => {
+      const a = coffee({ time: null });
+      const b = coffee({ time: null });
+      expect(pairScans([logged(a)], [a, b]).photos.get(b.id)?.entryId).toBe('bistro');
+      const other = pairScans([logged(a), entry('other', 1450)], [a, b]);
+      expect(other.photos.size).toBe(0);
+      expect(other.pairs.get(b.id)?.entryId).toBe('other');
+    });
+
+    it('never for one at another time, or of a receipt with all the files it can have', () => {
+      const a = coffee();
+      expect(pairScans([logged(a)], [a, coffee({ time: '15:40' })]).photos.size).toBe(0);
+      const full = Array.from({ length: 20 }, () => coffee({ time: '23:59' }));
+      expect(pairScans([logged(a, { linkedScanIds: full.map((f) => f.id) })], [a, ...full, coffee()]).photos.size).toBe(0);
+    });
+
+    it('is added as a linked file, all else as confirmed, and taken off again as it was', () => {
+      const a = coffee();
+      const s = slip(1450);
+      const e = logged(a, { linkedScanIds: [s.id], note: 'team coffee' });
+      const added = withPhotos(e, ['b'.repeat(64), a.id, s.id]);
+      expect(added).toMatchObject({ scanId: a.id, linkedScanIds: [s.id, 'b'.repeat(64)], cents: 1450, categoryId: 'materials', receipt: e.receipt });
+      expect(withPhotos(e, []).linkedScanIds).toEqual([s.id]);
+      expect(withPhotos(logged(a), []).linkedScanIds).toBeNull();
+      const result = confirmChanges([{ ...e, ...added }], 'bistro', a.id, added.linkedScanIds!);
+      expect(result.confirmed).toEqual([a.id, s.id, 'b'.repeat(64)]);
+    });
+  });
+
+  it('reads the time as printed, or out of the date printed with it', () => {
+    expect(clockTime('18:55')).toBe('18:55');
+    expect(clockTime('11/03/2026 6:55 PM')).toBe('18:55');
+    expect(clockTime('2026-11-03 12:05 a.m.')).toBe('00:05');
+    expect(clockTime('11/03/26 08:14:33')).toBe('08:14');
+    expect(clockTime('06/11/26')).toBeNull();
+    expect(clockTime('25:10')).toBeNull();
+    expect(clockTime(null)).toBeNull();
   });
 });
 
