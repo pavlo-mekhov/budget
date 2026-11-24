@@ -601,6 +601,8 @@ export function reviewQueue(scans: ReceiptScan[], pairing: Pairing, now = Date.n
 const NEW_ENTRY = '__new__';
 /** "This is" for a payment of several logged receipts (paidTogether): this, then their IDs joined by commas. */
 const TOGETHER = '__together__:';
+/** "This is" for another photo of a confirmed receipt: this, then its ID. */
+const PHOTO_OF = '__photo__:';
 
 /** What to do about each photo problem, under its heading in Review. */
 const PHOTO_PROBLEM_ADVICE: Record<Exclude<PhotoProblem, 'none'>, string> = {
@@ -724,13 +726,18 @@ export function ReviewPanel({
       const u = pairing.units.get(lead);
       if (p && u) byEntry.set(p.entryId, [...(byEntry.get(p.entryId) ?? []), ...u.scanIds]);
     }
+    await addFiles(byEntry);
+  }
+
+  /** Adds files to logged receipts, each filling in what its receipt lacks from them. Undo puts each back as it was. */
+  async function addFiles(byEntry: Map<string, string[]>) {
     const before: ReceiptLogEntry[] = [];
     let added = 0;
     try {
       for (const [entryId, ids] of byEntry) {
         const e = entries.find((x) => x.id === entryId);
         if (!e?.receipt) continue;
-        const next = withPhotos(e, ids);
+        const next = withPhotos(e, ids, ids.map((id) => byId.get(id)?.extracted));
         await store.confirmScan(e.scanId ?? null, e.id, next);
         before.push(e);
         added += (next.linkedScanIds?.length ?? 0) - (e.linkedScanIds?.length ?? 0);
@@ -739,7 +746,8 @@ export function ReviewPanel({
       setNotice(err instanceof Error ? err.message : 'A photo couldn’t be added to its receipt.');
     }
     if (!before.length) return;
-    setSelected((s) => (s && leads.includes(s) ? null : s));
+    const files = [...byEntry.values()].flat();
+    setSelected((s) => (s && files.includes(s) ? null : s));
     showUndo({
       message: added === 1 ? 'Photo added to its receipt' : `${added} photos added to their receipts`,
       undo: async () => void (await Promise.all(before.map((e) => store.confirmScan(e.scanId ?? null, e.id, withPhotos(e, []))))),
@@ -841,6 +849,7 @@ export function ReviewPanel({
           onReplaceFailed={setNotice}
           onAddPhoto={() => void addPhotos([current.id])}
           onPayFor={(ids, files) => void payFor(ids, files)}
+          onAddTo={(entryId, files) => void addFiles(new Map([[entryId, files]]))}
         />
       ) : waiting.length ? null : (
         <EmptyState icon="receipt" title="Nothing to review" body="Scan receipts and they’ll be paired with what you’ve logged. Each waits here until you confirm it." />
@@ -911,6 +920,7 @@ function ScanReview({
   onReplaceFailed,
   onAddPhoto,
   onPayFor,
+  onAddTo,
 }: {
   /** The receipt as the queue shows it: a scan, or a receipt of several files as one (Unit.scan). */
   scan: ReceiptScan;
@@ -944,6 +954,8 @@ function ScanReview({
   onAddPhoto: () => void;
   /** One payment of several logged receipts (paidTogether): put its files on each. */
   onPayFor: (entryIds: string[], files: string[]) => void;
+  /** Another photo of a confirmed receipt, picked by the person: add its files there. */
+  onAddTo: (entryId: string, files: string[]) => void;
 }) {
   const { store } = useFinance();
   const theme = useTheme();
@@ -1005,6 +1017,21 @@ function ScanReview({
     if (!next.includes(shownId)) setShownId(c.lead);
   }
   const unread = (kind === 'failed' || kind === 'unread' || kind === 'unmatched') && blank;
+  // Confirmed receipts at its total, near its date: it may be another photo of one, which "This is" can add it to.
+  const photoTargets = useMemo(() => {
+    const r = asRead.extracted;
+    if (kind === 'confirmed' || kind === 'photo' || !r || r.totalCents == null) return [];
+    const mine = new Set(together.scanIds);
+    const date = r.date && /^\d{4}-\d{2}-\d{2}$/.test(r.date) ? { year: Number(r.date.slice(0, 4)), month: Number(r.date.slice(5, 7)) } : asRead.hint;
+    return entries
+      .filter((e) => {
+        if (!e.receipt || scansOf(e).some((id) => mine.has(id)) || Math.abs(e.cents - r.totalCents!) > 2) return false;
+        if (!date) return true;
+        if (!e.month || !date.month) return e.year === date.year;
+        return Math.abs(e.year * 12 + e.month - (date.year * 12 + date.month)) <= 1;
+      })
+      .map((e) => e.id);
+  }, [kind, asRead, together.scanIds, entries]);
   const atTotal = kind === 'unmatched' && options.some((o) => !o.flags.some((f) => f.code === 'logged_amount' || f.code === 'logged_cad'));
   // One payment of logged receipts of its vendor is picked; any other such set, the person picks: confirming it as new
   // would count it twice.
@@ -1014,12 +1041,13 @@ function ScanReview({
     confirmedOn?.id ??
     (kind === 'paired' && !turned
       ? (options[0]?.entryId ?? NEW_ENTRY)
-      : (sureTogether ?? (kind === 'unsure' || kind === 'photo' || atTotal || paidSets.length || ((unread || turned) && options.length) ? '' : NEW_ENTRY)));
+      : (sureTogether ?? (kind === 'unsure' || kind === 'photo' || atTotal || paidSets.length || photoTargets.length || ((unread || turned) && options.length) ? '' : NEW_ENTRY)));
   const payingFor = target.startsWith(TOGETHER) ? target.slice(TOGETHER.length).split(',') : null;
+  const photoFor = target.startsWith(PHOTO_OF) ? target.slice(PHOTO_OF.length) : null;
   // Confirmed only as the card slip of logged receipts with none of their own yet: nothing of its own to save.
   const slipOnly = kind === 'confirmed' && !!confirmedOn && !confirmedOn.receipt && !confirmedOn.scanId;
   const slipEntries = slipOnly ? entries.filter((e) => scansOf(e).includes(current.id)) : [];
-  const formless = !!payingFor || slipOnly;
+  const formless = !!payingFor || !!photoFor || slipOnly;
   const payingLabel = (ids: string[]) =>
     ids
       .map((id) => entries.find((x) => x.id === id))
@@ -1081,6 +1109,10 @@ function ScanReview({
     if (!target) return setError('Pick which logged receipt this is, or add it as a new one.');
     if (payingFor) {
       onPayFor(payingFor, together.scanIds);
+      return onDone();
+    }
+    if (photoFor) {
+      onAddTo(photoFor, together.scanIds);
       return onDone();
     }
     // A receipt of several files is confirmed by its lead, the others linked to it.
@@ -1351,6 +1383,10 @@ function ScanReview({
                   value: TOGETHER + ids.join(','),
                   label: `Paid together: ${payingLabel(ids)}`,
                 })),
+                ...photoTargets.map((id) => {
+                  const e = entries.find((x) => x.id === id)!;
+                  return { value: PHOTO_OF + id, label: `Another photo of: ${[e.receipt?.vendorName, e.receipt?.date ?? entryPeriod(e), formatMoney(e.cents), labelOf(e.categoryId)].filter(Boolean).join(' · ')}` };
+                }),
                 { value: NEW_ENTRY, label: 'A receipt not in the log' },
               ]}
               value={target}
@@ -1364,7 +1400,9 @@ function ScanReview({
           {linkSection}
           {formless ? (
             <ThemedText type="small" themeColor="textSecondary">
-              {slipOnly
+              {photoFor
+                ? 'Another photo of that receipt: added to it as one of its files, counted once. Anything its receipt is missing that this photo shows (its GST/HST number, say) is filled in; nothing it has is changed.'
+                : slipOnly
                 ? `The card slip of ${payingLabel(slipEntries.map((e) => e.id))}. What it paid for is confirmed from each one’s own receipt.`
                 : `One payment for ${payingFor!.length} logged receipts: ${payingFor!.length > 1 ? 'its files go' : 'it goes'} on each of them as the card slip, and each keeps its own amount. Confirm each one’s own receipt (the invoice) as usual.`}
             </ThemedText>

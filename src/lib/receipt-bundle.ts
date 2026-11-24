@@ -117,7 +117,8 @@ export function samePages(a: ReceiptScan, b: ReceiptScan): boolean {
 export function sameReceipt(a: ReceiptScan, b: ReceiptScan, loose = false): boolean {
   const x = a.extracted;
   const y = b.extracted;
-  if (!x || !y || isSlip(a) !== isSlip(b) || x.kind !== y.kind || currencyOf(x) !== currencyOf(y) || !hintsAgree(a, b) || !vendorsAgree(x.vendorName, y.vendorName)) return false;
+  // A name misread on one ("Sittone Landscape Supply") still shares a word that isn't a common one with the other.
+  if (!x || !y || isSlip(a) !== isSlip(b) || x.kind !== y.kind || currencyOf(x) !== currencyOf(y) || !hintsAgree(a, b) || !slipVendorAgrees(x.vendorName, y.vendorName)) return false;
   if (!x.date || x.date !== y.date || x.totalCents == null || x.totalCents !== y.totalCents || x.page !== y.page) return false;
   const [tx, ty] = [x.time, y.time];
   const [nx, ny] = [numberKey(x.documentNumber), numberKey(y.documentNumber)];

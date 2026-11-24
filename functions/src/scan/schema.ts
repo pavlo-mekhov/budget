@@ -16,7 +16,7 @@ Amounts are integer cents: $12.34 is 1234. Use null for anything not printed (an
 - dateText: that date exactly as printed (e.g. "06/11/26", "11/03/2026 18:55", "2026-11-10").
 - time: the time of this sale (or refund) as printed with its date, in 24-hour HH:MM ("6:55 PM" is "18:55"). Empty if no time is printed.
 - otherDates: every other date printed for a transaction (the original sale's, a refund's, a transaction line's like "387 82641 3 03 11/03/26 18:55"), exactly as printed, separated by "; ". Include the same date printed again in another form (under a barcode, "17/08/2026" for "17/08/26"). Leave out survey deadlines, return-by and expiry dates. Empty if none.
-- dateOrder: how this receipt writes dates: ymd, dmy or mdy, judged from this receipt only (another date on it whose day is over 12, a month written as a word), or unclear when nothing on it settles whether 06/11 is the 6th of November or June 11.
+- dateOrder: how this receipt writes dates: ymd, dmy or mdy, judged from this receipt only (another date on it whose day is over 12, a month written as a word), or unclear when nothing on it settles whether 06/11 is the 6th of November or June 11. Never from the country, the store or what's usual: Canadian receipts print both orders.
 - vendorName: the business's name (the trade name at the top, or in the logo if that's the only place it is, or the legal name in the footer when the top is cut off; not the card processor).
 - vendorAddress: the vendor's street address, city and province, if printed.
 - description: what was bought or returned, in a few words (e.g. "2x4 lumber, screws", "regular gas 119.1 L", "return: 2 bags concrete mix").
