@@ -130,6 +130,9 @@ export interface ScanFlag {
   scanId?: string;
   /** date_ambiguous: the other way the printed date can be read. */
   date?: string;
+  /** amount_misread: the amount put right (receipt-amounts.ts settleAmounts), and what it was read as, signed (asLogged). */
+  field?: 'subtotalCents' | 'taxCents' | 'totalCents';
+  readCents?: number;
 }
 
 export interface ScanCall {
@@ -315,6 +318,8 @@ const transactionIdOf = (v: unknown) => {
   return digits.length >= 8 ? digits : null;
 };
 
+const MISREAD_FIELDS = ['subtotalCents', 'taxCents', 'totalCents'] as const;
+
 const pageOf = (v: unknown) => (typeof v === 'number' && Number.isInteger(v) && v > 0 && v <= 999 ? v : 0);
 
 /** A scan's document as the app uses it, or null when it isn't one. */
@@ -336,7 +341,10 @@ export function parseScan(id: string, data: unknown): ReceiptScan | null {
         const message = str((f as Record<string, unknown>)?.message, 400);
         const scanId = str((f as Record<string, unknown>)?.scanId, 64);
         const date = dateOrNull((f as Record<string, unknown>)?.date);
-        return code && message ? [{ code, message, ...(scanId ? { scanId } : {}), ...(date ? { date } : {}) }] : [];
+        const field = MISREAD_FIELDS.find((k) => k === (f as Record<string, unknown>)?.field);
+        const readCents = int((f as Record<string, unknown>)?.readCents);
+        const misread = field && readCents != null ? { field, readCents } : {};
+        return code && message ? [{ code, message, ...(scanId ? { scanId } : {}), ...(date ? { date } : {}), ...misread }] : [];
       })
     : [];
   if (settled?.flag && !flags.some((f) => f.code === settled.flag!.code)) flags.push(settled.flag);
@@ -615,6 +623,38 @@ export function paidTogether(
     .sort((a, b) => Number(b.sure) - Number(a.sure) || a.gap - b.gap || a.entryIds.length - b.entryIds.length)
     .slice(0, MAX_PAID_TOGETHER_SETS)
     .map(({ entryIds, sure }) => ({ entryIds, sure }));
+}
+
+/**
+ * The scans as the log says they were paid. A total put right off the receipt's own subtotal and tax (settleAmounts,
+ * flagged amount_misread) may not have been misread: cents taken off after the tax (store money) make what was paid
+ * differ from what the till added up by a look-alike digit too ($47.87 less $0.50 Canadian Tire Money is $47.37). The
+ * log decides. With a receipt logged at the total as read (of its sign, within a year of its month, not confirmed with
+ * other files) and none at the total put right, it's taken as read: its misread flag goes, and the sum is flagged
+ * (math) as any that doesn't add up. Otherwise it stays put right: the Home Depot's $563.73, logged at $563.78 or not
+ * at all, is $563.78. Unchanged, the same array.
+ */
+export function asLogged(scans: ReceiptScan[], entries: ReceiptLogEntry[]): ReceiptScan[] {
+  const out = scans.map((s) => {
+    const flag = s.flags.find((f) => f.code === 'amount_misread' && f.field === 'totalCents' && f.readCents != null);
+    const r = s.extracted;
+    if (!flag || !r || r.totalCents == null || (r.currency ?? 'CAD') !== 'CAD') return s;
+    const date = r.date && DATE.test(r.date) ? r.date : null;
+    const when = date ? { year: Number(date.slice(0, 4)), month: Number(date.slice(5, 7)) } : s.hint;
+    if (!when) return s;
+    // As reviewOptions offers one logged at the receipt's total.
+    const logged = (cents: number) =>
+      entries.some((e) => {
+        if ((hasConfirmedReceipt(e) && !scansOf(e).includes(s.id)) || Math.abs(e.cents - cents) > PAIR_TOLERANCE_CENTS) return false;
+        return (e.month && when.month ? Math.abs(ym(e.year, e.month) - ym(when.year, when.month)) : e.year === when.year ? 0 : Infinity) <= 12;
+      });
+    if (!logged(flag.readCents!) || logged(r.totalCents)) return s;
+    const reading = { ...r, totalCents: flag.readCents! };
+    const flags = s.flags.filter((f) => f !== flag);
+    const math = flags.some((f) => f.code === 'math') ? undefined : liveFlags(reading).find((f) => f.code === 'math');
+    return { ...s, extracted: reading, flags: math ? [...flags, { code: 'math', message: math.message }] : flags };
+  });
+  return out.some((s, i) => s !== scans[i]) ? out : scans;
 }
 
 /** How close two options' scores may be before the person is asked to pick. */

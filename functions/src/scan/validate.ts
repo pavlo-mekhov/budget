@@ -43,6 +43,9 @@ export interface Flag {
   scanId?: string;
   /** date_ambiguous: the other way the date can be read, YYYY-MM-DD. */
   date?: string;
+  /** amount_misread: the amount put right, and what it was read as (signed), so the app can take it as read. */
+  field?: 'subtotalCents' | 'taxCents' | 'totalCents';
+  readCents?: number;
 }
 
 /** How far apart sums may be and still agree: a rounding cent either way, as the spec allows. */
@@ -92,7 +95,9 @@ export function misreadDigit(a: number, b: number): boolean {
  * subtotal, GST/HST and total read disagree, one was misread (faded print turns an 8 into a 3, a 6 into a 5). Put right
  * when exactly one of the three, one digit changed to a look-alike (misreadDigit), makes them agree with the GST/HST at
  * 13% or 5% of the subtotal to the cent, and a total isn't off by whole dollars; flagged, for the person to check. Otherwise left as read, and checkMath flags it. A refund's are negative.
- * Copied in src/lib/receipt-amounts.ts for scans read before this: change both together.
+ * The flag keeps what was read (`field`, `readCents`): a total can also be less than what it adds up to by cents taken
+ * off after the tax (store money), and a receipt logged at the total as read takes it as read (src/lib/receipt-scan.ts
+ * asLogged). Copied in src/lib/receipt-amounts.ts for scans read before this: change both together.
  */
 export function settleAmounts<E extends Pick<Extraction, 'subtotalCents' | 'taxCents' | 'otherTaxCents' | 'tipCents' | 'totalCents'>>(e: E): { extraction: E; flag: Flag | null } {
   const none = { extraction: e, flag: null };
@@ -117,11 +122,11 @@ export function settleAmounts<E extends Pick<Extraction, 'subtotalCents' | 'taxC
   const rate = fix.rate === HST_RATE ? '13%' : '5%';
   const message =
     fix.key === 'totalCents'
-      ? `The total was read as ${dollars(x)}, but the subtotal ${dollars(s)} and GST/HST ${dollars(t)} (${rate} of it, to the cent) add up to ${dollars(fix.to)}: one digit was misread. Taken as ${dollars(fix.to)}: check it on the receipt.`
+      ? `The total was read as ${dollars(x)}, but the subtotal ${dollars(s)} and GST/HST ${dollars(t)} (${rate} of it, to the cent) add up to ${dollars(fix.to)}: one digit was misread. Taken as ${dollars(fix.to)}: check it on the receipt. If ${dollars(x)} is what was paid (store money taken off after the tax), log that and it's taken as read.`
       : fix.key === 'subtotalCents'
         ? `The subtotal was read as ${dollars(s)}, but the total less the GST/HST is ${dollars(fix.to)}, and the GST/HST is ${rate} of that to the cent: one digit was misread. Taken as ${dollars(fix.to)}: check it on the receipt.`
         : `The GST/HST was read as ${dollars(t)}, but ${rate} of the subtotal is ${dollars(fix.to)}, and so is the total less the subtotal: one digit was misread. Taken as ${dollars(fix.to)}: check it on the receipt.`;
-  return { extraction: { ...e, [fix.key]: sign * fix.to }, flag: { code: 'amount_misread', message } };
+  return { extraction: { ...e, [fix.key]: sign * fix.to }, flag: { code: 'amount_misread', message, field: fix.key, readCents: e[fix.key]! } };
 }
 
 /**

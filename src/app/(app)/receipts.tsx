@@ -7,7 +7,7 @@ import { ThemedText } from '@/components/themed-text';
 import { Button, ChipGroup, InlineError, Screen } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
 import { useReceiptLog, useReceiptScans } from '@/data/finance';
-import { monthName, pairScans } from '@/lib/receipt-scan';
+import { asLogged, monthName, pairScans } from '@/lib/receipt-scan';
 
 type View_ = 'log' | 'review' | 'ledger' | 'summary';
 
@@ -30,7 +30,8 @@ export default function ReceiptsScreen() {
   // A logged receipt to pick for the focused scan (a suggestion from the ledger), or the confirmed one opened from it.
   const [focusEntry, setFocusEntry] = useState<string | null>(null);
 
-  const allScans = scans ?? NO_SCANS;
+  // A total put right off its subtotal and tax is taken as read when it's what was logged (asLogged).
+  const allScans = useMemo(() => (scans && entries ? asLogged(scans, entries) : (scans ?? NO_SCANS)), [scans, entries]);
   // Not until the log is in: a confirmed scan whose receipt isn't in the log is back in review.
   const pairing = useMemo(() => pairScans(entries ?? [], entries ? allScans : NO_SCANS), [entries, allScans]);
   const toReview = useMemo(() => reviewQueue(entries ? allScans : NO_SCANS, pairing).length, [entries, allScans, pairing]);

@@ -130,13 +130,14 @@ export function sameNumberRead(x: ScanReading, y: ScanReading): boolean {
 
 /**
  * Whether two scans are photos of the same paper: the same kind of paper (a card slip or not), kind, currency, vendor,
- * page, date and total, paid with no two cards, and then:
- * - the same number or transaction ID printed: that settles it, whatever times are read (a weigh ticket prints its
- *   time in and out, and its card slip its own; a faded 3 reads as an 8);
- * - else no two times or numbers, and the same time printed on both (to the minute), or the same card on a total of
- *   CARD_TELLS_CENTS or more. Same-priced sales of one day at one place print different times; with nothing printed
- *   to tell them apart, they're two.
- * `loose`: no two times, but nothing printed to tell, or two numbers read, they may be one (for offering, not deciding).
+ * page, date and total, and then:
+ * - the same number or transaction ID printed: that settles it, whatever times or cards are read (a weigh ticket
+ *   prints its time in and out, and its card slip its own; a faded 3 reads as an 8);
+ * - else no two times or numbers, and the same time printed on both (to the minute), whatever cards are read, or the
+ *   same card on a total of CARD_TELLS_CENTS or more. Same-priced sales of one day at one place print different
+ *   times; with nothing printed to tell them apart, they're two.
+ * `loose`: no two times, but nothing printed to tell, or two numbers read, they may be one (for offering, not
+ * deciding), unless they're paid with two cards and no time says otherwise.
  */
 export function sameReceipt(a: ReceiptScan, b: ReceiptScan, loose = false): boolean {
   const x = a.extracted;
@@ -144,16 +145,18 @@ export function sameReceipt(a: ReceiptScan, b: ReceiptScan, loose = false): bool
   // A name misread on one ("Sittone Landscape Supply") still shares a word that isn't a common one with the other.
   if (!x || !y || isSlip(a) !== isSlip(b) || x.kind !== y.kind || currencyOf(x) !== currencyOf(y) || !hintsAgree(a, b) || !slipVendorAgrees(x.vendorName, y.vendorName)) return false;
   if (!x.date || x.date !== y.date || x.totalCents == null || x.totalCents !== y.totalCents || x.page !== y.page) return false;
-  if (x.cardLast4 && y.cardLast4 && x.cardLast4 !== y.cardLast4) return false;
   const [tx, ty] = [x.time, y.time];
   const [nx, ny] = [numberKey(x.documentNumber), numberKey(y.documentNumber)];
   const [ix, iy] = [transactionKey(x.transactionId), transactionKey(y.transactionId)];
   if (sameNumberRead(x, y)) return true;
   if (tx && ty && tx !== ty) return false;
+  const sameTime = !!tx && tx === ty;
+  // Two cards read: a digit of the mask misread (1233 for 1238) when the time says it's one paper, else two sales.
+  const twoCards = !!x.cardLast4 && !!y.cardLast4 && x.cardLast4 !== y.cardLast4;
   // A receipt prints several numbers (ticket, invoice, reference), and two readings may each take another.
-  if (loose) return true;
+  if (loose) return sameTime || !twoCards;
   if ((nx && ny && nx !== ny) || (ix && iy && ix !== iy)) return false;
-  return (!!tx && tx === ty) || (!!x.cardLast4 && x.cardLast4 === y.cardLast4 && Math.abs(x.totalCents) >= CARD_TELLS_CENTS);
+  return sameTime || (!!x.cardLast4 && x.cardLast4 === y.cardLast4 && Math.abs(x.totalCents) >= CARD_TELLS_CENTS);
 }
 
 const CONFIDENCE = ['low', 'medium', 'high'] as const;

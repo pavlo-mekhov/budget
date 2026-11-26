@@ -529,6 +529,8 @@ describe('what the receipt itself puts right', () => {
     const { extraction, flags } = checkReading(depot, at);
     expect(extraction.totalCents).toBe(56378);
     expect(codes(flags)).toEqual(['amount_misread']);
+    // What was read is kept, for the app to take it as read when that's what was logged (store money off after tax).
+    expect(flags[0]).toMatchObject({ field: 'totalCents', readCents: 56373 });
     expect(needsEscalation(flags)).toBe(false);
   });
 

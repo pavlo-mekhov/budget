@@ -259,8 +259,20 @@ describe('another photo of the same receipt', () => {
     // A name misread on one photo still shares a word that isn't a common one.
     expect(sameReceipt(coffee({ vendorName: 'Sittone Landscape Supply' }), coffee({ vendorName: 'SiteOne Landscape Supply' }))).toBe(true);
     expect(sameReceipt(coffee(), coffee({ documentType: 'payment_slip' }))).toBe(false);
-    // Paid with two cards: two sales, whatever else they share.
-    expect(sameReceipt(coffee({ documentNumber: '88', cardLast4: '1111' }), coffee({ documentNumber: '88', cardLast4: '2222' }))).toBe(false);
+    // Paid with two cards and nothing printed to say it's one paper: two sales, not even maybe.
+    expect(sameReceipt(coffee({ time: null, cardLast4: '1111' }), coffee({ time: null, cardLast4: '2222' }), true)).toBe(false);
+  });
+
+  it('takes the same number or time over a card digit misread', () => {
+    // One paper, its masked card read 1238 off one photo and 1233 off the other.
+    const a = coffee({ documentNumber: '31532', cardLast4: '1238' });
+    const b = coffee({ documentNumber: '31532', cardLast4: '1233' });
+    expect(sameReceipt(a, b)).toBe(true);
+    expect(sameReceipt(coffee({ cardLast4: '1238' }), coffee({ cardLast4: '1233' }))).toBe(true);
+    expect(bundleScans([a, b])).toHaveLength(1);
+    // A big total the card alone would tell: two cards, two sales.
+    const big = { time: null, documentNumber: null, totalCents: 442322 };
+    expect(sameReceipt(coffee({ ...big, cardLast4: '8711' }), coffee({ ...big, cardLast4: '8716' }))).toBe(false);
   });
 
   it('takes the same number or transaction ID for the same paper, whatever times its lines print', () => {

@@ -38,6 +38,7 @@ const money = (c: number) => `$${(Math.abs(c) / 100).toFixed(2)}`;
  * The reading with a misread amount put right, and a flag saying so, when its subtotal, GST/HST and total disagree and
  * exactly one of the three, one digit changed to a look-alike (misreadDigit), makes them agree with the GST/HST at 13%
  * or 5% of the subtotal to the cent, and a total isn't off by whole dollars. Otherwise the reading as it is, and no flag (checkMath flags what doesn't add up). A refund's are negative.
+ * The flag keeps what was read (`field`, `readCents`), for a receipt logged at the total as read (receipt-scan.ts asLogged).
  */
 export function settleAmounts<R extends Amounts>(r: R): { reading: R; flag: ScanFlag | null } {
   const none = { reading: r, flag: null };
@@ -62,9 +63,9 @@ export function settleAmounts<R extends Amounts>(r: R): { reading: R; flag: Scan
   const rate = RATE_NAMES.get(fix.rate);
   const message =
     fix.key === 'totalCents'
-      ? `The total was read as ${money(x)}, but the subtotal ${money(s)} and GST/HST ${money(t)} (${rate} of it, to the cent) add up to ${money(fix.to)}: one digit was misread. Taken as ${money(fix.to)}: check it on the receipt.`
+      ? `The total was read as ${money(x)}, but the subtotal ${money(s)} and GST/HST ${money(t)} (${rate} of it, to the cent) add up to ${money(fix.to)}: one digit was misread. Taken as ${money(fix.to)}: check it on the receipt. If ${money(x)} is what was paid (store money taken off after the tax), log that and it's taken as read.`
       : fix.key === 'subtotalCents'
         ? `The subtotal was read as ${money(s)}, but the total less the GST/HST is ${money(fix.to)}, and the GST/HST is ${rate} of that to the cent: one digit was misread. Taken as ${money(fix.to)}: check it on the receipt.`
         : `The GST/HST was read as ${money(t)}, but ${rate} of the subtotal is ${money(fix.to)}, and so is the total less the subtotal: one digit was misread. Taken as ${money(fix.to)}: check it on the receipt.`;
-  return { reading: { ...r, [fix.key]: sign * fix.to }, flag: { code: 'amount_misread', message } };
+  return { reading: { ...r, [fix.key]: sign * fix.to }, flag: { code: 'amount_misread', message, field: fix.key, readCents: r[fix.key]! } };
 }

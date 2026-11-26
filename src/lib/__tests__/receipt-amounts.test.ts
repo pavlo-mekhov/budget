@@ -1,5 +1,6 @@
 import { misreadDigit, settleAmounts } from '../receipt-amounts';
-import { parseScan } from '../receipt-scan';
+import type { ReceiptLogEntry } from '../receipt-log';
+import { asLogged, confirmation, fieldsOf, pairScans, parseScan } from '../receipt-scan';
 
 // The Home Depot's, 17 Aug 2026: subtotal $498.92, HST $64.86 (13% to the cent), total printed $563.78 with its 8s
 // faded into 3s.
@@ -11,6 +12,7 @@ describe('a digit misread off the amounts', () => {
     expect(reading.totalCents).toBe(56378);
     expect(flag?.code).toBe('amount_misread');
     expect(flag?.message).toContain('The total was read as $563.73, but the subtotal $498.92 and GST/HST $64.86 (13% of it, to the cent) add up to $563.78');
+    expect(flag).toMatchObject({ field: 'totalCents', readCents: 56373 });
   });
 
   it('puts the subtotal or the tax right when it’s the one the others disagree with', () => {
@@ -58,5 +60,55 @@ describe('a digit misread off the amounts', () => {
     expect(scan.flags.map((f) => f.code)).toEqual(['math', 'amount_misread']);
     const settled = parseScan(id, { ...stored, extracted: { ...stored.extracted, totalCents: 56378 }, flags: [{ code: 'amount_misread', message: 'Taken as $563.78' }] })!;
     expect(settled.flags.map((f) => f.code)).toEqual(['amount_misread']);
+  });
+
+  it('keeps what was read on a flag stored by the server', () => {
+    const stored = { status: 'read', extracted: { ...homeDepot, totalCents: 56378, confidence: 'high' }, flags: [{ code: 'amount_misread', message: 'Taken as $563.78', field: 'totalCents', readCents: 56373 }] };
+    expect(parseScan('c'.repeat(64), stored)!.flags).toEqual([{ code: 'amount_misread', message: 'Taken as $563.78', field: 'totalCents', readCents: 56373 }]);
+  });
+});
+
+describe('a total put right, as the log says it was paid', () => {
+  const entry = (id: string, cents: number, over: Partial<ReceiptLogEntry> = {}): ReceiptLogEntry => ({ id, year: 2026, month: 8, categoryId: 'materials', cents, createdAt: 0, ...over });
+  // Subtotal $42.36, HST $5.51 (13% to the cent): $47.87, less $0.50 Canadian Tire Money after the tax, $47.37 paid.
+  const ct = { subtotalCents: 4236, taxCents: 551, otherTaxCents: null, tipCents: null, totalCents: 4737 };
+  const stored = (amounts: typeof ct, n: string) => parseScan(n.repeat(64), { status: 'read', extracted: { ...amounts, vendorName: 'Canadian Tire', date: '2026-08-17', confidence: 'high' }, flags: [] })!;
+
+  it('takes it as read when that is what was logged: paired, flagged as not adding up, confirmed as read', () => {
+    const scan = stored(ct, 'a');
+    expect(scan.extracted?.totalCents).toBe(4787);
+    const [taken] = asLogged([scan], [entry('ct', 4737)]);
+    expect(taken.extracted?.totalCents).toBe(4737);
+    expect(taken.flags.map((f) => f.code)).toEqual(['math']);
+    const pairing = pairScans([entry('ct', 4737)], [taken]);
+    expect(pairing.pairs.get(taken.id)?.entryId).toBe('ct');
+    const result = confirmation(taken, fieldsOf(taken.extracted), entry('ct', 4737), { categoryId: 'materials' });
+    expect(typeof result !== 'string' && result.entry).toMatchObject({ cents: 4737, receipt: { totalCents: 4737 } });
+  });
+
+  it('keeps it put right when that is what was logged, or nothing is: the Home Depot’s', () => {
+    const scan = stored(ct, 'b');
+    expect(asLogged([scan], [entry('ct', 4787)])[0]).toBe(scan);
+    expect(asLogged([scan], [])[0]).toBe(scan);
+    // Both logged: the one put right stands.
+    expect(asLogged([scan], [entry('ct', 4787), entry('other', 4737)])[0]).toBe(scan);
+    const hd = stored(homeDepot, 'd');
+    const scans = asLogged([hd], [entry('hd', 56378)]);
+    expect(scans[0].extracted?.totalCents).toBe(56378);
+    expect(pairScans([entry('hd', 56378)], scans).pairs.get(hd.id)?.entryId).toBe('hd');
+  });
+
+  it('takes one read before totals were put right as read, its old math flag kept once', () => {
+    const id = 'e'.repeat(64);
+    const scan = parseScan(id, { status: 'read', extracted: { ...ct, vendorName: 'Canadian Tire', date: '2026-08-17', confidence: 'high' }, flags: [{ code: 'math', message: 'The parts add up to $47.87' }] })!;
+    const [taken] = asLogged([scan], [entry('ct', 4737)]);
+    expect(taken.extracted?.totalCents).toBe(4737);
+    expect(taken.flags).toEqual([{ code: 'math', message: 'The parts add up to $47.87' }]);
+  });
+
+  it('goes by a receipt logged near its date and not confirmed with other files', () => {
+    const scan = stored(ct, 'f');
+    expect(asLogged([scan], [entry('ct', 4737, { year: 2024 })])[0]).toBe(scan);
+    expect(asLogged([scan], [entry('ct', 4737, { scanId: '9'.repeat(64), receipt: fieldsOf(scan.extracted) })])[0]).toBe(scan);
   });
 });
