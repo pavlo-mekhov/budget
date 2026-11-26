@@ -34,6 +34,7 @@ const hardware: Extraction = {
   gstNumber: '123456782 RT0001',
   recipientName: null,
   documentNumber: null,
+  transactionId: null,
   originalReference: null,
   originalDate: null,
   paymentMethod: 'card',
@@ -514,5 +515,43 @@ describe('the test receipts', () => {
     expect(read(invoice, { year: 2026, month: 11 }).flags).toEqual([]);
     // Without the buyer's name CRA wants it on a purchase this size.
     expect(codes(read({ ...invoice, recipientName: null }, { year: 2026, month: 11 }).flags)).toEqual(['large_purchase_details']);
+  });
+});
+
+/** The second batch of real receipts (2026-11-23), where a reading went wrong in a way the receipt itself settles. */
+describe('what the receipt itself puts right', () => {
+  const nov23 = Date.UTC(2026, 10, 23, 16, 0);
+  const at = { month: { year: 2026, month: 8 }, others: [], selfId: 'a'.repeat(64), scannedAt: nov23 };
+  // The Home Depot's: subtotal $498.92, HST $64.86 (13% to the cent), the total's faded 8 read as a 3.
+  const depot: Extraction = { ...hardware, vendorName: 'The Home Depot', date: '2026-08-17', dateText: '17/08/26', dateOrder: 'dmy', subtotalCents: 49892, taxCents: 6486, totalCents: 56373, recipientName: 'Benjamin Civil' };
+
+  it('a total misread by a digit, by its subtotal and tax: put right, flagged, not read again', () => {
+    const { extraction, flags } = checkReading(depot, at);
+    expect(extraction.totalCents).toBe(56378);
+    expect(codes(flags)).toEqual(['amount_misread']);
+    expect(needsEscalation(flags)).toBe(false);
+  });
+
+  it('a subtotal or tax that’s more than a digit off is left as read, for the person', () => {
+    const { extraction, flags } = checkReading({ ...depot, totalCents: 57478 }, at);
+    expect(extraction.totalCents).toBe(57478);
+    expect(codes(flags)).toContain('math');
+    expect(codes(flags)).not.toContain('amount_misread');
+  });
+
+  it('a year misread on a folded slip, by the month it was filed under', () => {
+    const slip: Extraction = { ...hardware, documentType: 'payment_slip', date: '2008-08-31', dateText: '08/31/2X', dateOrder: 'mdy', subtotalCents: null, taxCents: null, totalCents: 1000 };
+    const { extraction, flags } = checkReading(slip, at);
+    expect(extraction.date).toBe('2026-08-31');
+    expect(flags).toContainEqual(expect.objectContaining({ code: 'date_ambiguous', date: '2008-08-31', message: expect.stringContaining('the year misread') }));
+    // Not when nothing was filed, nor when the day it'd be is after it was scanned.
+    expect(checkReading(slip, { ...at, month: null }).extraction.date).toBe('2008-08-31');
+    expect(checkReading({ ...slip, date: '2008-11-30' }, { ...at, month: { year: 2026, month: 11 } }).extraction.date).toBe('2008-11-30');
+  });
+
+  it('reads the transaction ID under the barcode, digits only, and none too short to tell a sale', () => {
+    expect(parseExtraction({ ...hardware, transactionId: '0042 5260 8314 2337 0000 0001 0053' })?.transactionId).toBe('0042526083142337000000010053');
+    expect(parseExtraction({ ...hardware, transactionId: '118' })?.transactionId).toBeNull();
+    expect(parseExtraction({ ...hardware, transactionId: '' })?.transactionId).toBeNull();
   });
 });

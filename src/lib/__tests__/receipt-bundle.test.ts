@@ -259,6 +259,25 @@ describe('another photo of the same receipt', () => {
     // A name misread on one photo still shares a word that isn't a common one.
     expect(sameReceipt(coffee({ vendorName: 'Sittone Landscape Supply' }), coffee({ vendorName: 'SiteOne Landscape Supply' }))).toBe(true);
     expect(sameReceipt(coffee(), coffee({ documentType: 'payment_slip' }))).toBe(false);
+    // Paid with two cards: two sales, whatever else they share.
+    expect(sameReceipt(coffee({ documentNumber: '88', cardLast4: '1111' }), coffee({ documentNumber: '88', cardLast4: '2222' }))).toBe(false);
+  });
+
+  it('takes the same number or transaction ID for the same paper, whatever times its lines print', () => {
+    // A weigh ticket prints its time in (12:46) and out, its card slip its own (12:59): two photos read different ones.
+    expect(sameReceipt(coffee({ documentNumber: '1280209', time: '12:46' }), coffee({ documentNumber: '1280209', time: '12:59' }))).toBe(true);
+    // Zeros miscounted in a long ID don't make it another.
+    expect(sameReceipt(coffee({ transactionId: '0042526083142337000000010053', time: '18:52' }), coffee({ transactionId: '00425260831423370000000010053', time: '18:58' }))).toBe(true);
+    expect(sameReceipt(coffee({ transactionId: '0042526083142337000000010053' }), coffee({ transactionId: '0042526083182800000000010040' }))).toBe(false);
+  });
+
+  it('takes the same card for the same paper when no time or number tells them apart', () => {
+    // SiteOne's invoice, one photo with its card slip over it (the time read off the slip), the other without.
+    const a = coffee({ documentType: 'invoice', time: '15:30', documentNumber: null, cardLast4: '8711', totalCents: 442322 });
+    const b = coffee({ documentType: 'invoice', time: null, documentNumber: '169072924-001', cardLast4: '8711', totalCents: 442322 });
+    expect(sameReceipt(a, b)).toBe(true);
+    expect(bundleScans([a, b])).toHaveLength(1);
+    expect(sameReceipt({ ...a, extracted: { ...a.extracted!, cardLast4: null } }, b)).toBe(false);
   });
 
   it('pairs both photos with the one logged receipt, the second linked on confirming', () => {
@@ -328,6 +347,22 @@ describe('another photo of the same receipt', () => {
       const other = pairScans([logged(a), entry('other', 1450)], [a, b]);
       expect(other.photos.size).toBe(0);
       expect(other.pairs.get(b.id)?.entryId).toBe('other');
+    });
+
+    it('by its number, though the times read differ, and by what was confirmed, not what was misread', () => {
+      // The Home Depot's: read $563.73 at 03:29, confirmed at $563.78; the second photo reads $563.78 at 08:29.
+      const a = coffee({ totalCents: 56373, documentNumber: '7033 00002 61289', time: '03:29' });
+      const b = coffee({ totalCents: 56378, documentNumber: '7033 00002 61289', time: '08:29' });
+      const pairing = pairScans([logged(a, { cents: 56378, receipt: { ...fieldsOf(a.extracted), totalCents: 56378 } })], [a, b]);
+      expect(pairing.photos.get(b.id)).toEqual({ entryId: 'bistro', scanId: a.id, by: 'number' });
+    });
+
+    it('maybe, when the two photos were read with different numbers and nothing else tells them apart', () => {
+      // Green Valley's weigh ticket: one reading took the ticket number, the other another one printed.
+      const a = coffee({ time: null, documentNumber: '844506', cardLast4: null });
+      const b = coffee({ time: '09:47', documentNumber: '010588', cardLast4: '5548' });
+      expect(sameReceipt(a, b)).toBe(false);
+      expect(pairScans([logged(a)], [a, b]).photos.get(b.id)).toMatchObject({ entryId: 'bistro', by: 'alike' });
     });
 
     it('never for one at another time, or of a receipt with all the files it can have', () => {

@@ -134,6 +134,7 @@ describe('checked', () => {
     gstNumber: '123456782 RT0001',
     recipientName: null,
     documentNumber: null,
+    transactionId: null,
     originalReference: null,
     originalDate: null,
     paymentMethod: 'card',

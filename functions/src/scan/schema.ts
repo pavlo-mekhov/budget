@@ -25,10 +25,12 @@ Amounts are integer cents: $12.34 is 1234. Use null for anything not printed (an
 - otherTaxCents: any other sales tax (PST, QST), if printed.
 - tipCents: a tip or gratuity, if printed.
 - totalCents: the amount actually paid (or refunded) in the end, after tax and tip.
+- Read every amount digit by digit as printed, even where the subtotal, tax and total don't add up: never change one to make them agree, and never leave a printed subtotal or tax out. Faded print can make an 8 look like a 3 or a 6 like a 5; the app checks the arithmetic and puts a misread digit right itself.
 - gstNumber: the vendor's GST/HST registration number as printed (e.g. "123456789 RT0001", "R123456789", "123456789"), if printed.
 - recipientName: the buyer's name or business name, if the receipt or invoice names the customer (Sold to, Customer, Bill to).
 - documentNumber: this receipt's own number: invoice, transaction, refund or receipt number, as printed (with the store and register numbers if they're printed with it).
-- originalReference: for a refund, what it says about the original sale: its receipt, transaction or invoice number, store and register, as printed (e.g. "ORIG REC 7033 001 31532", "Orig Str 82641 Trx 28", "Invoice 2384208"). Null for a purchase.
+- transactionId: a long transaction ID printed on a line of its own, most often just under or over the barcode (e.g. "0042526083142337000000010053" under a Canadian Tire receipt's barcode), digits only, every digit. This receipt's own, never the original sale's a refund names. Empty if none.
+- originalReference: for a refund, what it says about the original sale: its receipt, transaction or invoice number, store and register, as printed (e.g. "ORIG REC 7033 001 31532", "Orig Str 82641 Trx 28", "Invoice 2384208", "ORIG TRN ID:0042526083142337000000010053"). Null for a purchase.
 - originalDate: for a refund, the original sale's date if printed (often on the same line as originalReference), YYYY-MM-DD.
 - paymentMethod: how it was paid (or refunded): card (credit card), debit, cash, e_transfer, cheque or other. Null if it doesn't say.
 - cardType: the card brand if printed (Visa, Mastercard, Amex, Interac).
@@ -72,6 +74,7 @@ export const SCAN_SCHEMA = {
     'gstNumber',
     'recipientName',
     'documentNumber',
+    'transactionId',
     'originalReference',
     'originalDate',
     'paymentMethod',
@@ -105,6 +108,7 @@ export const SCAN_SCHEMA = {
     gstNumber: nullable('string'),
     recipientName: nullable('string'),
     documentNumber: text_,
+    transactionId: text_,
     originalReference: text_,
     originalDate: text_,
     paymentMethod: { anyOf: [{ type: 'string', enum: ['card', 'debit', 'cash', 'e_transfer', 'cheque', 'other'] }, { type: 'null' }] },
@@ -156,6 +160,8 @@ export interface Extraction {
   gstNumber: string | null;
   recipientName: string | null;
   documentNumber: string | null;
+  /** A long transaction ID printed on its own (under the barcode), digits only: what a refund's "ORIG TRN ID" names. */
+  transactionId: string | null;
   originalReference: string | null;
   originalDate: string | null;
   paymentMethod: PaymentMethod | null;
@@ -228,6 +234,8 @@ export function parseExtraction(value: unknown): Extraction | null {
   const kind: ReceiptKind = r.kind === 'refund' || (amounts.totalCents ?? 0) < 0 ? 'refund' : 'purchase';
   if (kind === 'refund') for (const k of AMOUNTS) if (amounts[k] != null && amounts[k]! > 0) amounts[k] = -amounts[k]!;
   const rotation = [0, 90, 180, 270].includes(r.rotation as number) ? (r.rotation as Rotation) : 0;
+  // Too few digits to say which sale it is: a register or lane number, not a transaction ID.
+  const transactionDigits = typeof r.transactionId === 'string' ? r.transactionId.replace(/\D/g, '').slice(0, 40) : '';
   const dateOrder = ['ymd', 'dmy', 'mdy'].includes(r.dateOrder as string) ? (r.dateOrder as DateOrder) : 'unclear';
   return {
     kind,
@@ -243,6 +251,7 @@ export function parseExtraction(value: unknown): Extraction | null {
     gstNumber: normalizeGstNumber(text(r.gstNumber, 40)),
     recipientName: text(r.recipientName, 120),
     documentNumber: text(r.documentNumber, 80),
+    transactionId: transactionDigits.length >= 8 ? transactionDigits : null,
     originalReference: kind === 'refund' ? text(r.originalReference, 120) : null,
     originalDate: kind === 'refund' ? isoDate(r.originalDate) : null,
     paymentMethod: (PAYMENT_METHODS as readonly unknown[]).includes(r.paymentMethod) ? (r.paymentMethod as PaymentMethod) : null,

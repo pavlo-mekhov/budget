@@ -430,8 +430,8 @@ describe('refunds', () => {
 
   it('finds its sale by the date and the store and transaction numbers it prints', () => {
     const options = refundOptions(refund, [logged('sale', sale), logged('other', { ...sale, date: '2026-10-20', documentNumber: '0003 82641 11' })]);
-    expect(options[0]).toMatchObject({ entryId: 'sale', score: 10 + 50 + 80 + 10 });
-    expect(options[0].why.join(', ')).toBe('same vendor, the sale’s date, 2026-10-26, its numbers 28, 82641, the same card …1111');
+    expect(options[0]).toMatchObject({ entryId: 'sale', score: 10 + 50 + 80 + 10 + 10 });
+    expect(options[0].why.join(', ')).toBe('same vendor, the sale’s date, 2026-10-26, its numbers 28, 82641, the same card …1111, what it returns (concrete, mix)');
     expect(refundLink(options)?.entryId).toBe('sale');
   });
 
@@ -459,7 +459,36 @@ describe('refunds', () => {
     const s = scan({ extracted: { ...reading(), ...sale } });
     const e = entry('sale', { year: 2026, month: 10, cents: 7589 });
     const pairing = pairScans([e], [s]);
-    expect(salesOf([e], [s], pairing)).toEqual([{ entry: e, receipt: expect.objectContaining({ documentNumber: '0028 82641 25' }) }]);
+    expect(salesOf([e], [s], pairing)).toEqual([{ entry: e, receipt: expect.objectContaining({ documentNumber: '0028 82641 25' }), transactionIds: [] }]);
+  });
+
+  // Canadian Tire, 31 Aug: oil filters, oil and a drain pan at 18:52 and fuel at 18:28, then four filters returned at
+  // 19:14. The refund names its sale by the transaction ID printed under the sale's barcode, zeros miscounted.
+  describe('by the transaction ID under the sale’s barcode', () => {
+    const ct = (over: Partial<ScannedReceipt>): ScannedReceipt => ({ ...sale, vendorName: 'Canadian Tire', date: '2026-08-31', documentNumber: null, cardLast4: '8711', ...over });
+    const parts = ct({ description: 'oil filters, engine oil, drain container', totalCents: 29371 });
+    const fuel = ct({ description: 'Regular fuel 112.387 L at $1.779/L, pump 08', totalCents: 19994, documentNumber: '462624' });
+    const returned = ct({ kind: 'refund', description: 'return: 2 HP1017 oil filters, 2 CAS2 oil filters', totalCents: -9035, originalReference: 'ORIG TRN ID:00425260831423370000000010053', originalDate: '2026-08-31' });
+    const at = (id: string, receipt: ScannedReceipt, transactionIds?: string[]) => ({ ...logged(id, receipt), transactionIds });
+
+    it('links the sale whose transaction ID it names, however many zeros were read', () => {
+      const options = refundOptions(returned, [at('fuel', fuel, ['00425260831828000000010040']), at('parts', parts, ['0042526083142337000000010053'])]);
+      expect(options[0]).toMatchObject({ entryId: 'parts' });
+      expect(options[0].why).toContain('its transaction ID');
+      expect(refundLink(options)?.entryId).toBe('parts');
+    });
+
+    it('with no ID read, takes the sale with the items it returns over another of that day', () => {
+      const options = refundOptions(returned, [at('fuel', fuel), at('parts', parts)]);
+      expect(options.map((o) => o.entryId)).toEqual(['parts', 'fuel']);
+      expect(refundLink(options)?.entryId).toBe('parts');
+    });
+
+    it('reads the transaction IDs off a logged sale’s scans', () => {
+      const s = scan({ extracted: { ...reading(), ...parts, transactionId: '0042526083142337000000010053' } });
+      const e = entry('parts', { year: 2026, month: 8, cents: 29371, scanId: s.id, receipt: parts });
+      expect(salesOf([e], [s], pairScans([e], [s]))[0].transactionIds).toEqual(['0042526083142337000000010053']);
+    });
   });
 
   it('signs amounts by the kind, however they were typed', () => {

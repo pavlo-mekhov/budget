@@ -109,10 +109,21 @@ export function samePages(a: ReceiptScan, b: ReceiptScan): boolean {
 }
 
 /**
+ * A long transaction ID as compared: digits only, each run of zeros as one and none leading. A model miscounts the
+ * zeros of "0042526083142337000000010053" from one reading to the next, never the digits between them.
+ */
+export const transactionKey = (id: string | null | undefined) => (id ?? '').replace(/\D/g, '').replace(/0+/g, '0').replace(/^0/, '');
+/** The fewest digits (transactionKey) a transaction ID needs to say which sale it is. */
+export const TRANSACTION_KEY_DIGITS = 10;
+
+/**
  * Whether two scans are photos of the same paper: the same kind of paper (a card slip or not), kind, currency, vendor,
- * page, date and total, no two times or numbers printed, and either the same time printed on both (to the minute) or
- * the same number. Same-priced sales of one day at one place print different times; with no time or number to go by,
- * they're taken for two. `loose`: with nothing printed to tell them apart, they may be one (for offering, not deciding).
+ * page, date and total, paid with no two cards, and then:
+ * - the same number or transaction ID printed: that settles it, whatever times are read (a weigh ticket prints its
+ *   time in and out, and its card slip its own; a faded 3 reads as an 8);
+ * - else no two times or numbers, and the same time printed on both (to the minute), or the same card. Same-priced
+ *   sales of one day at one place print different times; with nothing printed to tell them apart, they're two.
+ * `loose`: no two times, but nothing printed to tell, or two numbers read, they may be one (for offering, not deciding).
  */
 export function sameReceipt(a: ReceiptScan, b: ReceiptScan, loose = false): boolean {
   const x = a.extracted;
@@ -120,10 +131,16 @@ export function sameReceipt(a: ReceiptScan, b: ReceiptScan, loose = false): bool
   // A name misread on one ("Sittone Landscape Supply") still shares a word that isn't a common one with the other.
   if (!x || !y || isSlip(a) !== isSlip(b) || x.kind !== y.kind || currencyOf(x) !== currencyOf(y) || !hintsAgree(a, b) || !slipVendorAgrees(x.vendorName, y.vendorName)) return false;
   if (!x.date || x.date !== y.date || x.totalCents == null || x.totalCents !== y.totalCents || x.page !== y.page) return false;
+  if (x.cardLast4 && y.cardLast4 && x.cardLast4 !== y.cardLast4) return false;
   const [tx, ty] = [x.time, y.time];
   const [nx, ny] = [numberKey(x.documentNumber), numberKey(y.documentNumber)];
-  if ((tx && ty && tx !== ty) || (nx && ny && nx !== ny)) return false;
-  return loose || (!!tx && tx === ty) || (!!nx && nx === ny);
+  const [ix, iy] = [transactionKey(x.transactionId), transactionKey(y.transactionId)];
+  if ((nx && nx === ny) || (ix.length >= TRANSACTION_KEY_DIGITS && ix === iy)) return true;
+  if (tx && ty && tx !== ty) return false;
+  // A receipt prints several numbers (ticket, invoice, reference), and two readings may each take another.
+  if (loose) return true;
+  if ((nx && ny && nx !== ny) || (ix && iy && ix !== iy)) return false;
+  return (!!tx && tx === ty) || (!!x.cardLast4 && x.cardLast4 === y.cardLast4);
 }
 
 const CONFIDENCE = ['low', 'medium', 'high'] as const;
