@@ -19,18 +19,25 @@ const RATE_NAMES = new Map([
 /** The rate the GST/HST is of the subtotal to the cent, or null: what a till prints when the tax is on the whole subtotal. */
 const exactRate = (tax: number, subtotal: number) => (subtotal > 0 && tax > 0 ? (RATES.find((r) => Math.abs(tax - Math.round(subtotal * r)) <= 1) ?? null) : null);
 
-/** Whether two amounts differ in one digit alone, the same length both: one misread, not a sum gone wrong. */
-export function oneDigitApart(a: number, b: number): boolean {
+/** Digits faded receipt print turns into one another (3 and 8, 5 and 6…): a misread, not any other digit. */
+const LOOK_ALIKE = new Set(['38', '56', '68', '08', '17', '89', '58', '06']);
+
+/**
+ * Whether two amounts differ in one digit alone, the same length both, and that digit one print misreads as the other:
+ * a misread, not a sum gone wrong (a $10 redemption off a $47.86 total is $37.86: a 4 isn't misread as a 3).
+ */
+export function misreadDigit(a: number, b: number): boolean {
   const [x, y] = [String(Math.abs(a)), String(Math.abs(b))];
-  return x.length === y.length && [...x].filter((d, i) => d !== y[i]).length === 1;
+  const at = [...x].flatMap((d, i) => (d !== y[i] ? [i] : []));
+  return x.length === y.length && at.length === 1 && LOOK_ALIKE.has([x[at[0]], y[at[0]]].sort().join(''));
 }
 
 const money = (c: number) => `$${(Math.abs(c) / 100).toFixed(2)}`;
 
 /**
  * The reading with a misread amount put right, and a flag saying so, when its subtotal, GST/HST and total disagree and
- * exactly one of the three, one digit changed, makes them agree with the GST/HST at 13% or 5% of the subtotal to the
- * cent. Otherwise the reading as it is, and no flag (checkMath flags what doesn't add up). A refund's are negative.
+ * exactly one of the three, one digit changed to a look-alike (misreadDigit), makes them agree with the GST/HST at 13%
+ * or 5% of the subtotal to the cent, and a total isn't off by whole dollars. Otherwise the reading as it is, and no flag (checkMath flags what doesn't add up). A refund's are negative.
  */
 export function settleAmounts<R extends Amounts>(r: R): { reading: R; flag: ScanFlag | null } {
   const none = { reading: r, flag: null };
@@ -42,13 +49,14 @@ export function settleAmounts<R extends Amounts>(r: R): { reading: R; flag: Scan
   const fixes: { key: 'totalCents' | 'subtotalCents' | 'taxCents'; to: number; rate: number }[] = [];
   const total = s + t + rest;
   const totalRate = exactRate(t, s);
-  if (totalRate && oneDigitApart(x, total)) fixes.push({ key: 'totalCents', to: total, rate: totalRate });
+  // A total off by whole dollars is likelier paid in part another way (store money, a gift card) than misread.
+  if (totalRate && misreadDigit(x, total) && (total - x) % 100 !== 0) fixes.push({ key: 'totalCents', to: total, rate: totalRate });
   const subtotal = x - t - rest;
   const subtotalRate = exactRate(t, subtotal);
-  if (subtotalRate && oneDigitApart(s, subtotal)) fixes.push({ key: 'subtotalCents', to: subtotal, rate: subtotalRate });
+  if (subtotalRate && misreadDigit(s, subtotal)) fixes.push({ key: 'subtotalCents', to: subtotal, rate: subtotalRate });
   const tax = x - s - rest;
   const taxRate = exactRate(tax, s);
-  if (taxRate && oneDigitApart(t, tax)) fixes.push({ key: 'taxCents', to: tax, rate: taxRate });
+  if (taxRate && misreadDigit(t, tax)) fixes.push({ key: 'taxCents', to: tax, rate: taxRate });
   if (fixes.length !== 1) return none;
   const [fix] = fixes;
   const rate = RATE_NAMES.get(fix.rate);

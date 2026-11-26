@@ -539,6 +539,15 @@ describe('what the receipt itself puts right', () => {
     expect(codes(flags)).not.toContain('amount_misread');
   });
 
+  it('a total paid in part another way is left as read: store money is no misread digit', () => {
+    // $42.35 + $5.51 HST (13% to the cent) is $47.86; $10 Canadian Tire Money off, $37.86 charged.
+    const { extraction, flags } = checkReading({ ...depot, subtotalCents: 4235, taxCents: 551, totalCents: 3786 }, at);
+    expect(extraction.totalCents).toBe(3786);
+    expect(codes(flags)).not.toContain('amount_misread');
+    // $5 off $48.86: a 3 for an 8, but whole dollars off the total.
+    expect(checkReading({ ...depot, subtotalCents: 4324, taxCents: 562, totalCents: 4386 }, at).extraction.totalCents).toBe(4386);
+  });
+
   it('a year misread on a folded slip, by the month it was filed under', () => {
     const slip: Extraction = { ...hardware, documentType: 'payment_slip', date: '2008-08-31', dateText: '08/31/2X', dateOrder: 'mdy', subtotalCents: null, taxCents: null, totalCents: 1000 };
     const { extraction, flags } = checkReading(slip, at);

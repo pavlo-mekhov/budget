@@ -280,6 +280,14 @@ describe('another photo of the same receipt', () => {
     expect(sameReceipt({ ...a, extracted: { ...a.extracted!, cardLast4: null } }, b)).toBe(false);
   });
 
+  it('takes the same card for no more than maybe on a small total: the owner’s card buys the same coffee twice', () => {
+    const a = coffee({ time: '08:14', documentNumber: null, cardLast4: '1234' });
+    const b = coffee({ time: null, documentNumber: null, cardLast4: '1234' });
+    expect(sameReceipt(a, b)).toBe(false);
+    expect(sameReceipt(a, b, true)).toBe(true);
+    expect(bundleScans([a, b])).toHaveLength(2);
+  });
+
   it('pairs both photos with the one logged receipt, the second linked on confirming', () => {
     const a = coffee();
     const b = coffee();
@@ -355,6 +363,19 @@ describe('another photo of the same receipt', () => {
       const b = coffee({ totalCents: 56378, documentNumber: '7033 00002 61289', time: '08:29' });
       const pairing = pairScans([logged(a, { cents: 56378, receipt: { ...fieldsOf(a.extracted), totalCents: 56378 } })], [a, b]);
       expect(pairing.photos.get(b.id)).toEqual({ entryId: 'bistro', scanId: a.id, by: 'number' });
+    });
+
+    it('maybe, not in bulk, when only the same card says so', () => {
+      // Two coffees at $14.50 on the owner's card: the second's time faded and no number read.
+      const a = coffee({ documentNumber: null, cardLast4: '1234' });
+      const b = coffee({ time: null, documentNumber: null, cardLast4: '1234' });
+      expect(pairScans([logged(a), entry('second', 1450)], [a, b]).pairs.get(b.id)?.entryId).toBe('second');
+      expect(pairScans([logged(a)], [a, b]).photos.get(b.id)).toMatchObject({ entryId: 'bistro', by: 'alike' });
+      // SiteOne's $4,423.22 invoice: one paper by the card, still for the person to look at.
+      const big = { totalCents: 442322, subtotalCents: 391435, taxCents: 50887, documentType: 'invoice' as const };
+      const c = coffee({ ...big, time: '15:30', documentNumber: null, cardLast4: '8711' });
+      const d = coffee({ ...big, time: null, documentNumber: '169072924-001', cardLast4: '8711' });
+      expect(pairScans([logged(c, { cents: 442322 })], [c, d]).photos.get(d.id)).toMatchObject({ entryId: 'bistro', by: 'alike' });
     });
 
     it('maybe, when the two photos were read with different numbers and nothing else tells them apart', () => {

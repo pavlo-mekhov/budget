@@ -163,6 +163,22 @@ describe('checked', () => {
     expect(flags).toEqual([expect.objectContaining({ code: 'possible_duplicate', scanId: first })]);
   });
 
+  test('finds a second photo of a receipt by the total as settled, and one stored before totals were', async () => {
+    const [first, old] = ['a'.repeat(64), 'c'.repeat(64)];
+    // The Home Depot's: $498.92 + $64.86 HST is $563.78, the total's 8 read as a 3 on the second photo.
+    const depot = { ...receipt, vendorName: 'The Home Depot', subtotalCents: 49892, taxCents: 6486, totalCents: 56378 };
+    const scan = { hint: { year: 2026, month: 11, categoryId: null }, createdAt: Date.UTC(2026, 10, 21) };
+    const call = { model: 'claude-haiku-5-5', batch: false, inputTokens: 1, outputTokens: 1, costMicros: 1, at: 0 };
+    const misread = { ok: true as const, extraction: { ...depot, totalCents: 56373 }, call };
+    const stored = new Map([[`users/u1/receiptScans/${first}`, { status: 'read', extracted: depot }]]);
+    const { reading, flags } = await checked(scansDb(stored) as never, 'u1', 'b'.repeat(64), scan, misread, 1);
+    expect(reading.ok && reading.extraction.totalCents).toBe(56378);
+    expect(flags).toContainEqual(expect.objectContaining({ code: 'possible_duplicate', scanId: first }));
+    // Stored as read before the server put totals right: $563.73.
+    const before = new Map([[`users/u1/receiptScans/${old}`, { status: 'read', extracted: { ...depot, totalCents: 56373 } }]]);
+    expect((await checked(scansDb(before) as never, 'u1', 'b'.repeat(64), scan, misread, 1)).flags).toContainEqual(expect.objectContaining({ code: 'possible_duplicate', scanId: old }));
+  });
+
   test('checks a PDF of several pages as a whole document: a missing total is flagged, and Auto reads it again', async () => {
     const scan = { hint: null, createdAt: Date.UTC(2026, 10, 21) };
     const call = { model: 'claude-haiku-5-5', batch: false, inputTokens: 1, outputTokens: 1, costMicros: 1, at: 0 };

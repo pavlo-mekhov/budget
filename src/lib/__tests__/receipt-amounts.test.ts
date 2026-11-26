@@ -1,4 +1,4 @@
-import { oneDigitApart, settleAmounts } from '../receipt-amounts';
+import { misreadDigit, settleAmounts } from '../receipt-amounts';
 import { parseScan } from '../receipt-scan';
 
 // The Home Depot's, 17 Aug 2026: subtotal $498.92, HST $64.86 (13% to the cent), total printed $563.78 with its 8s
@@ -32,11 +32,22 @@ describe('a digit misread off the amounts', () => {
     expect(settleAmounts({ ...homeDepot, subtotalCents: null }).flag).toBeNull();
   });
 
-  it('tells one digit from two', () => {
-    expect(oneDigitApart(56373, 56378)).toBe(true);
-    expect(oneDigitApart(56373, 56373)).toBe(false);
-    expect(oneDigitApart(56373, 56388)).toBe(false);
-    expect(oneDigitApart(9999, 10000)).toBe(false);
+  it('leaves a total paid in part another way: store money, a gift card', () => {
+    // Subtotal $42.35, HST $5.51 (13% to the cent), $47.86, less $10 Canadian Tire Money: $37.86 charged and read.
+    const ctMoney = { subtotalCents: 4235, taxCents: 551, otherTaxCents: null, tipCents: null, totalCents: 3786 };
+    expect(settleAmounts(ctMoney).flag).toBeNull();
+    expect(settleAmounts(ctMoney).reading.totalCents).toBe(3786);
+    // $5 off $48.86 is $43.86: a 3 for an 8, but whole dollars off the total.
+    expect(settleAmounts({ ...ctMoney, subtotalCents: 4324, taxCents: 562, totalCents: 4386 }).flag).toBeNull();
+  });
+
+  it('tells a digit misread from any other', () => {
+    expect(misreadDigit(56373, 56378)).toBe(true);
+    expect(misreadDigit(56373, 56373)).toBe(false);
+    expect(misreadDigit(56373, 56388)).toBe(false);
+    expect(misreadDigit(9999, 10000)).toBe(false);
+    // A 4 isn't misread as a 3.
+    expect(misreadDigit(3786, 4786)).toBe(false);
   });
 
   it('is put right on a scan read before the server did it, flagged once', () => {

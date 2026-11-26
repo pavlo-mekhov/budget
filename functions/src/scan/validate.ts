@@ -74,20 +74,27 @@ export function checkMath(e: Pick<Extraction, 'subtotalCents' | 'taxCents' | 'ot
 /** The rate the GST/HST is of the subtotal to the cent, or null: what a till prints when the tax is on the whole subtotal. */
 const exactRate = (tax: number, subtotal: number) => (subtotal > 0 && tax > 0 ? ([HST_RATE, GST_RATE].find((r) => Math.abs(tax - Math.round(subtotal * r)) <= 1) ?? null) : null);
 
-/** Whether two amounts differ in one digit alone, the same length both: one misread, not a sum gone wrong. */
-export function oneDigitApart(a: number, b: number): boolean {
+/** Digits faded receipt print turns into one another (3 and 8, 5 and 6…): a misread, not any other digit. */
+const LOOK_ALIKE = new Set(['38', '56', '68', '08', '17', '89', '58', '06']);
+
+/**
+ * Whether two amounts differ in one digit alone, the same length both, and that digit one print misreads as the other:
+ * a misread, not a sum gone wrong (a $10 redemption off a $47.86 total is $37.86: a 4 isn't misread as a 3).
+ */
+export function misreadDigit(a: number, b: number): boolean {
   const [x, y] = [String(Math.abs(a)), String(Math.abs(b))];
-  return x.length === y.length && [...x].filter((d, i) => d !== y[i]).length === 1;
+  const at = [...x].flatMap((d, i) => (d !== y[i] ? [i] : []));
+  return x.length === y.length && at.length === 1 && LOOK_ALIKE.has([x[at[0]], y[at[0]]].sort().join(''));
 }
 
 /**
  * A digit misread off the amounts, put right by the receipt's own arithmetic: a till never adds wrong, so when the
  * subtotal, GST/HST and total read disagree, one was misread (faded print turns an 8 into a 3, a 6 into a 5). Put right
- * when exactly one of the three, one digit changed, makes them agree with the GST/HST at 13% or 5% of the subtotal to
- * the cent; flagged, for the person to check. Otherwise left as read, and checkMath flags it. A refund's are negative.
+ * when exactly one of the three, one digit changed to a look-alike (misreadDigit), makes them agree with the GST/HST at
+ * 13% or 5% of the subtotal to the cent, and a total isn't off by whole dollars; flagged, for the person to check. Otherwise left as read, and checkMath flags it. A refund's are negative.
  * Copied in src/lib/receipt-amounts.ts for scans read before this: change both together.
  */
-export function settleAmounts(e: Extraction): { extraction: Extraction; flag: Flag | null } {
+export function settleAmounts<E extends Pick<Extraction, 'subtotalCents' | 'taxCents' | 'otherTaxCents' | 'tipCents' | 'totalCents'>>(e: E): { extraction: E; flag: Flag | null } {
   const none = { extraction: e, flag: null };
   if (e.subtotalCents == null || e.taxCents == null || e.totalCents == null || e.taxCents === 0) return none;
   const sign = e.totalCents < 0 ? -1 : 1;
@@ -97,13 +104,14 @@ export function settleAmounts(e: Extraction): { extraction: Extraction; flag: Fl
   const fixes: { key: 'totalCents' | 'subtotalCents' | 'taxCents'; to: number; rate: number }[] = [];
   const total = s + t + rest;
   const totalRate = exactRate(t, s);
-  if (totalRate && oneDigitApart(x, total)) fixes.push({ key: 'totalCents', to: total, rate: totalRate });
+  // A total off by whole dollars is likelier paid in part another way (store money, a gift card) than misread.
+  if (totalRate && misreadDigit(x, total) && (total - x) % 100 !== 0) fixes.push({ key: 'totalCents', to: total, rate: totalRate });
   const subtotal = x - t - rest;
   const subtotalRate = exactRate(t, subtotal);
-  if (subtotalRate && oneDigitApart(s, subtotal)) fixes.push({ key: 'subtotalCents', to: subtotal, rate: subtotalRate });
+  if (subtotalRate && misreadDigit(s, subtotal)) fixes.push({ key: 'subtotalCents', to: subtotal, rate: subtotalRate });
   const tax = x - s - rest;
   const taxRate = exactRate(tax, s);
-  if (taxRate && oneDigitApart(t, tax)) fixes.push({ key: 'taxCents', to: tax, rate: taxRate });
+  if (taxRate && misreadDigit(t, tax)) fixes.push({ key: 'taxCents', to: tax, rate: taxRate });
   if (fixes.length !== 1) return none;
   const [fix] = fixes;
   const rate = fix.rate === HST_RATE ? '13%' : '5%';
@@ -471,8 +479,18 @@ export function settleDates(e: Extraction, context: { month: YearMonth | null; s
 }
 
 /**
- * The reading with its date settled (settleDates), and every flag on it: what's stored on the scan. `scannedAt`: when
- * the file was uploaded, which a receipt can't postdate. `others`: the user's other scans like it, by the settled date.
+ * The reading as it's stored on the scan: its dates and amounts settled (settleDates, settleAmounts), and what was
+ * flagged doing it; so the one to look its other scans up by (checkDuplicates). `pages`: as checkReading's.
+ */
+export function settleReading(e: Extraction, context: { month: YearMonth | null; scannedAt: number; pages?: number }): { extraction: Extraction; flags: Flag[] } {
+  const settled = settleDates((context.pages ?? 1) > 1 ? { ...e, page: 0, pageCount: 0 } : e, context);
+  const amounts = settleAmounts(settled.extraction);
+  return { extraction: amounts.extraction, flags: [...settled.flags, ...(amounts.flag ? [amounts.flag] : [])] };
+}
+
+/**
+ * The reading settled (settleReading), and every flag on it: what's stored on the scan. `scannedAt`: when the file was
+ * uploaded, which a receipt can't postdate. `others`: the user's other scans like it, by the settled date and total.
  * `pages`: how many the file has (filePages). A PDF of several is a whole document, read whole or cut to its first
  * page, not one page of an invoice whose others come as files of their own: its printed page goes, so it's checked
  * (a missing total flagged) and put together in the app as a document of its own.
@@ -481,9 +499,8 @@ export function checkReading(
   e: Extraction,
   context: { month: YearMonth | null; others: OtherScan[]; selfId: string; scannedAt: number; pages?: number }
 ): { extraction: Extraction; flags: Flag[] } {
-  const settled = settleDates((context.pages ?? 1) > 1 ? { ...e, page: 0, pageCount: 0 } : e, context);
-  const amounts = settleAmounts(settled.extraction);
-  return { extraction: amounts.extraction, flags: [...settled.flags, ...(amounts.flag ? [amounts.flag] : []), ...validateExtraction(amounts.extraction, context)] };
+  const settled = settleReading(e, context);
+  return { extraction: settled.extraction, flags: [...settled.flags, ...validateExtraction(settled.extraction, context)] };
 }
 
 /**

@@ -1,6 +1,6 @@
 import { formatMoney } from './money';
 import { settleAmounts } from './receipt-amounts';
-import { amountRelation, bundleScans, CLOSE_SCORE, SAME_TOTAL_SCORE, sameReceipt, slipVendorAgrees, splitUnit, subsetsSumming, TRANSACTION_KEY_DIGITS, transactionKey, type Unit } from './receipt-bundle';
+import { amountRelation, bundleScans, CLOSE_SCORE, SAME_TOTAL_SCORE, sameNumberRead, sameReceipt, slipVendorAgrees, splitUnit, subsetsSumming, TRANSACTION_KEY_DIGITS, transactionKey, type Unit } from './receipt-bundle';
 import { hasConfirmedReceipt, MAX_LINKED_SCANS, type ReceiptLogEntry } from './receipt-log';
 
 /**
@@ -426,8 +426,9 @@ export interface PhotoOf {
   scanId: string;
   /**
    * What says it's the same paper: the same time printed on both, to the minute ('time'), else the same receipt or
-   * invoice number ('number'), or nothing ('alike': the same vendor, date and total, with no time or number on both to
-   * tell them apart). An 'alike' one is for the person to look at, never added in bulk.
+   * invoice number or transaction ID ('number'), or nothing ('alike': the same vendor, date and total, with no time or
+   * number on both to tell them apart, or the same card alone). An 'alike' one is for the person to look at, never
+   * added in bulk.
    */
   by: 'time' | 'number' | 'alike';
 }
@@ -674,7 +675,8 @@ export function pairScans(entries: ReceiptLogEntry[], scans: ReceiptScan[]): Pai
       const match = [c, confirmed].find((k): k is ReceiptScan => !!k && sameReceipt(k, lead, loose));
       if (!match) continue;
       const [x, y] = [match.extracted!, lead.extracted!];
-      const by = x.time && x.time === y.time ? 'time' : sameReceipt(match, lead) ? 'number' : 'alike';
+      // The same card alone (a big total) isn't added in bulk: the person looks first.
+      const by = x.time && x.time === y.time ? 'time' : sameNumberRead(x, y) ? 'number' : 'alike';
       return { entryId: e.id, scanId: c.id, by };
     }
     return null;
