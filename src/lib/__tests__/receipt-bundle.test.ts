@@ -280,7 +280,18 @@ describe('another photo of the same receipt', () => {
     expect(sameReceipt(coffee({ documentNumber: '1280209', time: '12:46' }), coffee({ documentNumber: '1280209', time: '12:59' }))).toBe(true);
     // Zeros miscounted in a long ID don't make it another.
     expect(sameReceipt(coffee({ transactionId: '0042526083142337000000010053', time: '18:52' }), coffee({ transactionId: '00425260831423370000000010053', time: '18:58' }))).toBe(true);
-    expect(sameReceipt(coffee({ transactionId: '0042526083142337000000010053' }), coffee({ transactionId: '0042526083182800000000010040' }))).toBe(false);
+  });
+
+  it('takes the same time over a transaction ID misread, and two IDs over the same card alone', () => {
+    // One Canadian Tire receipt: a faded 3 read as an 8 on one photo, the ID cut short at the other's edge.
+    const a = coffee({ time: '18:52', transactionId: '0042526083142337000000010053' });
+    expect(sameReceipt(a, coffee({ time: '18:52', transactionId: '0042526083142337000000010058' }))).toBe(true);
+    expect(sameReceipt(a, coffee({ time: '18:52', transactionId: '004252608314233700000001' }))).toBe(true);
+    expect(bundleScans([a, coffee({ time: '18:52', transactionId: '0042526083142337000000010058' })])).toHaveLength(1);
+    // No time to go by: a big total on one card, but two IDs, is two sales.
+    const big = { time: null, totalCents: 442322, cardLast4: '8711' };
+    expect(sameReceipt(coffee({ ...big, transactionId: '0042526083142337000000010053' }), coffee({ ...big, transactionId: '0042526083182800000000010040' }))).toBe(false);
+    expect(sameReceipt(coffee({ ...big, transactionId: '0042526083142337000000010053' }), coffee({ ...big, transactionId: null }))).toBe(true);
   });
 
   it('takes the same card for the same paper when no time or number tells them apart', () => {
