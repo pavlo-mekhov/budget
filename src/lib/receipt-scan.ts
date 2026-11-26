@@ -707,12 +707,16 @@ export function pairScans(entries: ReceiptLogEntry[], scans: ReceiptScan[]): Pai
   const photoOf = (u: Unit, loose: boolean): PhotoOf | null => {
     const lead = byScan.get(u.lead);
     if (!lead || u.documents.length + u.slips.length !== 1) return null;
+    // A total put right off the till's math may be what was paid as read: another photo of a receipt confirmed at that
+    // (store money off it) stays put right (asLogged goes by open receipts), so it's tried as read too.
+    const misread = lead.flags.find((f) => f.code === 'amount_misread' && f.field === 'totalCents' && f.readCents != null);
+    const asRead = misread && lead.extracted ? [lead, { ...lead, extracted: { ...lead.extracted, totalCents: misread.readCents! } }] : [lead];
     for (const c of logged) {
       const e = confirmedEntryOf(entries, c.id);
       if (!e || !hasConfirmedReceipt(e) || scansOf(e).length + u.scanIds.length > MAX_LINKED_SCANS + 1) continue;
       // What the person confirmed beats what was read: a total they put right ($563.73 read, $563.78 printed).
       const confirmed = e.scanId === c.id && e.receipt ? { ...c, extracted: { ...c.extracted!, ...knownOf(e.receipt) } } : null;
-      const match = [c, confirmed].find((k): k is ReceiptScan => !!k && sameReceipt(k, lead, loose));
+      const match = [c, confirmed].find((k): k is ReceiptScan => !!k && asRead.some((l) => sameReceipt(k, l, loose)));
       if (!match) continue;
       const [x, y] = [match.extracted!, lead.extracted!];
       // The same card alone (a big total) isn't added in bulk: the person looks first.

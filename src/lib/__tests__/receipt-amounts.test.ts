@@ -111,4 +111,16 @@ describe('a total put right, as the log says it was paid', () => {
     expect(asLogged([scan], [entry('ct', 4737, { year: 2024 })])[0]).toBe(scan);
     expect(asLogged([scan], [entry('ct', 4737, { scanId: '9'.repeat(64), receipt: fieldsOf(scan.extracted) })])[0]).toBe(scan);
   });
+
+  it('offers another photo of one confirmed as read as a photo of it, not a receipt not in the log', () => {
+    const timed = (n: string) => parseScan(n.repeat(64), { status: 'read', extracted: { ...ct, vendorName: 'Canadian Tire', date: '2026-08-17', time: '14:02', confidence: 'high' }, flags: [] })!;
+    const [a, c] = [timed('a'), timed('c')];
+    const confirmed = entry('ct', 4737, { scanId: a.id, receipt: { ...fieldsOf(a.extracted), totalCents: 4737 } });
+    const scans = asLogged([a, c], [confirmed]);
+    // Nothing open is logged at $47.37: the new photo stays put right.
+    expect(scans[1].extracted?.totalCents).toBe(4787);
+    const pairing = pairScans([confirmed], scans);
+    expect(pairing.photos.get(c.id)).toEqual({ entryId: 'ct', scanId: a.id, by: 'time' });
+    expect(pairing.unmatched).not.toContain(c.id);
+  });
 });
