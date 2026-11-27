@@ -240,13 +240,17 @@ export function parseExtraction(value: unknown): Extraction | null {
   if (kind === 'refund') for (const k of AMOUNTS) if (amounts[k] != null && amounts[k]! > 0) amounts[k] = -amounts[k]!;
   // Store money has the purchase's sign too, however the till printed it ("CTM REDEEMED -2.62").
   if (kind === 'purchase' && amounts.redeemedCents != null) amounts.redeemedCents = Math.abs(amounts.redeemedCents);
+  const { subtotalCents: sub, taxCents: tax, otherTaxCents: other, tipCents: tip } = amounts;
+  const parts = sub == null ? null : sub + (tax ?? 0) + (other ?? 0) + (tip ?? 0);
   // Store money that paid for it all: read at the till's total, as before store money was read, so it pairs and confirms.
-  if (!amounts.totalCents && amounts.redeemedCents) [amounts.totalCents, amounts.redeemedCents] = [amounts.redeemedCents, null];
+  // So is a total read as that same amount, when the subtotal and taxes add up to it (or none are printed to say it's half).
+  const [paid, used] = [amounts.totalCents, amounts.redeemedCents];
+  if (used && (!paid || (Math.abs(used - paid) <= 2 && (parts == null || Math.abs(parts - paid) <= 2)))) [amounts.totalCents, amounts.redeemedCents] = [paid || used, null];
   if (amounts.redeemedCents === 0) amounts.redeemedCents = null;
   // The total is what was paid the usual way, after store money: a total read as printed above it (the subtotal and
   // taxes add up to it) is that less the store money.
-  const { subtotalCents: sub, taxCents: tax, otherTaxCents: other, tipCents: tip, totalCents: total, redeemedCents: redeemed } = amounts;
-  if (redeemed && sub != null && total != null && Math.abs(redeemed) < Math.abs(total) && Math.abs(sub + (tax ?? 0) + (other ?? 0) + (tip ?? 0) - total) <= 2) {
+  const { totalCents: total, redeemedCents: redeemed } = amounts;
+  if (redeemed && parts != null && total != null && Math.abs(redeemed) < Math.abs(total) && Math.abs(parts - total) <= 2) {
     amounts.totalCents = total - redeemed;
   }
   const rotation = [0, 90, 180, 270].includes(r.rotation as number) ? (r.rotation as Rotation) : 0;

@@ -589,6 +589,8 @@ describe('parseScan', () => {
     const id = 'a'.repeat(64);
     expect(parseScan(id, { status: 'read', extracted: reading({ totalCents: 0, redeemedCents: 4520 }) })?.extracted).toMatchObject({ totalCents: 4520, redeemedCents: null });
     expect(parseScan(id, { status: 'read', extracted: reading({ kind: 'refund', subtotalCents: -4000, taxCents: -520, totalCents: null, redeemedCents: 4520 }) })?.extracted).toMatchObject({ totalCents: -4520, redeemedCents: null });
+    expect(parseScan(id, { status: 'read', extracted: reading({ totalCents: 4520, redeemedCents: 4520 }) })?.extracted).toMatchObject({ totalCents: 4520, redeemedCents: null });
+    expect(parseScan(id, { status: 'read', extracted: reading({ subtotalCents: 8000, taxCents: 1040, totalCents: 4520, redeemedCents: 4520 }) })?.extracted).toMatchObject({ totalCents: 4520, redeemedCents: 4520 });
   });
 });
 

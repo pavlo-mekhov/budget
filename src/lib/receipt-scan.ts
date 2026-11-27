@@ -271,8 +271,12 @@ export function parseScannedReceipt(v: unknown): ScannedReceipt | null {
   // Store money with the receipt's sign, on a reading the server stored before it gave it one ("CTM REDEEMED -2.62").
   const stored = int(r.redeemedCents);
   const redeemed = (stored && (r.kind === 'refund' ? -Math.abs(stored) : Math.abs(stored))) || null;
-  // Store money that paid for it all is read at the till's total, as parseExtraction reads it.
-  const paidAll = !int(r.totalCents) && redeemed != null;
+  // Store money that paid for it all is read at the till's total, as parseExtraction reads it: also when the total was
+  // read as that same amount and the subtotal and taxes add up to it (or none are printed to say it's half).
+  const total = int(r.totalCents);
+  const sub = int(r.subtotalCents);
+  const parts = sub == null ? null : Math.abs(sub) + Math.abs(int(r.taxCents) ?? 0) + Math.abs(int(r.otherTaxCents) ?? 0) + Math.abs(int(r.tipCents) ?? 0);
+  const paidAll = redeemed != null && (!total || (Math.abs(Math.abs(redeemed) - Math.abs(total)) <= 2 && (parts == null || Math.abs(parts - Math.abs(total)) <= 2)));
   return {
     kind: r.kind === 'refund' ? 'refund' : 'purchase',
     date: dateOrNull(r.date),
@@ -283,7 +287,7 @@ export function parseScannedReceipt(v: unknown): ScannedReceipt | null {
     taxCents: int(r.taxCents),
     otherTaxCents: int(r.otherTaxCents),
     tipCents: int(r.tipCents),
-    totalCents: paidAll ? redeemed : int(r.totalCents),
+    totalCents: paidAll ? total || redeemed : total,
     redeemedCents: paidAll ? null : redeemed,
     gstNumber: str(r.gstNumber, RECEIPT_TEXT_LIMITS.gstNumber),
     recipientName: str(r.recipientName, RECEIPT_TEXT_LIMITS.recipientName),

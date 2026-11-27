@@ -597,6 +597,16 @@ describe('store money paid after the total', () => {
     expect(checkMath(parseExtraction({ ...card, totalCents: 0 })!)).toEqual([]);
   });
 
+  it('reads a sale store money paid for in full once, when the total is read as that same amount too', () => {
+    const card = { ...hardware, subtotalCents: 4425, taxCents: 575, totalCents: 5000, redeemedCents: 5000 };
+    expect(parseExtraction(card)).toMatchObject({ totalCents: 5000, redeemedCents: null });
+    expect(parseExtraction({ ...card, subtotalCents: null, taxCents: null })).toMatchObject({ totalCents: 5000, redeemedCents: null });
+    expect(parseExtraction({ ...card, kind: 'refund', subtotalCents: -4425, taxCents: -575, totalCents: -5000 })).toMatchObject({ totalCents: -5000, redeemedCents: null });
+    expect(checkMath(parseExtraction(card)!)).toEqual([]);
+    // TOTAL $100.00: $50.00 of store money, $50.00 on the card.
+    expect(parseExtraction({ ...card, subtotalCents: 8850, taxCents: 1150 })).toMatchObject({ totalCents: 5000, redeemedCents: 5000 });
+  });
+
   it('takes store money printed negative on a purchase as positive', () => {
     expect(parseExtraction({ ...ct, totalCents: 9259, redeemedCents: -262 })).toMatchObject({ totalCents: 8997, redeemedCents: 262 });
     expect(parseExtraction({ ...ct, totalCents: 8997, redeemedCents: -262 })).toMatchObject({ totalCents: 8997, redeemedCents: 262 });
