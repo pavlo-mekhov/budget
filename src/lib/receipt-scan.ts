@@ -269,7 +269,10 @@ export function parseScannedReceipt(v: unknown): ScannedReceipt | null {
   if (!v || typeof v !== 'object') return null;
   const r = v as Record<string, unknown>;
   // Store money with the receipt's sign, on a reading the server stored before it gave it one ("CTM REDEEMED -2.62").
-  const redeemed = int(r.redeemedCents);
+  const stored = int(r.redeemedCents);
+  const redeemed = (stored && (r.kind === 'refund' ? -Math.abs(stored) : Math.abs(stored))) || null;
+  // Store money that paid for it all is read at the till's total, as parseExtraction reads it.
+  const paidAll = !int(r.totalCents) && redeemed != null;
   return {
     kind: r.kind === 'refund' ? 'refund' : 'purchase',
     date: dateOrNull(r.date),
@@ -280,8 +283,8 @@ export function parseScannedReceipt(v: unknown): ScannedReceipt | null {
     taxCents: int(r.taxCents),
     otherTaxCents: int(r.otherTaxCents),
     tipCents: int(r.tipCents),
-    totalCents: int(r.totalCents),
-    redeemedCents: (redeemed && (r.kind === 'refund' ? -Math.abs(redeemed) : Math.abs(redeemed))) || null,
+    totalCents: paidAll ? redeemed : int(r.totalCents),
+    redeemedCents: paidAll ? null : redeemed,
     gstNumber: str(r.gstNumber, RECEIPT_TEXT_LIMITS.gstNumber),
     recipientName: str(r.recipientName, RECEIPT_TEXT_LIMITS.recipientName),
     paymentMethod: PAYMENT.includes(r.paymentMethod as PaymentMethod) ? (r.paymentMethod as PaymentMethod) : null,

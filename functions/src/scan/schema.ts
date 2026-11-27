@@ -25,7 +25,7 @@ Amounts are integer cents: $12.34 is 1234. Use null for anything not printed (an
 - otherTaxCents: any other sales tax (PST, QST), if printed.
 - tipCents: a tip or gratuity, if printed.
 - totalCents: the amount actually paid (or refunded) in the end, after tax and tip, and after anything in redeemedCents: TOTAL 47.86, CTM REDEEMED 2.50, VISA TEND 45.36 is 4536.
-- redeemedCents: store money, a gift card, loyalty points or a coupon used to pay after the total and tax (Canadian Tire Money "CTM REDEEMED", "GIFT CARD", "POINTS REDEEMED"), as a positive amount: 250 in that example. Not a discount or coupon on an item taken off before the subtotal. Null if none.
+- redeemedCents: store money, a gift card, loyalty points or a coupon used to pay after the total and tax (Canadian Tire Money "CTM REDEEMED", "GIFT CARD", "POINTS REDEEMED"), as a positive amount: 250 in that example. Not a discount or coupon on an item taken off before the subtotal. Null if none. When it pays the whole total, give the till's total as totalCents and null here.
 - Read every amount digit by digit as printed, even where the subtotal, tax and total don't add up: never change one to make them agree, and never leave a printed subtotal or tax out. Faded print can make an 8 look like a 3 or a 6 like a 5; the app checks the arithmetic and puts a misread digit right itself.
 - gstNumber: the vendor's GST/HST registration number as printed (e.g. "123456789 RT0001", "R123456789", "123456789"), if printed.
 - recipientName: the buyer's name or business name, if the receipt or invoice names the customer (Sold to, Customer, Bill to).
@@ -240,6 +240,8 @@ export function parseExtraction(value: unknown): Extraction | null {
   if (kind === 'refund') for (const k of AMOUNTS) if (amounts[k] != null && amounts[k]! > 0) amounts[k] = -amounts[k]!;
   // Store money has the purchase's sign too, however the till printed it ("CTM REDEEMED -2.62").
   if (kind === 'purchase' && amounts.redeemedCents != null) amounts.redeemedCents = Math.abs(amounts.redeemedCents);
+  // Store money that paid for it all: read at the till's total, as before store money was read, so it pairs and confirms.
+  if (!amounts.totalCents && amounts.redeemedCents) [amounts.totalCents, amounts.redeemedCents] = [amounts.redeemedCents, null];
   if (amounts.redeemedCents === 0) amounts.redeemedCents = null;
   // The total is what was paid the usual way, after store money: a total read as printed above it (the subtotal and
   // taxes add up to it) is that less the store money.

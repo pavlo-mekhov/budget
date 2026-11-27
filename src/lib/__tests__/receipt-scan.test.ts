@@ -584,6 +584,12 @@ describe('parseScan', () => {
     expect(parseScan(id, { status: 'read', extracted: reading({ totalCents: 4258, redeemedCents: -262 }) })?.extracted).toMatchObject({ totalCents: 4258, redeemedCents: 262 });
     expect(parseScan(id, { status: 'read', extracted: reading({ kind: 'refund', subtotalCents: -4000, taxCents: -520, totalCents: -4258, redeemedCents: 262 }) })?.extracted).toMatchObject({ totalCents: -4258, redeemedCents: -262 });
   });
+
+  it('reads a stored sale store money paid for in full at the till’s total', () => {
+    const id = 'a'.repeat(64);
+    expect(parseScan(id, { status: 'read', extracted: reading({ totalCents: 0, redeemedCents: 4520 }) })?.extracted).toMatchObject({ totalCents: 4520, redeemedCents: null });
+    expect(parseScan(id, { status: 'read', extracted: reading({ kind: 'refund', subtotalCents: -4000, taxCents: -520, totalCents: null, redeemedCents: 4520 }) })?.extracted).toMatchObject({ totalCents: -4520, redeemedCents: null });
+  });
 });
 
 describe('scanScale', () => {
