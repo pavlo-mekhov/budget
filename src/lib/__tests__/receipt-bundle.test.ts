@@ -15,6 +15,7 @@ const reading = (over: Partial<ScanReading> = {}): ScanReading => ({
   otherTaxCents: null,
   tipCents: null,
   totalCents: null,
+  redeemedCents: null,
   gstNumber: null,
   recipientName: null,
   paymentMethod: null,

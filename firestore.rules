@@ -408,7 +408,7 @@ service cloud.firestore {
     function isValidScannedReceipt(r) {
       return r is map
         && r.keys().hasOnly(['date', 'vendorName', 'vendorAddress', 'description', 'subtotalCents', 'taxCents', 'otherTaxCents',
-          'tipCents', 'totalCents', 'gstNumber', 'recipientName', 'paymentMethod', 'cardType', 'cardLast4', 'currency',
+          'tipCents', 'totalCents', 'redeemedCents', 'gstNumber', 'recipientName', 'paymentMethod', 'cardType', 'cardLast4', 'currency',
           'kind', 'documentNumber', 'originalReference', 'originalDate'])
         && (r.get('date', null) == null || isDate(r.date))
         && (r.get('kind', null) == null || r.kind in ['purchase', 'refund'])
@@ -421,7 +421,7 @@ service cloud.firestore {
         && (r.get('paymentMethod', null) == null || r.paymentMethod in ['card', 'debit', 'cash', 'e_transfer', 'cheque', 'other'])
         && isCentsOrNull(r.get('subtotalCents', null)) && isCentsOrNull(r.get('taxCents', null))
         && isCentsOrNull(r.get('otherTaxCents', null)) && isCentsOrNull(r.get('tipCents', null))
-        && isCentsOrNull(r.get('totalCents', null));
+        && isCentsOrNull(r.get('totalCents', null)) && isCentsOrNull(r.get('redeemedCents', null));
     }
 
     // The month and category a batch of scans was filed under (picked at upload, or the backlog's folders).

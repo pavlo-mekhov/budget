@@ -31,6 +31,7 @@ const hardware: Extraction = {
   otherTaxCents: null,
   tipCents: null,
   totalCents: 4520,
+  redeemedCents: null,
   gstNumber: '123456782 RT0001',
   recipientName: null,
   documentNumber: null,
@@ -564,5 +565,29 @@ describe('what the receipt itself puts right', () => {
     expect(parseExtraction({ ...hardware, transactionId: '0042 5260 8314 2337 0000 0001 0053' })?.transactionId).toBe('0042526083142337000000010053');
     expect(parseExtraction({ ...hardware, transactionId: '118' })?.transactionId).toBeNull();
     expect(parseExtraction({ ...hardware, transactionId: '' })?.transactionId).toBeNull();
+  });
+});
+
+describe('store money paid after the total', () => {
+  // Canadian Tire: subtotal $81.94 + HST $10.65 = TOTAL $92.59, $2.62 Canadian Tire Money redeemed, $89.97 on the card.
+  const ct = { ...hardware, vendorName: 'Canadian Tire #208', subtotalCents: 8194, taxCents: 1065, gstNumber: null };
+
+  it('takes the total as what was paid when the model gives the till’s total', () => {
+    expect(parseExtraction({ ...ct, totalCents: 9259, redeemedCents: 262 })).toMatchObject({ totalCents: 8997, redeemedCents: 262 });
+  });
+
+  it('keeps a total already read as what was paid, and a refund’s signs', () => {
+    expect(parseExtraction({ ...ct, totalCents: 8997, redeemedCents: 262 })).toMatchObject({ totalCents: 8997, redeemedCents: 262 });
+    expect(parseExtraction({ ...ct, kind: 'refund', subtotalCents: -8194, taxCents: -1065, totalCents: -9259, redeemedCents: 262 })).toMatchObject({ totalCents: -8997, redeemedCents: -262 });
+    expect(parseExtraction({ ...ct, totalCents: 9259, redeemedCents: 0 })).toMatchObject({ totalCents: 9259, redeemedCents: null });
+  });
+
+  it('adds up with the store money taken off, and still puts a misread paid total right', () => {
+    expect(checkMath({ ...ct, totalCents: 8997, redeemedCents: 262 })).toEqual([]);
+    expect(checkMath({ ...ct, totalCents: 9259, redeemedCents: 262 })[0]?.message).toContain('- store money $2.62 = $89.97');
+    expect(checkTaxRate({ subtotalCents: null, taxCents: 1065, totalCents: 8997, redeemedCents: 262 })).toEqual([]);
+    // $89.97 with its 7 faded into a 1.
+    const read = checkReading({ ...ct, totalCents: 8991, redeemedCents: 262 }, { month: null, others: [], selfId: 'x', scannedAt: Date.now() });
+    expect(read.extraction.totalCents).toBe(8997);
   });
 });

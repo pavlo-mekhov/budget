@@ -1,6 +1,6 @@
 import { misreadDigit, settleAmounts } from '../receipt-amounts';
 import type { ReceiptLogEntry } from '../receipt-log';
-import { asLogged, confirmation, fieldsOf, pairScans, parseScan } from '../receipt-scan';
+import { asLogged, confirmation, fieldsOf, liveFlags, pairScans, parseScan } from '../receipt-scan';
 
 // The Home Depot's, 17 Aug 2026: subtotal $498.92, HST $64.86 (13% to the cent), total printed $563.78 with its 8s
 // faded into 3s.
@@ -122,5 +122,30 @@ describe('a total put right, as the log says it was paid', () => {
     const pairing = pairScans([confirmed], scans);
     expect(pairing.photos.get(c.id)).toEqual({ entryId: 'ct', scanId: a.id, by: 'time' });
     expect(pairing.unmatched).not.toContain(c.id);
+  });
+});
+
+describe('store money paid after the total', () => {
+  const entry = (id: string, cents: number): ReceiptLogEntry => ({ id, year: 2026, month: 11, categoryId: 'tools', cents, createdAt: 0 });
+  // Canadian Tire: $81.94 + HST $10.65 = TOTAL $92.59, $2.62 Canadian Tire Money redeemed, $89.97 on the card.
+  const amounts = { subtotalCents: 8194, taxCents: 1065, otherTaxCents: null, tipCents: null, totalCents: 8997, redeemedCents: 262 };
+  const scan = parseScan('d'.repeat(64), { status: 'read', extracted: { ...amounts, vendorName: 'Canadian Tire #208', date: '2026-11-26', confidence: 'high' }, flags: [] })!;
+
+  it('pairs with what was logged as paid, not with another amount', () => {
+    const pairing = pairScans([entry('gas', 5082), entry('tools', 8997)], [scan]);
+    expect(pairing.pairs.get(scan.id)?.entryId).toBe('tools');
+    expect(pairing.pairs.get(scan.id)?.score).toBeGreaterThanOrEqual(100);
+  });
+
+  it('pairs with the till’s total logged instead, flagged', () => {
+    const pairing = pairScans([entry('tools', 9259)], [scan]);
+    expect(pairing.pairs.get(scan.id)?.flags.map((f) => f.code)).toEqual(['logged_before_redeemed']);
+  });
+
+  it('adds up, and isn’t put right as a misread', () => {
+    expect(liveFlags(fieldsOf(scan.extracted)).filter((f) => f.code === 'math' || f.code === 'tax_rate')).toEqual([]);
+    expect(settleAmounts(amounts).flag).toBeNull();
+    expect(scan.flags).toEqual([]);
+    expect(fieldsOf(scan.extracted).redeemedCents).toBe(262);
   });
 });

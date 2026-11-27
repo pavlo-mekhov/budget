@@ -7,7 +7,8 @@ import type { ScanFlag, ScannedReceipt } from './receipt-scan';
  * them right: change both together.
  */
 
-type Amounts = Pick<ScannedReceipt, 'subtotalCents' | 'taxCents' | 'otherTaxCents' | 'tipCents' | 'totalCents'>;
+/** Store money (redeemedCents) is part of what the till added up: the total is what's left of it. */
+type Amounts = Pick<ScannedReceipt, 'subtotalCents' | 'taxCents' | 'otherTaxCents' | 'tipCents' | 'totalCents'> & { redeemedCents?: number | null };
 
 /** Ontario's HST and GST alone. */
 const RATES = [0.13, 0.05];
@@ -44,14 +45,16 @@ export function settleAmounts<R extends Amounts>(r: R): { reading: R; flag: Scan
   const none = { reading: r, flag: null };
   if (r.subtotalCents == null || r.taxCents == null || r.totalCents == null || r.taxCents === 0) return none;
   const sign = r.totalCents < 0 ? -1 : 1;
-  const [s, t, x] = [Math.abs(r.subtotalCents), Math.abs(r.taxCents), Math.abs(r.totalCents)];
+  const redeemed = Math.abs(r.redeemedCents ?? 0);
+  // x: the till's total, before the store money.
+  const [s, t, x] = [Math.abs(r.subtotalCents), Math.abs(r.taxCents), Math.abs(r.totalCents) + redeemed];
   const rest = Math.abs(r.otherTaxCents ?? 0) + Math.abs(r.tipCents ?? 0);
   if (Math.abs(s + t + rest - x) <= 2) return none;
   const fixes: { key: 'totalCents' | 'subtotalCents' | 'taxCents'; to: number; rate: number }[] = [];
   const total = s + t + rest;
   const totalRate = exactRate(t, s);
   // A total off by whole dollars is likelier paid in part another way (store money, a gift card) than misread.
-  if (totalRate && misreadDigit(x, total) && (total - x) % 100 !== 0) fixes.push({ key: 'totalCents', to: total, rate: totalRate });
+  if (totalRate && misreadDigit(x - redeemed, total - redeemed) && (total - x) % 100 !== 0) fixes.push({ key: 'totalCents', to: total, rate: totalRate });
   const subtotal = x - t - rest;
   const subtotalRate = exactRate(t, subtotal);
   if (subtotalRate && misreadDigit(s, subtotal)) fixes.push({ key: 'subtotalCents', to: subtotal, rate: subtotalRate });
@@ -61,9 +64,13 @@ export function settleAmounts<R extends Amounts>(r: R): { reading: R; flag: Scan
   if (fixes.length !== 1) return none;
   const [fix] = fixes;
   const rate = RATE_NAMES.get(fix.rate);
+  // The total is what's left after the store money.
+  if (fix.key === 'totalCents') fix.to -= redeemed;
+  const read = x - redeemed;
+  const less = redeemed ? ` less ${money(redeemed)} store money` : '';
   const message =
     fix.key === 'totalCents'
-      ? `The total was read as ${money(x)}, but the subtotal ${money(s)} and GST/HST ${money(t)} (${rate} of it, to the cent) add up to ${money(fix.to)}: one digit was misread. Taken as ${money(fix.to)}: check it on the receipt. If ${money(x)} is what was paid (store money taken off after the tax), log that and it's taken as read.`
+      ? `The total was read as ${money(read)}, but the subtotal ${money(s)} and GST/HST ${money(t)} (${rate} of it, to the cent)${less} add up to ${money(fix.to)}: one digit was misread. Taken as ${money(fix.to)}: check it on the receipt. If ${money(read)} is what was paid (store money taken off after the tax), log that and it's taken as read.`
       : fix.key === 'subtotalCents'
         ? `The subtotal was read as ${money(s)}, but the total less the GST/HST is ${money(fix.to)}, and the GST/HST is ${rate} of that to the cent: one digit was misread. Taken as ${money(fix.to)}: check it on the receipt.`
         : `The GST/HST was read as ${money(t)}, but ${rate} of the subtotal is ${money(fix.to)}, and so is the total less the subtotal: one digit was misread. Taken as ${money(fix.to)}: check it on the receipt.`;

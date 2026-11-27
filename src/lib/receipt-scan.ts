@@ -52,7 +52,13 @@ export interface ScannedReceipt {
   /** PST, QST. */
   otherTaxCents: number | null;
   tipCents: number | null;
+  /** What was paid in the end the usual way (card, cash), after tax, tip and any store money. */
   totalCents: number | null;
+  /**
+   * Store money, a gift card or points used to pay after the total and tax (Canadian Tire Money): the till's total is
+   * totalCents plus this. Positive (a refund's negative); null when none, or confirmed before it was read.
+   */
+  redeemedCents: number | null;
   gstNumber: string | null;
   /** The buyer's name, if printed: CRA wants it on receipts of $500 or more. */
   recipientName: string | null;
@@ -273,6 +279,7 @@ export function parseScannedReceipt(v: unknown): ScannedReceipt | null {
     otherTaxCents: int(r.otherTaxCents),
     tipCents: int(r.tipCents),
     totalCents: int(r.totalCents),
+    redeemedCents: int(r.redeemedCents) || null,
     gstNumber: str(r.gstNumber, RECEIPT_TEXT_LIMITS.gstNumber),
     recipientName: str(r.recipientName, RECEIPT_TEXT_LIMITS.recipientName),
     paymentMethod: PAYMENT.includes(r.paymentMethod as PaymentMethod) ? (r.paymentMethod as PaymentMethod) : null,
@@ -478,6 +485,9 @@ export function pairOption(entry: Pick<ReceiptLogEntry, 'id' | 'year' | 'month' 
   } else if (e.subtotalCents != null && e.totalCents != null && Math.abs(entry.cents - e.subtotalCents) <= PAIR_TOLERANCE_CENTS) {
     score = 60;
     flags.push({ code: 'logged_subtotal', message: `You logged ${dollars(entry.cents)}, the receipt’s subtotal. Its total is ${dollars(e.totalCents)}: confirming logs the total.` });
+  } else if (e.redeemedCents && e.totalCents != null && Math.abs(entry.cents - (e.totalCents + e.redeemedCents)) <= PAIR_TOLERANCE_CENTS) {
+    score = 60;
+    flags.push({ code: 'logged_before_redeemed', message: `You logged ${dollars(entry.cents)}, the receipt’s total before ${dollars(e.redeemedCents)} of store money or a gift card. What was paid is ${dollars(e.totalCents)}: confirming logs that.` });
   } else return null;
 
   if (e.date) {
@@ -800,7 +810,7 @@ function suggestionFor(entry: ReceiptLogEntry, unit: Unit): Suggestion | null {
   return { lead: unit.lead, score, why: relation.why };
 }
 
-const AMOUNTS = ['subtotalCents', 'taxCents', 'otherTaxCents', 'tipCents', 'totalCents'] as const;
+const AMOUNTS = ['subtotalCents', 'taxCents', 'otherTaxCents', 'tipCents', 'totalCents', 'redeemedCents'] as const;
 
 /**
  * A receipt's amounts with the sign its kind says: a refund's negative, a purchase's positive, however they were typed.
@@ -1010,21 +1020,22 @@ export function liveFlags(r: ScannedReceipt): LiveFlag[] {
   const flags: LiveFlag[] = [];
   const subtotal = r.subtotalCents == null ? null : Math.abs(r.subtotalCents);
   const tax = Math.abs(r.taxCents ?? 0);
+  const redeemed = Math.abs(r.redeemedCents ?? 0);
   let fee = 0;
   if (subtotal != null && r.totalCents != null) {
-    const parts = subtotal + tax + Math.abs(r.otherTaxCents ?? 0) + Math.abs(r.tipCents ?? 0);
+    const parts = subtotal + tax + Math.abs(r.otherTaxCents ?? 0) + Math.abs(r.tipCents ?? 0) - redeemed;
     const gap = Math.abs(r.totalCents) - parts;
     if (Math.abs(gap) > 2) {
       fee = gap > 0 && tax > 0 && taxFits(tax, subtotal + gap) ? gap : 0;
       flags.push(
         fee
           ? { code: 'math', addToSubtotal: fee, message: `The total is ${receiptMoney(fee, r.currency)} more than the subtotal and tax: a delivery, freight or other fee charged before tax, taxed with the rest. It belongs in the subtotal.` }
-          : { code: 'math', message: `The parts add up to ${receiptMoney(parts, r.currency)}, not the total of ${receiptMoney(Math.abs(r.totalCents), r.currency)}.` }
+          : { code: 'math', message: `The parts${redeemed ? `, less the store money,` : ''} add up to ${receiptMoney(parts, r.currency)}, not the total of ${receiptMoney(Math.abs(r.totalCents), r.currency)}.` }
       );
     }
   }
   // As checkTaxRate: of the subtotal, or with none printed, of the total less the taxes and tip.
-  const base = subtotal != null ? subtotal + fee : r.totalCents != null ? Math.abs(r.totalCents) - tax - Math.abs(r.otherTaxCents ?? 0) - Math.abs(r.tipCents ?? 0) : null;
+  const base = subtotal != null ? subtotal + fee : r.totalCents != null ? Math.abs(r.totalCents) + redeemed - tax - Math.abs(r.otherTaxCents ?? 0) - Math.abs(r.tipCents ?? 0) : null;
   if (tax > 0 && base != null && base > 0 && !taxFits(tax, base)) {
     flags.push({ code: 'tax_rate', message: `GST/HST is ${((tax / base) * 100).toFixed(1)}% of the subtotal, not 13% or 5%. Some items may be exempt or zero-rated: check before claiming it.` });
   }
@@ -1048,6 +1059,7 @@ export function fieldsOf(reading: ScanReading | null): ScannedReceipt {
     otherTaxCents: r.otherTaxCents ?? null,
     tipCents: r.tipCents ?? null,
     totalCents: r.totalCents ?? null,
+    redeemedCents: r.redeemedCents ?? null,
     gstNumber: r.gstNumber ?? null,
     recipientName: r.recipientName ?? null,
     paymentMethod: r.paymentMethod ?? null,

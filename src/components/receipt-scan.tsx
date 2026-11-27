@@ -440,6 +440,7 @@ interface Form {
   tax: string;
   otherTax: string;
   tip: string;
+  redeemed: string;
   total: string;
   gstNumber: string;
   recipientName: string;
@@ -468,6 +469,7 @@ function formOf(r: ScannedReceipt): Form {
     tax: centsText(r.taxCents),
     otherTax: centsText(r.otherTaxCents),
     tip: centsText(r.tipCents),
+    redeemed: centsText(r.redeemedCents),
     total: centsText(r.totalCents),
     gstNumber: r.gstNumber ?? '',
     recipientName: r.recipientName ?? '',
@@ -492,6 +494,7 @@ function receiptOf(f: Form): ScannedReceipt {
     taxCents: moneyOrNull(f.tax),
     otherTaxCents: moneyOrNull(f.otherTax),
     tipCents: moneyOrNull(f.tip),
+    redeemedCents: moneyOrNull(f.redeemed) || null,
     totalCents: moneyOrNull(f.total),
     gstNumber: orNull(f.gstNumber),
     recipientName: orNull(f.recipientName),
@@ -507,7 +510,7 @@ function receiptOf(f: Form): ScannedReceipt {
 
 /** The fields each flag is about, so the form marks them. */
 const FLAG_FIELDS: Record<string, (keyof Form)[]> = {
-  math: ['subtotal', 'tax', 'otherTax', 'tip', 'total'],
+  math: ['subtotal', 'tax', 'otherTax', 'tip', 'redeemed', 'total'],
   amount_misread: ['subtotal', 'tax', 'total'],
   missing_total: ['total'],
   logged_subtotal: ['total'],
@@ -1456,7 +1459,8 @@ function ScanReview({
               {moneyField('GST/HST', 'tax')}
               {moneyField('Other tax (PST, QST)', 'otherTax')}
               {moneyField('Tip', 'tip')}
-              {moneyField(refund ? 'Total refunded' : 'Total', 'total')}
+              {moneyField('Store money, gift card', 'redeemed')}
+              {moneyField(refund ? 'Total refunded' : 'Total paid', 'total')}
               <TextField label="Currency" value={form.currency} onChangeText={set('currency')} autoCapitalize="characters" maxLength={LIMITS.currency} error={mark('currency')} style={styles.half} />
               {foreign ? (
                 <TextField label={refund ? 'Refunded in CAD' : 'Cost in CAD'} value={cad} onChangeText={setCadText} prefix="$" inputMode="decimal" placeholder="As charged to your card" style={styles.half} />

@@ -61,17 +61,21 @@ export const BUYER_DETAILS_FROM_CENTS = 500_00;
 
 const dollars = (c: number) => `${c < 0 ? '-' : ''}$${(Math.abs(c) / 100).toFixed(2)}`;
 
-/** subtotal + GST/HST + other tax + tip ≈ total. Unchecked when there's no subtotal (a total-only receipt). */
-export function checkMath(e: Pick<Extraction, 'subtotalCents' | 'taxCents' | 'otherTaxCents' | 'tipCents' | 'totalCents'>): Flag[] {
+/** The amounts settleAmounts and checkMath go by. Store money (redeemedCents) is unset on scans read before it was asked. */
+type Amounts = Pick<Extraction, 'subtotalCents' | 'taxCents' | 'otherTaxCents' | 'tipCents' | 'totalCents'> & { redeemedCents?: number | null };
+
+/** subtotal + GST/HST + other tax + tip - store money ≈ total. Unchecked when there's no subtotal (a total-only receipt). */
+export function checkMath(e: Amounts): Flag[] {
   if (e.totalCents == null) return [{ code: 'missing_total', message: 'No total was read. Type it in from the receipt.' }];
   if (e.subtotalCents == null) return [];
-  const parts = e.subtotalCents + (e.taxCents ?? 0) + (e.otherTaxCents ?? 0) + (e.tipCents ?? 0);
+  const parts = e.subtotalCents + (e.taxCents ?? 0) + (e.otherTaxCents ?? 0) + (e.tipCents ?? 0) - (e.redeemedCents ?? 0);
   if (Math.abs(parts - e.totalCents) <= MATH_TOLERANCE_CENTS) return [];
   const pieces = [`subtotal ${dollars(e.subtotalCents)}`];
   if (e.taxCents) pieces.push(`GST/HST ${dollars(e.taxCents)}`);
   if (e.otherTaxCents) pieces.push(`other tax ${dollars(e.otherTaxCents)}`);
   if (e.tipCents) pieces.push(`tip ${dollars(e.tipCents)}`);
-  return [{ code: 'math', message: `${pieces.join(' + ')} = ${dollars(parts)}, but the total read is ${dollars(e.totalCents)}.` }];
+  const less = e.redeemedCents ? ` - store money ${dollars(e.redeemedCents)}` : '';
+  return [{ code: 'math', message: `${pieces.join(' + ')}${less} = ${dollars(parts)}, but the total read is ${dollars(e.totalCents)}.` }];
 }
 
 /** The rate the GST/HST is of the subtotal to the cent, or null: what a till prints when the tax is on the whole subtotal. */
@@ -97,20 +101,23 @@ export function misreadDigit(a: number, b: number): boolean {
  * 13% or 5% of the subtotal to the cent, and a total isn't off by whole dollars; flagged, for the person to check. Otherwise left as read, and checkMath flags it. A refund's are negative.
  * The flag keeps what was read (`field`, `readCents`): a total can also be less than what it adds up to by cents taken
  * off after the tax (store money), and a receipt logged at the total as read takes it as read (src/lib/receipt-scan.ts
- * asLogged). Copied in src/lib/receipt-amounts.ts for scans read before this: change both together.
+ * asLogged). Store money read (redeemedCents) is part of what the till added up: the total is what's left of it.
+ * Copied in src/lib/receipt-amounts.ts for scans read before this: change both together.
  */
-export function settleAmounts<E extends Pick<Extraction, 'subtotalCents' | 'taxCents' | 'otherTaxCents' | 'tipCents' | 'totalCents'>>(e: E): { extraction: E; flag: Flag | null } {
+export function settleAmounts<E extends Amounts>(e: E): { extraction: E; flag: Flag | null } {
   const none = { extraction: e, flag: null };
   if (e.subtotalCents == null || e.taxCents == null || e.totalCents == null || e.taxCents === 0) return none;
   const sign = e.totalCents < 0 ? -1 : 1;
-  const [s, t, x] = [Math.abs(e.subtotalCents), Math.abs(e.taxCents), Math.abs(e.totalCents)];
+  const redeemed = Math.abs(e.redeemedCents ?? 0);
+  // x: the till's total, before the store money.
+  const [s, t, x] = [Math.abs(e.subtotalCents), Math.abs(e.taxCents), Math.abs(e.totalCents) + redeemed];
   const rest = Math.abs(e.otherTaxCents ?? 0) + Math.abs(e.tipCents ?? 0);
   if (Math.abs(s + t + rest - x) <= MATH_TOLERANCE_CENTS) return none;
   const fixes: { key: 'totalCents' | 'subtotalCents' | 'taxCents'; to: number; rate: number }[] = [];
   const total = s + t + rest;
   const totalRate = exactRate(t, s);
   // A total off by whole dollars is likelier paid in part another way (store money, a gift card) than misread.
-  if (totalRate && misreadDigit(x, total) && (total - x) % 100 !== 0) fixes.push({ key: 'totalCents', to: total, rate: totalRate });
+  if (totalRate && misreadDigit(x - redeemed, total - redeemed) && (total - x) % 100 !== 0) fixes.push({ key: 'totalCents', to: total, rate: totalRate });
   const subtotal = x - t - rest;
   const subtotalRate = exactRate(t, subtotal);
   if (subtotalRate && misreadDigit(s, subtotal)) fixes.push({ key: 'subtotalCents', to: subtotal, rate: subtotalRate });
@@ -120,9 +127,13 @@ export function settleAmounts<E extends Pick<Extraction, 'subtotalCents' | 'taxC
   if (fixes.length !== 1) return none;
   const [fix] = fixes;
   const rate = fix.rate === HST_RATE ? '13%' : '5%';
+  // The total is what's left after the store money.
+  if (fix.key === 'totalCents') fix.to -= redeemed;
+  const read = x - redeemed;
+  const less = redeemed ? ` less ${dollars(redeemed)} store money` : '';
   const message =
     fix.key === 'totalCents'
-      ? `The total was read as ${dollars(x)}, but the subtotal ${dollars(s)} and GST/HST ${dollars(t)} (${rate} of it, to the cent) add up to ${dollars(fix.to)}: one digit was misread. Taken as ${dollars(fix.to)}: check it on the receipt. If ${dollars(x)} is what was paid (store money taken off after the tax), log that and it's taken as read.`
+      ? `The total was read as ${dollars(read)}, but the subtotal ${dollars(s)} and GST/HST ${dollars(t)} (${rate} of it, to the cent)${less} add up to ${dollars(fix.to)}: one digit was misread. Taken as ${dollars(fix.to)}: check it on the receipt. If ${dollars(read)} is what was paid (store money taken off after the tax), log that and it's taken as read.`
       : fix.key === 'subtotalCents'
         ? `The subtotal was read as ${dollars(s)}, but the total less the GST/HST is ${dollars(fix.to)}, and the GST/HST is ${rate} of that to the cent: one digit was misread. Taken as ${dollars(fix.to)}: check it on the receipt.`
         : `The GST/HST was read as ${dollars(t)}, but ${rate} of the subtotal is ${dollars(fix.to)}, and so is the total less the subtotal: one digit was misread. Taken as ${dollars(fix.to)}: check it on the receipt.`;
@@ -134,9 +145,9 @@ export function settleAmounts<E extends Pick<Extraction, 'subtotalCents' | 'taxC
  * Anything else is flagged, not rejected: a receipt mixing taxable and exempt items lands in between. With no
  * subtotal printed (a gas station's "HST included"), it's the total less the taxes and tip. A refund's are negative.
  */
-export function checkTaxRate(e: Pick<Extraction, 'subtotalCents' | 'taxCents'> & Partial<Pick<Extraction, 'otherTaxCents' | 'tipCents' | 'totalCents'>>): Flag[] {
+export function checkTaxRate(e: Pick<Extraction, 'subtotalCents' | 'taxCents'> & Partial<Pick<Extraction, 'otherTaxCents' | 'tipCents' | 'totalCents' | 'redeemedCents'>>): Flag[] {
   if (e.taxCents == null || e.taxCents === 0) return [];
-  const printed = e.subtotalCents ?? (e.totalCents == null ? null : e.totalCents - e.taxCents - (e.otherTaxCents ?? 0) - (e.tipCents ?? 0));
+  const printed = e.subtotalCents ?? (e.totalCents == null ? null : e.totalCents + (e.redeemedCents ?? 0) - e.taxCents - (e.otherTaxCents ?? 0) - (e.tipCents ?? 0));
   if (printed == null) return [];
   const subtotal = Math.abs(printed);
   const tax = Math.abs(e.taxCents);

@@ -104,7 +104,7 @@ async function othersLike(db: Firestore, uid: string, date: string | null, total
   const snaps = await Promise.all(wanted.map((t) => db.collection(`users/${uid}/receiptScans`).where('extracted.date', '==', date).where('extracted.totalCents', '==', t).limit(10).get()));
   const docs = [...new Map(snaps.flatMap((s) => s.docs).map((d) => [d.id, d])).values()];
   return docs.map((d) => {
-    const amounts = { subtotalCents: d.get('extracted.subtotalCents') ?? null, taxCents: d.get('extracted.taxCents') ?? null, otherTaxCents: d.get('extracted.otherTaxCents') ?? null, tipCents: d.get('extracted.tipCents') ?? null, totalCents: d.get('extracted.totalCents') ?? null };
+    const amounts = { subtotalCents: d.get('extracted.subtotalCents') ?? null, taxCents: d.get('extracted.taxCents') ?? null, otherTaxCents: d.get('extracted.otherTaxCents') ?? null, tipCents: d.get('extracted.tipCents') ?? null, totalCents: d.get('extracted.totalCents') ?? null, redeemedCents: d.get('extracted.redeemedCents') ?? null };
     return { id: d.id, vendorName: d.get('extracted.vendorName') ?? null, date: d.get('extracted.date') ?? null, totalCents: settleAmounts(amounts).extraction.totalCents, documentType: d.get('extracted.documentType') ?? undefined, time: d.get('extracted.time') ?? null };
   });
 }

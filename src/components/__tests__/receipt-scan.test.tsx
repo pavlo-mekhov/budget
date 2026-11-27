@@ -36,6 +36,7 @@ const reading = (over: Partial<ScanReading> = {}): ScanReading => ({
   otherTaxCents: null,
   tipCents: null,
   totalCents: 4500,
+  redeemedCents: null,
   gstNumber: null,
   recipientName: null,
   paymentMethod: null,
@@ -109,19 +110,19 @@ async function render(s: ReceiptScan) {
 describe('reviewing a scan that is read again', () => {
   it('shows a stuck scan’s first reading, paired with the logged receipt, once it is read', async () => {
     const r = await render(scan({ status: 'uploaded', extracted: null, model: null }));
-    expect(field(r, 'Total').props.value).toBe('');
+    expect(field(r, 'Total paid').props.value).toBe('');
     // Unread, it's most likely logged already: the person picks.
     expect(choice(r, 'This is')).toBe('');
     await act(async () => r.update(panel(scan())));
-    expect(field(r, 'Total').props.value).toBe('45.00');
+    expect(field(r, 'Total paid').props.value).toBe('45.00');
     expect(choice(r, 'This is')).toBe('gas-1');
   });
 
   it('shows Sonnet’s reading in place of Haiku’s', async () => {
     const r = await render(scan({ extracted: reading({ totalCents: 5400 }) }));
-    expect(field(r, 'Total').props.value).toBe('54.00');
+    expect(field(r, 'Total paid').props.value).toBe('54.00');
     await act(async () => r.update(panel(scan({ model: 'claude-sonnet-5-5' }))));
-    expect(field(r, 'Total').props.value).toBe('45.00');
+    expect(field(r, 'Total paid').props.value).toBe('45.00');
   });
 
   it('keeps what’s typed when the same reading arrives again', async () => {
@@ -143,7 +144,7 @@ describe('reviewing a scan that is read again', () => {
     await act(async () => field(r, 'Vendor').props.onChangeText('Northway Fuels #12'));
     await act(async () => r.update(view({ ...confirmed, model: 'claude-sonnet-5-5', extracted: reading({ totalCents: 5400 }) })));
     expect(field(r, 'Vendor').props.value).toBe('Northway Fuels #12');
-    expect(field(r, 'Total').props.value).toBe('45.00');
+    expect(field(r, 'Total paid').props.value).toBe('45.00');
   });
 });
 
@@ -157,7 +158,7 @@ describe('a photo with a problem', () => {
     expect(pairing.unmatched).toEqual([]);
     expect(reviewQueue([mug], pairing).map((q) => q.kind)).toEqual(['problem']);
     const r = await render(mug);
-    expect(field(r, 'Total')).toBeUndefined();
+    expect(field(r, 'Total paid')).toBeUndefined();
     expect(buttons(r)).toEqual(expect.arrayContaining(['Delete it']));
     expect(r.root.findAll((n) => n.props.children === 'A photo of a mug.').length).toBeGreaterThan(0);
   });
@@ -173,7 +174,7 @@ describe('a photo with a problem', () => {
     const kept = { ...blurry, kept: true };
     expect(pairScans(entries, [kept]).pairs.get(kept.id)?.entryId).toBe('gas-1');
     await act(async () => r.update(panel(kept)));
-    expect(field(r, 'Total').props.value).toBe('45.00');
+    expect(field(r, 'Total paid').props.value).toBe('45.00');
   });
 
   it('that isn’t a receipt, kept and typed in, is offered the receipt logged for it, not added again', async () => {
@@ -183,7 +184,7 @@ describe('a photo with a problem', () => {
     const mug = scan({ hint: null, kept: true, extracted: reading({ photoProblem: 'not_a_receipt', totalCents: null, date: null }), flags: [{ code: 'not_a_receipt', message: 'This doesn’t look like a receipt.' }] });
     const r = await render(mug);
     await act(async () => field(r, 'Date').props.onChangeText('2026-03-14'));
-    await act(async () => field(r, 'Total').props.onChangeText('45.00'));
+    await act(async () => field(r, 'Total paid').props.onChangeText('45.00'));
     const options = r.root.findAll((n) => n.props.label === 'This is' && typeof n.props.onChange === 'function')[0].props.options as { value: string }[];
     expect(options.map((o) => o.value)).toEqual(['gas-1', '__new__']);
     // Most likely logged already: the person picks.
@@ -199,7 +200,7 @@ describe('a scan that couldn’t be read', () => {
     const options = r.root.findAll((n) => n.props.label === 'This is' && typeof n.props.onChange === 'function')[0].props.options as { value: string }[];
     expect(options.map((o) => o.value)).toEqual(['gas-1', '__new__']);
     await act(async () => field(r, 'Date').props.onChangeText('2026-03-14'));
-    await act(async () => field(r, 'Total').props.onChangeText('45.00'));
+    await act(async () => field(r, 'Total paid').props.onChangeText('45.00'));
     await act(async () => r.root.findAll((n) => n.props.label === 'This is' && typeof n.props.onChange === 'function')[0].props.onChange('gas-1'));
     await act(async () => r.root.findAll((n) => n.props.label === 'Confirm' && typeof n.props.onPress === 'function')[0].props.onPress());
     expect(mockFinance.store.confirmScan).toHaveBeenCalledWith('a'.repeat(64), 'gas-1', expect.objectContaining({ year: 2026, month: 3, categoryId: 'gas', cents: 4500 }));
@@ -255,7 +256,7 @@ describe('a scan paired with a logged sale', () => {
     const second = scan({ id: 'b'.repeat(64), extracted: reading({ totalCents: 6000 }) });
     await act(async () => r.update(view([first, second])));
     expect(field(r, 'Vendor').props.value).toBe('Northway Fuels #12');
-    expect(field(r, 'Total').props.value).toBe('45.00');
+    expect(field(r, 'Total paid').props.value).toBe('45.00');
   });
 });
 

@@ -92,7 +92,7 @@ async function main() {
       console.log(`  ${e.kind === 'refund' ? 'REFUND · ' : ''}${e.date ?? 'no date'} (printed “${e.dateText ?? '—'}”, ${e.dateOrder}) · ${e.vendorName ?? 'no vendor'} · ${e.description ?? ''}`);
       if (e.documentNumber || e.originalReference) console.log(`  no. ${e.documentNumber ?? '—'}${e.kind === 'refund' ? ` · original: ${e.originalReference ?? '—'}${e.originalDate ? ` of ${e.originalDate}` : ''}` : ''}`);
       if (e.rotation || e.handwriting) console.log(`  ${e.rotation ? `turn ${e.rotation}° to read` : ''}${e.rotation && e.handwriting ? ' · ' : ''}${e.handwriting ? `handwritten: ${e.handwriting}` : ''}`);
-      console.log(`  subtotal ${dollars(e.subtotalCents)} + GST/HST ${dollars(e.taxCents)}${e.otherTaxCents ? ` + other ${dollars(e.otherTaxCents)}` : ''}${e.tipCents ? ` + tip ${dollars(e.tipCents)}` : ''} = total ${dollars(e.totalCents)} ${e.currency}`);
+      console.log(`  subtotal ${dollars(e.subtotalCents)} + GST/HST ${dollars(e.taxCents)}${e.otherTaxCents ? ` + other ${dollars(e.otherTaxCents)}` : ''}${e.tipCents ? ` + tip ${dollars(e.tipCents)}` : ''}${e.redeemedCents ? ` - store money ${dollars(e.redeemedCents)}` : ''} = total ${dollars(e.totalCents)} ${e.currency}`);
       console.log(`  GST/HST no. ${e.gstNumber ?? '—'} · paid ${e.paymentMethod ?? '—'}${e.cardType ? ` ${e.cardType}` : ''}${e.cardLast4 ? ` …${e.cardLast4}` : ''} · ${e.confidence} confidence${e.confidenceNote ? ` (${e.confidenceNote})` : ''}`);
     } else console.log(`  FAILED: ${reading.error}${reading.detail ? `\n  (API: ${reading.detail})` : ''}`);
     for (const f of flags) console.log(`  ! ${f.message}`);

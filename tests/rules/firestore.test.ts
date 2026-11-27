@@ -619,7 +619,7 @@ describe('receipt log', () => {
   test('an entry can have a month and a note, and a confirmed scan’s details', async () => {
     const scanned = {
       date: '2026-03-14', vendorName: 'Lakeshore Building Supply', vendorAddress: null, description: 'lumber', subtotalCents: 4000,
-      taxCents: 520, otherTaxCents: null, tipCents: null, totalCents: 4520, gstNumber: '123456789 RT0001', recipientName: null,
+      taxCents: 520, otherTaxCents: null, tipCents: null, totalCents: 4520, redeemedCents: 262, gstNumber: '123456789 RT0001', recipientName: null,
       paymentMethod: 'card', cardType: 'Visa', cardLast4: '4242', currency: 'CAD',
     };
     await assertSucceeds(setDoc(doc(db, path('receiptLog', 'm')), { ...entry, month: 3, note: 'Lumber for the deck' }));
