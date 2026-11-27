@@ -588,6 +588,11 @@ describe('store money paid after the total', () => {
     expect(parseExtraction({ ...ct, totalCents: 9259, redeemedCents: 0 })).toMatchObject({ totalCents: 9259, redeemedCents: null });
   });
 
+  it('takes store money printed negative on a purchase as positive', () => {
+    expect(parseExtraction({ ...ct, totalCents: 9259, redeemedCents: -262 })).toMatchObject({ totalCents: 8997, redeemedCents: 262 });
+    expect(parseExtraction({ ...ct, totalCents: 8997, redeemedCents: -262 })).toMatchObject({ totalCents: 8997, redeemedCents: 262 });
+  });
+
   it('adds up with the store money taken off, and still puts a misread paid total right', () => {
     expect(checkMath({ ...ct, totalCents: 8997, redeemedCents: 262 })).toEqual([]);
     expect(checkMath({ ...ct, totalCents: 9259, redeemedCents: 262 })[0]?.message).toContain('- store money $2.62 = $89.97');

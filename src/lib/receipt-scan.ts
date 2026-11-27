@@ -268,6 +268,8 @@ const PAYMENT = Object.keys(PAYMENT_LABELS) as PaymentMethod[];
 export function parseScannedReceipt(v: unknown): ScannedReceipt | null {
   if (!v || typeof v !== 'object') return null;
   const r = v as Record<string, unknown>;
+  // Store money with the receipt's sign, on a reading the server stored before it gave it one ("CTM REDEEMED -2.62").
+  const redeemed = int(r.redeemedCents);
   return {
     kind: r.kind === 'refund' ? 'refund' : 'purchase',
     date: dateOrNull(r.date),
@@ -279,7 +281,7 @@ export function parseScannedReceipt(v: unknown): ScannedReceipt | null {
     otherTaxCents: int(r.otherTaxCents),
     tipCents: int(r.tipCents),
     totalCents: int(r.totalCents),
-    redeemedCents: int(r.redeemedCents) || null,
+    redeemedCents: (redeemed && (r.kind === 'refund' ? -Math.abs(redeemed) : Math.abs(redeemed))) || null,
     gstNumber: str(r.gstNumber, RECEIPT_TEXT_LIMITS.gstNumber),
     recipientName: str(r.recipientName, RECEIPT_TEXT_LIMITS.recipientName),
     paymentMethod: PAYMENT.includes(r.paymentMethod as PaymentMethod) ? (r.paymentMethod as PaymentMethod) : null,

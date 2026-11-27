@@ -578,6 +578,12 @@ describe('parseScan', () => {
     expect(parseScan('short', { status: 'read' })).toBeNull();
     expect(parseScan(id, { status: 'lost' })).toBeNull();
   });
+
+  it('gives stored store money the receipt’s sign', () => {
+    const id = 'a'.repeat(64);
+    expect(parseScan(id, { status: 'read', extracted: reading({ totalCents: 4258, redeemedCents: -262 }) })?.extracted).toMatchObject({ totalCents: 4258, redeemedCents: 262 });
+    expect(parseScan(id, { status: 'read', extracted: reading({ kind: 'refund', subtotalCents: -4000, taxCents: -520, totalCents: -4258, redeemedCents: 262 }) })?.extracted).toMatchObject({ totalCents: -4258, redeemedCents: -262 });
+  });
 });
 
 describe('scanScale', () => {

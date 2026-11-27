@@ -238,6 +238,8 @@ export function parseExtraction(value: unknown): Extraction | null {
   // A refund's amounts are negative, and negative amounts are a refund, whichever the model got right.
   const kind: ReceiptKind = r.kind === 'refund' || (amounts.totalCents ?? 0) < 0 ? 'refund' : 'purchase';
   if (kind === 'refund') for (const k of AMOUNTS) if (amounts[k] != null && amounts[k]! > 0) amounts[k] = -amounts[k]!;
+  // Store money has the purchase's sign too, however the till printed it ("CTM REDEEMED -2.62").
+  if (kind === 'purchase' && amounts.redeemedCents != null) amounts.redeemedCents = Math.abs(amounts.redeemedCents);
   if (amounts.redeemedCents === 0) amounts.redeemedCents = null;
   // The total is what was paid the usual way, after store money: a total read as printed above it (the subtotal and
   // taxes add up to it) is that less the store money.
