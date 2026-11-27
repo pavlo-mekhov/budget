@@ -1015,13 +1015,13 @@ function withoutLinked(e: ReceiptLogEntry, scanId: string): ReceiptLogEntry {
 export type LiveFlag = ScanFlag & { addToSubtotal?: number };
 
 /** The checks the reading's own flags give that go by the amounts: shown as the amounts are now (liveFlags), not as read. */
-export const AMOUNT_FLAGS = new Set(['math', 'tax_rate']);
+export const AMOUNT_FLAGS = new Set(['math', 'tax_rate', 'store_money']);
 
 /** GST/HST is 13% (HST) or 5% (GST alone) of `base`, give or take rounding per line (functions/src/scan/validate.ts checkTaxRate). */
 const taxFits = (tax: number, base: number) => base > 0 && [0.13, 0.05].some((rate) => Math.abs(tax - Math.round(base * rate)) <= Math.max(2, Math.round(base * 0.002)));
 
 /**
- * The checks that can change as the person types: the sum, the GST/HST rate, and CRA's paperwork. A total that's more
+ * The checks that can change as the person types: the sum, the GST/HST rate, store money, and CRA's paperwork. A total that's more
  * than the parts by what the GST/HST is charged on too is a fee before tax (delivery, freight) printed after the
  * subtotal: `addToSubtotal` says how much, for one tap to put it in.
  */
@@ -1047,6 +1047,11 @@ export function liveFlags(r: ScannedReceipt): LiveFlag[] {
   const base = subtotal != null ? subtotal + fee : r.totalCents != null ? Math.abs(r.totalCents) + redeemed - tax - Math.abs(r.otherTaxCents ?? 0) - Math.abs(r.tipCents ?? 0) : null;
   if (tax > 0 && base != null && base > 0 && !taxFits(tax, base)) {
     flags.push({ code: 'tax_rate', message: `GST/HST is ${((tax / base) * 100).toFixed(1)}% of the subtotal, not 13% or 5%. Some items may be exempt or zero-rated: check before claiming it.` });
+  }
+  // As checkStoreMoney: store money takes the total down, so it's checked on the receipt, and goes when it's cleared.
+  if (redeemed) {
+    const left = r.totalCents == null ? '' : `: the total, ${receiptMoney(Math.abs(r.totalCents), r.currency)}, is what was left to ${r.kind === 'refund' ? 'refund' : 'pay'}`;
+    flags.push({ code: 'store_money', message: `${receiptMoney(redeemed, r.currency)} of store money or a gift card used${left}. Check it on the receipt.` });
   }
   // By the till's total, store money and all, as checkCraDocuments.
   if (r.kind !== 'refund' && (r.currency ?? 'CAD') === 'CAD' && (r.taxCents ?? 0) > 0 && r.totalCents != null && Math.abs(r.totalCents) + redeemed >= 10000 && !r.gstNumber) {

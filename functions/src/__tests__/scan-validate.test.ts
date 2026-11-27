@@ -620,4 +620,16 @@ describe('store money paid after the total', () => {
     const read = checkReading({ ...ct, totalCents: 8991, redeemedCents: 262 }, { month: null, others: [], selfId: 'x', scannedAt: Date.now() });
     expect(read.extraction.totalCents).toBe(8997);
   });
+
+  it('flags store money read for the person to check, without reading it again', () => {
+    // A receipt with none: TOTAL $92.59, "CTM EARNED 0.46" read as store money, takes the total down to $92.13.
+    const parsed = parseExtraction({ ...ct, totalCents: 9259, redeemedCents: 46 })!;
+    const read = checkReading(parsed, { month: null, others: [], selfId: 'x', scannedAt: Date.now() });
+    const flags = validateExtraction(parsed, { month: null, others: [], selfId: 'x' });
+    expect(codes(flags)).toEqual(['store_money']);
+    expect(flags[0].message).toBe('Read $0.46 of store money or a gift card used: the total, $92.13, is what was left to pay. Check it on the receipt.');
+    expect(needsEscalation(flags)).toBe(false);
+    expect(codes(read.flags)).toEqual(['store_money']);
+    expect(codes(validateExtraction(parseExtraction({ ...ct, totalCents: 9259 })!, { month: null, others: [], selfId: 'x' }))).toEqual([]);
+  });
 });

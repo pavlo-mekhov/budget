@@ -512,6 +512,7 @@ function receiptOf(f: Form): ScannedReceipt {
 const FLAG_FIELDS: Record<string, (keyof Form)[]> = {
   math: ['subtotal', 'tax', 'otherTax', 'tip', 'redeemed', 'total'],
   amount_misread: ['subtotal', 'tax', 'total'],
+  store_money: ['redeemed', 'total'],
   missing_total: ['total'],
   logged_subtotal: ['total'],
   logged_amount: ['total'],

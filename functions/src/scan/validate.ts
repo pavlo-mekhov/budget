@@ -14,6 +14,7 @@ export type FlagCode =
   | 'missing_total'
   | 'missing_date'
   | 'math'
+  | 'store_money'
   | 'amount_misread'
   | 'tax_rate'
   | 'date_outside_month'
@@ -76,6 +77,17 @@ export function checkMath(e: Amounts): Flag[] {
   if (e.tipCents) pieces.push(`tip ${dollars(e.tipCents)}`);
   const less = e.redeemedCents ? ` - store money ${dollars(e.redeemedCents)}` : '';
   return [{ code: 'math', message: `${pieces.join(' + ')}${less} = ${dollars(parts)}, but the total read is ${dollars(e.totalCents)}.` }];
+}
+
+/**
+ * Store money read is never taken as read silently: it takes the total down (parseExtraction), so checkMath adds up
+ * either way, and a line like "CTM EARNED" read as it would pass unseen. Not a misread for needsEscalation: every
+ * genuine Canadian Tire Money receipt would be read twice. Shown as the amounts are typed in Review (src/lib/receipt-scan.ts liveFlags).
+ */
+export function checkStoreMoney(e: Pick<Amounts, 'totalCents' | 'redeemedCents'> & { kind?: Extraction['kind'] }): Flag[] {
+  if (!e.redeemedCents) return [];
+  const left = e.totalCents == null ? '' : `: the total, ${dollars(Math.abs(e.totalCents))}, is what was left to ${e.kind === 'refund' ? 'refund' : 'pay'}`;
+  return [{ code: 'store_money', message: `Read ${dollars(Math.abs(e.redeemedCents))} of store money or a gift card used${left}. Check it on the receipt.` }];
 }
 
 /** The rate the GST/HST is of the subtotal to the cent, or null: what a till prints when the tax is on the whole subtotal. */
@@ -476,6 +488,7 @@ export function validateExtraction(
   const earlyPage = e.page > 0 && e.pageCount > e.page;
   const laterPage = e.page > 1;
   flags.push(...checkMath(e).filter((f) => !(earlyPage && f.code === 'missing_total')));
+  flags.push(...checkStoreMoney(e));
   if (!e.date && !context.month && !laterPage) flags.push({ code: 'missing_date', message: 'No date was read. Type it in from the receipt.' });
   if (!laterPage || e.date) flags.push(...checkMonth(e.date, context.month));
   flags.push(...checkTaxRate(e));

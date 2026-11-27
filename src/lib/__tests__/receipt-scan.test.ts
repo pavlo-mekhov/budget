@@ -662,8 +662,15 @@ describe('liveFlags', () => {
 
   it('asks for the GST/HST number from $100 at the till, store money or a gift card included', () => {
     // $120.00 + $15.60 HST = $135.60: $40.00 on a gift card, $95.60 on the card.
-    expect(liveFlags(fields({ subtotalCents: 12000, taxCents: 1560, totalCents: 9560, redeemedCents: 4000, gstNumber: null })).map((f) => f.code)).toEqual(['no_gst_number']);
+    expect(liveFlags(fields({ subtotalCents: 12000, taxCents: 1560, totalCents: 9560, redeemedCents: 4000, gstNumber: null })).map((f) => f.code)).toEqual(['store_money', 'no_gst_number']);
     expect(liveFlags(fields({ subtotalCents: 8000, taxCents: 1040, totalCents: 9040, gstNumber: null }))).toEqual([]);
+  });
+
+  it('asks for store money to be checked on the receipt, as it is typed, and not once it is cleared', () => {
+    // TOTAL $92.59: $2.62 of Canadian Tire Money, $89.97 on the card.
+    const ct = { subtotalCents: 8194, taxCents: 1065, totalCents: 8997 };
+    expect(liveFlags(fields({ ...ct, redeemedCents: 262 }))).toEqual([{ code: 'store_money', message: '$2.62 of store money or a gift card used: the total, $89.97, is what was left to pay. Check it on the receipt.' }]);
+    expect(liveFlags(fields({ ...ct, totalCents: 9259, redeemedCents: null }))).toEqual([]);
   });
 });
 
