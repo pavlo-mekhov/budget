@@ -153,6 +153,12 @@ describe('checkCraDocuments', () => {
     expect(checkCraDocuments({ ...hardware, totalCents: 56500, taxCents: 6500, recipientName: 'Mekhov Renovations' })).toEqual([]);
   });
 
+  it('goes by the till’s total, store money or a gift card included', () => {
+    // $120.00 + $15.60 HST = $135.60: $40.00 on a gift card, $95.60 on the card.
+    expect(codes(checkCraDocuments({ ...hardware, totalCents: 9560, redeemedCents: 4000, taxCents: 1560, gstNumber: null }))).toEqual(['no_gst_number']);
+    expect(codes(checkCraDocuments({ ...hardware, totalCents: 40000, redeemedCents: 16500, taxCents: 6500 }))).toEqual(['large_purchase_details']);
+  });
+
   it('needs nothing when there’s no GST/HST to claim, or it’s in another currency', () => {
     expect(checkCraDocuments({ ...hardware, totalCents: 20000, taxCents: 0, gstNumber: null })).toEqual([]);
     expect(checkCraDocuments({ ...hardware, totalCents: 20000, taxCents: 2300, gstNumber: null, currency: 'USD' })).toEqual([]);

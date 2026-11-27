@@ -187,7 +187,7 @@ export function businessNumberChecks(digits: string): boolean {
  * What CRA asks to see before it allows the GST/HST paid as an input tax credit, by the receipt's total. The number
  * may be the full one (123456789 RT0001) or the business number alone; either is checked against its check digit.
  */
-export function checkCraDocuments(e: Pick<Extraction, 'kind' | 'totalCents' | 'taxCents' | 'gstNumber' | 'recipientName' | 'currency'>): Flag[] {
+export function checkCraDocuments(e: Pick<Extraction, 'kind' | 'totalCents' | 'taxCents' | 'gstNumber' | 'recipientName' | 'currency'> & { redeemedCents?: number | null }): Flag[] {
   const flags: Flag[] = [];
   if (e.gstNumber) {
     if (!/^\d{9}( RT\d{4})?$/.test(e.gstNumber)) {
@@ -198,10 +198,12 @@ export function checkCraDocuments(e: Pick<Extraction, 'kind' | 'totalCents' | 't
   }
   // Only a claim needs them: a refund, a receipt with no GST/HST on it, or one in another currency has none to claim.
   if (e.kind === 'refund' || e.currency !== 'CAD' || !e.taxCents || e.taxCents <= 0 || e.totalCents == null) return flags;
-  if (e.totalCents >= GST_NUMBER_FROM_CENTS && !e.gstNumber) {
+  // By the till's total: store money or a gift card pays part of it, it doesn't take it down.
+  const total = Math.abs(e.totalCents) + Math.abs(e.redeemedCents ?? 0);
+  if (total >= GST_NUMBER_FROM_CENTS && !e.gstNumber) {
     flags.push({ code: 'no_gst_number', message: 'No GST/HST number was read. CRA needs the vendor’s number to allow the HST on a purchase of $100 or more as a credit.' });
   }
-  if (e.totalCents >= BUYER_DETAILS_FROM_CENTS && !e.recipientName) {
+  if (total >= BUYER_DETAILS_FROM_CENTS && !e.recipientName) {
     flags.push({ code: 'large_purchase_details', message: 'For $500 or more, CRA also needs your name or business name on the receipt, the payment terms and a description of what was bought.' });
   }
   return flags;

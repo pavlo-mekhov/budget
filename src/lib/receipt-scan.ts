@@ -1039,7 +1039,8 @@ export function liveFlags(r: ScannedReceipt): LiveFlag[] {
   if (tax > 0 && base != null && base > 0 && !taxFits(tax, base)) {
     flags.push({ code: 'tax_rate', message: `GST/HST is ${((tax / base) * 100).toFixed(1)}% of the subtotal, not 13% or 5%. Some items may be exempt or zero-rated: check before claiming it.` });
   }
-  if (r.kind !== 'refund' && (r.currency ?? 'CAD') === 'CAD' && (r.taxCents ?? 0) > 0 && (r.totalCents ?? 0) >= 10000 && !r.gstNumber) {
+  // By the till's total, store money and all, as checkCraDocuments.
+  if (r.kind !== 'refund' && (r.currency ?? 'CAD') === 'CAD' && (r.taxCents ?? 0) > 0 && r.totalCents != null && Math.abs(r.totalCents) + redeemed >= 10000 && !r.gstNumber) {
     flags.push({ code: 'no_gst_number', message: 'CRA needs the vendor’s GST/HST number to allow the HST on $100 or more.' });
   }
   return flags;

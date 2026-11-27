@@ -645,6 +645,12 @@ describe('liveFlags', () => {
     expect(liveFlags(fields({ subtotalCents: 4000, taxCents: 520, totalCents: 4720 })).map((f) => [f.code, f.addToSubtotal])).toEqual([['math', undefined]]);
     expect(liveFlags(fields({ subtotalCents: 4000, taxCents: 300, totalCents: 4300 })).map((f) => f.code)).toEqual(['tax_rate']);
   });
+
+  it('asks for the GST/HST number from $100 at the till, store money or a gift card included', () => {
+    // $120.00 + $15.60 HST = $135.60: $40.00 on a gift card, $95.60 on the card.
+    expect(liveFlags(fields({ subtotalCents: 12000, taxCents: 1560, totalCents: 9560, redeemedCents: 4000, gstNumber: null })).map((f) => f.code)).toEqual(['no_gst_number']);
+    expect(liveFlags(fields({ subtotalCents: 8000, taxCents: 1040, totalCents: 9040, gstNumber: null }))).toEqual([]);
+  });
 });
 
 describe('withPhotos', () => {
