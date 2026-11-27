@@ -109,10 +109,36 @@ export function samePages(a: ReceiptScan, b: ReceiptScan): boolean {
 }
 
 /**
+ * A long transaction ID as compared: digits only, each run of zeros as one and none leading. A model miscounts the
+ * zeros of "0042526083142337000000010053" from one reading to the next, never the digits between them.
+ */
+export const transactionKey = (id: string | null | undefined) => (id ?? '').replace(/\D/g, '').replace(/0+/g, '0').replace(/^0/, '');
+/** The fewest digits (transactionKey) a transaction ID needs to say which sale it is. */
+export const TRANSACTION_KEY_DIGITS = 10;
+/**
+ * The least total the same card tells one paper by: the owner pays nearly everything with one or two cards, so below
+ * it two sales at one price the same day (the same coffee twice) share a card too. SiteOne's $4,423.22 is over it.
+ */
+export const CARD_TELLS_CENTS = 100_000;
+
+/** Whether two readings print the same receipt number or transaction ID (sameReceipt): that settles it's one paper. */
+export function sameNumberRead(x: ScanReading, y: ScanReading): boolean {
+  const [nx, ny] = [numberKey(x.documentNumber), numberKey(y.documentNumber)];
+  const [ix, iy] = [transactionKey(x.transactionId), transactionKey(y.transactionId)];
+  return (!!nx && nx === ny) || (ix.length >= TRANSACTION_KEY_DIGITS && ix === iy);
+}
+
+/**
  * Whether two scans are photos of the same paper: the same kind of paper (a card slip or not), kind, currency, vendor,
- * page, date and total, no two times or numbers printed, and either the same time printed on both (to the minute) or
- * the same number. Same-priced sales of one day at one place print different times; with no time or number to go by,
- * they're taken for two. `loose`: with nothing printed to tell them apart, they may be one (for offering, not deciding).
+ * page, date and total, and then:
+ * - the same number or transaction ID printed: that settles it, whatever times or cards are read (a weigh ticket
+ *   prints its time in and out, and its card slip its own; a faded 3 reads as an 8);
+ * - else no two times or numbers, and the same time printed on both (to the minute), whatever cards or transaction
+ *   IDs are read (a long ID misread), or with no two IDs the same card on a total of CARD_TELLS_CENTS or more.
+ *   Same-priced sales of one day at one place print different times; with nothing printed to tell them apart,
+ *   they're two.
+ * `loose`: no two times, but nothing printed to tell, or two numbers read, they may be one (for offering, not
+ * deciding), unless they're paid with two cards and no time says otherwise.
  */
 export function sameReceipt(a: ReceiptScan, b: ReceiptScan, loose = false): boolean {
   const x = a.extracted;
@@ -122,8 +148,20 @@ export function sameReceipt(a: ReceiptScan, b: ReceiptScan, loose = false): bool
   if (!x.date || x.date !== y.date || x.totalCents == null || x.totalCents !== y.totalCents || x.page !== y.page) return false;
   const [tx, ty] = [x.time, y.time];
   const [nx, ny] = [numberKey(x.documentNumber), numberKey(y.documentNumber)];
-  if ((tx && ty && tx !== ty) || (nx && ny && nx !== ny)) return false;
-  return loose || (!!tx && tx === ty) || (!!nx && nx === ny);
+  const [ix, iy] = [transactionKey(x.transactionId), transactionKey(y.transactionId)];
+  if (sameNumberRead(x, y)) return true;
+  if (tx && ty && tx !== ty) return false;
+  const sameTime = !!tx && tx === ty;
+  // Two cards read: a digit of the mask misread (1233 for 1238) when the time says it's one paper, else two sales.
+  const twoCards = !!x.cardLast4 && !!y.cardLast4 && x.cardLast4 !== y.cardLast4;
+  // A receipt prints several numbers (ticket, invoice, reference), and two readings may each take another.
+  if (loose) return sameTime || !twoCards;
+  if (nx && ny && nx !== ny) return false;
+  if (sameTime) return true;
+  // Two transaction IDs tell sales apart only where no time says it's one paper: a faded digit of the 28 (a 3 read as
+  // an 8), or the ID cut short at the photo's edge, reads one paper's ID as two.
+  if (ix && iy && ix !== iy) return false;
+  return (!!x.cardLast4 && x.cardLast4 === y.cardLast4 && Math.abs(x.totalCents) >= CARD_TELLS_CENTS);
 }
 
 const CONFIDENCE = ['low', 'medium', 'high'] as const;

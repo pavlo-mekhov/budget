@@ -1,5 +1,6 @@
 import { formatMoney } from './money';
-import { amountRelation, bundleScans, CLOSE_SCORE, SAME_TOTAL_SCORE, sameReceipt, slipVendorAgrees, splitUnit, subsetsSumming, type Unit } from './receipt-bundle';
+import { settleAmounts } from './receipt-amounts';
+import { amountRelation, bundleScans, CLOSE_SCORE, SAME_TOTAL_SCORE, sameNumberRead, sameReceipt, slipVendorAgrees, splitUnit, subsetsSumming, TRANSACTION_KEY_DIGITS, transactionKey, type Unit } from './receipt-bundle';
 import { hasConfirmedReceipt, MAX_LINKED_SCANS, type ReceiptLogEntry } from './receipt-log';
 
 /**
@@ -106,6 +107,11 @@ export interface ScanReading extends ScannedReceipt {
   dateText: string | null;
   /** The time of the sale as printed, "HH:MM" (24-hour), or null: for telling two photos of one receipt (receipt-bundle.ts sameReceipt). */
   time: string | null;
+  /**
+   * A long transaction ID printed on its own, often under the barcode, digits only (null on scans read before it was
+   * asked): what a refund's "ORIG TRN ID" names, and what tells two photos of one receipt.
+   */
+  transactionId?: string | null;
   /** Anything handwritten on it, never read as an amount. */
   handwriting: string | null;
   /** What it is: a receipt for scans read before it was asked. */
@@ -124,6 +130,9 @@ export interface ScanFlag {
   scanId?: string;
   /** date_ambiguous: the other way the printed date can be read. */
   date?: string;
+  /** amount_misread: the amount put right (receipt-amounts.ts settleAmounts), and what it was read as, signed (asLogged). */
+  field?: 'subtotalCents' | 'taxCents' | 'totalCents';
+  readCents?: number;
 }
 
 export interface ScanCall {
@@ -303,6 +312,14 @@ export function clockTime(v: unknown): string | null {
   return h <= 23 && min <= 59 ? `${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}` : null;
 }
 
+/** A transaction ID's digits (functions/src/scan/schema.ts parseExtraction), or null when there aren't enough to say anything. */
+const transactionIdOf = (v: unknown) => {
+  const digits = typeof v === 'string' ? v.replace(/\D/g, '').slice(0, 40) : '';
+  return digits.length >= 8 ? digits : null;
+};
+
+const MISREAD_FIELDS = ['subtotalCents', 'taxCents', 'totalCents'] as const;
+
 const pageOf = (v: unknown) => (typeof v === 'number' && Number.isInteger(v) && v > 0 && v <= 999 ? v : 0);
 
 /** A scan's document as the app uses it, or null when it isn't one. */
@@ -311,7 +328,11 @@ export function parseScan(id: string, data: unknown): ReceiptScan | null {
   const d = data as Record<string, unknown>;
   const status = STATUSES.find((s) => s === d.status);
   if (!status) return null;
-  const extracted = parseScannedReceipt(d.extracted);
+  const read = parseScannedReceipt(d.extracted);
+  // A total misread off faded print, put right by the receipt's own subtotal and tax: for scans read before the
+  // server did it (functions/src/scan/validate.ts settleAmounts), which change nothing on those read since.
+  const settled = read ? settleAmounts(read) : null;
+  const extracted = settled?.reading ?? read;
   const x = (d.extracted ?? {}) as Record<string, unknown>;
   const confidence = x.confidence === 'high' || x.confidence === 'medium' || x.confidence === 'low' ? x.confidence : 'low';
   const flags = Array.isArray(d.flags)
@@ -320,9 +341,13 @@ export function parseScan(id: string, data: unknown): ReceiptScan | null {
         const message = str((f as Record<string, unknown>)?.message, 400);
         const scanId = str((f as Record<string, unknown>)?.scanId, 64);
         const date = dateOrNull((f as Record<string, unknown>)?.date);
-        return code && message ? [{ code, message, ...(scanId ? { scanId } : {}), ...(date ? { date } : {}) }] : [];
+        const field = MISREAD_FIELDS.find((k) => k === (f as Record<string, unknown>)?.field);
+        const readCents = int((f as Record<string, unknown>)?.readCents);
+        const misread = field && readCents != null ? { field, readCents } : {};
+        return code && message ? [{ code, message, ...(scanId ? { scanId } : {}), ...(date ? { date } : {}), ...misread }] : [];
       })
     : [];
+  if (settled?.flag && !flags.some((f) => f.code === settled.flag!.code)) flags.push(settled.flag);
   const calls = Array.isArray(d.calls)
     ? d.calls.flatMap((c): ScanCall[] => {
         const r = (c ?? {}) as Record<string, unknown>;
@@ -340,7 +365,7 @@ export function parseScan(id: string, data: unknown): ReceiptScan | null {
     status,
     error: str(d.error, 300),
     hint: parseHint(d.hint),
-    extracted: extracted ? { ...extracted, confidence, confidenceNote: str(x.confidenceNote, 300), dateText: str(x.dateText, 40), time: clockTime(x.time) ?? clockTime(x.dateText), handwriting: str(x.handwriting, 200),
+    extracted: extracted ? { ...extracted, confidence, confidenceNote: str(x.confidenceNote, 300), dateText: str(x.dateText, 40), time: clockTime(x.time) ?? clockTime(x.dateText), transactionId: transactionIdOf(x.transactionId), handwriting: str(x.handwriting, 200),
           documentType: DOCUMENT_TYPES.includes(x.documentType as DocumentType) ? (x.documentType as DocumentType) : 'receipt',
           page: pageOf(x.page),
           pageCount: pageOf(x.pageCount),
@@ -409,8 +434,9 @@ export interface PhotoOf {
   scanId: string;
   /**
    * What says it's the same paper: the same time printed on both, to the minute ('time'), else the same receipt or
-   * invoice number ('number'), or nothing ('alike': the same vendor, date and total, with no time or number on both to
-   * tell them apart). An 'alike' one is for the person to look at, never added in bulk.
+   * invoice number or transaction ID ('number'), or nothing ('alike': the same vendor, date and total, with no time or
+   * number on both to tell them apart, or the same card alone). An 'alike' one is for the person to look at, never
+   * added in bulk.
    */
   by: 'time' | 'number' | 'alike';
 }
@@ -599,8 +625,47 @@ export function paidTogether(
     .map(({ entryIds, sure }) => ({ entryIds, sure }));
 }
 
+/**
+ * The scans as the log says they were paid. A total put right off the receipt's own subtotal and tax (settleAmounts,
+ * flagged amount_misread) may not have been misread: cents taken off after the tax (store money) make what was paid
+ * differ from what the till added up by a look-alike digit too ($47.87 less $0.50 Canadian Tire Money is $47.37). The
+ * log decides. With a receipt logged at the total as read (of its sign, within a year of its month, not confirmed with
+ * other files) and none at the total put right, it's taken as read: its misread flag goes, and the sum is flagged
+ * (math) as any that doesn't add up. Otherwise it stays put right: the Home Depot's $563.73, logged at $563.78 or not
+ * at all, is $563.78. Unchanged, the same array.
+ */
+export function asLogged(scans: ReceiptScan[], entries: ReceiptLogEntry[]): ReceiptScan[] {
+  const out = scans.map((s) => {
+    const flag = s.flags.find((f) => f.code === 'amount_misread' && f.field === 'totalCents' && f.readCents != null);
+    const r = s.extracted;
+    if (!flag || !r || r.totalCents == null || (r.currency ?? 'CAD') !== 'CAD') return s;
+    const date = r.date && DATE.test(r.date) ? r.date : null;
+    const when = date ? { year: Number(date.slice(0, 4)), month: Number(date.slice(5, 7)) } : s.hint;
+    if (!when) return s;
+    // As reviewOptions offers one logged at the receipt's total.
+    const logged = (cents: number) =>
+      entries.some((e) => {
+        if ((hasConfirmedReceipt(e) && !scansOf(e).includes(s.id)) || Math.abs(e.cents - cents) > PAIR_TOLERANCE_CENTS) return false;
+        return (e.month && when.month ? Math.abs(ym(e.year, e.month) - ym(when.year, when.month)) : e.year === when.year ? 0 : Infinity) <= 12;
+      });
+    if (!logged(flag.readCents!) || logged(r.totalCents)) return s;
+    const reading = { ...r, totalCents: flag.readCents! };
+    const flags = s.flags.filter((f) => f !== flag);
+    const math = flags.some((f) => f.code === 'math') ? undefined : liveFlags(reading).find((f) => f.code === 'math');
+    return { ...s, extracted: reading, flags: math ? [...flags, { code: 'math', message: math.message }] : flags };
+  });
+  return out.some((s, i) => s !== scans[i]) ? out : scans;
+}
+
 /** How close two options' scores may be before the person is asked to pick. */
 const UNSURE_MARGIN = 5;
+
+/** The fields a confirmed receipt has that tell its paper: those it has, for laying over its scan's reading. */
+function knownOf(r: ScannedReceipt): Partial<ScanReading> {
+  const out: Partial<ScanReading> = {};
+  for (const k of ['date', 'vendorName', 'totalCents', 'documentNumber', 'cardLast4'] as const) if (r[k] != null) (out as Record<string, unknown>)[k] = r[k];
+  return out;
+}
 
 /**
  * Pairs every read, unconfirmed scan with a logged receipt that has no scan yet. Strongest fits first, each receipt
@@ -642,12 +707,20 @@ export function pairScans(entries: ReceiptLogEntry[], scans: ReceiptScan[]): Pai
   const photoOf = (u: Unit, loose: boolean): PhotoOf | null => {
     const lead = byScan.get(u.lead);
     if (!lead || u.documents.length + u.slips.length !== 1) return null;
+    // A total put right off the till's math may be what was paid as read: another photo of a receipt confirmed at that
+    // (store money off it) stays put right (asLogged goes by open receipts), so it's tried as read too.
+    const misread = lead.flags.find((f) => f.code === 'amount_misread' && f.field === 'totalCents' && f.readCents != null);
+    const asRead = misread && lead.extracted ? [lead, { ...lead, extracted: { ...lead.extracted, totalCents: misread.readCents! } }] : [lead];
     for (const c of logged) {
-      if (!sameReceipt(c, lead, loose)) continue;
       const e = confirmedEntryOf(entries, c.id);
       if (!e || !hasConfirmedReceipt(e) || scansOf(e).length + u.scanIds.length > MAX_LINKED_SCANS + 1) continue;
-      const [x, y] = [c.extracted!, lead.extracted!];
-      const by = x.time && x.time === y.time ? 'time' : x.documentNumber && sameReceipt(c, lead) ? 'number' : 'alike';
+      // What the person confirmed beats what was read: a total they put right ($563.73 read, $563.78 printed).
+      const confirmed = e.scanId === c.id && e.receipt ? { ...c, extracted: { ...c.extracted!, ...knownOf(e.receipt) } } : null;
+      const match = [c, confirmed].find((k): k is ReceiptScan => !!k && asRead.some((l) => sameReceipt(k, l, loose)));
+      if (!match) continue;
+      const [x, y] = [match.extracted!, lead.extracted!];
+      // The same card alone (a big total) isn't added in bulk: the person looks first.
+      const by = x.time && x.time === y.time ? 'time' : sameNumberRead(x, y) ? 'number' : 'alike';
       return { entryId: e.id, scanId: c.id, by };
     }
     return null;
@@ -1034,17 +1107,31 @@ export interface RefundOption {
 /** A refund this close to its sale's match counts as linked; below it, the person picks. */
 export const REFUND_LINK_SCORE = 50;
 
+/** A logged sale with what its receipt says, and the transaction IDs its scans print (salesOf). */
+export interface Sale {
+  entry: ReceiptLogEntry;
+  receipt: ScannedReceipt;
+  transactionIds?: string[];
+}
+
+/** Words that say nothing about which items a refund returns. */
+const REFUND_WORDS = new Set(['return', 'returned', 'returns', 'refund', 'refunded', 'credit', 'the', 'and', 'for', 'with', 'item', 'items']);
+
 /**
  * The logged sales a refund could be for, best first: from the same vendor, not after the refund, for at least the
- * refund's amount. The refund's own word decides: the sale's date it prints (strong), the sale's receipt or invoice
- * numbers it prints found in the sale's number (strongest), and the same card. `sales`: each logged entry with what
- * its receipt says (confirmed, or read from its paired scan).
+ * refund's amount. The refund's own word decides: the sale's transaction ID it prints ("ORIG TRN ID", the number under
+ * the sale's barcode: settles it), the sale's receipt or invoice numbers it prints found in the sale's number
+ * (strongest of the rest), the sale's date it prints (strong), the same card, and the items both name (which of two
+ * sales that day had the oil filters). `sales`: each logged entry with what its receipt says (confirmed, or read
+ * from its paired scan).
  */
-export function refundOptions(refund: ScannedReceipt, sales: { entry: ReceiptLogEntry; receipt: ScannedReceipt }[]): RefundOption[] {
+export function refundOptions(refund: ScannedReceipt, sales: Sale[]): RefundOption[] {
   if (refund.kind !== 'refund') return [];
   const wanted = numbersIn(refund.originalReference);
+  const wantedId = transactionKey(refund.originalReference);
+  const returned = [...words(refund.description)].filter((w) => !REFUND_WORDS.has(w));
   const out: RefundOption[] = [];
-  for (const { entry, receipt: sale } of sales) {
+  for (const { entry, receipt: sale, transactionIds } of sales) {
     if (sale.kind === 'refund' || entry.cents < 0 || !sameVendor(sale.vendorName, refund.vendorName)) continue;
     if (sale.date && refund.date && sale.date > refund.date) continue;
     if (refund.totalCents != null && sale.totalCents != null && Math.abs(refund.totalCents) > sale.totalCents + PAIR_TOLERANCE_CENTS) continue;
@@ -1059,9 +1146,20 @@ export function refundOptions(refund: ScannedReceipt, sales: { entry: ReceiptLog
       score += Math.min(80, found.length * 40);
       why.push(`its number${found.length > 1 ? 's' : ''} ${found.join(', ')}`);
     }
+    const ids = (transactionIds ?? []).map(transactionKey).filter((k) => k.length >= TRANSACTION_KEY_DIGITS);
+    if (wantedId.length >= TRANSACTION_KEY_DIGITS && ids.some((k) => wantedId.includes(k))) {
+      score += 100;
+      why.push('its transaction ID');
+    }
     if (refund.cardLast4 && sale.cardLast4 === refund.cardLast4) {
       score += 10;
       why.push(`the same card …${sale.cardLast4}`);
+    }
+    const bought = words(sale.description);
+    const both = returned.filter((w) => bought.has(w));
+    if (both.length) {
+      score += Math.min(15, both.length * 5);
+      why.push(`what it returns (${both.join(', ')})`);
     }
     out.push({ entryId: entry.id, score, why });
   }
@@ -1079,16 +1177,20 @@ export function refundLink(options: RefundOption[]): RefundOption | null {
  * Every logged sale with what its receipt says: confirmed onto it, or read from the scan paired with it (so a refund
  * can be linked before its sale is confirmed).
  */
-export function salesOf(entries: ReceiptLogEntry[], scans: ReceiptScan[], pairing: Pairing): { entry: ReceiptLogEntry; receipt: ScannedReceipt }[] {
+export function salesOf(entries: ReceiptLogEntry[], scans: ReceiptScan[], pairing: Pairing): Sale[] {
   const byId = new Map(scans.map((s) => [s.id, s]));
-  const proposed = new Map<string, ScannedReceipt>();
+  const proposed = new Map<string, { read: ScannedReceipt; scanIds: string[] }>();
   for (const [scanId, o] of pairing.pairs) {
-    const read = (pairing.units.get(scanId)?.scan ?? byId.get(scanId))?.extracted;
-    if (read) proposed.set(o.entryId, read);
+    const unit = pairing.units.get(scanId);
+    const read = (unit?.scan ?? byId.get(scanId))?.extracted;
+    if (read) proposed.set(o.entryId, { read, scanIds: unit?.scanIds ?? [scanId] });
   }
+  const idsOf = (scanIds: string[]) => [...new Set(scanIds.flatMap((id) => byId.get(id)?.extracted?.transactionId ?? []))];
   return entries.flatMap((entry) => {
-    const receipt = entry.receipt ?? proposed.get(entry.id);
-    return receipt ? [{ entry, receipt }] : [];
+    const paired = proposed.get(entry.id);
+    const receipt = entry.receipt ?? paired?.read;
+    if (!receipt) return [];
+    return [{ entry, receipt, transactionIds: idsOf(entry.receipt ? scansOf(entry) : (paired?.scanIds ?? [])) }];
   });
 }
 

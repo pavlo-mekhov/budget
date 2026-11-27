@@ -7,7 +7,7 @@ import { fromTurned, readingOfBatchResult, readLive, scanRequest, type Reading }
 import { filePages, MAX_SCAN_BYTES, prepareScan, preparedBytes, scanTypeOf, UnreadableFile, type Prepared, type ScanType } from './prepare';
 import { SCAN_MODELS, type ScanCall, type ScanModelChoice, type ScanMode } from './pricing';
 import type { Extraction, Rotation } from './schema';
-import { checkReading, needsEscalation, settleDates, type Flag, type OtherScan } from './validate';
+import { checkReading, needsEscalation, settleAmounts, settleReading, type Flag, type OtherScan } from './validate';
 
 /**
  * Scans in Firestore: users/{uid}/receiptScans/{scanId}, the ID being the SHA-256 of the file as picked, so the same
@@ -93,16 +93,20 @@ async function prepareStored(bucket: Bucket, scan: StoredScan): Promise<Prepared
 }
 
 
-/** The user's other scans with the same date and total, for checkDuplicates. Two equality filters: no index needed. */
-async function othersLike(db: Firestore, uid: string, e: Extraction): Promise<OtherScan[]> {
-  if (!e.date || e.totalCents == null) return [];
-  const snap = await db
-    .collection(`users/${uid}/receiptScans`)
-    .where('extracted.date', '==', e.date)
-    .where('extracted.totalCents', '==', e.totalCents)
-    .limit(10)
-    .get();
-  return snap.docs.map((d) => ({ id: d.id, vendorName: d.get('extracted.vendorName') ?? null, date: d.get('extracted.date') ?? null, totalCents: d.get('extracted.totalCents') ?? null, documentType: d.get('extracted.documentType') ?? undefined, time: d.get('extracted.time') ?? null }));
+/**
+ * The user's other scans with the same date and one of `totals`, for checkDuplicates. Two equality filters: no index
+ * needed. Each with its total settled (settleAmounts) by its own subtotal and tax: one stored before totals were put
+ * right still has its misread one, so it's looked up by this one's total as read too.
+ */
+async function othersLike(db: Firestore, uid: string, date: string | null, totals: (number | null)[]): Promise<OtherScan[]> {
+  const wanted = [...new Set(totals.filter((t): t is number => t != null))];
+  if (!date || !wanted.length) return [];
+  const snaps = await Promise.all(wanted.map((t) => db.collection(`users/${uid}/receiptScans`).where('extracted.date', '==', date).where('extracted.totalCents', '==', t).limit(10).get()));
+  const docs = [...new Map(snaps.flatMap((s) => s.docs).map((d) => [d.id, d])).values()];
+  return docs.map((d) => {
+    const amounts = { subtotalCents: d.get('extracted.subtotalCents') ?? null, taxCents: d.get('extracted.taxCents') ?? null, otherTaxCents: d.get('extracted.otherTaxCents') ?? null, tipCents: d.get('extracted.tipCents') ?? null, totalCents: d.get('extracted.totalCents') ?? null };
+    return { id: d.id, vendorName: d.get('extracted.vendorName') ?? null, date: d.get('extracted.date') ?? null, totalCents: settleAmounts(amounts).extraction.totalCents, documentType: d.get('extracted.documentType') ?? undefined, time: d.get('extracted.time') ?? null };
+  });
 }
 
 /** A read the API refused or failed, with what it said (the scan shows the person a plain message). */
@@ -142,17 +146,18 @@ async function saveReading(
 }
 
 /**
- * A reading with its date settled, and its flags (checkReading). Other scans are stored with their dates settled, so
- * they're looked up by this one's settled date: by the date as read, a second photo of a receipt whose date was put
- * right finds nothing. `pages`: how many its file has (filePages).
+ * A reading settled, and its flags (checkReading). Other scans are stored with their dates and totals settled, so
+ * they're looked up by this one's settled date and total: by those as read, a second photo of a receipt whose date or
+ * total was put right finds nothing. `pages`: how many its file has (filePages).
  */
 export async function checked(db: Firestore, uid: string, scanId: string, scan: Pick<StoredScan, 'hint' | 'takenAt' | 'createdAt'>, reading: Reading, pages: number): Promise<{ reading: Reading; flags: Flag[] }> {
   if (!reading.ok) return { reading, flags: [] };
   const month = filedMonth(scan.hint);
   const scannedAt = scan.takenAt ?? scan.createdAt ?? Date.now();
+  const settled = settleReading(reading.extraction, { month, scannedAt, pages }).extraction;
   const { extraction, flags } = checkReading(reading.extraction, {
     month,
-    others: await othersLike(db, uid, settleDates(reading.extraction, { month, scannedAt }).extraction),
+    others: await othersLike(db, uid, settled.date, [settled.totalCents, reading.extraction.totalCents]),
     selfId: scanId,
     scannedAt,
     pages,

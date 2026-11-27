@@ -508,6 +508,7 @@ function receiptOf(f: Form): ScannedReceipt {
 /** The fields each flag is about, so the form marks them. */
 const FLAG_FIELDS: Record<string, (keyof Form)[]> = {
   math: ['subtotal', 'tax', 'otherTax', 'tip', 'total'],
+  amount_misread: ['subtotal', 'tax', 'total'],
   missing_total: ['total'],
   logged_subtotal: ['total'],
   logged_amount: ['total'],
@@ -1270,7 +1271,9 @@ function ScanReview({
         {photoOf!.by === 'time'
           ? `Same vendor, date, total and time printed (${scan.extracted?.time}).`
           : photoOf!.by === 'number'
-            ? `Same vendor, date, total and receipt number (${scan.extracted?.documentNumber}).`
+            ? scan.extracted?.documentNumber
+              ? `Same vendor, date, total and receipt number (${scan.extracted.documentNumber}).`
+              : `Same vendor, date, total and transaction ID (${scan.extracted?.transactionId}).`
             : 'Same vendor, date and total, but no time or number printed on both to tell it’s the same paper: compare the two photos first. Two sales of the same amount the same day look like this too.'}{' '}
         Add it to that receipt to keep both photos, counted once. If it’s a purchase of its own, confirm it below instead.
       </ThemedText>
