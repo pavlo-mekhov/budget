@@ -22,6 +22,7 @@ import {
   BASIS_POINTS,
   billDate,
   billExpense,
+  billExpenseId,
   equalSplit,
   JOIN_LINK_DAYS,
   linkOpen,
@@ -419,8 +420,14 @@ function ExpenseForm({ data, expense, fromRow, onClose }: { data: GroupData; exp
   const [file, setFile] = useState<PickedFile | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [id] = useState(() => expense?.id ?? newGroupDocId());
-  const draft = JSON.stringify([amount, date, description, category, payer, split, linkId, file?.name]);
+  const [newId] = useState(() => expense?.id ?? newGroupDocId());
+  // A new cost can come every month: saved as a bill too, with this cost as its first month paid.
+  const [repeats, setRepeats] = useState(false);
+  const [billId] = useState(() => newGroupDocId());
+  const validDate = /^\d{4}-\d{2}-\d{2}$/.test(date);
+  // A bill's month has one ID (billExpenseId), so marking it paid elsewhere meanwhile doesn't make a second cost.
+  const id = repeats && !expense && validDate ? billExpenseId(billId, monthKey(date)) : newId;
+  const draft = JSON.stringify([amount, date, description, category, payer, split, linkId, file?.name, repeats]);
   const [opened] = useState(draft);
   const cents = parseUserMoney(amount);
   const categories = categoriesOf(data);
@@ -435,8 +442,10 @@ function ExpenseForm({ data, expense, fromRow, onClose }: { data: GroupData; exp
   async function save() {
     if (!store || busy) return;
     if (cents == null || cents <= 0 || cents > MAX_GROUP_CENTS) return setError('Enter an amount, like 84.50.');
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return setError('Pick a day.');
+    if (!validDate) return setError('Pick a day.');
     if (!payer && !expense) return setError('Pick who paid.');
+    const billName = (description.trim() || category.trim()).slice(0, MAX_GROUP_NAME);
+    if (repeats && !expense && !billName) return setError('Say what it’s for, like “Rent”: that’s the bill’s name.');
     if (!partsValid(split)) return setError('Check the split: each part is a number.');
     const problem = splitProblem(split, cents, group.parties);
     if (problem) return setError(problem);
@@ -457,6 +466,27 @@ function ExpenseForm({ data, expense, fromRow, onClose }: { data: GroupData; exp
       split,
       ...(expense ? { updatedBy: uid ?? '', updatedAt: now } : {}),
     };
+    const bill: Bill | null =
+      repeats && !expense && payer
+        ? {
+            id: billId,
+            name: billName,
+            cents,
+            day: Number(date.slice(8, 10)),
+            payer,
+            // The group's usual split unless this cost changed it; a month someone's moved out is prorated (billExpense).
+            split: custom ? split : null,
+            category: next.category,
+            from: monthKey(date),
+            until: null,
+            createdBy: uid ?? '',
+            createdAt: now,
+          }
+        : null;
+    if (bill) {
+      next.billId = bill.id;
+      next.billMonth = bill.from;
+    }
 
     // The user's bank row: linked (filed as their share and the rest owed to them), kept, or unlinked (put back).
     // Not before the rows load: the link's row is needed to put it back or file it anew.
@@ -491,9 +521,22 @@ function ExpenseForm({ data, expense, fromRow, onClose }: { data: GroupData; exp
         await store.uploadReceipt(group.id, id, file);
         next.receipt = { contentType: file.contentType, addedBy: uid ?? '', addedAt: now };
       }
-      const done = await withRows(bank.finance, bank.ownCategories, changes, () =>
-        putGroupDocs(store, group.id, 'expenses', [next], latest ? [latest] : [], expense ? 'Saved the cost' : `Added ${formatMoney(cents)} to ${group.name}`)
-      );
+      const done = await withRows(bank.finance, bank.ownCategories, changes, async () => {
+        if (!bill) return putGroupDocs(store, group.id, 'expenses', [next], latest ? [latest] : [], expense ? 'Saved the cost' : `Added ${formatMoney(cents)} to ${group.name}`);
+        // The bill and its first month paid, as one write; Undo takes both back.
+        await store.writeGroupDocs(group.id, [
+          { kind: 'bills', put: bill },
+          { kind: 'expenses', put: next },
+        ]);
+        return {
+          message: `Added ${bill.name}, every month`,
+          undo: () =>
+            store.writeGroupDocs(group.id, [
+              { kind: 'expenses', delete: next.id },
+              { kind: 'bills', delete: bill.id },
+            ]),
+        };
+      });
       onClose();
       undo(done);
     } catch (e) {
@@ -543,8 +586,26 @@ function ExpenseForm({ data, expense, fromRow, onClose }: { data: GroupData; exp
       <TextField label="What for" value={description} onChangeText={setDescription} onSubmitEditing={save} placeholder="Groceries at Costco…" maxLength={MAX_GROUP_TEXT} />
       <View style={{ gap: Spacing.one }}>
         <TextField label="Category" value={category} onChangeText={setCategory} placeholder="Groceries" maxLength={MAX_GROUP_CATEGORY} />
-        <ChipGroup<string> options={categories.map((c) => ({ value: c, label: c }))} value={category} onChange={(c) => setCategory(c === category ? '' : c)} scroll />
+        <ChipGroup<string> options={categories.map((c) => ({ value: c, label: c }))} value={category} onChange={(c) => setCategory(c === category ? '' : c)} />
       </View>
+      {expense ? null : (
+        <View style={{ gap: Spacing.one }}>
+          <ChipGroup<'once' | 'monthly'>
+            label="How often"
+            options={[
+              { value: 'once', label: 'Just once' },
+              { value: 'monthly', label: 'Every month' },
+            ]}
+            value={repeats ? 'monthly' : 'once'}
+            onChange={(v) => setRepeats(v === 'monthly')}
+          />
+          {repeats ? (
+            <ThemedText type="caption" themeColor="textMuted">
+              {validDate ? `Saved as paid for ${formatMonth(date.slice(0, 7))}. It comes back on day ${Number(date.slice(8, 10))} of each month under Recurring bills${Number(date.slice(8, 10)) > 28 ? ' (a short month’s last day)' : ''}, to mark paid each month.` : 'Pick a day: it comes back on that day each month.'}
+            </ThemedText>
+          ) : null}
+        </View>
+      )}
       <ChipGroup<PartyId> label="Paid by" options={parties.map((p) => ({ value: p.id, label: p.uid === uid ? `${p.name} (you)` : p.name }))} value={payer} onChange={setPayer} />
       {!payer && expense ? (
         <ThemedText type="caption" themeColor="textMuted">
@@ -907,7 +968,7 @@ function BillForm({ data, bill, onClose }: { data: GroupData; bill: Bill | null;
     <Sheet
       visible
       onClose={onClose}
-      title={bill ? `Edit ${bill.name}` : 'Add a monthly bill'}
+      title={bill ? `Edit ${bill.name}` : 'Add a recurring bill'}
       dirty={draft !== opened}
       onSubmit={save}
       footer={
@@ -928,9 +989,9 @@ function BillForm({ data, bill, onClose }: { data: GroupData; bill: Bill | null;
       <ChipGroup<PartyId> label="Who pays it" options={parties.map((p) => ({ value: p.id, label: p.uid === uid ? `${p.name} (you)` : p.name }))} value={payer} onChange={setPayer} />
       <View style={{ gap: Spacing.one }}>
         <TextField label="Category" value={category} onChangeText={setCategory} placeholder="Rent" maxLength={MAX_GROUP_CATEGORY} />
-        <ChipGroup<string> options={categories.map((c) => ({ value: c, label: c }))} value={category} onChange={(c) => setCategory(c === category ? '' : c)} scroll />
+        <ChipGroup<string> options={categories.map((c) => ({ value: c, label: c }))} value={category} onChange={(c) => setCategory(c === category ? '' : c)} />
       </View>
-      <ChipGroup<string> label="From" options={monthOptions} value={from} onChange={setFrom} scroll />
+      <ChipGroup<string> label="From" options={monthOptions} value={from} onChange={setFrom} />
       {split ? (
         <SplitEditor parties={parties} value={split} onChange={setSplit} cents={cents} />
       ) : (
@@ -976,7 +1037,7 @@ function PayBillForm({ data, bill, month, onClose }: { data: GroupData; bill: Bi
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return setError('Pick a day.');
     const expense: GroupExpense = { ...billExpense(bill, month, group, uid ?? '', Date.now(), cents), date, paidBy: { [payer]: cents } };
     // Someone else marked it paid meanwhile: saving over theirs would lose it, and any bank row they linked to it.
-    if (data.expenses?.some((e) => e.id === expense.id)) return setError(`${bill.name} is already marked paid for ${formatMonth(month)}. Open it under Monthly bills to change what was paid.`);
+    if (data.expenses?.some((e) => e.id === expense.id)) return setError(`${bill.name} is already marked paid for ${formatMonth(month)}. Open it under Recurring bills to change what was paid.`);
     const problem = splitProblem(expense.split, cents, group.parties);
     if (problem) return setError(`${problem} Edit the bill’s split first.`);
     // Paid from the user's own bank: their row filed as their share, the rest owed to them.

@@ -339,6 +339,7 @@ function GroupDetail({ data, onBack }: { data: GroupData; onBack: () => void }) 
 
       {loading ? (
         <>
+          {data.loadError ? <InlineError message={`${data.loadError} Trying again…`} /> : null}
           <SkeletonCard lines={2} />
           <SkeletonCard lines={4} hero={false} />
         </>
@@ -383,7 +384,7 @@ function GroupDetail({ data, onBack }: { data: GroupData; onBack: () => void }) 
           <PaybacksCard data={data} />
 
           <Card
-            title="Monthly bills"
+            title="Recurring bills"
             action={
               <View style={styles.actions}>
                 <Button size="sm" variant="ghost" icon="chevronLeft" accessibilityLabel="Month before" onPress={() => setMonth((m) => addMonths(m, -1))} />
@@ -395,7 +396,7 @@ function GroupDetail({ data, onBack }: { data: GroupData; onBack: () => void }) 
             }>
             {statuses.length === 0 ? (
               <ThemedText type="small" themeColor="textSecondary">
-                {bills!.length ? `No bills in ${formatMonth(month)}.` : 'Rent, internet, a subscription: add what comes every month, with who pays it, and mark it paid each month.'}
+                {bills!.length ? `No bills in ${formatMonth(month)}.` : 'Rent, internet, a subscription: add what comes every month (here, or with “Every month” when you add a cost), and mark it paid each month.'}
               </ThemedText>
             ) : (
               statuses.map((s, i) => {
