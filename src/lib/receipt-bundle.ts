@@ -239,7 +239,7 @@ const joined = (values: (string | null)[], sep: string, max: number) => {
   const unique = [...new Set(values.filter((v): v is string => !!v))];
   return unique.length ? unique.join(sep).slice(0, max) : null;
 };
-const sumOf = (rs: ScanReading[], k: 'subtotalCents' | 'taxCents' | 'otherTaxCents' | 'tipCents' | 'totalCents') => (rs.some((r) => r[k] != null) ? rs.reduce((s, r) => s + (r[k] ?? 0), 0) : null);
+const sumOf = (rs: ScanReading[], k: 'subtotalCents' | 'taxCents' | 'otherTaxCents' | 'tipCents' | 'totalCents' | 'redeemedCents') => (rs.some((r) => r[k] != null) ? rs.reduce((s, r) => s + (r[k] ?? 0), 0) : null);
 
 /** One document's pages as one reading: the amounts off the page that prints the total (the last such), the rest off the first page that has it. */
 export function mergePages(pages: ReceiptScan[]): ScanReading {
@@ -259,6 +259,7 @@ export function mergePages(pages: ReceiptScan[]): ScanReading {
     otherTaxCents: main.otherTaxCents,
     tipCents: main.tipCents,
     totalCents: main.totalCents,
+    redeemedCents: main.redeemedCents ?? null,
     gstNumber: first(rs, 'gstNumber'),
     recipientName: first(rs, 'recipientName'),
     paymentMethod: first(rs, 'paymentMethod'),
@@ -362,6 +363,7 @@ export function combine(scans: ReceiptScan[]): Unit {
     otherTaxCents: sumOf(amounts, 'otherTaxCents'),
     tipCents: tip,
     totalCents: total,
+    redeemedCents: sumOf(docReadings, 'redeemedCents'),
     gstNumber: first(textFrom, 'gstNumber'),
     recipientName: first(textFrom, 'recipientName'),
     paymentMethod: first(payFrom, 'paymentMethod'),
@@ -513,7 +515,7 @@ const digitsOf = (c: number) => String(Math.abs(c));
  * its digits in another order, a decimal place or one digit off, or close to it. Signs aside: a refund's are negative
  * on both sides.
  */
-export function amountRelation(cents: number, unit: { scan: { extracted: Pick<ScanReading, 'totalCents' | 'subtotalCents' | 'tipCents' | 'taxCents' | 'otherTaxCents'> | null }; parts: Pick<Part, 'label' | 'cents' | 'slip'>[] }): AmountRelation | null {
+export function amountRelation(cents: number, unit: { scan: { extracted: (Pick<ScanReading, 'totalCents' | 'subtotalCents' | 'tipCents' | 'taxCents' | 'otherTaxCents'> & { redeemedCents?: number | null }) | null }; parts: Pick<Part, 'label' | 'cents' | 'slip'>[] }): AmountRelation | null {
   const r = unit.scan.extracted;
   if (!r || r.totalCents == null || cents === 0) return null;
   const amount = Math.abs(cents);
@@ -522,6 +524,7 @@ export function amountRelation(cents: number, unit: { scan: { extracted: Pick<Sc
   if (near(total)) return { score: SAME_TOTAL_SCORE, why: 'its total' };
   if (near(r.subtotalCents)) return { score: 80, why: 'its subtotal, before tax' };
   if (r.tipCents && near(total - Math.abs(r.tipCents))) return { score: 75, why: 'its total before the tip' };
+  if (r.redeemedCents && near(total + Math.abs(r.redeemedCents))) return { score: 75, why: 'its total before the store money or gift card' };
   if (r.taxCents != null && near(total - Math.abs(r.taxCents) - Math.abs(r.otherTaxCents ?? 0) - Math.abs(r.tipCents ?? 0))) return { score: 75, why: 'its amount before tax' };
   const parts = unit.parts.filter((p) => p.cents != null);
   const part = parts.find((p) => near(p.cents));

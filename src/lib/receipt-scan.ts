@@ -52,7 +52,13 @@ export interface ScannedReceipt {
   /** PST, QST. */
   otherTaxCents: number | null;
   tipCents: number | null;
+  /** What was paid in the end the usual way (card, cash), after tax, tip and any store money. */
   totalCents: number | null;
+  /**
+   * Store money, a gift card or points used to pay after the total and tax (Canadian Tire Money): the till's total is
+   * totalCents plus this. Positive (a refund's negative); null when none, or confirmed before it was read.
+   */
+  redeemedCents: number | null;
   gstNumber: string | null;
   /** The buyer's name, if printed: CRA wants it on receipts of $500 or more. */
   recipientName: string | null;
@@ -262,6 +268,15 @@ const PAYMENT = Object.keys(PAYMENT_LABELS) as PaymentMethod[];
 export function parseScannedReceipt(v: unknown): ScannedReceipt | null {
   if (!v || typeof v !== 'object') return null;
   const r = v as Record<string, unknown>;
+  // Store money with the receipt's sign, on a reading the server stored before it gave it one ("CTM REDEEMED -2.62").
+  const stored = int(r.redeemedCents);
+  const redeemed = (stored && (r.kind === 'refund' ? -Math.abs(stored) : Math.abs(stored))) || null;
+  // Store money that paid for it all is read at the till's total, as parseExtraction reads it: also when the total was
+  // read as that same amount and the subtotal and taxes add up to it (or none are printed to say it's half).
+  const total = int(r.totalCents);
+  const sub = int(r.subtotalCents);
+  const parts = sub == null ? null : Math.abs(sub) + Math.abs(int(r.taxCents) ?? 0) + Math.abs(int(r.otherTaxCents) ?? 0) + Math.abs(int(r.tipCents) ?? 0);
+  const paidAll = redeemed != null && (!total || (Math.abs(Math.abs(redeemed) - Math.abs(total)) <= 2 && (parts == null || Math.abs(parts - Math.abs(total)) <= 2)));
   return {
     kind: r.kind === 'refund' ? 'refund' : 'purchase',
     date: dateOrNull(r.date),
@@ -272,7 +287,8 @@ export function parseScannedReceipt(v: unknown): ScannedReceipt | null {
     taxCents: int(r.taxCents),
     otherTaxCents: int(r.otherTaxCents),
     tipCents: int(r.tipCents),
-    totalCents: int(r.totalCents),
+    totalCents: paidAll ? total || redeemed : total,
+    redeemedCents: paidAll ? null : redeemed,
     gstNumber: str(r.gstNumber, RECEIPT_TEXT_LIMITS.gstNumber),
     recipientName: str(r.recipientName, RECEIPT_TEXT_LIMITS.recipientName),
     paymentMethod: PAYMENT.includes(r.paymentMethod as PaymentMethod) ? (r.paymentMethod as PaymentMethod) : null,
@@ -478,6 +494,9 @@ export function pairOption(entry: Pick<ReceiptLogEntry, 'id' | 'year' | 'month' 
   } else if (e.subtotalCents != null && e.totalCents != null && Math.abs(entry.cents - e.subtotalCents) <= PAIR_TOLERANCE_CENTS) {
     score = 60;
     flags.push({ code: 'logged_subtotal', message: `You logged ${dollars(entry.cents)}, the receipt’s subtotal. Its total is ${dollars(e.totalCents)}: confirming logs the total.` });
+  } else if (e.redeemedCents && e.totalCents != null && Math.abs(entry.cents - (e.totalCents + e.redeemedCents)) <= PAIR_TOLERANCE_CENTS) {
+    score = 60;
+    flags.push({ code: 'logged_before_redeemed', message: `You logged ${dollars(entry.cents)}, the receipt’s total before ${dollars(e.redeemedCents)} of store money or a gift card. What was paid is ${dollars(e.totalCents)}: confirming logs that.` });
   } else return null;
 
   if (e.date) {
@@ -800,7 +819,7 @@ function suggestionFor(entry: ReceiptLogEntry, unit: Unit): Suggestion | null {
   return { lead: unit.lead, score, why: relation.why };
 }
 
-const AMOUNTS = ['subtotalCents', 'taxCents', 'otherTaxCents', 'tipCents', 'totalCents'] as const;
+const AMOUNTS = ['subtotalCents', 'taxCents', 'otherTaxCents', 'tipCents', 'totalCents', 'redeemedCents'] as const;
 
 /**
  * A receipt's amounts with the sign its kind says: a refund's negative, a purchase's positive, however they were typed.
@@ -996,13 +1015,13 @@ function withoutLinked(e: ReceiptLogEntry, scanId: string): ReceiptLogEntry {
 export type LiveFlag = ScanFlag & { addToSubtotal?: number };
 
 /** The checks the reading's own flags give that go by the amounts: shown as the amounts are now (liveFlags), not as read. */
-export const AMOUNT_FLAGS = new Set(['math', 'tax_rate']);
+export const AMOUNT_FLAGS = new Set(['math', 'tax_rate', 'store_money']);
 
 /** GST/HST is 13% (HST) or 5% (GST alone) of `base`, give or take rounding per line (functions/src/scan/validate.ts checkTaxRate). */
 const taxFits = (tax: number, base: number) => base > 0 && [0.13, 0.05].some((rate) => Math.abs(tax - Math.round(base * rate)) <= Math.max(2, Math.round(base * 0.002)));
 
 /**
- * The checks that can change as the person types: the sum, the GST/HST rate, and CRA's paperwork. A total that's more
+ * The checks that can change as the person types: the sum, the GST/HST rate, store money, and CRA's paperwork. A total that's more
  * than the parts by what the GST/HST is charged on too is a fee before tax (delivery, freight) printed after the
  * subtotal: `addToSubtotal` says how much, for one tap to put it in.
  */
@@ -1010,25 +1029,32 @@ export function liveFlags(r: ScannedReceipt): LiveFlag[] {
   const flags: LiveFlag[] = [];
   const subtotal = r.subtotalCents == null ? null : Math.abs(r.subtotalCents);
   const tax = Math.abs(r.taxCents ?? 0);
+  const redeemed = Math.abs(r.redeemedCents ?? 0);
   let fee = 0;
   if (subtotal != null && r.totalCents != null) {
-    const parts = subtotal + tax + Math.abs(r.otherTaxCents ?? 0) + Math.abs(r.tipCents ?? 0);
+    const parts = subtotal + tax + Math.abs(r.otherTaxCents ?? 0) + Math.abs(r.tipCents ?? 0) - redeemed;
     const gap = Math.abs(r.totalCents) - parts;
     if (Math.abs(gap) > 2) {
       fee = gap > 0 && tax > 0 && taxFits(tax, subtotal + gap) ? gap : 0;
       flags.push(
         fee
           ? { code: 'math', addToSubtotal: fee, message: `The total is ${receiptMoney(fee, r.currency)} more than the subtotal and tax: a delivery, freight or other fee charged before tax, taxed with the rest. It belongs in the subtotal.` }
-          : { code: 'math', message: `The parts add up to ${receiptMoney(parts, r.currency)}, not the total of ${receiptMoney(Math.abs(r.totalCents), r.currency)}.` }
+          : { code: 'math', message: `The parts${redeemed ? `, less the store money,` : ''} add up to ${receiptMoney(parts, r.currency)}, not the total of ${receiptMoney(Math.abs(r.totalCents), r.currency)}.` }
       );
     }
   }
   // As checkTaxRate: of the subtotal, or with none printed, of the total less the taxes and tip.
-  const base = subtotal != null ? subtotal + fee : r.totalCents != null ? Math.abs(r.totalCents) - tax - Math.abs(r.otherTaxCents ?? 0) - Math.abs(r.tipCents ?? 0) : null;
+  const base = subtotal != null ? subtotal + fee : r.totalCents != null ? Math.abs(r.totalCents) + redeemed - tax - Math.abs(r.otherTaxCents ?? 0) - Math.abs(r.tipCents ?? 0) : null;
   if (tax > 0 && base != null && base > 0 && !taxFits(tax, base)) {
     flags.push({ code: 'tax_rate', message: `GST/HST is ${((tax / base) * 100).toFixed(1)}% of the subtotal, not 13% or 5%. Some items may be exempt or zero-rated: check before claiming it.` });
   }
-  if (r.kind !== 'refund' && (r.currency ?? 'CAD') === 'CAD' && (r.taxCents ?? 0) > 0 && (r.totalCents ?? 0) >= 10000 && !r.gstNumber) {
+  // As checkStoreMoney: store money takes the total down, so it's checked on the receipt, and goes when it's cleared.
+  if (redeemed) {
+    const left = r.totalCents == null ? '' : `: the total, ${receiptMoney(Math.abs(r.totalCents), r.currency)}, is what was left to ${r.kind === 'refund' ? 'refund' : 'pay'}`;
+    flags.push({ code: 'store_money', message: `${receiptMoney(redeemed, r.currency)} of store money or a gift card used${left}. Check it on the receipt.` });
+  }
+  // By the till's total, store money and all, as checkCraDocuments.
+  if (r.kind !== 'refund' && (r.currency ?? 'CAD') === 'CAD' && (r.taxCents ?? 0) > 0 && r.totalCents != null && Math.abs(r.totalCents) + redeemed >= 10000 && !r.gstNumber) {
     flags.push({ code: 'no_gst_number', message: 'CRA needs the vendor’s GST/HST number to allow the HST on $100 or more.' });
   }
   return flags;
@@ -1048,6 +1074,7 @@ export function fieldsOf(reading: ScanReading | null): ScannedReceipt {
     otherTaxCents: r.otherTaxCents ?? null,
     tipCents: r.tipCents ?? null,
     totalCents: r.totalCents ?? null,
+    redeemedCents: r.redeemedCents ?? null,
     gstNumber: r.gstNumber ?? null,
     recipientName: r.recipientName ?? null,
     paymentMethod: r.paymentMethod ?? null,

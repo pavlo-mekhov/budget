@@ -14,6 +14,7 @@ export type FlagCode =
   | 'missing_total'
   | 'missing_date'
   | 'math'
+  | 'store_money'
   | 'amount_misread'
   | 'tax_rate'
   | 'date_outside_month'
@@ -61,17 +62,32 @@ export const BUYER_DETAILS_FROM_CENTS = 500_00;
 
 const dollars = (c: number) => `${c < 0 ? '-' : ''}$${(Math.abs(c) / 100).toFixed(2)}`;
 
-/** subtotal + GST/HST + other tax + tip ≈ total. Unchecked when there's no subtotal (a total-only receipt). */
-export function checkMath(e: Pick<Extraction, 'subtotalCents' | 'taxCents' | 'otherTaxCents' | 'tipCents' | 'totalCents'>): Flag[] {
+/** The amounts settleAmounts and checkMath go by. Store money (redeemedCents) is unset on scans read before it was asked. */
+type Amounts = Pick<Extraction, 'subtotalCents' | 'taxCents' | 'otherTaxCents' | 'tipCents' | 'totalCents'> & { redeemedCents?: number | null };
+
+/** subtotal + GST/HST + other tax + tip - store money ≈ total. Unchecked when there's no subtotal (a total-only receipt). */
+export function checkMath(e: Amounts): Flag[] {
   if (e.totalCents == null) return [{ code: 'missing_total', message: 'No total was read. Type it in from the receipt.' }];
   if (e.subtotalCents == null) return [];
-  const parts = e.subtotalCents + (e.taxCents ?? 0) + (e.otherTaxCents ?? 0) + (e.tipCents ?? 0);
+  const parts = e.subtotalCents + (e.taxCents ?? 0) + (e.otherTaxCents ?? 0) + (e.tipCents ?? 0) - (e.redeemedCents ?? 0);
   if (Math.abs(parts - e.totalCents) <= MATH_TOLERANCE_CENTS) return [];
   const pieces = [`subtotal ${dollars(e.subtotalCents)}`];
   if (e.taxCents) pieces.push(`GST/HST ${dollars(e.taxCents)}`);
   if (e.otherTaxCents) pieces.push(`other tax ${dollars(e.otherTaxCents)}`);
   if (e.tipCents) pieces.push(`tip ${dollars(e.tipCents)}`);
-  return [{ code: 'math', message: `${pieces.join(' + ')} = ${dollars(parts)}, but the total read is ${dollars(e.totalCents)}.` }];
+  const less = e.redeemedCents ? ` - store money ${dollars(e.redeemedCents)}` : '';
+  return [{ code: 'math', message: `${pieces.join(' + ')}${less} = ${dollars(parts)}, but the total read is ${dollars(e.totalCents)}.` }];
+}
+
+/**
+ * Store money read is never taken as read silently: it takes the total down (parseExtraction), so checkMath adds up
+ * either way, and a line like "CTM EARNED" read as it would pass unseen. Not a misread for needsEscalation: every
+ * genuine Canadian Tire Money receipt would be read twice. Shown as the amounts are typed in Review (src/lib/receipt-scan.ts liveFlags).
+ */
+export function checkStoreMoney(e: Pick<Amounts, 'totalCents' | 'redeemedCents'> & { kind?: Extraction['kind'] }): Flag[] {
+  if (!e.redeemedCents) return [];
+  const left = e.totalCents == null ? '' : `: the total, ${dollars(Math.abs(e.totalCents))}, is what was left to ${e.kind === 'refund' ? 'refund' : 'pay'}`;
+  return [{ code: 'store_money', message: `Read ${dollars(Math.abs(e.redeemedCents))} of store money or a gift card used${left}. Check it on the receipt.` }];
 }
 
 /** The rate the GST/HST is of the subtotal to the cent, or null: what a till prints when the tax is on the whole subtotal. */
@@ -97,20 +113,23 @@ export function misreadDigit(a: number, b: number): boolean {
  * 13% or 5% of the subtotal to the cent, and a total isn't off by whole dollars; flagged, for the person to check. Otherwise left as read, and checkMath flags it. A refund's are negative.
  * The flag keeps what was read (`field`, `readCents`): a total can also be less than what it adds up to by cents taken
  * off after the tax (store money), and a receipt logged at the total as read takes it as read (src/lib/receipt-scan.ts
- * asLogged). Copied in src/lib/receipt-amounts.ts for scans read before this: change both together.
+ * asLogged). Store money read (redeemedCents) is part of what the till added up: the total is what's left of it.
+ * Copied in src/lib/receipt-amounts.ts for scans read before this: change both together.
  */
-export function settleAmounts<E extends Pick<Extraction, 'subtotalCents' | 'taxCents' | 'otherTaxCents' | 'tipCents' | 'totalCents'>>(e: E): { extraction: E; flag: Flag | null } {
+export function settleAmounts<E extends Amounts>(e: E): { extraction: E; flag: Flag | null } {
   const none = { extraction: e, flag: null };
   if (e.subtotalCents == null || e.taxCents == null || e.totalCents == null || e.taxCents === 0) return none;
   const sign = e.totalCents < 0 ? -1 : 1;
-  const [s, t, x] = [Math.abs(e.subtotalCents), Math.abs(e.taxCents), Math.abs(e.totalCents)];
+  const redeemed = Math.abs(e.redeemedCents ?? 0);
+  // x: the till's total, before the store money.
+  const [s, t, x] = [Math.abs(e.subtotalCents), Math.abs(e.taxCents), Math.abs(e.totalCents) + redeemed];
   const rest = Math.abs(e.otherTaxCents ?? 0) + Math.abs(e.tipCents ?? 0);
   if (Math.abs(s + t + rest - x) <= MATH_TOLERANCE_CENTS) return none;
   const fixes: { key: 'totalCents' | 'subtotalCents' | 'taxCents'; to: number; rate: number }[] = [];
   const total = s + t + rest;
   const totalRate = exactRate(t, s);
   // A total off by whole dollars is likelier paid in part another way (store money, a gift card) than misread.
-  if (totalRate && misreadDigit(x, total) && (total - x) % 100 !== 0) fixes.push({ key: 'totalCents', to: total, rate: totalRate });
+  if (totalRate && misreadDigit(x - redeemed, total - redeemed) && (total - x) % 100 !== 0) fixes.push({ key: 'totalCents', to: total, rate: totalRate });
   const subtotal = x - t - rest;
   const subtotalRate = exactRate(t, subtotal);
   if (subtotalRate && misreadDigit(s, subtotal)) fixes.push({ key: 'subtotalCents', to: subtotal, rate: subtotalRate });
@@ -120,9 +139,13 @@ export function settleAmounts<E extends Pick<Extraction, 'subtotalCents' | 'taxC
   if (fixes.length !== 1) return none;
   const [fix] = fixes;
   const rate = fix.rate === HST_RATE ? '13%' : '5%';
+  // The total is what's left after the store money.
+  if (fix.key === 'totalCents') fix.to -= redeemed;
+  const read = x - redeemed;
+  const less = redeemed ? ` less ${dollars(redeemed)} store money` : '';
   const message =
     fix.key === 'totalCents'
-      ? `The total was read as ${dollars(x)}, but the subtotal ${dollars(s)} and GST/HST ${dollars(t)} (${rate} of it, to the cent) add up to ${dollars(fix.to)}: one digit was misread. Taken as ${dollars(fix.to)}: check it on the receipt. If ${dollars(x)} is what was paid (store money taken off after the tax), log that and it's taken as read.`
+      ? `The total was read as ${dollars(read)}, but the subtotal ${dollars(s)} and GST/HST ${dollars(t)} (${rate} of it, to the cent)${less} add up to ${dollars(fix.to)}: one digit was misread. Taken as ${dollars(fix.to)}: check it on the receipt. If ${dollars(read)} is what was paid (store money taken off after the tax), log that and it's taken as read.`
       : fix.key === 'subtotalCents'
         ? `The subtotal was read as ${dollars(s)}, but the total less the GST/HST is ${dollars(fix.to)}, and the GST/HST is ${rate} of that to the cent: one digit was misread. Taken as ${dollars(fix.to)}: check it on the receipt.`
         : `The GST/HST was read as ${dollars(t)}, but ${rate} of the subtotal is ${dollars(fix.to)}, and so is the total less the subtotal: one digit was misread. Taken as ${dollars(fix.to)}: check it on the receipt.`;
@@ -134,9 +157,9 @@ export function settleAmounts<E extends Pick<Extraction, 'subtotalCents' | 'taxC
  * Anything else is flagged, not rejected: a receipt mixing taxable and exempt items lands in between. With no
  * subtotal printed (a gas station's "HST included"), it's the total less the taxes and tip. A refund's are negative.
  */
-export function checkTaxRate(e: Pick<Extraction, 'subtotalCents' | 'taxCents'> & Partial<Pick<Extraction, 'otherTaxCents' | 'tipCents' | 'totalCents'>>): Flag[] {
+export function checkTaxRate(e: Pick<Extraction, 'subtotalCents' | 'taxCents'> & Partial<Pick<Extraction, 'otherTaxCents' | 'tipCents' | 'totalCents' | 'redeemedCents'>>): Flag[] {
   if (e.taxCents == null || e.taxCents === 0) return [];
-  const printed = e.subtotalCents ?? (e.totalCents == null ? null : e.totalCents - e.taxCents - (e.otherTaxCents ?? 0) - (e.tipCents ?? 0));
+  const printed = e.subtotalCents ?? (e.totalCents == null ? null : e.totalCents + (e.redeemedCents ?? 0) - e.taxCents - (e.otherTaxCents ?? 0) - (e.tipCents ?? 0));
   if (printed == null) return [];
   const subtotal = Math.abs(printed);
   const tax = Math.abs(e.taxCents);
@@ -176,7 +199,7 @@ export function businessNumberChecks(digits: string): boolean {
  * What CRA asks to see before it allows the GST/HST paid as an input tax credit, by the receipt's total. The number
  * may be the full one (123456789 RT0001) or the business number alone; either is checked against its check digit.
  */
-export function checkCraDocuments(e: Pick<Extraction, 'kind' | 'totalCents' | 'taxCents' | 'gstNumber' | 'recipientName' | 'currency'>): Flag[] {
+export function checkCraDocuments(e: Pick<Extraction, 'kind' | 'totalCents' | 'taxCents' | 'gstNumber' | 'recipientName' | 'currency'> & { redeemedCents?: number | null }): Flag[] {
   const flags: Flag[] = [];
   if (e.gstNumber) {
     if (!/^\d{9}( RT\d{4})?$/.test(e.gstNumber)) {
@@ -187,10 +210,12 @@ export function checkCraDocuments(e: Pick<Extraction, 'kind' | 'totalCents' | 't
   }
   // Only a claim needs them: a refund, a receipt with no GST/HST on it, or one in another currency has none to claim.
   if (e.kind === 'refund' || e.currency !== 'CAD' || !e.taxCents || e.taxCents <= 0 || e.totalCents == null) return flags;
-  if (e.totalCents >= GST_NUMBER_FROM_CENTS && !e.gstNumber) {
+  // By the till's total: store money or a gift card pays part of it, it doesn't take it down.
+  const total = Math.abs(e.totalCents) + Math.abs(e.redeemedCents ?? 0);
+  if (total >= GST_NUMBER_FROM_CENTS && !e.gstNumber) {
     flags.push({ code: 'no_gst_number', message: 'No GST/HST number was read. CRA needs the vendor’s number to allow the HST on a purchase of $100 or more as a credit.' });
   }
-  if (e.totalCents >= BUYER_DETAILS_FROM_CENTS && !e.recipientName) {
+  if (total >= BUYER_DETAILS_FROM_CENTS && !e.recipientName) {
     flags.push({ code: 'large_purchase_details', message: 'For $500 or more, CRA also needs your name or business name on the receipt, the payment terms and a description of what was bought.' });
   }
   return flags;
@@ -463,6 +488,7 @@ export function validateExtraction(
   const earlyPage = e.page > 0 && e.pageCount > e.page;
   const laterPage = e.page > 1;
   flags.push(...checkMath(e).filter((f) => !(earlyPage && f.code === 'missing_total')));
+  flags.push(...checkStoreMoney(e));
   if (!e.date && !context.month && !laterPage) flags.push({ code: 'missing_date', message: 'No date was read. Type it in from the receipt.' });
   if (!laterPage || e.date) flags.push(...checkMonth(e.date, context.month));
   flags.push(...checkTaxRate(e));

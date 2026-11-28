@@ -239,6 +239,7 @@ function demoScans(log: ReceiptLogEntry[], year: number, month: number, created:
       otherTaxCents: null,
       tipCents: null,
       totalCents: null,
+      redeemedCents: null,
       gstNumber: null,
       recipientName: null,
       paymentMethod: null,

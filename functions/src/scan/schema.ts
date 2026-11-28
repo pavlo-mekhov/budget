@@ -24,7 +24,8 @@ Amounts are integer cents: $12.34 is 1234. Use null for anything not printed (an
 - taxCents: the GST or HST charged, all of it together, including when it's printed as "included" in the price or split into federal and provincial parts (FHST + PHST, or GST + the provincial part of HST: add them up). Not PST or QST.
 - otherTaxCents: any other sales tax (PST, QST), if printed.
 - tipCents: a tip or gratuity, if printed.
-- totalCents: the amount actually paid (or refunded) in the end, after tax and tip.
+- totalCents: the amount actually paid (or refunded) in the end, after tax and tip, and after anything in redeemedCents: TOTAL 47.86, CTM REDEEMED 2.50, VISA TEND 45.36 is 4536.
+- redeemedCents: store money, a gift card, loyalty points or a coupon used to pay after the total and tax (Canadian Tire Money "CTM REDEEMED", "GIFT CARD", "POINTS REDEEMED"), as a positive amount: 250 in that example. Not a discount or coupon on an item taken off before the subtotal, nor store money or points earned on this purchase or a balance left on a card ("CTM EARNED", "e-CTM", "POINTS EARNED", "BALANCE"). Null if none. When it pays the whole total, give the till's total as totalCents and null here.
 - Read every amount digit by digit as printed, even where the subtotal, tax and total don't add up: never change one to make them agree, and never leave a printed subtotal or tax out. Faded print can make an 8 look like a 3 or a 6 like a 5; the app checks the arithmetic and puts a misread digit right itself.
 - gstNumber: the vendor's GST/HST registration number as printed (e.g. "123456789 RT0001", "R123456789", "123456789"), if printed.
 - recipientName: the buyer's name or business name, if the receipt or invoice names the customer (Sold to, Customer, Bill to).
@@ -71,6 +72,7 @@ export const SCAN_SCHEMA = {
     'otherTaxCents',
     'tipCents',
     'totalCents',
+    'redeemedCents',
     'gstNumber',
     'recipientName',
     'documentNumber',
@@ -105,6 +107,7 @@ export const SCAN_SCHEMA = {
     otherTaxCents: nullable('integer'),
     tipCents: nullable('integer'),
     totalCents: nullable('integer'),
+    redeemedCents: nullable('integer'),
     gstNumber: nullable('string'),
     recipientName: nullable('string'),
     documentNumber: text_,
@@ -157,6 +160,8 @@ export interface Extraction {
   otherTaxCents: number | null;
   tipCents: number | null;
   totalCents: number | null;
+  /** Store money, a gift card or points used to pay after the total and tax: the total is what's left, paid the usual way. */
+  redeemedCents: number | null;
   gstNumber: string | null;
   recipientName: string | null;
   documentNumber: string | null;
@@ -219,7 +224,7 @@ export function clockTime(v: unknown): string | null {
 /** A printed page number, or 0 for none (or nonsense). */
 const pageNumber = (v: unknown) => (typeof v === 'number' && Number.isInteger(v) && v > 0 && v <= 999 ? v : 0);
 
-const AMOUNTS = ['subtotalCents', 'taxCents', 'otherTaxCents', 'tipCents', 'totalCents'] as const;
+const AMOUNTS = ['subtotalCents', 'taxCents', 'otherTaxCents', 'tipCents', 'totalCents', 'redeemedCents'] as const;
 
 /** The model's answer cleaned up, or null when it isn't the expected shape at all. */
 export function parseExtraction(value: unknown): Extraction | null {
@@ -233,6 +238,21 @@ export function parseExtraction(value: unknown): Extraction | null {
   // A refund's amounts are negative, and negative amounts are a refund, whichever the model got right.
   const kind: ReceiptKind = r.kind === 'refund' || (amounts.totalCents ?? 0) < 0 ? 'refund' : 'purchase';
   if (kind === 'refund') for (const k of AMOUNTS) if (amounts[k] != null && amounts[k]! > 0) amounts[k] = -amounts[k]!;
+  // Store money has the purchase's sign too, however the till printed it ("CTM REDEEMED -2.62").
+  if (kind === 'purchase' && amounts.redeemedCents != null) amounts.redeemedCents = Math.abs(amounts.redeemedCents);
+  const { subtotalCents: sub, taxCents: tax, otherTaxCents: other, tipCents: tip } = amounts;
+  const parts = sub == null ? null : sub + (tax ?? 0) + (other ?? 0) + (tip ?? 0);
+  // Store money that paid for it all: read at the till's total, as before store money was read, so it pairs and confirms.
+  // So is a total read as that same amount, when the subtotal and taxes add up to it (or none are printed to say it's half).
+  const [paid, used] = [amounts.totalCents, amounts.redeemedCents];
+  if (used && (!paid || (Math.abs(used - paid) <= 2 && (parts == null || Math.abs(parts - paid) <= 2)))) [amounts.totalCents, amounts.redeemedCents] = [paid || used, null];
+  if (amounts.redeemedCents === 0) amounts.redeemedCents = null;
+  // The total is what was paid the usual way, after store money: a total read as printed above it (the subtotal and
+  // taxes add up to it) is that less the store money.
+  const { totalCents: total, redeemedCents: redeemed } = amounts;
+  if (redeemed && parts != null && total != null && Math.abs(redeemed) < Math.abs(total) && Math.abs(parts - total) <= 2) {
+    amounts.totalCents = total - redeemed;
+  }
   const rotation = [0, 90, 180, 270].includes(r.rotation as number) ? (r.rotation as Rotation) : 0;
   // Too few digits to say which sale it is: a register or lane number, not a transaction ID.
   const transactionDigits = typeof r.transactionId === 'string' ? r.transactionId.replace(/\D/g, '').slice(0, 40) : '';

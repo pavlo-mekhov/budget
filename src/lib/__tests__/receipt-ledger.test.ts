@@ -13,6 +13,7 @@ const receipt = (over: Partial<ScannedReceipt> = {}): ScannedReceipt => ({
   otherTaxCents: null,
   tipCents: null,
   totalCents: 11300,
+  redeemedCents: null,
   gstNumber: '123456789 RT0001',
   recipientName: null,
   paymentMethod: 'card',
@@ -83,6 +84,8 @@ describe('ledgerTotals', () => {
 
   it('works a subtotal out when none was printed', () => {
     expect(subtotalOf(receipt({ subtotalCents: null, totalCents: 6500, taxCents: 250, otherTaxCents: 350, tipCents: 900 }))).toBe(5000);
+    // Store money is part of what the till added up: $81.94 + $10.65 = $92.59, $89.97 paid after $2.62 of it.
+    expect(subtotalOf(receipt({ subtotalCents: null, totalCents: 8997, redeemedCents: 262, taxCents: 1065, otherTaxCents: null, tipCents: null }))).toBe(8194);
   });
 });
 
@@ -93,15 +96,15 @@ describe('ledgerCsv', () => {
   it('has a row per receipt with what CRA asks for', () => {
     expect(lines[0]).toContain('Vendor GST/HST number');
     expect(lines[1]).toBe(
-      '2026-03-14,Purchase,2026-03,Materials,Renovations,Lakeshore Building Supply,"120 Front St, Kingston ON",123456789 RT0001,Lumber,,,100.00,13.00,,,113.00,CAD,Credit card Visa …4242,,Confirmed,,IMG_0001.jpg,lumber'
+      '2026-03-14,Purchase,2026-03,Materials,Renovations,Lakeshore Building Supply,"120 Front St, Kingston ON",123456789 RT0001,Lumber,,,100.00,13.00,,,,113.00,CAD,Credit card Visa …4242,,Confirmed,,IMG_0001.jpg,lumber'
     );
     expect(lines[2]).toContain('45.20,CAD,,,Needs review,van,,gas');
   });
 
   it('ends with the totals', () => {
-    expect(csv).toContain('Totals (CAD),,,,,,,,1 receipt on file,,,100.00,13.00,0.00,0.00,113.00');
-    expect(csv).toContain('No receipt on file,,,,,,,,2 logged,,,,,,,66.20');
-    expect(csv).toContain('In another currency (CAD as logged),,,,,,,,1 receipt on file,,,,,,,50.00');
+    expect(csv).toContain('Totals (CAD),,,,,,,,1 receipt on file,,,100.00,13.00,0.00,0.00,0.00,113.00');
+    expect(csv).toContain('No receipt on file,,,,,,,,2 logged,,,,,,,,66.20');
+    expect(csv).toContain('In another currency (CAD as logged),,,,,,,,1 receipt on file,,,,,,,,50.00');
   });
 
   it('keeps a spreadsheet from reading text as a formula', () => {
@@ -146,9 +149,9 @@ describe('refunds', () => {
   it('says which rows are refunds, and of what, in the CSV', () => {
     const lines = ledgerCsv(rows, labels).trim().split('\r\n');
     expect(lines[2]).toContain('2026-11-03,Refund,2026-11,Materials');
-    expect(lines[2]).toContain(',2026-10-26 · RONA+ N.W. London · $75.89 · no. 0028 82641 25,-13.26,-1.72,,,-14.98,');
+    expect(lines[2]).toContain(',2026-10-26 · RONA+ N.W. London · $75.89 · no. 0028 82641 25,-13.26,-1.72,,,,-14.98,');
     expect(lines[1]).toContain(',Purchase,');
-    expect(lines.at(-1)).toBe('Refunds (in the totals above),,,,,,,,1 refund,,,,,,,-14.98');
+    expect(lines.at(-1)).toBe('Refunds (in the totals above),,,,,,,,1 refund,,,,,,,,-14.98');
   });
 
   it('names what a refund prints about its sale when the sale isn’t in the log', () => {

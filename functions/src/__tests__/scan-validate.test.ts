@@ -31,6 +31,7 @@ const hardware: Extraction = {
   otherTaxCents: null,
   tipCents: null,
   totalCents: 4520,
+  redeemedCents: null,
   gstNumber: '123456782 RT0001',
   recipientName: null,
   documentNumber: null,
@@ -150,6 +151,12 @@ describe('checkCraDocuments', () => {
   it('needs the buyer’s name from $500', () => {
     expect(codes(checkCraDocuments({ ...hardware, totalCents: 56500, taxCents: 6500 }))).toEqual(['large_purchase_details']);
     expect(checkCraDocuments({ ...hardware, totalCents: 56500, taxCents: 6500, recipientName: 'Mekhov Renovations' })).toEqual([]);
+  });
+
+  it('goes by the till’s total, store money or a gift card included', () => {
+    // $120.00 + $15.60 HST = $135.60: $40.00 on a gift card, $95.60 on the card.
+    expect(codes(checkCraDocuments({ ...hardware, totalCents: 9560, redeemedCents: 4000, taxCents: 1560, gstNumber: null }))).toEqual(['no_gst_number']);
+    expect(codes(checkCraDocuments({ ...hardware, totalCents: 40000, redeemedCents: 16500, taxCents: 6500 }))).toEqual(['large_purchase_details']);
   });
 
   it('needs nothing when there’s no GST/HST to claim, or it’s in another currency', () => {
@@ -564,5 +571,65 @@ describe('what the receipt itself puts right', () => {
     expect(parseExtraction({ ...hardware, transactionId: '0042 5260 8314 2337 0000 0001 0053' })?.transactionId).toBe('0042526083142337000000010053');
     expect(parseExtraction({ ...hardware, transactionId: '118' })?.transactionId).toBeNull();
     expect(parseExtraction({ ...hardware, transactionId: '' })?.transactionId).toBeNull();
+  });
+});
+
+describe('store money paid after the total', () => {
+  // Canadian Tire: subtotal $81.94 + HST $10.65 = TOTAL $92.59, $2.62 Canadian Tire Money redeemed, $89.97 on the card.
+  const ct = { ...hardware, vendorName: 'Canadian Tire #208', subtotalCents: 8194, taxCents: 1065, gstNumber: null };
+
+  it('takes the total as what was paid when the model gives the till’s total', () => {
+    expect(parseExtraction({ ...ct, totalCents: 9259, redeemedCents: 262 })).toMatchObject({ totalCents: 8997, redeemedCents: 262 });
+  });
+
+  it('keeps a total already read as what was paid, and a refund’s signs', () => {
+    expect(parseExtraction({ ...ct, totalCents: 8997, redeemedCents: 262 })).toMatchObject({ totalCents: 8997, redeemedCents: 262 });
+    expect(parseExtraction({ ...ct, kind: 'refund', subtotalCents: -8194, taxCents: -1065, totalCents: -9259, redeemedCents: 262 })).toMatchObject({ totalCents: -8997, redeemedCents: -262 });
+    expect(parseExtraction({ ...ct, totalCents: 9259, redeemedCents: 0 })).toMatchObject({ totalCents: 9259, redeemedCents: null });
+  });
+
+  it('reads a sale store money paid for in full at the till’s total, with no store money', () => {
+    // Subtotal $44.25 + HST $5.75 = TOTAL $50.00, all of it on a merchandise card.
+    const card = { ...hardware, subtotalCents: 4425, taxCents: 575, redeemedCents: 5000 };
+    expect(parseExtraction({ ...card, totalCents: 0 })).toMatchObject({ kind: 'purchase', totalCents: 5000, redeemedCents: null });
+    expect(parseExtraction({ ...card, totalCents: null, redeemedCents: -5000 })).toMatchObject({ kind: 'purchase', totalCents: 5000, redeemedCents: null });
+    expect(parseExtraction({ ...card, kind: 'refund', subtotalCents: -4425, taxCents: -575, totalCents: 0 })).toMatchObject({ kind: 'refund', totalCents: -5000, redeemedCents: null });
+    expect(checkMath(parseExtraction({ ...card, totalCents: 0 })!)).toEqual([]);
+  });
+
+  it('reads a sale store money paid for in full once, when the total is read as that same amount too', () => {
+    const card = { ...hardware, subtotalCents: 4425, taxCents: 575, totalCents: 5000, redeemedCents: 5000 };
+    expect(parseExtraction(card)).toMatchObject({ totalCents: 5000, redeemedCents: null });
+    expect(parseExtraction({ ...card, subtotalCents: null, taxCents: null })).toMatchObject({ totalCents: 5000, redeemedCents: null });
+    expect(parseExtraction({ ...card, kind: 'refund', subtotalCents: -4425, taxCents: -575, totalCents: -5000 })).toMatchObject({ totalCents: -5000, redeemedCents: null });
+    expect(checkMath(parseExtraction(card)!)).toEqual([]);
+    // TOTAL $100.00: $50.00 of store money, $50.00 on the card.
+    expect(parseExtraction({ ...card, subtotalCents: 8850, taxCents: 1150 })).toMatchObject({ totalCents: 5000, redeemedCents: 5000 });
+  });
+
+  it('takes store money printed negative on a purchase as positive', () => {
+    expect(parseExtraction({ ...ct, totalCents: 9259, redeemedCents: -262 })).toMatchObject({ totalCents: 8997, redeemedCents: 262 });
+    expect(parseExtraction({ ...ct, totalCents: 8997, redeemedCents: -262 })).toMatchObject({ totalCents: 8997, redeemedCents: 262 });
+  });
+
+  it('adds up with the store money taken off, and still puts a misread paid total right', () => {
+    expect(checkMath({ ...ct, totalCents: 8997, redeemedCents: 262 })).toEqual([]);
+    expect(checkMath({ ...ct, totalCents: 9259, redeemedCents: 262 })[0]?.message).toContain('- store money $2.62 = $89.97');
+    expect(checkTaxRate({ subtotalCents: null, taxCents: 1065, totalCents: 8997, redeemedCents: 262 })).toEqual([]);
+    // $89.97 with its 7 faded into a 1.
+    const read = checkReading({ ...ct, totalCents: 8991, redeemedCents: 262 }, { month: null, others: [], selfId: 'x', scannedAt: Date.now() });
+    expect(read.extraction.totalCents).toBe(8997);
+  });
+
+  it('flags store money read for the person to check, without reading it again', () => {
+    // A receipt with none: TOTAL $92.59, "CTM EARNED 0.46" read as store money, takes the total down to $92.13.
+    const parsed = parseExtraction({ ...ct, totalCents: 9259, redeemedCents: 46 })!;
+    const read = checkReading(parsed, { month: null, others: [], selfId: 'x', scannedAt: Date.now() });
+    const flags = validateExtraction(parsed, { month: null, others: [], selfId: 'x' });
+    expect(codes(flags)).toEqual(['store_money']);
+    expect(flags[0].message).toBe('Read $0.46 of store money or a gift card used: the total, $92.13, is what was left to pay. Check it on the receipt.');
+    expect(needsEscalation(flags)).toBe(false);
+    expect(codes(read.flags)).toEqual(['store_money']);
+    expect(codes(validateExtraction(parseExtraction({ ...ct, totalCents: 9259 })!, { month: null, others: [], selfId: 'x' }))).toEqual([]);
   });
 });

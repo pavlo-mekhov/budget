@@ -91,11 +91,11 @@ export function sortLedger(rows: LedgerRow[]): LedgerRow[] {
   );
 }
 
-/** What a receipt's subtotal is: as printed, or else its total less tax and tip. */
+/** What a receipt's subtotal is: as printed, or else its total and any store money, less tax and tip. */
 export function subtotalOf(r: ScannedReceipt): number | null {
   if (r.subtotalCents != null) return r.subtotalCents;
   if (r.totalCents == null) return null;
-  return r.totalCents - (r.taxCents ?? 0) - (r.otherTaxCents ?? 0) - (r.tipCents ?? 0);
+  return r.totalCents + (r.redeemedCents ?? 0) - (r.taxCents ?? 0) - (r.otherTaxCents ?? 0) - (r.tipCents ?? 0);
 }
 
 export interface LedgerTotals {
@@ -103,7 +103,8 @@ export interface LedgerTotals {
   /** Every row's logged total (CAD). */
   totalCents: number;
   /** Confirmed receipts in CAD: what their scans show. */
-  receipts: { count: number; subtotalCents: number; taxCents: number; otherTaxCents: number; tipCents: number; totalCents: number };
+  /** redeemedCents: store money and gift cards used, which totalCents (what was paid) is after. */
+  receipts: { count: number; subtotalCents: number; taxCents: number; otherTaxCents: number; tipCents: number; redeemedCents: number; totalCents: number };
   /** Rows with no confirmed receipt: their logged totals, tax unknown. */
   withoutReceipt: { count: number; totalCents: number };
   /**
@@ -119,7 +120,7 @@ export function ledgerTotals(rows: LedgerRow[]): LedgerTotals {
   const t: LedgerTotals = {
     count: 0,
     totalCents: 0,
-    receipts: { count: 0, subtotalCents: 0, taxCents: 0, otherTaxCents: 0, tipCents: 0, totalCents: 0 },
+    receipts: { count: 0, subtotalCents: 0, taxCents: 0, otherTaxCents: 0, tipCents: 0, redeemedCents: 0, totalCents: 0 },
     withoutReceipt: { count: 0, totalCents: 0 },
     otherCurrency: { count: 0, totalCents: 0 },
     refunds: { count: 0, totalCents: 0 },
@@ -146,6 +147,7 @@ export function ledgerTotals(rows: LedgerRow[]): LedgerTotals {
     t.receipts.taxCents += receipt.taxCents ?? 0;
     t.receipts.otherTaxCents += receipt.otherTaxCents ?? 0;
     t.receipts.tipCents += receipt.tipCents ?? 0;
+    t.receipts.redeemedCents += receipt.redeemedCents ?? 0;
     t.receipts.totalCents += receipt.totalCents ?? entry.cents;
   }
   return t;
@@ -185,6 +187,7 @@ export const LEDGER_COLUMNS = [
   'GST/HST',
   'Other tax',
   'Tip',
+  'Store money, gift card',
   'Total',
   'Currency',
   'Payment',
@@ -220,6 +223,7 @@ export function ledgerCsv(rows: LedgerRow[], labels: LedgerLabels): string {
       amount(r?.taxCents),
       amount(r?.otherTaxCents),
       amount(r?.tipCents),
+      amount(r?.redeemedCents),
       amount(r?.totalCents ?? entry.cents),
       r?.currency ?? 'CAD',
       payment,
@@ -235,11 +239,11 @@ export function ledgerCsv(rows: LedgerRow[], labels: LedgerLabels): string {
   lines.push([]);
   // The label, then blanks to the Description column, where the counts go.
   const pad = ['', '', '', '', '', '', ''];
-  lines.push(['Totals (CAD)', ...pad, `${receiptCount(t.receipts.count)} on file`, '', '', amount(t.receipts.subtotalCents), amount(t.receipts.taxCents), amount(t.receipts.otherTaxCents), amount(t.receipts.tipCents), amount(t.receipts.totalCents)]);
-  if (t.withoutReceipt.count) lines.push(['No receipt on file', ...pad, `${t.withoutReceipt.count} logged`, '', '', '', '', '', '', amount(t.withoutReceipt.totalCents)]);
+  lines.push(['Totals (CAD)', ...pad, `${receiptCount(t.receipts.count)} on file`, '', '', amount(t.receipts.subtotalCents), amount(t.receipts.taxCents), amount(t.receipts.otherTaxCents), amount(t.receipts.tipCents), amount(t.receipts.redeemedCents), amount(t.receipts.totalCents)]);
+  if (t.withoutReceipt.count) lines.push(['No receipt on file', ...pad, `${t.withoutReceipt.count} logged`, '', '', '', '', '', '', '', amount(t.withoutReceipt.totalCents)]);
   // Their rows show the receipts' own amounts; this is what was logged for them in CAD.
-  if (t.otherCurrency.count) lines.push(['In another currency (CAD as logged)', ...pad, `${receiptCount(t.otherCurrency.count)} on file`, '', '', '', '', '', '', amount(t.otherCurrency.totalCents)]);
-  if (t.refunds.count) lines.push([`Refunds (in the totals above)`, ...pad, `${t.refunds.count} refund${t.refunds.count === 1 ? '' : 's'}`, '', '', '', '', '', '', amount(t.refunds.totalCents)]);
+  if (t.otherCurrency.count) lines.push(['In another currency (CAD as logged)', ...pad, `${receiptCount(t.otherCurrency.count)} on file`, '', '', '', '', '', '', '', amount(t.otherCurrency.totalCents)]);
+  if (t.refunds.count) lines.push([`Refunds (in the totals above)`, ...pad, `${t.refunds.count} refund${t.refunds.count === 1 ? '' : 's'}`, '', '', '', '', '', '', '', amount(t.refunds.totalCents)]);
   return lines.map((l) => l.map(csvCell).join(',')).join('\r\n') + '\r\n';
 }
 
