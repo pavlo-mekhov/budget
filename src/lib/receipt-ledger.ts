@@ -282,7 +282,7 @@ export function ledgerHtml(rows: LedgerRow[], title: string, labels: LedgerLabel
         html(r?.gstNumber ?? ''),
         `<span class="num">${money(r ? subtotalOf(r) : null)}</span>`,
         `<span class="num">${money(r?.taxCents)}</span>`,
-        `<span class="num">${money(r?.totalCents ?? entry.cents)}</span>${r?.currency && r.currency !== 'CAD' ? ` ${html(r.currency)}` : ''}`,
+        `<span class="num">${money(r?.totalCents ?? entry.cents)}</span>${r?.currency && r.currency !== 'CAD' ? ` ${html(r.currency)}` : ''}${r?.redeemedCents ? `<br><span class="muted">and ${money(Math.abs(r.redeemedCents))} in store money</span>` : ''}`,
         html(STATUS_LABELS[status]),
       ];
       return `<tr>${cells.map((c, i) => `<td${i >= 3 && i <= 5 ? ' class="num"' : ''}>${i === 0 ? html(c) : c}</td>`).join('')}</tr>`;
@@ -330,6 +330,7 @@ ${body}
 </tbody>
 <tfoot>
 <tr><td colspan="3">${receiptCount(t.receipts.count)} on file (CAD)</td><td class="num">${money(t.receipts.subtotalCents)}</td><td class="num">${money(t.receipts.taxCents)}</td><td class="num">${money(t.receipts.totalCents)}</td><td></td></tr>
+${t.receipts.redeemedCents ? `<tr><td colspan="5">Paid in store money or gift cards on those receipts, not in their total</td><td class="num">${money(t.receipts.redeemedCents)}</td><td></td></tr>` : ''}
 ${t.withoutReceipt.count ? `<tr><td colspan="5">${t.withoutReceipt.count} logged with no receipt on file</td><td class="num">${money(t.withoutReceipt.totalCents)}</td><td></td></tr>` : ''}
 ${t.otherCurrency.count ? `<tr><td colspan="5">${receiptCount(t.otherCurrency.count)} in another currency, in CAD as logged</td><td class="num">${money(t.otherCurrency.totalCents)}</td><td></td></tr>` : ''}
 ${t.refunds.count ? `<tr><td colspan="5">Of which ${t.refunds.count} refund${t.refunds.count === 1 ? '' : 's'}</td><td class="num">${money(t.refunds.totalCents)}</td><td></td></tr>` : ''}
