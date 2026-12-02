@@ -177,4 +177,18 @@ describe('ledgerHtml', () => {
     expect(page).toContain('src="https://firebasestorage.googleapis.com/x?a=1&amp;b=2"');
     expect(page).toContain('$113.00');
   });
+
+  it('shows store money used, on the receipt’s row and in the totals', () => {
+    // Canadian Tire: TOTAL 92.59, CTM REDEEMED 2.62, the card charged 89.97.
+    const rows = ledgerRows([{ ...entries[0], cents: 8997, receipt: receipt({ subtotalCents: 8194, taxCents: 1065, totalCents: 8997, redeemedCents: 262 }) }], pairing);
+    const page = ledgerHtml(rows, 'March 2026', labels, new Map(), '2026-11-28');
+    expect(page).toContain('and $2.62 in store money');
+    expect(page).toContain('Paid in store money or gift cards on those receipts, not in their total</td><td class="num">$2.62');
+    expect(page).toContain('$81.94');
+  });
+
+  it('adds no store money row when none was used', () => {
+    const page = ledgerHtml(ledgerRows([entries[0]], pairing), 'March 2026', labels, new Map(), '2026-11-28');
+    expect(page).not.toContain('store money');
+  });
 });

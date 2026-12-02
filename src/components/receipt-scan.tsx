@@ -516,6 +516,7 @@ const FLAG_FIELDS: Record<string, (keyof Form)[]> = {
   missing_total: ['total'],
   logged_subtotal: ['total'],
   logged_amount: ['total'],
+  logged_before_redeemed: ['redeemed', 'total'],
   tax_rate: ['tax'],
   missing_date: ['date'],
   date_outside_month: ['date'],
@@ -998,7 +999,7 @@ function ScanReview({
   );
   // Logged one by one, paid at once: the logged receipts this may be the card slip of. Only when no logged receipt is
   // at its total, which is then what it is.
-  const exact = options.some((o) => !o.flags.some((f) => f.code === 'logged_amount' || f.code === 'logged_cad' || f.code === 'logged_subtotal'));
+  const exact = options.some((o) => !o.flags.some((f) => f.code === 'logged_amount' || f.code === 'logged_cad' || f.code === 'logged_subtotal' || f.code === 'logged_before_redeemed'));
   const paidSets = useMemo(() => {
     if (kind === 'confirmed' || kind === 'photo' || exact) return [];
     // A logged receipt not confirmed yet goes by the vendor of the scan paired with it.
@@ -1627,6 +1628,7 @@ export function LedgerPanel({
           <Total label={`Subtotal · ${receipts(totals.receipts.count)} on file`} cents={totals.receipts.subtotalCents} />
           <Total label="GST/HST on those receipts" cents={totals.receipts.taxCents} strong />
           {totals.receipts.otherTaxCents ? <Total label="Other sales tax" cents={totals.receipts.otherTaxCents} /> : null}
+          {totals.receipts.redeemedCents ? <Total label="Paid in store money or gift cards" cents={totals.receipts.redeemedCents} /> : null}
           <Total label="Total of those receipts" cents={totals.receipts.totalCents} />
           <Divider />
           {totals.withoutReceipt.count ? <Total label={`Logged with no receipt on file · ${totals.withoutReceipt.count}`} cents={totals.withoutReceipt.totalCents} /> : null}
