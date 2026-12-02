@@ -273,7 +273,7 @@ function demoScans(log: ReceiptLogEntry[], year: number, month: number, created:
   const returned = Math.min(1130, Math.floor(materials.cents / 2));
   return [
     scan(1, 'IMG_0412.jpg', { date: day(3), vendorName: 'Northway Fuels', vendorAddress: '88 King St, Kingston ON', description: 'Regular gas', ...split(gas.cents), gstNumber: '812345678 RT0001', paymentMethod: 'card', cardType: 'Visa', cardLast4: '4242' }, [], [call(2210, 540)]),
-    scan(2, 'IMG_0413.jpg', { date: day(5), vendorName: 'Lakeshore Building Supply', description: 'Deck screws, 2x4 lumber', ...split(materials.cents), documentNumber: '0005 4471', paymentMethod: 'debit', cardType: 'Interac' }, materials.cents >= 10000 ? [{ code: 'no_gst_number', message: 'No GST/HST number was read. CRA needs the vendor’s number to allow the HST on a purchase of $100 or more as a credit.' }] : [], [call(2380, 610)]),
+    scan(2, 'IMG_0413.jpg', { date: day(5), vendorName: 'Lakeshore Building Supply', description: 'Deck screws, 2x4 lumber', ...split(materials.cents), documentNumber: '0005 4471', paymentMethod: 'debit', cardType: 'Interac' }, [], [call(2380, 610)]),
     scan(
       4,
       'IMG_0421.jpg',

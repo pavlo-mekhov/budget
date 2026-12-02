@@ -19,12 +19,10 @@ export type FlagCode =
   | 'tax_rate'
   | 'date_outside_month'
   | 'possible_duplicate'
-  | 'no_gst_number'
   | 'gst_number_format'
   | 'gst_number_check'
   | 'date_ambiguous'
   | 'refund_dates'
-  | 'large_purchase_details'
   | 'foreign_currency'
   | 'not_a_receipt'
   | 'photo_problem';
@@ -55,10 +53,6 @@ export const MATH_TOLERANCE_CENTS = 2;
 /** Ontario's HST, and GST alone (a GST-only supply, or a province with PST on top). */
 export const HST_RATE = 0.13;
 export const GST_RATE = 0.05;
-
-/** CRA's tiers for an input tax credit's paperwork (SOR/91-45 s. 3): from $100, the vendor's GST/HST number; from $500, also the buyer's name, terms and a description. */
-export const GST_NUMBER_FROM_CENTS = 100_00;
-export const BUYER_DETAILS_FROM_CENTS = 500_00;
 
 const dollars = (c: number) => `${c < 0 ? '-' : ''}$${(Math.abs(c) / 100).toFixed(2)}`;
 
@@ -196,29 +190,20 @@ export function businessNumberChecks(digits: string): boolean {
 }
 
 /**
- * What CRA asks to see before it allows the GST/HST paid as an input tax credit, by the receipt's total. The number
- * may be the full one (123456789 RT0001) or the business number alone; either is checked against its check digit.
+ * A GST/HST number read off the receipt that can't be right: the wrong shape, or failing its check digit (a digit
+ * misread). It may be the full one (123456789 RT0001) or the business number alone. A receipt with no number, or
+ * with no buyer's name on a big purchase, isn't flagged: many receipts don't print them, and the owner chose not to
+ * be asked (2026-12-02).
  */
-export function checkCraDocuments(e: Pick<Extraction, 'kind' | 'totalCents' | 'taxCents' | 'gstNumber' | 'recipientName' | 'currency'> & { redeemedCents?: number | null }): Flag[] {
-  const flags: Flag[] = [];
-  if (e.gstNumber) {
-    if (!/^\d{9}( RT\d{4})?$/.test(e.gstNumber)) {
-      flags.push({ code: 'gst_number_format', message: `“${e.gstNumber}” doesn’t look like a GST/HST number (9 digits, then RT and 4 digits). Check it on the receipt.` });
-    } else if (!businessNumberChecks(e.gstNumber.slice(0, 9))) {
-      flags.push({ code: 'gst_number_check', message: `GST/HST number ${e.gstNumber} fails its check digit: a digit was probably misread. Check it on the receipt.` });
-    }
+export function checkGstNumber(e: Pick<Extraction, 'gstNumber'>): Flag[] {
+  if (!e.gstNumber) return [];
+  if (!/^\d{9}( RT\d{4})?$/.test(e.gstNumber)) {
+    return [{ code: 'gst_number_format', message: `“${e.gstNumber}” doesn’t look like a GST/HST number (9 digits, then RT and 4 digits). Check it on the receipt.` }];
   }
-  // Only a claim needs them: a refund, a receipt with no GST/HST on it, or one in another currency has none to claim.
-  if (e.kind === 'refund' || e.currency !== 'CAD' || !e.taxCents || e.taxCents <= 0 || e.totalCents == null) return flags;
-  // By the till's total: store money or a gift card pays part of it, it doesn't take it down.
-  const total = Math.abs(e.totalCents) + Math.abs(e.redeemedCents ?? 0);
-  if (total >= GST_NUMBER_FROM_CENTS && !e.gstNumber) {
-    flags.push({ code: 'no_gst_number', message: 'No GST/HST number was read. CRA needs the vendor’s number to allow the HST on a purchase of $100 or more as a credit.' });
+  if (!businessNumberChecks(e.gstNumber.slice(0, 9))) {
+    return [{ code: 'gst_number_check', message: `GST/HST number ${e.gstNumber} fails its check digit: a digit was probably misread. Check it on the receipt.` }];
   }
-  if (total >= BUYER_DETAILS_FROM_CENTS && !e.recipientName) {
-    flags.push({ code: 'large_purchase_details', message: 'For $500 or more, CRA also needs your name or business name on the receipt, the payment terms and a description of what was bought.' });
-  }
-  return flags;
+  return [];
 }
 
 export interface OtherScan {
@@ -492,8 +477,8 @@ export function validateExtraction(
   if (!e.date && !context.month && !laterPage) flags.push({ code: 'missing_date', message: 'No date was read. Type it in from the receipt.' });
   if (!laterPage || e.date) flags.push(...checkMonth(e.date, context.month));
   flags.push(...checkTaxRate(e));
-  // A card slip only shows the payment: the invoice or receipt it paid for carries what CRA asks to see.
-  if (e.documentType !== 'payment_slip') flags.push(...checkCraDocuments(e));
+  // A card slip only shows the payment: the invoice or receipt it paid for carries the vendor's number.
+  if (e.documentType !== 'payment_slip') flags.push(...checkGstNumber(e));
   flags.push(...checkDuplicates(e, context.others, context.selfId));
   if (e.currency !== 'CAD') flags.push({ code: 'foreign_currency', message: `Amounts are in ${e.currency}. The ledger’s totals count CAD only.` });
   return flags;
