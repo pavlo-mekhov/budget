@@ -383,9 +383,7 @@ export function combine(scans: ReceiptScan[]): Unit {
   const answered = (f: ScanFlag) =>
     (f.code === 'possible_duplicate' && !!f.scanId && inUnit.has(f.scanId)) ||
     (f.code === 'missing_total' && reading.totalCents != null) ||
-    (f.code === 'missing_date' && !!reading.date) ||
-    (f.code === 'no_gst_number' && !!reading.gstNumber) ||
-    (f.code === 'large_purchase_details' && !!reading.recipientName);
+    (f.code === 'missing_date' && !!reading.date);
   const seen = new Set<string>();
   // Every photo's: those of a page's other photos too, and what reading them cost.
   const photos = scans.filter((s) => s.extracted);

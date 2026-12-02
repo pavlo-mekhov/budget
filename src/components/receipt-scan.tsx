@@ -522,11 +522,9 @@ const FLAG_FIELDS: Record<string, (keyof Form)[]> = {
   date_ambiguous: ['date'],
   refund_dates: ['date', 'originalDate'],
   logged_month: ['date'],
-  no_gst_number: ['gstNumber'],
   gst_number_format: ['gstNumber'],
   gst_number_check: ['gstNumber'],
   refund_unlinked: ['originalReference', 'originalDate'],
-  large_purchase_details: ['recipientName', 'description'],
   foreign_currency: ['currency'],
 };
 

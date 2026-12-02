@@ -339,6 +339,12 @@ const MISREAD_FIELDS = ['subtotalCents', 'taxCents', 'totalCents'] as const;
 const pageOf = (v: unknown) => (typeof v === 'number' && Number.isInteger(v) && v > 0 && v <= 999 ? v : 0);
 
 /** A scan's document as the app uses it, or null when it isn't one. */
+/**
+ * Checks scans read before 2026-12-02 were flagged with that are no longer made (functions/src/scan/validate.ts
+ * checkGstNumber): no vendor GST/HST number from $100, no buyer's name from $500. Many receipts don't print them.
+ */
+const NOT_ASKED = new Set(['no_gst_number', 'large_purchase_details']);
+
 export function parseScan(id: string, data: unknown): ReceiptScan | null {
   if (!data || typeof data !== 'object' || !/^[0-9a-f]{64}$/.test(id)) return null;
   const d = data as Record<string, unknown>;
@@ -360,7 +366,7 @@ export function parseScan(id: string, data: unknown): ReceiptScan | null {
         const field = MISREAD_FIELDS.find((k) => k === (f as Record<string, unknown>)?.field);
         const readCents = int((f as Record<string, unknown>)?.readCents);
         const misread = field && readCents != null ? { field, readCents } : {};
-        return code && message ? [{ code, message, ...(scanId ? { scanId } : {}), ...(date ? { date } : {}), ...misread }] : [];
+        return code && message && !NOT_ASKED.has(code) ? [{ code, message, ...(scanId ? { scanId } : {}), ...(date ? { date } : {}), ...misread }] : [];
       })
     : [];
   if (settled?.flag && !flags.some((f) => f.code === settled.flag!.code)) flags.push(settled.flag);
@@ -1021,7 +1027,7 @@ export const AMOUNT_FLAGS = new Set(['math', 'tax_rate', 'store_money']);
 const taxFits = (tax: number, base: number) => base > 0 && [0.13, 0.05].some((rate) => Math.abs(tax - Math.round(base * rate)) <= Math.max(2, Math.round(base * 0.002)));
 
 /**
- * The checks that can change as the person types: the sum, the GST/HST rate, store money, and CRA's paperwork. A total that's more
+ * The checks that can change as the person types: the sum, the GST/HST rate and store money. A total that's more
  * than the parts by what the GST/HST is charged on too is a fee before tax (delivery, freight) printed after the
  * subtotal: `addToSubtotal` says how much, for one tap to put it in.
  */
@@ -1052,10 +1058,6 @@ export function liveFlags(r: ScannedReceipt): LiveFlag[] {
   if (redeemed) {
     const left = r.totalCents == null ? '' : `: the total, ${receiptMoney(Math.abs(r.totalCents), r.currency)}, is what was left to ${r.kind === 'refund' ? 'refund' : 'pay'}`;
     flags.push({ code: 'store_money', message: `${receiptMoney(redeemed, r.currency)} of store money or a gift card used${left}. Check it on the receipt.` });
-  }
-  // By the till's total, store money and all, as checkCraDocuments.
-  if (r.kind !== 'refund' && (r.currency ?? 'CAD') === 'CAD' && (r.taxCents ?? 0) > 0 && r.totalCents != null && Math.abs(r.totalCents) + redeemed >= 10000 && !r.gstNumber) {
-    flags.push({ code: 'no_gst_number', message: 'CRA needs the vendor’s GST/HST number to allow the HST on $100 or more.' });
   }
   return flags;
 }

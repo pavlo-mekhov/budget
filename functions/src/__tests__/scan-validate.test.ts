@@ -1,6 +1,6 @@
 import { clockTime, normalizeGstNumber, parseExtraction, type Extraction } from '../scan/schema';
 import {
-  checkCraDocuments,
+  checkGstNumber,
   checkDuplicates,
   checkMath,
   checkMonth,
@@ -138,34 +138,15 @@ describe('checkMonth', () => {
   });
 });
 
-describe('checkCraDocuments', () => {
-  it('needs nothing extra under $100', () => {
-    expect(checkCraDocuments({ ...hardware, gstNumber: null })).toEqual([]);
-  });
-
-  it('needs the GST/HST number from $100', () => {
-    expect(codes(checkCraDocuments({ ...hardware, totalCents: 10000, taxCents: 1150, gstNumber: null }))).toEqual(['no_gst_number']);
-    expect(checkCraDocuments({ ...hardware, totalCents: 9999, taxCents: 1150, gstNumber: null })).toEqual([]);
-  });
-
-  it('needs the buyer’s name from $500', () => {
-    expect(codes(checkCraDocuments({ ...hardware, totalCents: 56500, taxCents: 6500 }))).toEqual(['large_purchase_details']);
-    expect(checkCraDocuments({ ...hardware, totalCents: 56500, taxCents: 6500, recipientName: 'Mekhov Renovations' })).toEqual([]);
-  });
-
-  it('goes by the till’s total, store money or a gift card included', () => {
-    // $120.00 + $15.60 HST = $135.60: $40.00 on a gift card, $95.60 on the card.
-    expect(codes(checkCraDocuments({ ...hardware, totalCents: 9560, redeemedCents: 4000, taxCents: 1560, gstNumber: null }))).toEqual(['no_gst_number']);
-    expect(codes(checkCraDocuments({ ...hardware, totalCents: 40000, redeemedCents: 16500, taxCents: 6500 }))).toEqual(['large_purchase_details']);
-  });
-
-  it('needs nothing when there’s no GST/HST to claim, or it’s in another currency', () => {
-    expect(checkCraDocuments({ ...hardware, totalCents: 20000, taxCents: 0, gstNumber: null })).toEqual([]);
-    expect(checkCraDocuments({ ...hardware, totalCents: 20000, taxCents: 2300, gstNumber: null, currency: 'USD' })).toEqual([]);
+describe('checkGstNumber', () => {
+  it('asks for no GST/HST number or buyer’s name: many receipts don’t print them (the owner’s choice)', () => {
+    expect(checkGstNumber({ gstNumber: null })).toEqual([]);
+    const big = { ...hardware, gstNumber: null, recipientName: null, subtotalCents: 100000, taxCents: 13000, totalCents: 113000 };
+    expect(validateExtraction(big, { month: march, others: [], selfId: 'a'.repeat(64) })).toEqual([]);
   });
 
   it('flags a GST/HST number of the wrong shape', () => {
-    expect(codes(checkCraDocuments({ ...hardware, gstNumber: '12345 RT1' }))).toEqual(['gst_number_format']);
+    expect(codes(checkGstNumber({ gstNumber: '12345 RT1' }))).toEqual(['gst_number_format']);
   });
 });
 
@@ -263,10 +244,10 @@ describe('validateExtraction', () => {
     expect(needsEscalation(flags)).toBe(true);
   });
 
-  it('asks a card slip for none of CRA’s paperwork: the invoice it paid carries that', () => {
-    const big = { ...hardware, gstNumber: null, subtotalCents: 100000, taxCents: 13000, totalCents: 113000 };
-    expect(codes(validateExtraction(big, context))).toEqual(['no_gst_number', 'large_purchase_details']);
-    expect(codes(validateExtraction({ ...big, documentType: 'payment_slip' }, context))).toEqual([]);
+  it('doesn’t check a card slip’s GST/HST number: the invoice it paid carries the vendor’s', () => {
+    const slip = { ...hardware, gstNumber: '12345 RT1' };
+    expect(codes(validateExtraction(slip, context))).toEqual(['gst_number_format']);
+    expect(codes(validateExtraction({ ...slip, documentType: 'payment_slip' }, context))).toEqual([]);
   });
 });
 
@@ -280,7 +261,7 @@ describe('needsEscalation', () => {
   });
 
   it('doesn’t for flags another model would read the same', () => {
-    expect(needsEscalation([{ code: 'tax_rate', message: '' }, { code: 'date_outside_month', message: '' }, { code: 'possible_duplicate', message: '' }, { code: 'no_gst_number', message: '' }])).toBe(false);
+    expect(needsEscalation([{ code: 'tax_rate', message: '' }, { code: 'date_outside_month', message: '' }, { code: 'possible_duplicate', message: '' }])).toBe(false);
     expect(needsEscalation([])).toBe(false);
   });
 });
@@ -348,10 +329,10 @@ describe('GST/HST number check digit', () => {
   });
 
   it('flags a number that fails it, and reads that receipt again', () => {
-    const flags = checkCraDocuments({ ...hardware, gstNumber: '137236281' });
+    const flags = checkGstNumber({ gstNumber: '137236281' });
     expect(codes(flags)).toEqual(['gst_number_check']);
     expect(needsEscalation(flags)).toBe(true);
-    expect(checkCraDocuments({ ...hardware, gstNumber: '137236287' })).toEqual([]);
+    expect(checkGstNumber({ gstNumber: '137236287' })).toEqual([]);
   });
 });
 
@@ -517,11 +498,11 @@ describe('the test receipts', () => {
     expect(flags).toEqual([]);
   });
 
-  it('an invoice over $500 that names the buyer', () => {
+  it('an invoice over $500, with the buyer named or not', () => {
     const invoice = { dateText: '11/03/2026', dateOrder: 'unclear' as const, subtotalCents: 48294, taxCents: 6278, totalCents: 54572, gstNumber: '137797312', recipientName: 'Maple Ridge Contracting', documentNumber: '172950150-001' };
     expect(read(invoice, { year: 2026, month: 11 }).flags).toEqual([]);
-    // Without the buyer's name CRA wants it on a purchase this size.
-    expect(codes(read({ ...invoice, recipientName: null }, { year: 2026, month: 11 }).flags)).toEqual(['large_purchase_details']);
+    // Nor without it: the buyer's name isn't asked for.
+    expect(read({ ...invoice, recipientName: null }, { year: 2026, month: 11 }).flags).toEqual([]);
   });
 });
 
