@@ -1,4 +1,4 @@
-import { useLocalSearchParams } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
 import { useEffect, useState, type ReactNode } from 'react';
 import { KeyboardAvoidingView, Linking, Platform, ScrollView, StyleSheet, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -10,7 +10,7 @@ import { Badge, Button, Card, InlineError, Loading, Skeleton } from '@/component
 import { APP_NAME } from '@/constants/app';
 import { Spacing } from '@/constants/theme';
 import { useAuth } from '@/data/auth';
-import { approveConnect, denyConnect, getConnectRequest, type ConnectRequest } from '@/data/connector';
+import { approveConnect, denyConnect, getConnectRequest, isTooManyConnections, type ConnectRequest } from '@/data/connector';
 import { useTheme } from '@/hooks/use-theme';
 
 /** The ID the authorization server's link carries (connector/src/oauth/http.ts, handleAuthorize). */
@@ -91,6 +91,8 @@ function ConsentStep({ request }: { request: string }) {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState<'allow' | 'deny' | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // At the most connected apps there can be: the way to Settings, to disconnect one (this request waits).
+  const [full, setFull] = useState(false);
   const [leaving, setLeaving] = useState(false);
 
   useEffect(() => {
@@ -112,12 +114,14 @@ function ConsentStep({ request }: { request: string }) {
     if (!info) return;
     setBusy(kind);
     setError(null);
+    setFull(false);
     try {
       const url = kind === 'allow' ? await approveConnect(request, info.scopes.map((s) => s.id)) : await denyConnect(request);
       setLeaving(true);
       goBack(url);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Couldn’t answer it. Check your connection and try again.');
+      setFull(isTooManyConnections(e));
       setBusy(null);
     }
   }
@@ -191,6 +195,7 @@ function ConsentStep({ request }: { request: string }) {
       </ThemedText>
 
       <InlineError message={error} />
+      {full ? <Button label="Open Settings" icon="settings" onPress={() => router.push('/settings')} style={{ alignSelf: 'flex-start' }} /> : null}
       <View style={styles.row}>
         <Button variant="primary" label="Allow" icon="check" onPress={() => answer('allow')} loading={busy === 'allow'} disabled={busy !== null} />
         <Button label="Deny" onPress={() => answer('deny')} loading={busy === 'deny'} disabled={busy !== null} />

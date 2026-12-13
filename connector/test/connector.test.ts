@@ -12,9 +12,9 @@ import { initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore } from 'firebase-admin/firestore';
 
-import { MCP_URL, ORIGIN, REFRESH_REUSE_GRACE_MS } from '../src/config';
+import { ACCESS_TTL_MS, MAX_GRANTS_PER_USER, MCP_URL, ORIGIN, REFRESH_REUSE_GRACE_MS, REFRESH_TTL_MS } from '../src/config';
 import { grantIdOfRefreshToken } from '../src/oauth/core';
-import { approveRequest, readRequest } from '../src/oauth/store';
+import { approveRequest, readRequest, TooManyConnectionsError } from '../src/oauth/store';
 import { route } from '../src/router';
 
 const KEY = 'demo-key';
@@ -42,6 +42,7 @@ beforeAll(async () => {
   await getAuth().createUser({ uid: 'bob', email: 'bob@example.com' }).catch(() => undefined);
   await getAuth().createUser({ uid: 'carol', email: 'carol@example.com' }).catch(() => undefined);
   await getAuth().createUser({ uid: 'dave', email: 'dave@example.com' }).catch(() => undefined);
+  await getAuth().createUser({ uid: 'frank', email: 'frank@example.com' }).catch(() => undefined);
 
   // Seeded as an admin: the connector then reads it as Alice, through the rules.
   const db = getFirestore();
@@ -124,19 +125,38 @@ beforeAll(async () => {
   await db.doc('businesses/dshop/transactions/d2').set(d2);
 });
 
+/** Registers a public client (RFC 7591); returns its client_id. */
+async function register() {
+  const reg = await call(`${ORIGIN}/oauth/register`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ client_name: 'Test agent', redirect_uris: [REDIRECT], token_endpoint_auth_method: 'none' }),
+  });
+  expect(reg.status).toBe(201);
+  return ((await reg.json()) as { client_id: string }).client_id;
+}
+
 /** Registers a public client (or uses `existing`), walks the person through allowing it, and returns its tokens. */
 async function connect(uid = 'alice', existing?: string) {
-  let client_id = existing;
-  if (!client_id) {
-    const reg = await call(`${ORIGIN}/oauth/register`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ client_name: 'Test agent', redirect_uris: [REDIRECT], token_endpoint_auth_method: 'none' }),
-    });
-    expect(reg.status).toBe(201);
-    client_id = ((await reg.json()) as { client_id: string }).client_id;
-  }
+  const client_id = existing ?? (await register());
+  const { requestId, verifier } = await askToConnect(client_id);
+  const back = new URL((await approveRequest(requestId, uid, ['budget.read']))!);
+  expect(back.searchParams.get('state')).toBe('xyz');
+  expect(back.searchParams.get('iss')).toBe(ORIGIN);
+  const code = back.searchParams.get('code')!;
 
+  const token = await exchange(client_id, code, verifier);
+  expect(token.status).toBe(200);
+  const tokens = (await token.json()) as { access_token: string; refresh_token: string; scope: string; expires_in: number };
+  expect(tokens.scope).toBe('budget.read');
+  return { client_id, code, verifier, ...tokens };
+}
+
+const exchange = (client_id: string, code: string, verifier: string) =>
+  call(`${ORIGIN}/oauth/token`, form({ grant_type: 'authorization_code', code, client_id, redirect_uri: REDIRECT, code_verifier: verifier, resource: MCP_URL.href }));
+
+/** The app sends the person to /oauth/authorize, which sends them on to the consent page: returns its request ID. */
+async function askToConnect(client_id: string) {
   const { verifier, challenge } = pkce();
   const authorize = new URL(`${ORIGIN}/oauth/authorize`);
   Object.entries({
@@ -155,17 +175,7 @@ async function connect(uid = 'alice', existing?: string) {
   expect(`${consent.origin}${consent.pathname}`).toBe(`${ORIGIN}/connect`);
   const requestId = consent.searchParams.get('request')!;
   expect(await readRequest(requestId)).toMatchObject({ clientName: 'Test agent', scopes: ['budget.read'] });
-
-  const back = new URL((await approveRequest(requestId, uid, ['budget.read']))!);
-  expect(back.searchParams.get('state')).toBe('xyz');
-  expect(back.searchParams.get('iss')).toBe(ORIGIN);
-  const code = back.searchParams.get('code')!;
-
-  const token = await call(`${ORIGIN}/oauth/token`, form({ grant_type: 'authorization_code', code, client_id, redirect_uri: REDIRECT, code_verifier: verifier, resource: MCP_URL.href }));
-  expect(token.status).toBe(200);
-  const tokens = (await token.json()) as { access_token: string; refresh_token: string; scope: string; expires_in: number };
-  expect(tokens.scope).toBe('budget.read');
-  return { client_id, code, verifier, ...tokens };
+  return { requestId, verifier };
 }
 
 async function mcpClient(accessToken: string, mode: 'legacy' | 'auto' = 'auto') {
@@ -225,6 +235,33 @@ describe('authorizing', () => {
     const back = new URL(res.headers.get('location')!);
     expect(back.searchParams.get('error')).toBe('invalid_request');
     expect(back.searchParams.get('state')).toBe('s');
+  });
+
+  it('stops reading a metadata document with no length once it passes the limit', async () => {
+    const url = 'https://endless.example.com/oauth/client.json';
+    let sent = 0;
+    let cancelled = false;
+    const fetchSpy = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      // No content-length, and no end: a body only read as it comes is safe from it.
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          sent += 1024;
+          controller.enqueue(new Uint8Array(1024).fill(32));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      return new Response(body, { headers: { 'content-type': 'application/json' } });
+    });
+    try {
+      const res = await call(`${ORIGIN}/oauth/authorize?client_id=${encodeURIComponent(url)}&redirect_uri=${encodeURIComponent(REDIRECT)}&response_type=code`);
+      expect(res.status).toBe(400);
+      expect(cancelled).toBe(true);
+      expect(sent).toBeLessThan(64 * 1024);
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 
   it('refuses a wrong verifier, and a code used twice revokes what it got', async () => {
@@ -405,5 +442,85 @@ describe('refresh and revocation', () => {
     expect(await grants()).toBe(before + 1);
     await expect(mcpClient(one.access_token)).rejects.toThrow();
     await (await mcpClient(two.access_token)).close();
+  });
+});
+
+describe('the most connections a person can have', () => {
+  const grants = () => getFirestore().collection('connectorGrants');
+  const DOC = 'https://agent.example.com/oauth/client.json';
+  const ago = (ms: number) => Date.now() - ms;
+
+  /** A connection written straight to the database: from `clientId`, last used `lastUsedAt`. */
+  async function seed(uid: string, clientId: string, lastUsedAt: number) {
+    const ref = grants().doc();
+    await ref.set({
+      uid,
+      clientId,
+      clientName: 'Seeded',
+      clientHost: null,
+      scopes: ['budget.read'],
+      resource: MCP_URL.href,
+      createdAt: lastUsedAt,
+      lastUsedAt,
+      refreshHash: 'x',
+      previousRefreshHash: null,
+      refreshExpiresAt: Date.now() + REFRESH_TTL_MS,
+    });
+    return ref.id;
+  }
+  const count = async (uid: string) => (await grants().where('uid', '==', uid).get()).size;
+
+  let fetchSpy: jest.SpyInstance;
+  beforeEach(() => {
+    fetchSpy = jest.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ client_id: DOC, client_name: 'Test agent', redirect_uris: [REDIRECT], token_endpoint_auth_method: 'none' }), {
+        headers: { 'content-type': 'application/json' },
+      })
+    );
+  });
+  afterEach(() => fetchSpy.mockRestore());
+
+  it('says so when the person allows one more, keeps the request, and checks again at the token', async () => {
+    const seeded: string[] = [];
+    for (let i = 0; i < MAX_GRANTS_PER_USER; i++) seeded.push(await seed('erin', 'mbc_other', ago(ACCESS_TTL_MS * 2)));
+    const client_id = await register();
+    const { requestId, verifier } = await askToConnect(client_id);
+    // On the consent page, before the person is sent back: not as a failed token request the app may not explain.
+    await expect(approveRequest(requestId, 'erin', ['budget.read'])).rejects.toBeInstanceOf(TooManyConnectionsError);
+    expect(await readRequest(requestId)).not.toBeNull();
+
+    // They disconnect one in Settings, and allow it again.
+    await grants().doc(seeded.pop()!).delete();
+    const code = new URL((await approveRequest(requestId, 'erin', ['budget.read']))!).searchParams.get('code')!;
+
+    // Full again before the app asks for its token: refused, the code not used up.
+    const late = await seed('erin', 'mbc_other', Date.now());
+    const refused = await exchange(client_id, code, verifier);
+    expect(refused.status).toBe(400);
+    expect(((await refused.json()) as { error_description: string }).error_description).toContain('Settings');
+    await grants().doc(late).delete();
+    expect((await exchange(client_id, code, verifier)).status).toBe(200);
+    expect(await count('erin')).toBe(MAX_GRANTS_PER_USER);
+  });
+
+  it('a metadata-document app connected again at the most makes way for its own connection nothing uses', async () => {
+    for (let i = 0; i < MAX_GRANTS_PER_USER - 3; i++) await seed('frank', 'mbc_other', Date.now());
+    // Left behind by an earlier reconnect: its refresh token thrown away, no access token still good.
+    const ghost = await seed('frank', DOC, ago(ACCESS_TTL_MS + 60_000));
+    // Another app's idle connection, and this app's on a computer in use: neither makes way.
+    const otherIdle = await seed('frank', 'https://other.example.com/client.json', ago(ACCESS_TTL_MS * 5));
+    const laptop = await connect('frank', DOC);
+    expect(await count('frank')).toBe(MAX_GRANTS_PER_USER);
+
+    const desktop = await connect('frank', DOC);
+    expect(await count('frank')).toBe(MAX_GRANTS_PER_USER);
+    expect((await grants().doc(ghost).get()).exists).toBe(false);
+    expect((await grants().doc(otherIdle).get()).exists).toBe(true);
+    await (await mcpClient(laptop.access_token)).close();
+    await (await mcpClient(desktop.access_token)).close();
+
+    // Nothing of its own left that no device uses: the person is told, on the consent page.
+    const { requestId } = await askToConnect(DOC);
+    await expect(approveRequest(requestId, 'frank', ['budget.read'])).rejects.toBeInstanceOf(TooManyConnectionsError);
   });
 });

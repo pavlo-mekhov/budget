@@ -18,9 +18,13 @@ async function call<T>(name: string, data: object, fallback: string): Promise<T>
     const { data: result } = await httpsCallable(getFunctions(getFirebase().app, FUNCTIONS_REGION), name, { timeout: 30_000 })(data);
     return result as T;
   } catch (e) {
-    throw new Error(callableMessage(e, fallback));
+    // The callable's code is kept (functions/resource-exhausted: the person is at the most connections there can be).
+    throw Object.assign(new Error(callableMessage(e, fallback)), { code: (e as { code?: string })?.code });
   }
 }
+
+/** Whether a call failed because the person has the most connected apps there can be (Settings, Connected apps). */
+export const isTooManyConnections = (e: unknown) => (e as { code?: string })?.code === 'functions/resource-exhausted';
 
 export interface ScopeInfo {
   id: string;

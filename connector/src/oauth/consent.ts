@@ -8,7 +8,7 @@ import { defineBoolean } from 'firebase-functions/params';
 
 import { REGION, SCOPE_LABELS, type Scope } from '../config';
 import { redirectLabel } from './core';
-import { approveRequest, denyRequest, disconnect, listConnections, readRequest } from './store';
+import { approveRequest, denyRequest, disconnect, listConnections, readRequest, TooManyConnectionsError } from './store';
 
 /** As the other functions (functions/src/params.ts): set in connector/.env, false until App Check is enforced. */
 const enforceAppCheck = defineBoolean('ENFORCE_APP_CHECK', { default: false, description: 'Refuse the connector callables without an App Check token' });
@@ -37,11 +37,13 @@ export const connectorRequest = onCall(options, async (request) => {
   };
 });
 
-/** Allow: returns where to send the person (the client's redirect URI, with the code). */
+/** Allow: returns where to send the person (the client's redirect URI, with the code). resource-exhausted at the cap. */
 export const approveConnector = onCall(options, async (request) => {
   const uid = signedIn(request.auth);
   const data = (request.data ?? {}) as { request?: unknown; scopes?: unknown };
-  const redirect = await approveRequest(data.request, uid, data.scopes);
+  const redirect = await approveRequest(data.request, uid, data.scopes).catch((e: unknown) => {
+    throw e instanceof TooManyConnectionsError ? new HttpsError('resource-exhausted', e.message) : e;
+  });
   if (!redirect) throw new HttpsError('not-found', GONE);
   return { redirect };
 });

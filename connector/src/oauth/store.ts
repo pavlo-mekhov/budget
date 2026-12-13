@@ -9,7 +9,7 @@
  * - connectorGrants/{grantId}: a connection a person allowed: who, which client, what scopes, its refresh token.
  * - connectorTokens/{hash(token)}: an access token, an hour.
  */
-import { getFirestore, type Transaction } from 'firebase-admin/firestore';
+import { getFirestore, type QueryDocumentSnapshot, type Transaction } from 'firebase-admin/firestore';
 
 import { ACCESS_TTL_MS, CODE_TTL_MS, ISSUER, MAX_GRANTS_PER_USER, MCP_URL, REFRESH_REUSE_GRACE_MS, REFRESH_TTL_MS, REQUEST_TTL_MS, type Scope } from '../config';
 import {
@@ -49,6 +49,32 @@ const DOCUMENT_CACHE_MS = 10 * 60_000;
 /** The draft asks for documents under 5 KB; a little more is let through, not much. */
 const MAX_DOCUMENT_BYTES = 10 * 1024;
 
+/**
+ * A response's body as text, or null once it passes `max` bytes: read as it comes, so a body with no
+ * content-length (the URL is anyone's) is never held whole. Reading stops there, and the connection with it.
+ */
+async function readCapped(response: Response, max: number): Promise<string | null> {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > max) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return null;
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 async function fetchMetadataDocument(url: string): Promise<ClientInfo | null> {
   const cached = documents.get(url);
   if (cached && Date.now() - cached.at < DOCUMENT_CACHE_MS) return cached.client;
@@ -62,8 +88,8 @@ async function fetchMetadataDocument(url: string): Promise<ClientInfo | null> {
   if (!response.ok) return null;
   const length = Number(response.headers.get('content-length') ?? 0);
   if (length > MAX_DOCUMENT_BYTES) return null;
-  const text = await response.text();
-  if (Buffer.byteLength(text) > MAX_DOCUMENT_BYTES) return null;
+  const text = await readCapped(response, MAX_DOCUMENT_BYTES);
+  if (text === null) return null;
   let doc: unknown;
   try {
     doc = JSON.parse(text);
@@ -146,10 +172,38 @@ export async function readRequest(id: unknown): Promise<PendingRequest | null> {
   return request && request.expiresAt > Date.now() ? request : null;
 }
 
+const TOO_MANY = `You have ${MAX_GRANTS_PER_USER} connected apps, the most there can be. Disconnect one you don’t use in Settings, Connected apps, then connect again.`;
+
+/** The person is at MAX_GRANTS_PER_USER connections: the consent page says so, rather than send them back to fail. */
+export class TooManyConnectionsError extends Error {
+  constructor() {
+    super(TOO_MANY);
+  }
+}
+
+/**
+ * Whether the person has room for one more connection from `clientId`: the connections it replaces or makes way
+ * for (revoked once it's made), or null if there's no room. A registered client's earlier connections are replaced:
+ * a registration is one installation's. A metadata document's client_id is every installation's (each of the
+ * person's computers, say), so its earlier connections are kept; but each reconnect leaves the one before behind,
+ * its refresh token thrown away. So at the cap, that same app's connections with no access token still good (none
+ * made or used for ACCESS_TTL_MS) make way, the longest unused first. Never one a device is using.
+ */
+function makeRoom(existing: QueryDocumentSnapshot[], clientId: string, now: number): string[] | null {
+  const same = existing.filter((g) => g.get('clientId') === clientId);
+  if (!isMetadataDocumentUrl(clientId)) return existing.length - same.length < MAX_GRANTS_PER_USER ? same.map((g) => g.id) : null;
+  const over = existing.length + 1 - MAX_GRANTS_PER_USER;
+  if (over <= 0) return [];
+  const lastUsed = (g: QueryDocumentSnapshot) => (g.get('lastUsedAt') as number | undefined) ?? 0;
+  const idle = same.filter((g) => now - lastUsed(g) > ACCESS_TTL_MS).sort((a, b) => lastUsed(a) - lastUsed(b));
+  return idle.length >= over ? idle.slice(0, over).map((g) => g.id) : null;
+}
+
 /**
  * The person allowed it: the request becomes a one-minute code for `uid`, with the scopes they chose of those asked
  * for. Returns where to send them (the client's redirect URI with the code), or null if the request is gone or
- * expired, or no scope was chosen. One use: two clicks at once make one code.
+ * expired, or no scope was chosen. One use: two clicks at once make one code. Throws TooManyConnectionsError, the
+ * request kept, if the person has no room for it (checked again when the code is exchanged).
  */
 export async function approveRequest(id: unknown, uid: string, chosen: unknown): Promise<string | null> {
   const ref = requestRef(id);
@@ -158,6 +212,8 @@ export async function approveRequest(id: unknown, uid: string, chosen: unknown):
     const snap = await tx.get(ref);
     if (!snap.exists) return null;
     const request = snap.data() as PendingRequest;
+    const existing = await tx.get(db().collection(GRANTS).where('uid', '==', uid));
+    if (request.expiresAt > Date.now() && !makeRoom(existing.docs, request.clientId, Date.now())) throw new TooManyConnectionsError();
     tx.delete(ref);
     if (request.expiresAt <= Date.now()) return null;
     const scopes = narrowScopes(chosen, request.scopes);
@@ -238,9 +294,7 @@ export async function revokeGrant(grantId: string): Promise<void> {
 /**
  * authorization_code (OAuth 2.1 §4.1.3): the code, from the client it was issued to, with the redirect URI it was
  * sent to and the PKCE verifier. A code used twice revokes what the first use got (RFC 6749 §4.1.2): someone else
- * has it. The person's earlier connections from the same registered client are revoked, as this one replaces them:
- * a registration is one installation's. A metadata document's client_id is every installation's (each of the
- * person's computers, say), so its earlier connections are kept; the cap and Settings' Connected apps bound them.
+ * has it. The person's earlier connections this one replaces or makes way for are revoked (makeRoom).
  */
 export async function exchangeCode(input: {
   code: unknown;
@@ -267,10 +321,8 @@ export async function exchangeCode(input: {
     }
 
     const existing = await tx.get(db().collection(GRANTS).where('uid', '==', code.uid));
-    const replaced = isMetadataDocumentUrl(code.clientId) ? [] : existing.docs.filter((g) => g.get('clientId') === code.clientId).map((g) => g.id);
-    if (existing.size - replaced.length >= MAX_GRANTS_PER_USER) {
-      throw new TokenError('invalid_grant', `You have ${MAX_GRANTS_PER_USER} connected apps. Disconnect one in Settings, then connect again.`);
-    }
+    const replaced = makeRoom(existing.docs, code.clientId, Date.now());
+    if (!replaced) throw new TokenError('invalid_grant', TOO_MANY);
 
     const id = newGrantId();
     const refresh = newRefreshToken(id);
@@ -298,7 +350,7 @@ export async function exchangeCode(input: {
     if (result.replayed) await revokeGrant(result.replayed);
     throw new TokenError('invalid_grant', 'The code was already used.');
   }
-  // The person's earlier connections from this registered client: tokens a reconnect leaves behind would otherwise stay good.
+  // The person's earlier connections this one replaces or makes way for: tokens a reconnect leaves behind would otherwise stay good.
   await Promise.all(result.replaced.map(revokeGrant));
   return result.tokens;
 }
