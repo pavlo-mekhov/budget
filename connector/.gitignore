@@ -1,0 +1,4 @@
+node_modules/
+lib/
+# Per-project settings (WEB_API_KEY), written by CI or by hand: not committed.
+.env.*

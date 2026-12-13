@@ -525,6 +525,16 @@ export const exportMyData = onCall({ region: REGION, memory: '512MiB', timeoutSe
   for (const g of (await db.collection('groups').where('memberUids', 'array-contains', uid).get()).docs) {
     groups.push({ id: g.id, group: exportFields('group', g.data()), collections: await collectionsOf(await g.ref.listCollections(), ['joinLinks']) });
   }
+  // The AI apps they connected (README, "Connector"): which, since when, what they may do. Not the token hashes.
+  const connectedApps = (await db.collection('connectorGrants').where('uid', '==', uid).get()).docs.map((d) => ({
+    id: d.id,
+    clientName: d.get('clientName') ?? null,
+    clientHost: d.get('clientHost') ?? null,
+    clientId: d.get('clientId') ?? null,
+    scopes: d.get('scopes') ?? [],
+    createdAt: d.get('createdAt') ?? null,
+    lastUsedAt: d.get('lastUsedAt') ?? null,
+  }));
   const result = {
     exportedAt: new Date().toISOString(),
     uid,
@@ -533,6 +543,7 @@ export const exportMyData = onCall({ region: REGION, memory: '512MiB', timeoutSe
     files: fileList(files),
     businesses,
     groups,
+    connectedApps,
   };
   if (Buffer.byteLength(JSON.stringify(result)) > MAX_EXPORT_BYTES) {
     throw new HttpsError('resource-exhausted', 'Your data is too big to download in one go. Ask the app’s owner for a copy.');
@@ -588,6 +599,15 @@ export const deleteMyData = onCall({ region: REGION, memory: '512MiB', timeoutSe
           linked.slice(i, i + 400).forEach((d) => batch.update(d.ref, links, FieldValue.delete()));
           await batch.commit();
         }
+      }
+    }
+    // The AI apps they connected (README, "Connector"): the connections, their tokens and any code not yet used.
+    for (const name of ['connectorTokens', 'connectorCodes', 'connectorGrants']) {
+      const docs = (await db.collection(name).where('uid', '==', uid).get()).docs;
+      for (let i = 0; i < docs.length; i += 400) {
+        const batch = db.batch();
+        docs.slice(i, i + 400).forEach((d) => batch.delete(d.ref));
+        await batch.commit();
       }
     }
     await db.recursiveDelete(db.doc(`users/${uid}`));

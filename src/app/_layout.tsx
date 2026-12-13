@@ -61,6 +61,8 @@ function RootNavigator() {
       <Stack.Screen name="join" />
       {/* A shared group's link, the same way. */}
       <Stack.Screen name="join-group" />
+      {/* Where an AI app sends the person to allow it to read their budget (README, "Connector"), the same way. */}
+      <Stack.Screen name="connect" />
     </Stack>
   );
 }
