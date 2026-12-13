@@ -12,7 +12,8 @@ import { initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore } from 'firebase-admin/firestore';
 
-import { MCP_URL, ORIGIN } from '../src/config';
+import { MCP_URL, ORIGIN, REFRESH_REUSE_GRACE_MS } from '../src/config';
+import { grantIdOfRefreshToken } from '../src/oauth/core';
 import { approveRequest, readRequest } from '../src/oauth/store';
 import { route } from '../src/router';
 
@@ -67,6 +68,10 @@ beforeAll(async () => {
   });
   await db.doc('users/alice/transactions/t3').set({ ...row, accountId: 'chq', date: '2026-11-10', amountCents: -20000, description: 'TO SAVINGS', categoryId: 'move', transferId: 't4' });
   await db.doc('users/alice/transactions/t4').set({ ...row, accountId: 'sav', date: '2026-11-10', amountCents: 20000, description: 'FROM CHEQUING', categoryId: 'move', transferId: 't3' });
+  // A card owing $1,200, typed in at 9 pm on Nov 30 (the next day in UTC), then $50 more spent on it.
+  const typedAt = new Date(2026, 10, 30, 21).getTime();
+  await db.doc('users/alice/accounts/visa').set({ name: 'Visa', institution: 'CIBC', type: 'credit', currency: 'CAD', balanceCents: 120000, balanceUpdatedAt: typedAt, createdAt: now });
+  await db.doc('users/alice/transactions/v1').set({ ...row, accountId: 'visa', date: '2026-12-02', amountCents: -5000, description: 'SHELL', categoryId: null });
 
   const business = (owner: string, name: string) => ({
     name,
@@ -283,6 +288,15 @@ describe('reading the budget over MCP', () => {
     expect(acme.categories).toEqual([expect.objectContaining({ category: 'Supplies', out: 65, count: 2 })]);
     await client.close();
   });
+
+  it('gives each balance as the Accounts screen shows it: now, on the local day, a card owing as negative', async () => {
+    const { access_token } = await connect();
+    const client = await mcpClient(access_token);
+    const accounts = await tool(client, 'list_accounts', { space: 'personal' });
+    expect(accounts.find((a: { id: string }) => a.id === 'visa')).toMatchObject({ balance: -1250, balanceAsOf: '2026-11-30', transactionsSince: 1 });
+    expect(accounts.find((a: { id: string }) => a.id === 'chq')).toMatchObject({ balance: 1234.56, transactionsSince: 0 });
+    await client.close();
+  });
 });
 
 describe('the app\'s business layouts', () => {
@@ -337,9 +351,24 @@ describe('refresh and revocation', () => {
     expect(second.refresh_token).not.toBe(first.refresh_token);
     await (await mcpClient(second.access_token)).close();
 
+    // Past the grace after the rotation: a copy, not the client retrying.
+    await getFirestore()
+      .doc(`connectorGrants/${grantIdOfRefreshToken(first.refresh_token)}`)
+      .update({ rotatedAt: Date.now() - REFRESH_REUSE_GRACE_MS - 1000 });
     const reused = await call(`${ORIGIN}/oauth/token`, form({ grant_type: 'refresh_token', refresh_token: first.refresh_token, client_id: first.client_id }));
     expect(reused.status).toBe(400);
     await expect(mcpClient(second.access_token)).rejects.toThrow();
+  });
+
+  it('two refreshes at once with the same token: one gets the new tokens, and the connection stays', async () => {
+    const first = await connect();
+    const refresh = (token: string) => call(`${ORIGIN}/oauth/token`, form({ grant_type: 'refresh_token', refresh_token: token, client_id: first.client_id }));
+    const answers = await Promise.all([refresh(first.refresh_token), refresh(first.refresh_token)]);
+    expect(answers.map((r) => r.status).sort()).toEqual([200, 400]);
+    const won = (await answers.find((r) => r.status === 200)!.json()) as { access_token: string; refresh_token: string };
+    expect(((await answers.find((r) => r.status === 400)!.json()) as { error: string }).error).toBe('invalid_grant');
+    await (await mcpClient(won.access_token)).close();
+    expect((await refresh(won.refresh_token)).status).toBe(200);
   });
 
   it('revokes a refresh token and its connection (RFC 7009)', async () => {
@@ -349,7 +378,26 @@ describe('refresh and revocation', () => {
     await expect(mcpClient(tokens.access_token)).rejects.toThrow();
   });
 
-  it('a reconnect from the same app replaces the earlier connection', async () => {
+  it('a metadata-document app connected on a second computer keeps the first one connected', async () => {
+    // Every installation of such an app has the same client_id: its document's URL, fetched here.
+    const url = 'https://agent.example.com/oauth/client.json';
+    const fetchSpy = jest.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input) !== url) throw new Error(`Unexpected fetch: ${String(input)}`);
+      return new Response(JSON.stringify({ client_id: url, client_name: 'Test agent', redirect_uris: [REDIRECT], token_endpoint_auth_method: 'none' }), {
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+    try {
+      const laptop = await connect('bob', url);
+      const desktop = await connect('bob', url);
+      await (await mcpClient(laptop.access_token)).close();
+      await (await mcpClient(desktop.access_token)).close();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('a reconnect from the same registered app replaces the earlier connection', async () => {
     const grants = async () => (await getFirestore().collection('connectorGrants').where('uid', '==', 'bob').get()).size;
     const before = await grants();
     const one = await connect('bob');

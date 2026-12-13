@@ -9,6 +9,14 @@
 export const REGION = 'northamerica-northeast2';
 
 /**
+ * The app's days (a balance's "as of", src/lib/dates todayISO) are the phone's local ones; a function runs in UTC,
+ * where a balance typed at 9 pm in Toronto is the next day's. The connector doesn't know the phone's zone, so it
+ * takes the one the app is made for (the scheduled functions' too). Set as this module loads, before any date is read.
+ */
+export const TIME_ZONE = 'America/Toronto';
+process.env.TZ = TIME_ZONE;
+
+/**
  * The site's origin. CONNECTOR_ORIGIN overrides it for the emulator tests only (an http://127.0.0.1 origin):
  * nothing sets it in a deploy.
  */
@@ -41,6 +49,7 @@ export const REQUEST_TTL_MS = 10 * 60_000; // an authorization waiting on the co
 export const CODE_TTL_MS = 60_000; // an authorization code, between the redirect and the token request
 export const ACCESS_TTL_MS = 60 * 60_000; // an access token
 export const REFRESH_TTL_MS = 30 * 24 * 60 * 60_000; // a refresh token; each use makes a new one, good 30 days on
+export const REFRESH_REUSE_GRACE_MS = 60_000; // after a refresh, the old token used again is refused, not taken as stolen
 
 /** The most connections one person may have at once: each is listed in Settings, and each can be revoked. */
 export const MAX_GRANTS_PER_USER = 20;

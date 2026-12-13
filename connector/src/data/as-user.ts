@@ -35,8 +35,12 @@ function projectId(): string {
 
 async function start(uid: string, grantId: string, apiKey: string, name: string): Promise<Firestore> {
   const admin = getAdminAuth();
-  // Before the token: signing in with a custom token for a deleted account would make a new, empty one.
-  const user = await admin.getUser(uid).catch(() => null);
+  // Before the token: signing in with a custom token for a deleted account would make a new, empty one. Only "no such
+  // user" means it's gone: any other failure (an outage, a quota) is passed on, and the connection is kept.
+  const user = await admin.getUser(uid).catch((e: unknown) => {
+    if ((e as { code?: unknown } | null)?.code === 'auth/user-not-found') return null;
+    throw e;
+  });
   if (!user || user.disabled) throw new AccountUnavailableError('The account this connection belongs to is gone or switched off.');
   const token = await admin.createCustomToken(uid, { connector: grantId });
 

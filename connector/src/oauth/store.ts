@@ -11,7 +11,7 @@
  */
 import { getFirestore, type Transaction } from 'firebase-admin/firestore';
 
-import { ACCESS_TTL_MS, CODE_TTL_MS, ISSUER, MAX_GRANTS_PER_USER, MCP_URL, REFRESH_TTL_MS, REQUEST_TTL_MS, type Scope } from '../config';
+import { ACCESS_TTL_MS, CODE_TTL_MS, ISSUER, MAX_GRANTS_PER_USER, MCP_URL, REFRESH_REUSE_GRACE_MS, REFRESH_TTL_MS, REQUEST_TTL_MS, type Scope } from '../config';
 import {
   accessToken,
   CLIENT_PREFIX,
@@ -238,7 +238,9 @@ export async function revokeGrant(grantId: string): Promise<void> {
 /**
  * authorization_code (OAuth 2.1 §4.1.3): the code, from the client it was issued to, with the redirect URI it was
  * sent to and the PKCE verifier. A code used twice revokes what the first use got (RFC 6749 §4.1.2): someone else
- * has it. The person's earlier connections from the same client are revoked, as this one replaces them.
+ * has it. The person's earlier connections from the same registered client are revoked, as this one replaces them:
+ * a registration is one installation's. A metadata document's client_id is every installation's (each of the
+ * person's computers, say), so its earlier connections are kept; the cap and Settings' Connected apps bound them.
  */
 export async function exchangeCode(input: {
   code: unknown;
@@ -265,7 +267,7 @@ export async function exchangeCode(input: {
     }
 
     const existing = await tx.get(db().collection(GRANTS).where('uid', '==', code.uid));
-    const replaced = existing.docs.filter((g) => g.get('clientId') === code.clientId).map((g) => g.id);
+    const replaced = isMetadataDocumentUrl(code.clientId) ? [] : existing.docs.filter((g) => g.get('clientId') === code.clientId).map((g) => g.id);
     if (existing.size - replaced.length >= MAX_GRANTS_PER_USER) {
       throw new TokenError('invalid_grant', `You have ${MAX_GRANTS_PER_USER} connected apps. Disconnect one in Settings, then connect again.`);
     }
@@ -296,7 +298,7 @@ export async function exchangeCode(input: {
     if (result.replayed) await revokeGrant(result.replayed);
     throw new TokenError('invalid_grant', 'The code was already used.');
   }
-  // The person's earlier connections from this client: tokens a reconnect leaves behind would otherwise stay good.
+  // The person's earlier connections from this registered client: tokens a reconnect leaves behind would otherwise stay good.
   await Promise.all(result.replaced.map(revokeGrant));
   return result.tokens;
 }
@@ -304,7 +306,8 @@ export async function exchangeCode(input: {
 /**
  * refresh_token (OAuth 2.1 §4.3): a new access token and a new refresh token; the old refresh token stops working.
  * The one before it used again means it was copied (OAuth 2.1 §4.3.1): the grant is revoked, so whoever has it
- * and the client both have to connect again.
+ * and the client both have to connect again. Except within REFRESH_REUSE_GRACE_MS of the rotation: that's the client
+ * refreshing twice at once, or retrying after a lost answer, so it's refused and the connection kept.
  */
 export async function refreshTokens(input: { refreshToken: unknown; client: StoredClient; scope: unknown; resource: unknown }): Promise<IssuedTokens> {
   const id = grantIdOfRefreshToken(input.refreshToken);
@@ -319,7 +322,13 @@ export async function refreshTokens(input: { refreshToken: unknown; client: Stor
     if (!snap.exists) throw new TokenError('invalid_grant', 'The connection was removed. Connect again.');
     const grant = snap.data()!;
     if (grant.clientId !== input.client.clientId) throw new TokenError('invalid_grant', 'The refresh token was issued to another client.');
-    if (grant.previousRefreshHash && sameSecret(hash, grant.previousRefreshHash)) return { reused: true as const };
+    if (grant.previousRefreshHash && sameSecret(hash, grant.previousRefreshHash)) {
+      // A grant rotated before rotatedAt was kept has none: its reuse is past the grace.
+      if (Date.now() - (grant.rotatedAt ?? 0) < REFRESH_REUSE_GRACE_MS) {
+        throw new TokenError('invalid_grant', 'The refresh token was just used: use the one that answer gave.');
+      }
+      return { reused: true as const };
+    }
     if (!sameSecret(hash, grant.refreshHash)) throw new TokenError('invalid_grant', 'The refresh token is not valid.');
     if (grant.refreshExpiresAt <= Date.now()) throw new TokenError('invalid_grant', 'The connection expired. Connect again.');
 
@@ -336,6 +345,7 @@ export async function refreshTokens(input: { refreshToken: unknown; client: Stor
     tx.update(ref, {
       refreshHash: hashSecret(refresh),
       previousRefreshHash: grant.refreshHash,
+      rotatedAt: now,
       refreshExpiresAt: now + REFRESH_TTL_MS,
       lastUsedAt: now,
     });

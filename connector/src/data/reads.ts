@@ -8,7 +8,7 @@ import { collection, doc, getDoc, getDocs, orderBy, query, where, type Firestore
 
 import { legacyBusinesses } from '@/lib/business';
 import type { Group, GroupExpense, Settlement } from '@/lib/groups';
-import type { Account, BusinessAccess, BusinessDoc, Category, Profile as StoredProfile, Transaction } from '@/lib/types';
+import type { Account, BusinessAccess, BusinessDoc, Category, ImportBatch, Profile as StoredProfile, Transaction } from '@/lib/types';
 
 export const PERSONAL = 'personal';
 
@@ -80,6 +80,12 @@ export async function loadTransactions(db: Firestore, uid: string, space: string
     query(collection(db, `${spaceBase(uid, space)}/transactions`), where('date', '>=', from), where('date', '<=', to), orderBy('date', 'desc'))
   );
   return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Transaction, 'id'>), space }));
+}
+
+/** A space's imports: computedBalance reads which statement a balance is from, and when it was imported. */
+export async function loadImports(db: Firestore, uid: string, space: string): Promise<ImportBatch[]> {
+  const snap = await getDocs(collection(db, `${spaceBase(uid, space)}/imports`));
+  return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ImportBatch, 'id'>) }));
 }
 
 export async function loadGroupMoney(db: Firestore, groupId: string): Promise<{ expenses: GroupExpense[]; settlements: Settlement[] }> {
