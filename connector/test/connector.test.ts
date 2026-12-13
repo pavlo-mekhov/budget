@@ -39,6 +39,8 @@ beforeAll(async () => {
   initializeApp({ projectId: process.env.GCLOUD_PROJECT ?? 'demo-budget' });
   await getAuth().createUser({ uid: 'alice', email: 'alice@example.com' }).catch(() => undefined);
   await getAuth().createUser({ uid: 'bob', email: 'bob@example.com' }).catch(() => undefined);
+  await getAuth().createUser({ uid: 'carol', email: 'carol@example.com' }).catch(() => undefined);
+  await getAuth().createUser({ uid: 'dave', email: 'dave@example.com' }).catch(() => undefined);
 
   // Seeded as an admin: the connector then reads it as Alice, through the rules.
   const db = getFirestore();
@@ -86,6 +88,35 @@ beforeAll(async () => {
   // Bob's business, which Alice isn't in: never visible to her connection.
   await db.doc('businesses/secret').set(business('bob', 'Bob’s Secret Co'));
   await db.doc('businesses/secret/transactions/s1').set({ ...row, accountId: 'x', date: '2026-11-12', amountCents: -99900, description: 'SECRET', categoryId: null });
+
+  // Carol is on the legacy layout: her business is in her profile, its account and money under users/carol.
+  const targets = { needs: 50, wants: 30, savings: 20 };
+  await db.doc('users/carol').set({ displayName: 'Carol', monthlyIncomeCents: null, targets, businesses: [{ id: 'studio', name: 'Carol Studio' }], createdAt: now });
+  await db.doc('users/carol/accounts/cchq').set({ name: 'Chequing', institution: 'CIBC', type: 'chequing', currency: 'CAD', balanceCents: 1000, balanceUpdatedAt: now, createdAt: now, businessId: null });
+  await db.doc('users/carol/accounts/cbiz').set({ name: 'Studio chequing', institution: 'Neo', type: 'chequing', currency: 'CAD', balanceCents: 2000, balanceUpdatedAt: now, createdAt: now, businessId: 'studio' });
+  await db.doc('users/carol/categories/groceries').set({ name: 'Groceries', group: 'needs', monthlyLimitCents: null, order: 1 });
+  await db.doc('users/carol/categories/fees').set({ name: 'Fees', group: 'business', monthlyLimitCents: null, order: 2 });
+  await db.doc('users/carol/transactions/c1').set({ ...row, accountId: 'cchq', date: '2026-11-05', amountCents: -3000, description: 'NOFRILLS', categoryId: 'groceries' });
+  await db.doc('users/carol/transactions/c2').set({ ...row, accountId: 'cbiz', date: '2026-11-06', amountCents: -1500, description: 'STRIPE FEE', categoryId: 'fees' });
+
+  // Dave is on layout 2, but hasn't cleared the old copies yet: the migration copied his business's account, its rows
+  // and categories to businesses/dshop under the same IDs, and the originals are still under users/dave.
+  const daveBiz = { name: 'Dave tools', institution: 'Neo', type: 'chequing', currency: 'CAD', balanceCents: 3000, balanceUpdatedAt: now, createdAt: now };
+  const tools = { name: 'Tools', group: 'business', monthlyLimitCents: null, order: 2 };
+  const d2 = { ...row, accountId: 'dbiz', date: '2026-11-08', amountCents: -7000, description: 'PRINCESS AUTO', categoryId: 'tools' };
+  await db.doc('users/dave').set({ displayName: 'Dave', monthlyIncomeCents: null, targets, layout: 2, businesses: [{ id: 'dshop', name: 'Dave Shop' }], createdAt: now });
+  await db.doc('users/dave/accounts/dchq').set({ name: 'Chequing', institution: 'CIBC', type: 'chequing', currency: 'CAD', balanceCents: 1000, balanceUpdatedAt: now, createdAt: now, businessId: null });
+  await db.doc('users/dave/accounts/dbiz').set({ ...daveBiz, businessId: 'dshop' });
+  await db.doc('users/dave/categories/groceries').set({ name: 'Groceries', group: 'needs', monthlyLimitCents: null, order: 1 });
+  await db.doc('users/dave/categories/tools').set(tools);
+  await db.doc('users/dave/transactions/d1').set({ ...row, accountId: 'dchq', date: '2026-11-05', amountCents: -2000, description: 'METRO', categoryId: 'groceries' });
+  await db.doc('users/dave/transactions/d2').set(d2);
+  // His personal card's purchase for the business: stays under users/dave, and is the business's money.
+  await db.doc('users/dave/transactions/d3').set({ ...row, accountId: 'dchq', date: '2026-11-09', amountCents: -1000, description: 'CANADIAN TIRE', categoryId: 'tools', businessId: 'dshop' });
+  await db.doc('businesses/dshop').set(business('dave', 'Dave Shop'));
+  await db.doc('businesses/dshop/accounts/dbiz').set(daveBiz);
+  await db.doc('businesses/dshop/categories/tools').set(tools);
+  await db.doc('businesses/dshop/transactions/d2').set(d2);
 });
 
 /** Registers a public client (or uses `existing`), walks the person through allowing it, and returns its tokens. */
@@ -250,6 +281,49 @@ describe('reading the budget over MCP', () => {
     const acme = await tool(client, 'spending_by_category', { from: '2026-11-01', to: '2026-11-30', owner: 'acme' });
     // Its own row, and her personal card's part for it.
     expect(acme.categories).toEqual([expect.objectContaining({ category: 'Supplies', out: 65, count: 2 })]);
+    await client.close();
+  });
+});
+
+describe('the app\'s business layouts', () => {
+  const ids = (rows: { id: string }[]) => rows.map((r) => r.id).sort();
+
+  it('reads a legacy profile\'s businesses, and keeps their money out of the personal totals', async () => {
+    const { access_token } = await connect('carol');
+    const client = await mcpClient(access_token);
+    const spaces = await tool(client, 'list_spaces');
+    expect(spaces.businesses).toEqual([expect.objectContaining({ id: 'studio', name: 'Carol Studio', yourRole: 'owner', owner: 'you' })]);
+
+    expect(ids(await tool(client, 'list_accounts', { space: 'studio' }))).toEqual(['cbiz']);
+    expect(ids(await tool(client, 'list_accounts', { space: 'personal' }))).toEqual(['cchq']);
+    expect((await tool(client, 'list_categories', { space: 'studio' })).map((c: { id: string }) => c.id)).toEqual(['fees']);
+
+    const studioRows = await tool(client, 'search_transactions', { from: '2026-11-01', to: '2026-11-30', space: 'studio' });
+    expect(studioRows.rows).toEqual([expect.objectContaining({ id: 'c2', owner: 'studio', category: 'Fees', space: 'studio' })]);
+
+    const mine = await tool(client, 'spending_by_category', { from: '2026-11-01', to: '2026-11-30' });
+    expect(mine.categories).toEqual([expect.objectContaining({ category: 'Groceries', out: 30, count: 1 })]);
+    const studio = await tool(client, 'spending_by_category', { from: '2026-11-01', to: '2026-11-30', owner: 'studio' });
+    expect(studio.categories).toEqual([expect.objectContaining({ category: 'Fees', out: 15, count: 1 })]);
+    await client.close();
+  });
+
+  it('counts a migrated business once while its old copies are still under the user', async () => {
+    const { access_token } = await connect('dave');
+    const client = await mcpClient(access_token);
+    const accounts = await tool(client, 'list_accounts');
+    expect(ids(accounts)).toEqual(['dbiz', 'dchq']);
+    expect(accounts.find((a: { id: string }) => a.id === 'dbiz')).toMatchObject({ space: 'dshop', business: 'Dave Shop' });
+
+    const found = await tool(client, 'search_transactions', { from: '2026-11-01', to: '2026-11-30' });
+    expect(ids(found.rows)).toEqual(['d1', 'd2', 'd3']);
+    expect(found.rows.find((r: { id: string }) => r.id === 'd2')).toMatchObject({ space: 'dshop', owner: 'dshop' });
+    expect(ids((await tool(client, 'search_transactions', { from: '2026-11-01', to: '2026-11-30', space: 'personal' })).rows)).toEqual(['d1', 'd3']);
+
+    const shop = await tool(client, 'spending_by_category', { from: '2026-11-01', to: '2026-11-30', owner: 'dshop' });
+    expect(shop.categories).toEqual([expect.objectContaining({ category: 'Tools', out: 80, count: 2 })]);
+    const mine = await tool(client, 'spending_by_category', { from: '2026-11-01', to: '2026-11-30' });
+    expect(mine.categories).toEqual([expect.objectContaining({ category: 'Groceries', out: 20, count: 1 })]);
     await client.close();
   });
 });

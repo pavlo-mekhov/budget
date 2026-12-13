@@ -6,8 +6,9 @@
  */
 import { collection, doc, getDoc, getDocs, orderBy, query, where, type Firestore } from 'firebase/firestore/lite';
 
+import { legacyBusinesses } from '@/lib/business';
 import type { Group, GroupExpense, Settlement } from '@/lib/groups';
-import type { Account, BusinessAccess, BusinessDoc, Category, Transaction } from '@/lib/types';
+import type { Account, BusinessAccess, BusinessDoc, Category, Profile as StoredProfile, Transaction } from '@/lib/types';
 
 export const PERSONAL = 'personal';
 
@@ -18,6 +19,12 @@ export interface Profile {
   name: string | null;
   monthlyIncomeCents: number | null;
   targets: { needs: number; wants: number; savings: number } | null;
+  /**
+   * Legacy mode (Profile.layout unset or 1, with businesses in the profile), as the app's FinanceProvider decides it:
+   * the businesses (legacyBusinesses), all the person's own, whose accounts and money are under users/{uid} too.
+   * Null on layout 2 (or with no businesses in the profile): each business is in its own space, businesses/{id}.
+   */
+  legacyBusinesses: BusinessAccess[] | null;
 }
 
 export async function loadProfile(db: Firestore, uid: string): Promise<Profile> {
@@ -27,11 +34,16 @@ export async function loadProfile(db: Firestore, uid: string): Promise<Profile> 
     name: typeof d.displayName === 'string' ? d.displayName : typeof d.name === 'string' ? d.name : null,
     monthlyIncomeCents: typeof d.monthlyIncomeCents === 'number' ? d.monthlyIncomeCents : null,
     targets: d.targets && typeof d.targets === 'object' ? d.targets : null,
+    legacyBusinesses: d.layout !== 2 && Array.isArray(d.businesses) && d.businesses.length ? legacyBusinesses(d as StoredProfile, uid) : null,
   };
 }
 
-/** The businesses the person is a member of and that are in use (not mid-migration or rolled back), with their role. */
-export async function loadBusinesses(db: Firestore, uid: string): Promise<(BusinessAccess & Pick<BusinessDoc, 'ownerUid' | 'ownerName' | 'members' | 'hst' | 'status'>)[]> {
+/**
+ * The businesses the person is a member of and that are in use (not mid-migration or rolled back), with their role.
+ * In legacy mode, the profile's (the app never reads businesses/* then).
+ */
+export async function loadBusinesses(db: Firestore, uid: string, profile: Pick<Profile, 'legacyBusinesses'>): Promise<(BusinessAccess & Partial<Pick<BusinessDoc, 'status'>>)[]> {
+  if (profile.legacyBusinesses) return [...profile.legacyBusinesses].sort((a, b) => a.name.localeCompare(b.name));
   const snap = await getDocs(query(collection(db, 'businesses'), where('memberUids', 'array-contains', uid)));
   return snap.docs
     .map((d) => ({ id: d.id, ...(d.data() as Omit<BusinessDoc, 'id'>) }))

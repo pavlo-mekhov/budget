@@ -185,6 +185,16 @@ describe('public/ files', () => {
     expect(sw).toContain("url.pathname === '/share'");
   });
 
+  it('the service worker leaves the paths Hosting sends to a function to the network', () => {
+    // A browser opens the connector's /oauth/authorize: answered with the app's index.html, it would never reach it.
+    const serverPaths: string[] = JSON.parse(/const SERVER_PATHS = (\[[^\]]*\]);/.exec(sw)![1].replace(/'/g, '"'));
+    const firebase = JSON.parse(readFileSync(join(publicDir, '..', 'firebase.json'), 'utf8'));
+    const toFunctions: string[] = firebase.hosting.rewrites.filter((r: { function?: unknown }) => r.function).map((r: { source: string }) => r.source);
+    expect(toFunctions).toContain('/oauth/**');
+    for (const source of toFunctions) expect(serverPaths.some((p) => source.replace(/\*\*$/, '').startsWith(p))).toBe(true);
+    expect(sw).toContain('SERVER_PATHS.some((p) => url.pathname.startsWith(p))');
+  });
+
   it('the service worker finds the build files a page loads the way the app does', () => {
     expect(sw).toContain(`const SHELL_FILE = /${SHELL_FILE.source}/g;`);
   });

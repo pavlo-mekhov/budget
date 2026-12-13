@@ -11,12 +11,13 @@ import { McpServer } from '@modelcontextprotocol/server';
 import type { Firestore } from 'firebase/firestore/lite';
 import * as z from 'zod/v4';
 
-import { businessOf } from '@/lib/business';
+import { legacyAccountIds, mergeById, withoutLegacy } from '@/data/merged-store';
+import { businessOf, categoryGroupsFor } from '@/lib/business';
 import { balances, pairwiseDebts, settleUpPlan, type Group } from '@/lib/groups';
 import { ownAccounts } from '@/lib/members';
 import { paidByAccounts, rowCurrency, withoutOwnMirrors } from '@/lib/mirrors';
 import { expandSplits } from '@/lib/splits';
-import type { Account, Category, Transaction } from '@/lib/types';
+import type { Account, BusinessDoc, Category, Transaction } from '@/lib/types';
 
 import { loadAccounts, loadBusinesses, loadCategories, loadGroupMoney, loadGroups, loadProfile, loadTransactions, PERSONAL } from '../data/reads';
 
@@ -54,21 +55,35 @@ export interface ToolContext {
   uid: string;
 }
 
-/** Everything the money tools add up from: every space's accounts and categories, and the businesses. */
+/**
+ * Everything the money tools add up from: every space's accounts and categories, and the businesses, read as the app's
+ * FinanceProvider and merged store read them on the person's layout (Profile.layout).
+ */
 async function loadWorld(ctx: ToolContext) {
   const db = await ctx.db();
-  const businesses = await loadBusinesses(db, ctx.uid);
+  const profile = await loadProfile(db, ctx.uid);
+  const businesses = await loadBusinesses(db, ctx.uid, profile);
+  // The spaces the tools name: the person's own and each business's.
   const spaces = [PERSONAL, ...businesses.map((b) => b.id)];
+  // Where their things are stored. In legacy mode all under users/{uid}: a business's accounts say whose they are.
+  const legacyMode = !!profile.legacyBusinesses;
+  const stored = legacyMode ? [PERSONAL] : spaces;
   const [accountLists, categoryLists] = await Promise.all([
-    Promise.all(spaces.map((s) => loadAccounts(db, ctx.uid, s))),
-    Promise.all(spaces.map((s) => loadCategories(db, ctx.uid, s))),
+    Promise.all(stored.map((s) => loadAccounts(db, ctx.uid, s))),
+    Promise.all(stored.map((s) => loadCategories(db, ctx.uid, s))),
   ]);
-  const accounts = accountLists.flat();
-  // Mirrors (a member's personal-card purchase for a business) are on made-up "Paid personally by" accounts.
-  const madeUp = paidByAccounts(businesses, ctx.uid).map((a) => ({ ...a, space: a.businessId ?? PERSONAL }));
+  // On layout 2, until cleanupLegacyBusinessData, users/{uid} still holds a migration's old copies of the accounts
+  // moved to a business, under the same IDs: left out, with their rows (rowsIn), as the merged store does.
+  const oldCopies = legacyMode ? new Set<string>() : legacyAccountIds(accountLists[0], new Set(stored.slice(1)));
+  const merged = mergeById(new Map(stored.map((s, i) => [s, i === 0 ? accountLists[i].filter((a) => !oldCopies.has(a.id)) : accountLists[i]])));
+  // In legacy mode a business's account is in its business's space, as the Business tab shows it.
+  const accounts = merged.rows.map((a) => (legacyMode && a.businessId && spaces.includes(a.businessId) ? { ...a, space: a.businessId } : a));
+  // Mirrors (a member's personal-card purchase for a business) are on made-up "Paid personally by" accounts. Legacy
+  // mode has none: its businesses have no members (on layout 2 each is a BusinessDoc's, with its status and members).
+  const madeUp = (legacyMode ? [] : paidByAccounts(businesses as Pick<BusinessDoc, 'id' | 'status' | 'members'>[], ctx.uid)).map((a) => ({ ...a, space: a.businessId ?? PERSONAL }));
   const accountsById = new Map<string, Account & { space: string }>([...accounts, ...madeUp].map((a) => [a.id, a]));
-  const categoriesBySpace = new Map(spaces.map((s, i) => [s, categoryLists[i]]));
-  return { db, businesses, spaces, accounts, accountsById, categoriesBySpace };
+  const categoriesBySpace = new Map(stored.map((s, i) => [s, categoryLists[i]]));
+  return { db, businesses, spaces, legacyMode, stored, oldCopies, accounts, accountsById, categoriesBySpace };
 }
 type World = Awaited<ReturnType<typeof loadWorld>>;
 
@@ -93,10 +108,18 @@ function spacesFor(world: World, space: string | undefined): string[] | string {
   return `No space "${space}". Use "personal", "all", or a business ID from list_spaces.`;
 }
 
-/** Rows in the spaces given, as the merged store has them: a business's without the viewer's own mirrors. */
+/**
+ * Rows in the spaces given, as the merged store has them: a business's without the viewer's own mirrors, none on a
+ * migration's old copies of an account (loadWorld), and each ID once. In legacy mode every row is under users/{uid},
+ * and is in its account's space.
+ */
 async function rowsIn(world: World, ctx: ToolContext, spaces: string[], from: string, to: string) {
-  const lists = await Promise.all(spaces.map((s) => loadTransactions(world.db, ctx.uid, s, from, to)));
-  return lists.flatMap((rows, i) => (spaces[i] === PERSONAL ? rows : withoutOwnMirrors(rows, ctx.uid)));
+  const read = world.legacyMode ? world.stored : world.stored.filter((s) => spaces.includes(s));
+  const lists = await Promise.all(read.map((s) => loadTransactions(world.db, ctx.uid, s, from, to)));
+  const bySpace = new Map(read.map((s, i) => [s, s === PERSONAL ? lists[i] : withoutOwnMirrors(lists[i], ctx.uid)]));
+  const { rows } = mergeById(withoutLegacy(bySpace, world.oldCopies));
+  if (!world.legacyMode) return rows;
+  return rows.map((t) => ({ ...t, space: world.accountsById.get(t.accountId)?.space ?? t.space })).filter((t) => spaces.includes(t.space));
 }
 
 const businessName = (world: World, id: string | null) => (id ? (world.businesses.find((b) => b.id === id)?.name ?? 'another business') : null);
@@ -116,7 +139,8 @@ export function buildServer(ctx: ToolContext): McpServer {
     },
     async () => {
       const db = await ctx.db();
-      const [profile, businesses, groups] = await Promise.all([loadProfile(db, ctx.uid), loadBusinesses(db, ctx.uid), loadGroups(db, ctx.uid)]);
+      const [profile, groups] = await Promise.all([loadProfile(db, ctx.uid), loadGroups(db, ctx.uid)]);
+      const businesses = await loadBusinesses(db, ctx.uid, profile);
       return text({
         personal: {
           id: PERSONAL,
@@ -188,7 +212,10 @@ export function buildServer(ctx: ToolContext): McpServer {
     async ({ space }) => {
       const world = await loadWorld(ctx);
       const key = space ?? PERSONAL;
-      const categories = world.categoriesBySpace.get(key);
+      // In legacy mode a business's are among the person's own: the ones its money can be filed under.
+      const categories =
+        world.categoriesBySpace.get(key) ??
+        (world.spaces.includes(key) ? world.categoriesBySpace.get(PERSONAL)?.filter((c) => categoryGroupsFor(key).includes(c.group)) : undefined);
       if (!categories) return problem(`No space "${key}". Use "personal" or a business ID from list_spaces.`);
       return text(
         categories.map((c) => ({
