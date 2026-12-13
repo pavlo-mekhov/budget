@@ -51,6 +51,8 @@ jobs:
       # Before the typecheck and tests: the receipt scanning tests (functions/src/__tests__/scan-*) load sharp,
       # pdf-lib and the Anthropic SDK from functions/node_modules.
       - run: npm ci --prefix functions
+      # The connector (README, "Connector"): its own functions codebase. Before the tests, which load its OAuth checks.
+      - run: npm ci --prefix connector
       - run: npm run lint
       # expo-env.d.ts and typed routes are git-ignored; the dev server makes them locally.
       - name: Generate Expo types
@@ -59,6 +61,9 @@ jobs:
       - run: npm test -- --ci
       # Cloud Functions build on their own, and are deployed below with everything else.
       - run: npm run build --prefix functions
+      # The connector type-checks on its own (it imports the app's src/lib as @/…) and is bundled with esbuild.
+      - run: npm run typecheck --prefix connector
+      - run: npm run build --prefix connector
       - run: npx expo export --platform web
 
       # Keyless: set up by scripts/setup-github-deploy.sh, which sets these two repository variables.
@@ -88,6 +93,11 @@ jobs:
           only=$(echo "$names" | sed 's/^/functions:/' | paste -sd, -)
           echo "Deploying with their failure policy: $only"
           npx --yes firebase-tools@15.34.0 deploy --only "$only" --project mekhov-budget --non-interactive --force
+
+      # The connector signs in as the person with the web app's public API key: a deploy-time param (connector/.env).
+      - name: Give the connector the web API key
+        if: github.event_name == 'push'
+        run: printf 'WEB_API_KEY=%s\n' "$EXPO_PUBLIC_FIREBASE_API_KEY" > connector/.env.mekhov-budget
 
       # Functions and Storage rules only with the keyless account: the old key's account may lack the roles, and a
       # failed functions deploy would hold back the rest. The Claude API key is in Secret Manager; no secret here.

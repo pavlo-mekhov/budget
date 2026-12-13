@@ -7,11 +7,12 @@ import { authErrorMessage, useAuth } from '@/data/auth';
 
 /**
  * Signed out, on an invitation's screen: sign in, or create an account, there and then. `note`: which address to use.
- * `namePlaceholder`: who'll see the name given.
+ * `namePlaceholder`: who'll see the name given. `signInFirst`: opens on signing in (for someone who has an account
+ * already, as connecting an app needs one with money in it), not on creating one.
  */
-export function SignInStep({ note, namePlaceholder }: { note: string; namePlaceholder: string }) {
+export function SignInStep({ note, namePlaceholder, signInFirst = false }: { note: string; namePlaceholder: string; signInFirst?: boolean }) {
   const { signInWithEmail, signUpWithEmail, signInWithGoogle } = useAuth();
-  const [signUp, setSignUp] = useState(true);
+  const [signUp, setSignUp] = useState(!signInFirst);
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');

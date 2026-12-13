@@ -19,12 +19,24 @@
       "source": "functions",
       "codebase": "default",
       "predeploy": ["npm --prefix \"$RESOURCE_DIR\" run build"]
+    },
+    {
+      "source": "connector",
+      "codebase": "connector",
+      "predeploy": ["npm --prefix \"$RESOURCE_DIR\" run build"]
     }
   ],
   "hosting": {
     "public": "dist",
     "ignore": ["firebase.json", "**/.*"],
-    "rewrites": [{ "source": "!/@(_expo|assets)/**", "destination": "/index.html" }],
+    "rewrites": [
+      { "source": "/mcp", "function": { "functionId": "connector", "region": "northamerica-northeast2" } },
+      { "source": "/oauth/**", "function": { "functionId": "connector", "region": "northamerica-northeast2" } },
+      { "source": "/.well-known/oauth-authorization-server", "function": { "functionId": "connector", "region": "northamerica-northeast2" } },
+      { "source": "/.well-known/oauth-protected-resource", "function": { "functionId": "connector", "region": "northamerica-northeast2" } },
+      { "source": "/.well-known/oauth-protected-resource/**", "function": { "functionId": "connector", "region": "northamerica-northeast2" } },
+      { "source": "!/@(_expo|assets)/**", "destination": "/index.html" }
+    ],
     "headers": [
       {
         "source": "**",

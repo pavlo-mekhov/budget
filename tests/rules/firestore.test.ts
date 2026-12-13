@@ -6,7 +6,7 @@ import { readFileSync } from 'fs';
 import { resolve } from 'path';
 
 import { assertFails, assertSucceeds, initializeTestEnvironment, type RulesTestContext, type RulesTestEnvironment } from '@firebase/rules-unit-testing';
-import { deleteDoc, deleteField, doc, getDoc, setDoc, updateDoc, writeBatch } from 'firebase/firestore';
+import { collection, deleteDoc, deleteField, doc, getDoc, getDocs, query, setDoc, updateDoc, where, writeBatch } from 'firebase/firestore';
 
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
@@ -96,6 +96,17 @@ describe('owner-only access', () => {
     await assertFails(setDoc(doc(db, 'anything/else'), { a: 1 }));
     await assertFails(getDoc(doc(db, path('meta', 'receiptReads'))));
     await assertFails(setDoc(doc(db, path('meta', 'receiptReads')), { count: 0 }));
+  });
+
+  // The connector's records (README, "Connector"): only its functions touch them, with the Admin SDK. Not even the
+  // person a connection is theirs reads one: a token's hash, or a refresh token's, is the connector's business.
+  test.each(['connectorClients', 'connectorRequests', 'connectorCodes', 'connectorGrants', 'connectorTokens'])('%s: closed to everyone', async (name) => {
+    await seed(`${name}/x`, { uid: UID, clientId: 'mbc_x', scopes: ['budget.read'], expiresAt: Date.now() + 60_000 });
+    await assertFails(getDoc(doc(db, `${name}/x`)));
+    await assertFails(getDocs(query(collection(db, name), where('uid', '==', UID))));
+    await assertFails(setDoc(doc(db, `${name}/y`), { uid: UID, scopes: ['budget.read'] }));
+    await assertFails(deleteDoc(doc(db, `${name}/x`)));
+    await assertFails(getDoc(doc(env.unauthenticatedContext().firestore(), `${name}/x`)));
   });
 });
 

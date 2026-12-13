@@ -1,0 +1,21 @@
+{
+  // Type-checking only (`npm run typecheck`): esbuild (build.mjs) makes lib/index.js. The app's own code is
+  // imported as @/… from ../src, as in the app, and bundled in.
+  "compilerOptions": {
+    "target": "es2023",
+    "lib": ["es2023", "dom"],
+    "module": "preserve",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "types": ["node", "jest"],
+    "paths": {
+      "@/*": ["./../src/*"]
+    }
+  },
+  "include": ["src", "test"],
+  "exclude": ["src/**/__tests__"]
+}

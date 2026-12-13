@@ -7,6 +7,8 @@
  *   content does, so a cached copy is never stale.
  * - Everything else, and anything on another origin (Firestore, Firebase Auth, Google sign-in, Storage),
  *   goes straight to the network: this worker doesn't touch it. Firestore keeps its own offline copy.
+ * - The paths Hosting sends to a function (SERVER_PATHS: the connector's /oauth/authorize, which a browser opens,
+ *   and the rest) aren't the app's routes: never answered with index.html, they go to the network too.
  * - POST /share: the Web Share Target (Android). The shared files are kept in Cache Storage, then the
  *   app is opened at /import?shared=1 to pick them up.
  *
@@ -31,6 +33,8 @@ const SHELL_URL = '/';
 const MAX_STATIC_ENTRIES = 60;
 // Every build file a page loads: its src= and href= under /_expo/static/. Keep in step with src/lib/pwa.ts.
 const SHELL_FILE = /\b(?:src|href)="([^"]*\/_expo\/static\/[^"]+)"/g;
+// Paths that aren't the app's: Firebase's reserved /__/, and the ones firebase.json's rewrites send to the connector.
+const SERVER_PATHS = ['/__/', '/mcp', '/oauth/', '/.well-known/'];
 
 self.addEventListener('install', (event) => {
   // Only the HTML shell and the build files it loads are fetched up front. The page registering this
@@ -65,8 +69,8 @@ self.addEventListener('message', (event) => {
 self.addEventListener('fetch', (event) => {
   const request = event.request;
   const url = new URL(request.url);
-  // Other origins (Firestore, Auth, Google, Storage) and Firebase's reserved /__/ paths: not ours.
-  if (url.origin !== self.location.origin || url.pathname.startsWith('/__/')) return;
+  // Other origins (Firestore, Auth, Google, Storage), Firebase's reserved /__/ paths and the connector's: not ours.
+  if (url.origin !== self.location.origin || SERVER_PATHS.some((p) => url.pathname.startsWith(p))) return;
 
   if (request.method === 'POST' && url.pathname === '/share') {
     event.respondWith(receiveShare(request));

@@ -25,7 +25,7 @@ function inviteOf(d: DocumentSnapshot): Invite {
 }
 
 /** A callable's error as a sentence: the functions word theirs for the user (HttpsError's message). */
-function callableMessage(e: unknown, fallback: string): string {
+export function callableMessage(e: unknown, fallback: string): string {
   const code = (e as { code?: string })?.code ?? '';
   if (code === 'functions/unavailable' || code === 'functions/deadline-exceeded' || code === 'functions/internal') return fallback;
   return e instanceof Error && e.message ? e.message : fallback;

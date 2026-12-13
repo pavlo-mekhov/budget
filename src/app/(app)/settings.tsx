@@ -1,6 +1,6 @@
 import { router } from 'expo-router';
-import { useMemo, useRef, useState } from 'react';
-import { Pressable, StyleSheet, View } from 'react-native';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Platform, Pressable, StyleSheet, View } from 'react-native';
 
 import { useConfirm, useSheetConfirm } from '@/components/confirm';
 import { groupColor, isLiability } from '@/components/finance';
@@ -11,10 +11,11 @@ import { InstallCard } from '@/components/pwa';
 import { saveJson } from '@/components/save-csv';
 import { ThemedText } from '@/components/themed-text';
 import { useUndo } from '@/components/undo-toast';
-import { Badge, Button, Card, ChipGroup, Divider, InlineError, Screen, Sheet, TextField, TouchSlop, touchSlop } from '@/components/ui';
+import { Badge, Button, Card, ChipGroup, Divider, InlineError, Loading, Screen, Sheet, Skeleton, TextField, TouchSlop, touchSlop } from '@/components/ui';
 import { Spacing } from '@/constants/theme';
 import { authErrorMessage, useAuth } from '@/data/auth';
 import { addBusiness, deleteBusiness, saveRegistration, updateBusiness, useMigrationRunning } from '@/data/business-actions';
+import { CONNECTOR_URL, disconnectApp, listConnectedApps, type ConnectedApp } from '@/data/connector';
 import { useFinance, useRuleCopies, useRulesOf } from '@/data/finance';
 import { useGroups } from '@/data/groups';
 import { useTheme } from '@/hooks/use-theme';
@@ -48,6 +49,7 @@ export default function SettingsScreen() {
       <RulesCard />
       <OpenQuestionsCard />
       <InstallCard />
+      <ConnectedAppsCard />
       <YourDataCard />
 
       <Card title="Session">
@@ -775,6 +777,120 @@ const CATEGORY_CHIP_SLOP = touchSlop(CATEGORY_CHIP_HEIGHT);
 const DELETE_WORD = 'DELETE';
 
 /** A copy of everything stored for the user, or all of it deleted with the account (the exportMyData and deleteMyData functions). */
+/** Web only: copy to the clipboard where the browser allows it. */
+const clipboard = Platform.OS === 'web' && typeof navigator !== 'undefined' && navigator.clipboard ? navigator.clipboard : null;
+
+/**
+ * AI apps the person allowed to read their budget (README, "Connector"), and the address to connect one with.
+ * Disconnecting waits for the server: until it has, the app can still read, so the list doesn't say otherwise.
+ */
+function ConnectedAppsCard() {
+  const { mode } = useAuth();
+  const [confirmDialog, confirm] = useConfirm();
+  const [apps, setApps] = useState<ConnectedApp[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const demo = mode === 'demo';
+
+  useEffect(() => {
+    if (demo) return;
+    let live = true;
+    listConnectedApps().then(
+      (list) => live && setApps(list),
+      (e: Error) => {
+        if (!live) return;
+        setApps([]);
+        setError(e.message);
+      }
+    );
+    return () => {
+      live = false;
+    };
+  }, [demo]);
+
+  if (demo) return null;
+
+  async function remove(app: ConnectedApp) {
+    const ok = await confirm({
+      title: `Disconnect ${app.clientName}?`,
+      message: 'It stops reading your budget straight away. To use it again, connect it again from that app.',
+      confirmLabel: 'Disconnect',
+      destructive: true,
+    });
+    if (!ok) return;
+    setBusy(app.id);
+    setError(null);
+    try {
+      await disconnectApp(app.id);
+      setApps((list) => list?.filter((a) => a.id !== app.id) ?? null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Couldn’t disconnect it.');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <Card title="Connected apps">
+      <ThemedText type="small" themeColor="textSecondary">
+        Let Claude, or another AI app that takes MCP connectors, read your budget and answer questions about it. In the app, add a custom connector
+        with this address; it sends you here to sign in and allow it. Connected apps can read, not change anything.
+      </ThemedText>
+      <View style={styles.inline}>
+        <ThemedText type="code" selectable style={{ flexShrink: 1 }}>
+          {CONNECTOR_URL}
+        </ThemedText>
+        {clipboard ? (
+          <Button
+            size="sm"
+            icon="copy"
+            label={copied ? 'Copied' : 'Copy'}
+            onPress={() =>
+              clipboard
+                .writeText(CONNECTOR_URL)
+                .then(() => setCopied(true))
+                .catch(() => setCopied(false))
+            }
+          />
+        ) : null}
+      </View>
+      {apps === null ? (
+        <Loading label="Loading your connected apps" style={{ gap: Spacing.two }}>
+          <Skeleton width="60%" height={18} />
+          <Skeleton width="40%" />
+        </Loading>
+      ) : apps.length === 0 ? (
+        error ? null : (
+          <ThemedText type="small" themeColor="textSecondary">
+            No apps are connected.
+          </ThemedText>
+        )
+      ) : (
+        apps.map((app, i) => (
+          <View key={app.id}>
+            {i > 0 ? <Divider /> : null}
+            <View style={styles.businessRow}>
+              <View style={styles.businessName}>
+                <ThemedText type="smallBold">{app.clientName}</ThemedText>
+                <ThemedText type="caption" themeColor="textSecondary">
+                  {[app.clientHost, `connected ${shortDate(app.createdAt)}`, `last used ${shortDate(app.lastUsedAt)}`].filter(Boolean).join(' · ')}
+                </ThemedText>
+              </View>
+              <Button size="sm" variant="danger" label="Disconnect" loading={busy === app.id} disabled={busy !== null} onPress={() => remove(app)} />
+            </View>
+          </View>
+        ))
+      )}
+      <InlineError message={error} />
+      {confirmDialog}
+    </Card>
+  );
+}
+
+/** A day as the person's locale writes it, short. */
+const shortDate = (ms: number) => new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+
 function YourDataCard() {
   const { mode } = useAuth();
   const { store } = useFinance();
