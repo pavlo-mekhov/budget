@@ -128,11 +128,14 @@ export async function handleMcp(request: Request, apiKey: string): Promise<Respo
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
   const auth = await gate(request);
   if (auth instanceof Response) return withCors(auth);
-  // The sessions this request's tools use (firestoreAs): let go once it's answered, which in JSON mode is after its
-  // tool call has finished.
+  // The sessions this request's tools use (firestoreAs): let go once its answer is written in full, which is after its
+  // tool call has finished. A 2025-era client's answer is an event stream (responseMode is only for 2026-era ones),
+  // returned as soon as the call starts: read to its end here. It isn't streamed on anyway (index.ts buffers it).
   const held: (() => void)[] = [];
   try {
-    return withCors(await handlerFor(apiKey).fetch(request, { authInfo: { ...auth, extra: { ...auth.extra, held } } }));
+    const response = await handlerFor(apiKey).fetch(request, { authInfo: { ...auth, extra: { ...auth.extra, held } } });
+    const body = response.body ? await response.arrayBuffer() : null;
+    return withCors(new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers }));
   } finally {
     for (const release of held) release();
   }

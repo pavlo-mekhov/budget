@@ -15,6 +15,7 @@ import { getFirestore } from 'firebase-admin/firestore';
 
 import { ACCESS_TTL_MS, MAX_GRANTS_PER_USER, MCP_URL, ORIGIN, REFRESH_REUSE_GRACE_MS, REFRESH_TTL_MS } from '../src/config';
 import { grantIdOfRefreshToken } from '../src/oauth/core';
+import { drop } from '../src/data/as-user';
 import { approveRequest, readRequest, TooManyConnectionsError } from '../src/oauth/store';
 import { route } from '../src/router';
 
@@ -207,11 +208,15 @@ async function askToConnect(client_id: string, scopes = ['budget.read']) {
   return { requestId, verifier };
 }
 
-async function mcpClient(accessToken: string, mode: 'legacy' | 'auto' = 'auto') {
+/** `answered`: called as each of its requests is answered, before the client reads the answer. */
+async function mcpClient(accessToken: string, mode: 'legacy' | 'auto' = 'auto', answered?: () => void) {
   const client = new Client({ name: 'connector-test', version: '1.0.0' }, { versionNegotiation: { mode } });
-  await client.connect(
-    new StreamableHTTPClientTransport(MCP_URL, { fetch: (url, init) => call(url, init), requestInit: { headers: { authorization: `Bearer ${accessToken}` } } })
-  );
+  const fetch = async (url: string | URL, init?: RequestInit) => {
+    const response = await call(url, init);
+    answered?.();
+    return response;
+  };
+  await client.connect(new StreamableHTTPClientTransport(MCP_URL, { fetch, requestInit: { headers: { authorization: `Bearer ${accessToken}` } } }));
   return client;
 }
 
@@ -705,6 +710,17 @@ describe('changing the budget over MCP', () => {
       await Promise.all(['e7', 'e8'].map((id) => db.doc(`users/erin/transactions/${id}`).delete()));
       await client.close();
     }
+  });
+
+  it('a 2025-era client\'s write finishes and is logged, though its session is retired as soon as it\'s answered', async () => {
+    const { access_token, refresh_token } = await connect('erin', undefined, WRITE);
+    // As another request finding the session expired, or evicting it, would: the session must still be in use until
+    // the tool call is done, or deleting it cuts the write off before its log entry.
+    const client = await mcpClient(access_token, 'legacy', () => drop(grantOf(refresh_token)));
+    expect(await tool(client, 'update_transaction', { id: 'e1', notes: 'flat white' })).toMatchObject({ changed: true });
+    expect((await row('e1'))!.notes).toBe('flat white');
+    expect(await changes(grantOf(refresh_token))).toEqual([expect.objectContaining({ tool: 'update_transaction', changes: [expect.objectContaining({ id: 'e1', after: { notes: 'flat white' } })] })]);
+    await client.close();
   });
 
   it('a connection allowed only to read can\'t call a write tool', async () => {
