@@ -43,6 +43,20 @@ export interface ConnectRequest {
   expiresAt: number;
 }
 
+/** The scopes (connector/src/config.ts): reading is always allowed; changing and deleting, as the person chooses. */
+export const SCOPE_READ = 'budget.read';
+export const SCOPE_WRITE = 'budget.write';
+export const SCOPE_DELETE = 'budget.delete';
+
+/**
+ * The scopes to allow, of those asked for: changing only if `write` is on, and deleting only if both are (it needs
+ * changing). Reading always.
+ */
+export function chosenScopes(asked: string[], write: boolean, del: boolean): string[] {
+  const kept = asked.filter((id) => (id === SCOPE_WRITE ? write : id === SCOPE_DELETE ? write && del : true));
+  return kept.includes(SCOPE_READ) ? kept : [SCOPE_READ, ...kept];
+}
+
 export const getConnectRequest = (request: string) => call<ConnectRequest>('connectorRequest', { request }, 'Couldn’t open the request. Check your connection and try again.');
 
 /** Allows it; resolves to where to send the person back. */

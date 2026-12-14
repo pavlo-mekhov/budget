@@ -6,7 +6,7 @@ import { readFileSync } from 'fs';
 import { resolve } from 'path';
 
 import { assertFails, assertSucceeds, initializeTestEnvironment, type RulesTestContext, type RulesTestEnvironment } from '@firebase/rules-unit-testing';
-import { collection, deleteDoc, deleteField, doc, getDoc, getDocs, query, setDoc, updateDoc, where, writeBatch } from 'firebase/firestore';
+import { collection, deleteDoc, deleteField, doc, getDoc, getDocs, limit, orderBy, query, setDoc, updateDoc, where, writeBatch } from 'firebase/firestore';
 
 import { DEFAULT_TARGETS, defaultCategories } from '@/lib/defaults';
 import { randomId } from '@/lib/hash';
@@ -774,5 +774,180 @@ describe('receiptReaders', () => {
     await assertSucceeds(getDoc(doc(db, `receiptReaders/${UID}`)));
     await assertFails(getDoc(doc(db, `receiptReaders/${OTHER}`)));
     await assertFails(setDoc(doc(db, `receiptReaders/${UID}`), {}));
+  });
+});
+
+// ---- Connected apps (the connector, README "Connector") ----
+// The connector signs in as the person, with a custom token naming the connection (connector) and its scopes
+// (connectorScopes). The rules are its backstop: it reads what the person reads, writes their transactions only as its
+// scopes allow, and writes nothing else, whatever its own code does.
+describe('connected apps', () => {
+  const READ = ['budget.read'];
+  const WRITE = ['budget.read', 'budget.write'];
+  const DELETE = ['budget.read', 'budget.delete'];
+  const ALL = ['budget.read', 'budget.write', 'budget.delete'];
+  /** A connector session for UID, with these scopes (or none at all: the claim left out). */
+  const connector = (scopes?: string[]): typeof db =>
+    env.authenticatedContext(UID, scopes ? { connector: 'g1', connectorScopes: scopes } : { connector: 'g1' }).firestore();
+
+  const row = { accountId: 'acct1', date: '2026-10-03', amountCents: -4599, description: 'LOBLAWS', categoryId: null, notes: '', source: 'manual', createdAt: 1 };
+  const member = (role: string) => ({ role, email: null, name: role, since: 1, addedBy: OTHER });
+  /** acme is UID's business; at beta, UID keeps the books (an editor). */
+  const acme = { name: 'Acme', ownerUid: UID, ownerName: 'Alice', ownerNames: ['Alice'], members: { [UID]: member('owner'), [OTHER]: member('editor') }, memberUids: [UID, OTHER], status: 'active', createdAt: 1, schema: 1 };
+  const beta = { ...acme, name: 'Beta', ownerUid: OTHER, members: { [OTHER]: member('owner'), [UID]: member('editor') } };
+  const split = { mode: 'equal', parts: { me: 1, mal: 1 } };
+  const group = {
+    name: 'House', createdBy: UID, createdAt: 1, memberUids: [UID, OTHER], defaultSplit: split,
+    parties: { me: { name: 'Alice', kind: 'person', uid: UID }, mal: { name: 'Mallory', kind: 'person', uid: OTHER } },
+  };
+
+  beforeEach(async () => {
+    await seed(path(), { displayName: 'Alice', layout: 2, createdAt: 1 });
+    await seed(path('transactions', 't1'), row);
+    await seed(path('rules', 'r1'), { pattern: 'LOBLAWS', categoryId: 'groceries', createdAt: 1 });
+    await seed(path('imports', 'i1'), { accountId: 'acct1', format: 'csv', fileName: 'a.csv', count: 1, from: '2026-10-01', to: '2026-10-31', createdAt: 1 });
+    await seed('businesses/acme', acme);
+    await seed('businesses/acme/transactions/t1', row);
+    await seed('businesses/acme/transactions/m-mallory-p1', { ...row, source: 'mirror', accountId: `paid-by:acme:${OTHER}` });
+    await seed('businesses/beta', beta);
+    await seed('businesses/beta/transactions/t1', row);
+    await seed('groups/house', group);
+  });
+
+  const spaces = [
+    ['their own space', `users/${UID}`],
+    ['a business they own', 'businesses/acme'],
+    ['a business they keep the books of', 'businesses/beta'],
+  ] as const;
+  const scopeSets: [string, string[] | undefined, boolean, boolean][] = [
+    ['no scopes claim', undefined, false, false],
+    ['no scopes', [], false, false],
+    ['budget.read', READ, false, false],
+    ['budget.write', WRITE, true, false],
+    ['budget.delete', DELETE, false, true],
+    ['every scope', ALL, true, true],
+  ];
+  const cases = spaces.flatMap(([where_, at]) => scopeSets.map(([name, scopes, mayWrite, mayDelete]) => [where_, name, at, scopes, mayWrite, mayDelete] as const));
+
+  test.each(cases)('in %s, with %s: adds and changes a transaction only with budget.write, deletes one only with budget.delete, and reads them', async (_, __, at, scopes, mayWrite, mayDelete) => {
+    const app = connector(scopes);
+    await assertSucceeds(getDoc(doc(app, `${at}/transactions/t1`)));
+    await assertSucceeds(getDocs(collection(app, `${at}/transactions`)));
+    await (mayWrite ? assertSucceeds : assertFails)(setDoc(doc(app, `${at}/transactions/new`), row));
+    await (mayWrite ? assertSucceeds : assertFails)(updateDoc(doc(app, `${at}/transactions/t1`), { categoryId: 'groceries', notes: 'Filed by Claude' }));
+    await (mayDelete ? assertSucceeds : assertFails)(deleteDoc(doc(app, `${at}/transactions/t1`)));
+  });
+
+  test('every scope still meets the checks the person meets: a valid row, their own spaces, no mirrors', async () => {
+    const app = connector(ALL);
+    await assertFails(setDoc(doc(app, path('transactions', 'bad')), { ...row, extra: 'x' }));
+    await assertFails(updateDoc(doc(app, path('transactions', 't1')), { amountCents: 1.5 }));
+    await assertFails(setDoc(doc(app, `users/${OTHER}/transactions/x`), row));
+    await assertFails(getDoc(doc(app, `users/${OTHER}/transactions/x`)));
+    await assertFails(setDoc(doc(app, 'businesses/acme/transactions/m-x'), row));
+    await assertFails(updateDoc(doc(app, 'businesses/acme/transactions/m-mallory-p1'), { notes: 'x' }));
+    await assertFails(deleteDoc(doc(app, 'businesses/acme/transactions/m-mallory-p1')));
+    // Whose a business row is stays the owner's to say, as for the bookkeeper's own app.
+    await assertFails(setDoc(doc(app, 'businesses/beta/transactions/x'), { ...row, businessId: 'acme' }));
+  });
+
+  test('reads what the person reads, and no more', async () => {
+    const app = connector(READ);
+    await assertSucceeds(getDoc(doc(app, path())));
+    await assertSucceeds(getDoc(doc(app, path('rules', 'r1'))));
+    await assertSucceeds(getDoc(doc(app, 'businesses/acme')));
+    await assertSucceeds(getDoc(doc(app, 'groups/house')));
+    await assertFails(getDoc(doc(app, `users/${OTHER}`)));
+  });
+
+  /** Writes the person's own app may make (each succeeds from it), refused to a connected app with every scope. */
+  type Write = (fs: typeof db) => Promise<unknown>;
+  const writes: [string, Write][] = [
+    ['the profile', (fs) => setDoc(doc(fs, path()), { displayName: 'Claude' }, { merge: true })],
+    ['an account', (fs) => setDoc(doc(fs, path('accounts', 'a')), { name: 'Chequing', institution: 'CIBC', type: 'chequing', currency: 'CAD', balanceCents: 0, createdAt: 1 })],
+    ['a category', (fs) => setDoc(doc(fs, path('categories', 'c')), { name: 'C', group: 'needs', monthlyLimitCents: null, order: 1 })],
+    ['a learned rule', (fs) => setDoc(doc(fs, path('rules', 'r2')), { pattern: 'METRO', categoryId: 'groceries', createdAt: 1 })],
+    ['a learned rule’s delete', (fs) => deleteDoc(doc(fs, path('rules', 'r1')))],
+    ['a receipt log entry', (fs) => setDoc(doc(fs, path('receiptLog', 'e')), { year: 2026, categoryId: 'food', cents: 1234, createdAt: 1 })],
+    ['a receipt', (fs) => setDoc(doc(fs, path('receipts', 'r')), { transactionId: 't1', path: `users/${UID}/receipts/r`, contentType: 'image/jpeg', status: 'pending', createdAt: 1 })],
+    ['an import', (fs) => setDoc(doc(fs, path('imports', 'i2')), { accountId: 'acct1', format: 'csv', fileName: 'b.csv', count: 1, from: '2026-10-01', to: '2026-10-31', createdAt: 1 })],
+    ['an import’s undo', (fs) => deleteDoc(doc(fs, path('imports', 'i1')))],
+    ['a project', (fs) => setDoc(doc(fs, path('projects', 'p')), { name: 'Kitchen', createdAt: 1 })],
+    ['a webhook secret', (fs) => setDoc(doc(fs, path('webhookSecrets', 'acme')), { secret: 'a'.repeat(64), createdAt: 1 })],
+    ['a business’s settings', (fs) => updateDoc(doc(fs, 'businesses/acme'), { name: 'Acme Inc.' })],
+    ['a business’s account', (fs) => setDoc(doc(fs, 'businesses/acme/accounts/a'), { name: 'Chequing', institution: 'CIBC', type: 'chequing', currency: 'CAD', balanceCents: 0, createdAt: 1 })],
+    ['a business’s category', (fs) => setDoc(doc(fs, 'businesses/acme/categories/c'), { name: 'Sales', group: 'business', order: 1 })],
+    ['a business’s learned rule', (fs) => setDoc(doc(fs, 'businesses/beta/rules/r'), { pattern: 'METRO', categoryId: 'groceries', createdAt: 1 })],
+    ['a business’s import', (fs) => setDoc(doc(fs, 'businesses/beta/imports/i'), { accountId: 'acct1', format: 'csv', fileName: 'b.csv', count: 1, from: '2026-10-01', to: '2026-10-31', createdAt: 1 })],
+    ['a business’s webhook secret', (fs) => setDoc(doc(fs, 'businesses/acme/secrets/webhook'), { secret: 'a'.repeat(64), createdAt: 1 })],
+    ['a new group', (fs) => setDoc(doc(fs, 'groups/new'), { ...group, memberUids: [UID], parties: { me: group.parties.me }, defaultSplit: { mode: 'equal', parts: { me: 1 } } })],
+    ['a group’s name', (fs) => updateDoc(doc(fs, 'groups/house'), { name: 'Our house' })],
+    ['a group expense', (fs) => setDoc(doc(fs, 'groups/house/expenses/e'), { date: '2026-11-01', cents: 2000, description: 'Milk', category: 'Groceries', paidBy: { me: 2000 }, split, createdBy: UID, createdAt: 1 })],
+    ['the profile’s delete', (fs) => deleteDoc(doc(fs, path()))],
+  ];
+
+  test.each(writes)('is refused %s, which the person’s own app may write', async (_, write) => {
+    await assertFails(write(connector(ALL)));
+    await assertSucceeds(write(db));
+  });
+});
+
+describe('connectorChanges', () => {
+  const change = {
+    uid: UID, grantId: 'g1', clientName: 'Claude', clientHost: 'claude.ai', tool: 'categorize_transactions', summary: 'Filed 1 transaction as Groceries',
+    changes: [{ kind: 'update', space: 'personal', id: 't1', before: { categoryId: null }, after: { categoryId: 'groceries' } }],
+    createdAt: 1, expiresAt: 2, undoneAt: null,
+  };
+  const at = (id: string) => doc(db, 'connectorChanges', id);
+  const connector = () => env.authenticatedContext(UID, { connector: 'g1', connectorScopes: ['budget.read', 'budget.write', 'budget.delete'] }).firestore();
+
+  beforeEach(async () => {
+    await seed('connectorChanges/c1', change);
+    await seed('connectorChanges/c2', { ...change, uid: OTHER });
+  });
+
+  test('the person reads theirs, and lists them by asking for theirs', async () => {
+    await assertSucceeds(getDoc(at('c1')));
+    await assertSucceeds(getDocs(query(collection(db, 'connectorChanges'), where('uid', '==', UID), orderBy('createdAt', 'desc'), limit(50))));
+    await assertFails(getDocs(collection(db, 'connectorChanges')));
+    await assertFails(getDoc(at('c2')));
+  });
+
+  test('nobody else reads them', async () => {
+    const other = env.authenticatedContext(OTHER).firestore();
+    await assertFails(getDoc(doc(other, 'connectorChanges/c1')));
+    await assertFails(getDocs(query(collection(other, 'connectorChanges'), where('uid', '==', UID))));
+    await assertFails(getDoc(doc(env.unauthenticatedContext().firestore(), 'connectorChanges/c1')));
+  });
+
+  test('a connected app reads none, nor takes one back', async () => {
+    const app = connector();
+    await assertFails(getDoc(doc(app, 'connectorChanges/c1')));
+    await assertFails(getDocs(query(collection(app, 'connectorChanges'), where('uid', '==', UID))));
+    await assertFails(updateDoc(doc(app, 'connectorChanges/c1'), { undoneAt: Date.now() }));
+  });
+
+  test('the person takes one back once, by setting undoneAt', async () => {
+    await assertSucceeds(updateDoc(at('c1'), { undoneAt: Date.now() }));
+    await assertFails(updateDoc(at('c1'), { undoneAt: Date.now() + 1 }));
+    await assertFails(updateDoc(at('c1'), { undoneAt: null }));
+  });
+
+  test.each([
+    ['another field beside undoneAt', { undoneAt: 5, summary: 'Nothing happened' }],
+    ['another field alone', { summary: 'Nothing happened' }],
+    ['whose it is', { uid: OTHER }],
+    ['undoneAt as text', { undoneAt: 'now' }],
+    ['undoneAt with a fraction', { undoneAt: 1.5 }],
+    ['undoneAt left null', { undoneAt: null }],
+  ])('a change to %s is refused', async (_, patch) => {
+    await assertFails(updateDoc(at('c1'), patch));
+  });
+
+  test('nobody else takes one back, and nobody creates or deletes one', async () => {
+    await assertFails(updateDoc(doc(env.authenticatedContext(OTHER).firestore(), 'connectorChanges/c1'), { undoneAt: 5 }));
+    await assertFails(setDoc(at('c3'), change));
+    await assertFails(deleteDoc(at('c1')));
+    await assertFails(deleteDoc(doc(connector(), 'connectorChanges/c1')));
   });
 });

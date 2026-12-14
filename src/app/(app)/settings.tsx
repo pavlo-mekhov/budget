@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Platform, Pressable, StyleSheet, View } from 'react-native';
 
 import { useConfirm, useSheetConfirm } from '@/components/confirm';
+import { ConnectorChangesList } from '@/components/connector-changes';
 import { groupColor, isLiability } from '@/components/finance';
 import { Icon } from '@/components/icon';
 import { InvoiceSyncCard } from '@/components/invoices';
@@ -15,7 +16,7 @@ import { Badge, Button, Card, ChipGroup, Divider, InlineError, Loading, Screen, 
 import { Spacing } from '@/constants/theme';
 import { authErrorMessage, useAuth } from '@/data/auth';
 import { addBusiness, deleteBusiness, saveRegistration, updateBusiness, useMigrationRunning } from '@/data/business-actions';
-import { CONNECTOR_URL, disconnectApp, listConnectedApps, type ConnectedApp } from '@/data/connector';
+import { CONNECTOR_URL, disconnectApp, listConnectedApps, SCOPE_DELETE, SCOPE_WRITE, type ConnectedApp } from '@/data/connector';
 import { useFinance, useRuleCopies, useRulesOf } from '@/data/finance';
 import { useGroups } from '@/data/groups';
 import { useTheme } from '@/hooks/use-theme';
@@ -835,7 +836,8 @@ function ConnectedAppsCard() {
     <Card title="Connected apps">
       <ThemedText type="small" themeColor="textSecondary">
         Let Claude, or another AI app that takes MCP connectors, read your budget and answer questions about it. In the app, add a custom connector
-        with this address; it sends you here to sign in and allow it. Connected apps can read, not change anything.
+        with this address; it sends you here to sign in and allow it. You choose then whether it may also add, change or delete transactions:
+        everything it changes is listed below, where you can undo it.
       </ThemedText>
       <View style={styles.inline}>
         <ThemedText type="code" selectable style={{ flexShrink: 1 }}>
@@ -874,7 +876,7 @@ function ConnectedAppsCard() {
               <View style={styles.businessName}>
                 <ThemedText type="smallBold">{app.clientName}</ThemedText>
                 <ThemedText type="caption" themeColor="textSecondary">
-                  {[app.clientHost, `connected ${shortDate(app.createdAt)}`, `last used ${shortDate(app.lastUsedAt)}`].filter(Boolean).join(' · ')}
+                  {[app.clientHost, accessOf(app), `connected ${shortDate(app.createdAt)}`, `last used ${shortDate(app.lastUsedAt)}`].filter(Boolean).join(' · ')}
                 </ThemedText>
               </View>
               <Button size="sm" variant="danger" label="Disconnect" loading={busy === app.id} disabled={busy !== null} onPress={() => remove(app)} />
@@ -883,9 +885,19 @@ function ConnectedAppsCard() {
         ))
       )}
       <InlineError message={error} />
+      <Divider />
+      <ConnectorChangesList />
       {confirmDialog}
     </Card>
   );
+}
+
+/** What a connected app may do, in a few words, from the scopes it was allowed. */
+function accessOf(app: ConnectedApp): string {
+  const ids = new Set(app.scopes.map((s) => s.id));
+  if (ids.has(SCOPE_DELETE)) return 'can read, change and delete';
+  if (ids.has(SCOPE_WRITE)) return 'can read and change';
+  return 'read only';
 }
 
 /** A day as the person's locale writes it, short. */

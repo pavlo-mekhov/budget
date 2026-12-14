@@ -1,0 +1,107 @@
+/**
+ * Taking back a change a connected app made (connector-changes.ts), from Settings, Connected apps. Pure: given the
+ * logged change and the rows it touched as they are now, it decides which writes put them back as they were, or why
+ * it can't. The app's data layer (src/data/connector-changes.ts) reads the rows, runs the writes through the app's
+ * own store, and marks the change undone.
+ *
+ * A change is taken back whole or not at all: if any of its rows was changed since, nothing is written, and the
+ * person is told why. It never overwrites what the person (or another app) did since.
+ */
+import { EDITABLE_FIELDS, type ConnectorChange, type EditableField, type EditableFields, type RowChange } from './connector-changes';
+import type { Transaction } from './types';
+
+/** One write that takes back part of a change, in the order they're to run. */
+export type UndoWrite =
+  /** Delete a row the app added. `row`: as it is now (the store's delete frees a linked transfer's other side). */
+  | { kind: 'delete'; row: Transaction }
+  /** Put fields the app changed back as they were. */
+  | { kind: 'update'; id: string; patch: EditableFields }
+  /** Write a row the app deleted back whole, and link its transfer's other side back to it where that's still free. */
+  | { kind: 'restore'; row: Transaction; relink?: { id: string; patch: Partial<Transaction> } };
+
+export type UndoPlan = { ok: true; writes: UndoWrite[] } | { ok: false; reason: string };
+
+/** The rows to read before deciding: every row the change touched, and the other sides it would link back. */
+export function rowsToRead(change: Pick<ConnectorChange, 'changes'>): string[] {
+  const ids = change.changes.flatMap((c) => (c.kind === 'delete' && c.relink ? [c.id, c.relink.id] : [c.id]));
+  return [...new Set(ids)];
+}
+
+/** What a missing field reads as: no category, no notes. */
+const BLANK: Partial<Record<EditableField | 'accountId', unknown>> = { categoryId: null, notes: '' };
+
+const value = (row: Partial<Transaction>, field: EditableField | 'accountId') => row[field] ?? BLANK[field] ?? null;
+
+const same = (a: Partial<Transaction>, b: Partial<Transaction>, field: EditableField | 'accountId') => value(a, field) === value(b, field);
+
+/** How a row is named in a reason: its description, as the person last saw it. */
+const named = (row: Partial<Transaction> | undefined) => {
+  const d = row?.description?.trim();
+  return d ? `“${d.length > 40 ? `${d.slice(0, 39)}…` : d}”` : 'A transaction';
+};
+
+/**
+ * Decides how to take `change` back, from `current`: the rows it touched as they are now (rowsToRead's IDs; a row
+ * that isn't there is gone). Rows are taken back last first, each against the state the ones before it leave, so a
+ * change that deleted both sides of a transfer puts both back, linked.
+ */
+export function planUndo(change: Pick<ConnectorChange, 'changes' | 'undoneAt'>, current: Iterable<Transaction> | Map<string, Transaction>): UndoPlan {
+  if (change.undoneAt != null) return { ok: false, reason: 'It was undone already.' };
+  if (!change.changes.length) return { ok: false, reason: 'There’s nothing to undo in it.' };
+  const rows = current instanceof Map ? new Map(current) : new Map([...current].map((t) => [t.id, t]));
+  const writes: UndoWrite[] = [];
+  for (const c of [...change.changes].reverse()) {
+    const step = undoRow(c, rows);
+    if ('reason' in step) return { ok: false, reason: step.reason };
+    if (step.write) writes.push(step.write);
+  }
+  return { ok: true, writes };
+}
+
+/** One row's part, and what it leaves in `rows` for the rows taken back after it. */
+function undoRow(c: RowChange, rows: Map<string, Transaction>): { write: UndoWrite | null } | { reason: string } {
+  const now = rows.get(c.id);
+  switch (c.kind) {
+    case 'add': {
+      // Gone already: nothing to take back.
+      if (!now) return { write: null };
+      const changed = [...EDITABLE_FIELDS, 'accountId' as const].some((f) => !same(now, c.after, f));
+      if (changed) return { reason: `${named(now)} was changed since: delete it yourself if you still want it gone.` };
+      // Deleting it would delete the receipt attached since, which nothing could bring back.
+      if (now.receiptId && now.receiptId !== c.after.receiptId) {
+        return { reason: `${named(now)} has a receipt attached since: delete it yourself if you still want it gone.` };
+      }
+      rows.delete(c.id);
+      // Its other side, if it was linked since, is freed by the delete.
+      if (now.transferId) {
+        const other = rows.get(now.transferId);
+        if (other?.transferId === now.id) rows.set(other.id, { ...other, transferId: null });
+      }
+      return { write: { kind: 'delete', row: now } };
+    }
+    case 'update': {
+      if (!now) return { reason: `${named(c.after)} was deleted since, so there’s nothing to put back.` };
+      const fields = (Object.keys(c.after) as EditableField[]).filter((f) => EDITABLE_FIELDS.includes(f));
+      if (!fields.length) return { write: null };
+      if (fields.some((f) => !same(now, c.after, f))) return { reason: `${named(now)} was changed since, so putting it back would undo that too.` };
+      const patch: EditableFields = {};
+      for (const f of fields) {
+        const was = c.before[f] ?? BLANK[f];
+        // A field the log has no "before" for (and no blank for) is left as it is.
+        if (was !== undefined) (patch as Record<string, unknown>)[f] = was;
+      }
+      if (!Object.keys(patch).length) return { write: null };
+      rows.set(c.id, { ...now, ...patch });
+      return { write: { kind: 'update', id: c.id, patch } };
+    }
+    case 'delete': {
+      if (now) return { reason: `${named(now)} is back already.` };
+      const other = c.relink ? rows.get(c.relink.id) : undefined;
+      // Linked back only to a side that's still free (or already linked to this row): one linked elsewhere since keeps that link.
+      const relink = c.relink && other && (other.transferId == null || other.transferId === c.id) ? c.relink : undefined;
+      rows.set(c.id, c.before);
+      if (relink && other) rows.set(other.id, { ...other, ...relink.patch } as Transaction);
+      return { write: { kind: 'restore', row: c.before, ...(relink ? { relink } : {}) } };
+    }
+  }
+}

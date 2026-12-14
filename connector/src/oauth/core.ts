@@ -95,16 +95,24 @@ export function parseScopes(scope: unknown): Scope[] | null {
   if (scope === undefined || scope === null || scope === '') return [...DEFAULT_SCOPES];
   if (typeof scope !== 'string' || scope.length > 1000) return null;
   const asked = new Set(scope.split(' ').filter(Boolean));
-  const known = SCOPES.filter((s) => asked.has(s));
-  return known.length ? known : null;
+  return coherent(SCOPES.filter((s) => asked.has(s)));
 }
 
 /** `chosen`, kept only where it's within `allowed`; null if nothing is left. */
 export function narrowScopes(chosen: unknown, allowed: readonly Scope[]): Scope[] | null {
   if (!Array.isArray(chosen)) return null;
   const set = new Set(chosen);
-  const kept = allowed.filter((s) => set.has(s));
-  return kept.length ? kept : null;
+  return coherent(allowed.filter((s) => set.has(s)));
+}
+
+/**
+ * A set of scopes that makes sense (null: none): reading comes with the others, as every tool looks things up first,
+ * and deleting only with writing, as deleting a linked transfer frees its other side, a write.
+ */
+function coherent(scopes: Scope[]): Scope[] | null {
+  if (!scopes.length) return null;
+  const kept = scopes.includes('budget.write') ? scopes : scopes.filter((s) => s !== 'budget.delete');
+  return SCOPES.filter((s) => s === 'budget.read' || kept.includes(s));
 }
 
 /** The resource a token is for: the MCP URL, compared without one trailing slash (RFC 8707 asks for no fragment). */

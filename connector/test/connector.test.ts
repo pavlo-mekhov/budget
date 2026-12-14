@@ -8,6 +8,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import { deleteApp, getApps } from 'firebase/app';
 import { initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore } from 'firebase-admin/firestore';
@@ -43,6 +44,8 @@ beforeAll(async () => {
   await getAuth().createUser({ uid: 'carol', email: 'carol@example.com' }).catch(() => undefined);
   await getAuth().createUser({ uid: 'dave', email: 'dave@example.com' }).catch(() => undefined);
   await getAuth().createUser({ uid: 'frank', email: 'frank@example.com' }).catch(() => undefined);
+  await getAuth().createUser({ uid: 'erin', email: 'erin@example.com' }).catch(() => undefined);
+  await getAuth().createUser({ uid: 'gwen', email: 'gwen@example.com' }).catch(() => undefined);
 
   // Seeded as an admin: the connector then reads it as Alice, through the rules.
   const db = getFirestore();
@@ -122,6 +125,23 @@ beforeAll(async () => {
   await db.doc('businesses/dshop').set(business('dave', 'Dave Shop'));
   await db.doc('businesses/dshop/accounts/dbiz').set(daveBiz);
   await db.doc('businesses/dshop/categories/tools').set(tools);
+
+  // Erin: the write tools' person. A row she typed, a bank's row, a linked transfer, a row with a receipt, and a
+  // business of Bob's where she can only look.
+  await db.doc('users/erin').set({ displayName: 'Erin', monthlyIncomeCents: null, targets, layout: 2, createdAt: now });
+  await db.doc('users/erin/accounts/echq').set({ name: 'Chequing', institution: 'CIBC', type: 'chequing', currency: 'CAD', balanceCents: 1000, balanceUpdatedAt: now, createdAt: now });
+  await db.doc('users/erin/accounts/esav').set({ name: 'Savings', institution: 'CIBC', type: 'savings', currency: 'CAD', balanceCents: 1000, balanceUpdatedAt: now, createdAt: now });
+  await db.doc('users/erin/categories/groceries').set({ name: 'Groceries', group: 'needs', monthlyLimitCents: null, order: 1 });
+  await db.doc('users/erin/categories/dining').set({ name: 'Dining', group: 'wants', monthlyLimitCents: null, order: 2 });
+  await db.doc('users/erin/categories/move').set({ name: 'Transfer', group: 'transfer', monthlyLimitCents: null, order: 3 });
+  await db.doc('users/erin/transactions/e1').set({ ...row, accountId: 'echq', date: '2026-11-05', amountCents: -2500, description: 'CORNER CAFE', categoryId: null });
+  await db.doc('users/erin/transactions/e2').set({ ...row, source: 'csv', accountId: 'echq', date: '2026-11-06', amountCents: -4000, description: 'FOODLAND', categoryId: null });
+  await db.doc('users/erin/transactions/e3').set({ ...row, accountId: 'echq', date: '2026-11-07', amountCents: -10000, description: 'TO SAVINGS', categoryId: 'move', transferId: 'e4', categoryBeforeTransfer: null });
+  await db.doc('users/erin/transactions/e4').set({ ...row, accountId: 'esav', date: '2026-11-07', amountCents: 10000, description: 'FROM CHEQUING', categoryId: 'move', transferId: 'e3', categoryBeforeTransfer: null });
+  await db.doc('users/erin/transactions/e5').set({ ...row, accountId: 'echq', date: '2026-11-08', amountCents: -1200, description: 'PHARMACY', categoryId: null, receiptId: 'r1' });
+  await db.doc('businesses/bobco').set({ ...business('bob', 'Bob Co'), members: { bob: { role: 'owner', name: 'bob' }, erin: { role: 'viewer', name: 'Erin' } }, memberUids: ['bob', 'erin'] });
+  await db.doc('businesses/bobco/accounts/bchq').set({ name: 'Bob Co chequing', institution: 'Neo', type: 'chequing', currency: 'CAD', balanceCents: 0, balanceUpdatedAt: now, createdAt: now });
+  await db.doc('businesses/bobco/transactions/b1').set({ ...row, accountId: 'bchq', date: '2026-11-05', amountCents: -900, description: 'BOB COFFEE', categoryId: null });
   await db.doc('businesses/dshop/transactions/d2').set(d2);
 });
 
@@ -136,11 +156,14 @@ async function register() {
   return ((await reg.json()) as { client_id: string }).client_id;
 }
 
-/** Registers a public client (or uses `existing`), walks the person through allowing it, and returns its tokens. */
-async function connect(uid = 'alice', existing?: string) {
+/**
+ * Registers a public client (or uses `existing`), walks the person through allowing it with `scopes` (asked for, and
+ * chosen on the consent page), and returns its tokens.
+ */
+async function connect(uid = 'alice', existing?: string, scopes = ['budget.read']) {
   const client_id = existing ?? (await register());
-  const { requestId, verifier } = await askToConnect(client_id);
-  const back = new URL((await approveRequest(requestId, uid, ['budget.read']))!);
+  const { requestId, verifier } = await askToConnect(client_id, scopes);
+  const back = new URL((await approveRequest(requestId, uid, scopes))!);
   expect(back.searchParams.get('state')).toBe('xyz');
   expect(back.searchParams.get('iss')).toBe(ORIGIN);
   const code = back.searchParams.get('code')!;
@@ -148,7 +171,7 @@ async function connect(uid = 'alice', existing?: string) {
   const token = await exchange(client_id, code, verifier);
   expect(token.status).toBe(200);
   const tokens = (await token.json()) as { access_token: string; refresh_token: string; scope: string; expires_in: number };
-  expect(tokens.scope).toBe('budget.read');
+  expect(tokens.scope).toBe(scopes.join(' '));
   return { client_id, code, verifier, ...tokens };
 }
 
@@ -156,7 +179,7 @@ const exchange = (client_id: string, code: string, verifier: string) =>
   call(`${ORIGIN}/oauth/token`, form({ grant_type: 'authorization_code', code, client_id, redirect_uri: REDIRECT, code_verifier: verifier, resource: MCP_URL.href }));
 
 /** The app sends the person to /oauth/authorize, which sends them on to the consent page: returns its request ID. */
-async function askToConnect(client_id: string) {
+async function askToConnect(client_id: string, scopes = ['budget.read']) {
   const { verifier, challenge } = pkce();
   const authorize = new URL(`${ORIGIN}/oauth/authorize`);
   Object.entries({
@@ -166,7 +189,7 @@ async function askToConnect(client_id: string) {
     code_challenge: challenge,
     code_challenge_method: 'S256',
     state: 'xyz',
-    scope: 'budget.read',
+    scope: scopes.join(' '),
     resource: MCP_URL.href,
   }).forEach(([k, v]) => authorize.searchParams.set(k, v));
   const toConsent = await call(authorize);
@@ -174,7 +197,7 @@ async function askToConnect(client_id: string) {
   const consent = new URL(toConsent.headers.get('location')!);
   expect(`${consent.origin}${consent.pathname}`).toBe(`${ORIGIN}/connect`);
   const requestId = consent.searchParams.get('request')!;
-  expect(await readRequest(requestId)).toMatchObject({ clientName: 'Test agent', scopes: ['budget.read'] });
+  expect(await readRequest(requestId)).toMatchObject({ clientName: 'Test agent', scopes });
   return { requestId, verifier };
 }
 
@@ -194,11 +217,17 @@ async function tool(client: Client, name: string, args: Record<string, unknown> 
   return JSON.parse(first.text);
 }
 
+// The connector's sessions (the Firestore client signed in as each person) stay open while an instance lives: closed
+// here, or Jest is kept waiting.
+afterAll(() => Promise.all(getApps().map((app) => deleteApp(app))));
+
 describe('discovery', () => {
   it('points an unauthenticated client at the authorization server', async () => {
     const res = await call(MCP_URL, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }, body: '{}' });
     expect(res.status).toBe(401);
     expect(res.headers.get('www-authenticate')).toContain(`resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/mcp"`);
+    // Every scope, so the client asks for them all and the person picks on the consent page.
+    expect(res.headers.get('www-authenticate')).toContain('scope="budget.read budget.write budget.delete"');
 
     const prm = await (await call(`${ORIGIN}/.well-known/oauth-protected-resource/mcp`)).json();
     // The issuer exactly as the authorization server states it (RFC 8414 compares them character for character).
@@ -482,25 +511,25 @@ describe('the most connections a person can have', () => {
 
   it('says so when the person allows one more, keeps the request, and checks again at the token', async () => {
     const seeded: string[] = [];
-    for (let i = 0; i < MAX_GRANTS_PER_USER; i++) seeded.push(await seed('erin', 'mbc_other', ago(ACCESS_TTL_MS * 2)));
+    for (let i = 0; i < MAX_GRANTS_PER_USER; i++) seeded.push(await seed('gwen', 'mbc_other', ago(ACCESS_TTL_MS * 2)));
     const client_id = await register();
     const { requestId, verifier } = await askToConnect(client_id);
     // On the consent page, before the person is sent back: not as a failed token request the app may not explain.
-    await expect(approveRequest(requestId, 'erin', ['budget.read'])).rejects.toBeInstanceOf(TooManyConnectionsError);
+    await expect(approveRequest(requestId, 'gwen', ['budget.read'])).rejects.toBeInstanceOf(TooManyConnectionsError);
     expect(await readRequest(requestId)).not.toBeNull();
 
     // They disconnect one in Settings, and allow it again.
     await grants().doc(seeded.pop()!).delete();
-    const code = new URL((await approveRequest(requestId, 'erin', ['budget.read']))!).searchParams.get('code')!;
+    const code = new URL((await approveRequest(requestId, 'gwen', ['budget.read']))!).searchParams.get('code')!;
 
     // Full again before the app asks for its token: refused, the code not used up.
-    const late = await seed('erin', 'mbc_other', Date.now());
+    const late = await seed('gwen', 'mbc_other', Date.now());
     const refused = await exchange(client_id, code, verifier);
     expect(refused.status).toBe(400);
     expect(((await refused.json()) as { error_description: string }).error_description).toContain('Settings');
     await grants().doc(late).delete();
     expect((await exchange(client_id, code, verifier)).status).toBe(200);
-    expect(await count('erin')).toBe(MAX_GRANTS_PER_USER);
+    expect(await count('gwen')).toBe(MAX_GRANTS_PER_USER);
   });
 
   it('a metadata-document app connected again at the most makes way for its own connection nothing uses', async () => {
@@ -522,5 +551,88 @@ describe('the most connections a person can have', () => {
     // Nothing of its own left that no device uses: the person is told, on the consent page.
     const { requestId } = await askToConnect(DOC);
     await expect(approveRequest(requestId, 'frank', ['budget.read'])).rejects.toBeInstanceOf(TooManyConnectionsError);
+  });
+});
+
+describe('changing the budget over MCP', () => {
+  const WRITE = ['budget.read', 'budget.write'];
+  const ALL = ['budget.read', 'budget.write', 'budget.delete'];
+  const row = async (id: string) => (await getFirestore().doc(`users/erin/transactions/${id}`).get()).data();
+  const changes = async (grant: string) => (await getFirestore().collection('connectorChanges').where('grantId', '==', grant).get()).docs.map((d) => d.data());
+  const grantOf = (refresh: string) => grantIdOfRefreshToken(refresh)!;
+  const refused = (client: Client, name: string, args: Record<string, unknown>) => expect(tool(client, name, args)).rejects.toThrow();
+
+  it('lists the write tools only for a connection allowed to write, and delete only with delete', async () => {
+    const names = async (scopes: string[]) => {
+      const client = await mcpClient((await connect('erin', undefined, scopes)).access_token);
+      const { tools } = await client.listTools();
+      await client.close();
+      return tools.map((t) => t.name).filter((n) => !['group_balances', 'list_accounts', 'list_categories', 'list_spaces', 'search_transactions', 'spending_by_category'].includes(n)).sort();
+    };
+    expect(await names(['budget.read'])).toEqual([]);
+    expect(await names(WRITE)).toEqual(['add_transaction', 'categorize_transactions', 'update_transaction']);
+    expect(await names(ALL)).toEqual(['add_transaction', 'categorize_transactions', 'delete_transaction', 'update_transaction']);
+  });
+
+  it('adds a transaction once per request_id, and logs it', async () => {
+    const { access_token, refresh_token } = await connect('erin', undefined, WRITE);
+    const client = await mcpClient(access_token);
+    const args = { request_id: 'coffee-2026-11-10', account_id: 'echq', date: '2026-11-10', amount: -4.5, description: 'Coffee', category_id: 'dining' };
+    const first = await tool(client, 'add_transaction', args);
+    expect(first).toMatchObject({ added: true });
+    const again = await tool(client, 'add_transaction', args);
+    expect(again).toMatchObject({ added: false, id: first.id });
+    expect(await row(first.id)).toMatchObject({ accountId: 'echq', amountCents: -450, description: 'Coffee', categoryId: 'dining', source: 'manual' });
+    const logged = await changes(grantOf(refresh_token));
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).toMatchObject({ uid: 'erin', tool: 'add_transaction', clientName: 'Test agent', undoneAt: null, changes: [{ kind: 'add', id: first.id, space: 'personal' }] });
+    // A transfer's category, and an account that isn't hers, are refused.
+    await refused(client, 'add_transaction', { ...args, request_id: 'move-1', category_id: 'move' });
+    await refused(client, 'add_transaction', { ...args, request_id: 'bob-1', account_id: 'bchq' });
+    await client.close();
+  });
+
+  it('changes a row, keeps a bank\'s date and amount, and logs what it was', async () => {
+    const { access_token, refresh_token } = await connect('erin', undefined, WRITE);
+    const client = await mcpClient(access_token);
+    expect(await tool(client, 'update_transaction', { id: 'e1', category_id: 'dining', amount: -26 })).toMatchObject({ changed: true });
+    expect(await row('e1')).toMatchObject({ categoryId: 'dining', amountCents: -2600 });
+    const [logged] = await changes(grantOf(refresh_token));
+    expect(logged.changes).toEqual([{ kind: 'update', space: 'personal', id: 'e1', before: { categoryId: null, amountCents: -2500 }, after: { categoryId: 'dining', amountCents: -2600 } }]);
+    await refused(client, 'update_transaction', { id: 'e2', amount: -1 });
+    await refused(client, 'update_transaction', { id: 'e3', category_id: 'groceries' });
+    await refused(client, 'update_transaction', { id: 'b1', notes: 'mine now' });
+    expect(await tool(client, 'update_transaction', { id: 'e2', category_id: 'groceries' })).toMatchObject({ changed: true });
+    await client.close();
+  });
+
+  it('files rows all or nothing', async () => {
+    const { access_token } = await connect('erin', undefined, WRITE);
+    const client = await mcpClient(access_token);
+    await refused(client, 'categorize_transactions', { ids: ['e2', 'e3'], category_id: 'dining' });
+    expect((await row('e2'))!.categoryId).toBe('groceries');
+    // e2 is filed there already: only e1 is changed.
+    expect(await tool(client, 'categorize_transactions', { ids: ['e1', 'e2'], category_id: 'groceries' })).toMatchObject({ changed: 1 });
+    expect((await row('e1'))!.categoryId).toBe('groceries');
+    await client.close();
+  });
+
+  it('deletes a linked transfer\'s side, frees the other, and logs how to link it back; a receipt\'s row stays', async () => {
+    const { access_token, refresh_token } = await connect('erin', undefined, ALL);
+    const client = await mcpClient(access_token);
+    await refused(client, 'delete_transaction', { id: 'e5' });
+    expect(await tool(client, 'delete_transaction', { id: 'e3' })).toMatchObject({ deleted: true });
+    expect(await row('e3')).toBeUndefined();
+    expect((await row('e4'))!.transferId).toBeNull();
+    const [logged] = await changes(grantOf(refresh_token));
+    expect(logged.changes[0]).toMatchObject({ kind: 'delete', id: 'e3', before: { description: 'TO SAVINGS', transferId: 'e4' }, relink: { id: 'e4', patch: { transferId: 'e3', categoryId: 'move' } } });
+    await client.close();
+  });
+
+  it('a connection allowed only to read can\'t call a write tool', async () => {
+    const { access_token } = await connect('erin', undefined, ['budget.read']);
+    const client = await mcpClient(access_token);
+    await expect(client.callTool({ name: 'add_transaction', arguments: { request_id: 'sneaky-01', account_id: 'echq', date: '2026-11-10', amount: -1, description: 'x' } })).rejects.toThrow(/not found/);
+    await client.close();
   });
 });

@@ -18,6 +18,20 @@ service cloud.firestore {
       return request.auth != null && request.auth.uid == uid;
     }
 
+    // A connected app's session (the connector, README "Connector"): it signs in as the person, with a custom token
+    // naming the connection (connector) and what the person let it do (connectorScopes). The app's own sign-ins never
+    // carry these claims. It reads whatever the person reads, but writes transactions only: every other write in this
+    // file is refused to it (!viaConnector()), so a bug in the connector can't reach anything else.
+    function viaConnector() {
+      return request.auth != null && request.auth.token.get('connector', null) != null;
+    }
+
+    // A transaction write within the connection's scopes ('budget.write' to add or change, 'budget.delete' to delete):
+    // always, for the app's own sign-ins.
+    function connectorMay(scope) {
+      return !viaConnector() || scope in request.auth.token.get('connectorScopes', []);
+    }
+
     // An ID the app stores to point at another document (an account, a category, a transaction, a business, an
     // import, a receipt): at most 128 characters, as the invoice webhook's (functions/src/invoice-webhook.ts).
     function isId(v) {
@@ -533,34 +547,40 @@ service cloud.firestore {
         && d.createdAt is int;
     }
 
+    // Every write under a user is refused to a connected app (!viaConnector()), but for transactions, within its scopes.
     match /users/{uid} {
-      allow read, delete: if isOwner(uid);
-      allow create, update: if isOwner(uid) && isValidProfile(request.resource.data, changedKeys());
+      allow read: if isOwner(uid);
+      allow delete: if isOwner(uid) && !viaConnector();
+      allow create, update: if isOwner(uid) && !viaConnector() && isValidProfile(request.resource.data, changedKeys());
 
       match /transactions/{transactionId} {
-        allow read, delete: if isOwner(uid);
-        allow create, update: if isOwner(uid) && isValidTransaction(request.resource.data, changedKeys());
+        allow read: if isOwner(uid);
+        allow delete: if isOwner(uid) && connectorMay('budget.delete');
+        allow create, update: if isOwner(uid) && connectorMay('budget.write') && isValidTransaction(request.resource.data, changedKeys());
       }
 
       // A new account has every field the app has always written.
       match /accounts/{accountId} {
-        allow read, delete: if isOwner(uid);
-        allow create: if isOwner(uid) && isValidAccount(request.resource.data, changedKeys())
+        allow read: if isOwner(uid);
+        allow delete: if isOwner(uid) && !viaConnector();
+        allow create: if isOwner(uid) && !viaConnector() && isValidAccount(request.resource.data, changedKeys())
           && request.resource.data.keys().hasAll(['name', 'institution', 'type', 'currency', 'balanceCents', 'createdAt']);
-        allow update: if isOwner(uid) && isValidAccount(request.resource.data, changedKeys());
+        allow update: if isOwner(uid) && !viaConnector() && isValidAccount(request.resource.data, changedKeys());
       }
 
       // Saved with a merging write, so a new category (one of the defaults, or the user's) has its name and group.
       match /categories/{categoryId} {
-        allow read, delete: if isOwner(uid);
-        allow create: if isOwner(uid) && isValidCategory(request.resource.data, changedKeys())
+        allow read: if isOwner(uid);
+        allow delete: if isOwner(uid) && !viaConnector();
+        allow create: if isOwner(uid) && !viaConnector() && isValidCategory(request.resource.data, changedKeys())
           && request.resource.data.keys().hasAll(['name', 'group']);
-        allow update: if isOwner(uid) && isValidCategory(request.resource.data, changedKeys());
+        allow update: if isOwner(uid) && !viaConnector() && isValidCategory(request.resource.data, changedKeys());
       }
 
       match /rules/{ruleId} {
-        allow read, delete: if isOwner(uid);
-        allow create, update: if isOwner(uid) && isValidRule(request.resource.data);
+        allow read: if isOwner(uid);
+        allow delete: if isOwner(uid) && !viaConnector();
+        allow create, update: if isOwner(uid) && !viaConnector() && isValidRule(request.resource.data);
       }
 
       // users/{uid}/meta/* (the readReceipt function's daily count) has no rule on purpose: only the
@@ -574,8 +594,9 @@ service cloud.firestore {
       // A receipt's file and what was read off it. The readReceipt function writes the status and result:
       // the app can't update a receipt, so it can't set one back to 'pending' to have it read again.
       match /receipts/{receiptId} {
-        allow read, delete: if isOwner(uid);
-        allow create: if isOwner(uid)
+        allow read: if isOwner(uid);
+        allow delete: if isOwner(uid) && !viaConnector();
+        allow create: if isOwner(uid) && !viaConnector()
           && request.resource.data.keys().hasOnly(['transactionId', 'path', 'contentType', 'status', 'createdAt'])
           && request.resource.data.keys().hasAll(['transactionId', 'path', 'contentType', 'status', 'createdAt'])
           && isId(request.resource.data.transactionId)
@@ -603,19 +624,20 @@ service cloud.firestore {
       // A business's webhook secret, made in the browser and written once by Settings. Write-only: the app
       // can replace or delete it but never read it back (only the function does), so it's shown once.
       match /webhookSecrets/{businessId} {
-        allow create, update: if isOwner(uid)
+        allow create, update: if isOwner(uid) && !viaConnector()
           && request.resource.data.keys().hasOnly(['secret', 'createdAt'])
           && request.resource.data.keys().hasAll(['secret', 'createdAt'])
           && request.resource.data.secret is string
           && request.resource.data.secret.matches('^[0-9a-f]{64}$')
           && request.resource.data.createdAt is int;
-        allow delete: if isOwner(uid);
+        allow delete: if isOwner(uid) && !viaConnector();
       }
 
       // The receipt log: every user's, open to all (no receiptReaders check: nothing here costs a paid call).
       match /receiptLog/{entryId} {
-        allow read, delete: if isOwner(uid);
-        allow create, update: if isOwner(uid) && isValidReceiptLogEntry(request.resource.data);
+        allow read: if isOwner(uid);
+        allow delete: if isOwner(uid) && !viaConnector();
+        allow create, update: if isOwner(uid) && !viaConnector() && isValidReceiptLogEntry(request.resource.data);
       }
 
       // Scanned receipts (docs/receipt-scanning.md): the app creates one per file uploaded, and confirms or unpairs it
@@ -624,10 +646,11 @@ service cloud.firestore {
       // the functions' only.
       // Creating one needs the user's receiptReaders document, as uploading its file does.
       match /receiptScans/{scanId} {
-        allow read, delete: if isOwner(uid);
-        allow create: if isOwner(uid) && isValidNewScan(request.resource.data, uid, scanId)
+        allow read: if isOwner(uid);
+        allow delete: if isOwner(uid) && !viaConnector();
+        allow create: if isOwner(uid) && !viaConnector() && isValidNewScan(request.resource.data, uid, scanId)
           && exists(/databases/$(database)/documents/receiptReaders/$(uid));
-        allow update: if isOwner(uid)
+        allow update: if isOwner(uid) && !viaConnector()
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['review', 'entryId', 'hint', 'rotation', 'kept'])
           && request.resource.data.get('kept', false) is bool
           && request.resource.data.review in ['needs_review', 'confirmed']
@@ -643,22 +666,26 @@ service cloud.firestore {
 
       // Projects, their time and typed-in costs: the user's own, like the receipt log, whichever business they're for.
       match /projects/{projectId} {
-        allow read, delete: if isOwner(uid);
-        allow create, update: if isOwner(uid) && isValidProject(request.resource.data);
+        allow read: if isOwner(uid);
+        allow delete: if isOwner(uid) && !viaConnector();
+        allow create, update: if isOwner(uid) && !viaConnector() && isValidProject(request.resource.data);
       }
       match /timeEntries/{entryId} {
-        allow read, delete: if isOwner(uid);
-        allow create, update: if isOwner(uid) && isValidTimeEntry(request.resource.data);
+        allow read: if isOwner(uid);
+        allow delete: if isOwner(uid) && !viaConnector();
+        allow create, update: if isOwner(uid) && !viaConnector() && isValidTimeEntry(request.resource.data);
       }
       match /projectCosts/{costId} {
-        allow read, delete: if isOwner(uid);
-        allow create, update: if isOwner(uid) && isValidProjectCost(request.resource.data);
+        allow read: if isOwner(uid);
+        allow delete: if isOwner(uid) && !viaConnector();
+        allow create, update: if isOwner(uid) && !viaConnector() && isValidProjectCost(request.resource.data);
       }
 
       // Written once by an import, deleted by its undo (or the account's deletion).
       match /imports/{importId} {
-        allow read, delete: if isOwner(uid);
-        allow create: if isOwner(uid) && isValidImport(request.resource.data);
+        allow read: if isOwner(uid);
+        allow delete: if isOwner(uid) && !viaConnector();
+        allow create: if isOwner(uid) && !viaConnector() && isValidImport(request.resource.data);
       }
     }
 
@@ -710,7 +737,8 @@ service cloud.firestore {
       allow list: if request.auth != null && request.auth.uid in resource.data.memberUids;
       // The owner changes its settings (the same checks as the profile's businesses and registration); a bookkeeper
       // only the payment checks dismissed on the Invoices screen. Nobody changes the members, owner or status here.
-      allow update: if request.auth != null && (
+      // As under a user, a connected app writes nothing in a business's space but its transactions (!viaConnector()).
+      allow update: if request.auth != null && !viaConnector() && (
         (resource.data.ownerUid == request.auth.uid && isValidBusinessSettings(request.resource.data, changedKeys()))
         || (resource.data.members.get(request.auth.uid, {}).get('role', '') == 'editor'
           && changedKeys().hasOnly(['dismissedPaymentChecks'])
@@ -730,53 +758,53 @@ service cloud.firestore {
       }
       match /transactions/{t} {
         allow read: if canView(b);
-        allow create: if canEdit(b) && !t.matches('m-.*')
+        allow create: if canEdit(b) && connectorMay('budget.write') && !t.matches('m-.*')
           && isValidTransaction(request.resource.data, changedKeys())
           && request.resource.data.get('source', '') != 'mirror'
           && rowOwnerAllowed(b);
-        allow update: if canEdit(b) && resource.data.get('source', '') != 'mirror'
+        allow update: if canEdit(b) && connectorMay('budget.write') && resource.data.get('source', '') != 'mirror'
           && isValidTransaction(request.resource.data, changedKeys())
           && request.resource.data.get('source', '') != 'mirror'
           && rowOwnerAllowed(b);
-        allow delete: if canEdit(b) && resource.data.get('source', '') != 'mirror';
+        allow delete: if canEdit(b) && connectorMay('budget.delete') && resource.data.get('source', '') != 'mirror';
       }
 
       // Checked as a user's accounts are. A business's accounts don't say whose they are (their space does), but an
       // old one may, so businessId is still allowed.
       match /accounts/{a} {
         allow read: if canView(b);
-        allow create: if canEdit(b) && isValidAccount(request.resource.data, changedKeys())
+        allow create: if canEdit(b) && !viaConnector() && isValidAccount(request.resource.data, changedKeys())
           && request.resource.data.keys().hasAll(['name', 'institution', 'type', 'currency', 'balanceCents', 'createdAt']);
-        allow update: if canEdit(b) && isValidAccount(request.resource.data, changedKeys());
-        allow delete: if isBizOwner(b);
+        allow update: if canEdit(b) && !viaConnector() && isValidAccount(request.resource.data, changedKeys());
+        allow delete: if isBizOwner(b) && !viaConnector();
       }
 
       match /imports/{i} {
         allow read: if canView(b);
-        allow create: if canEdit(b) && isValidImport(request.resource.data);
-        allow delete: if canEdit(b);
+        allow create: if canEdit(b) && !viaConnector() && isValidImport(request.resource.data);
+        allow delete: if canEdit(b) && !viaConnector();
       }
 
       // The T2125 lines are the owner's to define; the rules learned from filing its money are anyone's who files it.
       match /categories/{c} {
         allow read: if canView(b);
-        allow create: if isBizOwner(b) && isValidCategory(request.resource.data, changedKeys())
+        allow create: if isBizOwner(b) && !viaConnector() && isValidCategory(request.resource.data, changedKeys())
           && request.resource.data.keys().hasAll(['name', 'group']);
-        allow update: if isBizOwner(b) && isValidCategory(request.resource.data, changedKeys());
-        allow delete: if isBizOwner(b);
+        allow update: if isBizOwner(b) && !viaConnector() && isValidCategory(request.resource.data, changedKeys());
+        allow delete: if isBizOwner(b) && !viaConnector();
       }
 
       match /rules/{r} {
         allow read: if canView(b);
-        allow create, update: if canEdit(b) && isValidRule(request.resource.data);
-        allow delete: if canEdit(b);
+        allow create, update: if canEdit(b) && !viaConnector() && isValidRule(request.resource.data);
+        allow delete: if canEdit(b) && !viaConnector();
       }
 
       // As the user's own receipts: the readReceipt function writes the status and result.
       match /receipts/{r} {
         allow read: if canView(b);
-        allow delete: if canEdit(b);
-        allow create: if canEdit(b)
+        allow delete: if canEdit(b) && !viaConnector();
+        allow create: if canEdit(b) && !viaConnector()
           && request.resource.data.keys().hasOnly(['transactionId', 'path', 'contentType', 'status', 'createdAt'])
           && request.resource.data.keys().hasAll(['transactionId', 'path', 'contentType', 'status', 'createdAt'])
           && isId(request.resource.data.transactionId)
@@ -801,19 +829,20 @@ service cloud.firestore {
 
       // Its invoice sync secret, secrets/webhook: write-only, as users/{uid}/webhookSecrets, and the owner's to set.
       match /secrets/{id} {
-        allow create, update: if isBizOwner(b) && id == 'webhook'
+        allow create, update: if isBizOwner(b) && !viaConnector() && id == 'webhook'
           && request.resource.data.keys().hasOnly(['secret', 'createdAt'])
           && request.resource.data.keys().hasAll(['secret', 'createdAt'])
           && request.resource.data.secret is string
           && request.resource.data.secret.matches('^[0-9a-f]{64}$')
           && request.resource.data.createdAt is int;
-        allow delete: if isBizOwner(b);
+        allow delete: if isBizOwner(b) && !viaConnector();
       }
 
       // Invitations to it (inviteMember writes them; acceptInvite takes one up). Its owner sees them all, and may
       // delete one; nobody writes one from the app. The person invited reads theirs through the rule below.
       match /invites/{i} {
-        allow read, delete: if isBizOwner(b);
+        allow read: if isBizOwner(b);
+        allow delete: if isBizOwner(b) && !viaConnector();
       }
     }
 
@@ -1055,34 +1084,38 @@ service cloud.firestore {
     match /groups/{g} {
       // A member reads it; listing needs the query to ask only for theirs (where memberUids array-contains uid).
       allow get, list: if request.auth != null && request.auth.uid in resource.data.memberUids;
-      allow create: if request.auth != null
+      // A connected app writes nothing in a group, nor makes one (!viaConnector()): it writes the person's transactions only.
+      allow create: if request.auth != null && !viaConnector()
         && request.resource.data.createdBy == request.auth.uid
         && request.resource.data.memberUids == [request.auth.uid]
         && isValidGroupDoc(request.resource.data)
         && groupPartiesMadeOk(request.resource.data.parties);
-      allow update: if request.auth != null && request.auth.uid in resource.data.memberUids
+      allow update: if request.auth != null && !viaConnector() && request.auth.uid in resource.data.memberUids
         && changedKeys().hasOnly(['name', 'parties', 'defaultSplit', 'archived', 'memberUids', 'formerMembers'])
         && isValidGroupDoc(request.resource.data)
         && (!('parties' in changedKeys()) || groupPartiesOk(request.resource.data, resource.data))
         && (!('memberUids' in changedKeys()) || groupMembersChangeOk())
         && groupFormerChangeOk();
-      allow delete: if request.auth != null && resource.data.createdBy == request.auth.uid;
+      allow delete: if request.auth != null && !viaConnector() && resource.data.createdBy == request.auth.uid;
 
       match /expenses/{e} {
-        allow read, delete: if inGroup(g);
-        allow create, update: if inGroup(g) && isValidGroupExpense(request.resource.data) && groupBankLinksChangeOk()
+        allow read: if inGroup(g);
+        allow delete: if inGroup(g) && !viaConnector();
+        allow create, update: if inGroup(g) && !viaConnector() && isValidGroupExpense(request.resource.data) && groupBankLinksChangeOk()
           && groupMoneyChangeOk(g, ['cents', 'paidBy', 'split']);
       }
 
       match /settlements/{s} {
-        allow read, delete: if inGroup(g);
-        allow create, update: if inGroup(g) && isValidGroupSettlement(request.resource.data) && groupBankLinksChangeOk()
+        allow read: if inGroup(g);
+        allow delete: if inGroup(g) && !viaConnector();
+        allow create, update: if inGroup(g) && !viaConnector() && isValidGroupSettlement(request.resource.data) && groupBankLinksChangeOk()
           && groupMoneyChangeOk(g, ['cents', 'from', 'to']);
       }
 
       match /bills/{b} {
-        allow read, delete: if inGroup(g);
-        allow create, update: if inGroup(g) && isValidGroupBill(request.resource.data);
+        allow read: if inGroup(g);
+        allow delete: if inGroup(g) && !viaConnector();
+        allow create, update: if inGroup(g) && !viaConnector() && isValidGroupBill(request.resource.data);
       }
 
       // Join links: the createGroupLink function writes them, with a secret token as the ID, and joinGroup uses one
@@ -1090,8 +1123,9 @@ service cloud.firestore {
       // one still open, and deletes them with the group.
       match /joinLinks/{t} {
         allow get: if request.auth != null;
-        allow list, delete: if inGroup(g);
-        allow update: if inGroup(g) && resource.data.status == 'open'
+        allow list: if inGroup(g);
+        allow delete: if inGroup(g) && !viaConnector();
+        allow update: if inGroup(g) && !viaConnector() && resource.data.status == 'open'
           && changedKeys().hasOnly(['status']) && request.resource.data.status == 'revoked';
       }
     }
@@ -1105,6 +1139,22 @@ service cloud.firestore {
         && request.auth.token.email_verified == true
         && request.auth.token.email is string
         && resource.data.email == request.auth.token.email.lower();
+    }
+
+    // ---- The connector (README, "Connector") ----
+    // Its own records (connectorClients, connectorRequests, connectorCodes, connectorGrants, connectorTokens) have no
+    // rule on purpose: only the connector, with the Admin SDK, reads or writes them.
+    //
+    // What connected apps changed (src/lib/connector-changes.ts): the connector logs each change with the Admin SDK,
+    // and the person's app lists theirs (where uid == theirs) and takes one back by marking it undone, once. Not from
+    // a connected app's session: it mustn't read what was changed in other connections, nor mark its own changes undone.
+    // Nobody creates or deletes one from a client: the connector writes them and its cleanup deletes them.
+    match /connectorChanges/{id} {
+      allow get, list: if isOwner(resource.data.uid) && !viaConnector();
+      allow update: if isOwner(resource.data.uid) && !viaConnector()
+        && request.resource.data.diff(resource.data).affectedKeys() == ['undoneAt'].toSet()
+        && resource.data.get('undoneAt', null) == null
+        && request.resource.data.undoneAt is int;
     }
   }
 }

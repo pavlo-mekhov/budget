@@ -94,9 +94,11 @@ describe('redirect URIs', () => {
 });
 
 describe('scopes', () => {
-  it('defaults when none are asked for, and drops unknown ones', () => {
-    expect(parseScopes(undefined)).toEqual(['budget.read']);
-    expect(parseScopes('')).toEqual(['budget.read']);
+  const ALL = ['budget.read', 'budget.write', 'budget.delete'] as const;
+
+  it('asks for everything when none are named, for the person to narrow, and drops unknown ones', () => {
+    expect(parseScopes(undefined)).toEqual([...ALL]);
+    expect(parseScopes('')).toEqual([...ALL]);
     expect(parseScopes('budget.read offline_access')).toEqual(['budget.read']);
   });
 
@@ -105,9 +107,18 @@ describe('scopes', () => {
     expect(parseScopes(7)).toBeNull();
   });
 
+  it('always reads, and deletes only with writing', () => {
+    expect(parseScopes('budget.write')).toEqual(['budget.read', 'budget.write']);
+    expect(parseScopes('budget.read budget.delete')).toEqual(['budget.read']);
+    expect(parseScopes('budget.delete budget.write budget.read')).toEqual([...ALL]);
+    expect(narrowScopes(['budget.delete'], ALL)).toEqual(['budget.read']);
+    expect(narrowScopes(['budget.write'], ALL)).toEqual(['budget.read', 'budget.write']);
+  });
+
   it('never widens what was asked for', () => {
     expect(narrowScopes(['budget.read'], ['budget.read'])).toEqual(['budget.read']);
     expect(narrowScopes(['budget.read', 'budget.write'], ['budget.read'])).toEqual(['budget.read']);
+    expect(narrowScopes(['budget.read', 'budget.write', 'budget.delete'], ['budget.read', 'budget.write'])).toEqual(['budget.read', 'budget.write']);
     expect(narrowScopes([], ['budget.read'])).toBeNull();
     expect(narrowScopes('budget.read', ['budget.read'])).toBeNull();
   });
