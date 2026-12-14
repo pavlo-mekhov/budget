@@ -25,6 +25,17 @@ export type UndoWrite =
 
 export type UndoPlan = { ok: true; writes: UndoWrite[] } | { ok: false; reason: string };
 
+/**
+ * Where the person can take a change back now: the spaces they may change ('personal', and each business they own or
+ * keep the books of), and the accounts they can see. A row in a space not among them may be there unread, and a
+ * deleted row put back on an account that's gone (or a business's put back where its account isn't) would be a row
+ * nothing shows or deletes.
+ */
+export interface UndoScope {
+  spaces: { has(space: string): boolean };
+  accounts: { has(accountId: string): boolean };
+}
+
 /** The rows to read before deciding: every row the change touched, and the other sides a deleted one was linked to. */
 export function rowsToRead(change: Pick<ConnectorChange, 'changes'>): string[] {
   const ids = change.changes.flatMap((c) => (c.kind === 'delete' ? [c.id, c.relink?.id, c.before.transferId] : [c.id]));
@@ -48,19 +59,20 @@ const named = (row: Partial<Transaction> | undefined) => {
  * Decides how to take `change` back, from `current`: the rows it touched as they are now (rowsToRead's IDs; a row
  * that isn't there is gone). Rows are taken back last first, each against the state the ones before it leave, so a
  * change that deleted both sides of a transfer puts both back, linked. `categories`: the transfer categories, for a
- * deleted row that comes back freed (freedSide).
+ * deleted row that comes back freed (freedSide). `scope`: where the person can take it back now (UndoScope).
  */
 export function planUndo(
   change: Pick<ConnectorChange, 'changes' | 'undoneAt'>,
   current: Iterable<Transaction> | Map<string, Transaction>,
-  categories: Pick<Category, 'id' | 'group'>[]
+  categories: Pick<Category, 'id' | 'group'>[],
+  scope: UndoScope
 ): UndoPlan {
   if (change.undoneAt != null) return { ok: false, reason: 'It was undone already.' };
   if (!change.changes.length) return { ok: false, reason: 'There’s nothing to undo in it.' };
   const rows = current instanceof Map ? new Map(current) : new Map([...current].map((t) => [t.id, t]));
   const writes: UndoWrite[] = [];
   for (const c of [...change.changes].reverse()) {
-    const step = undoRow(c, rows, categories);
+    const step = undoRow(c, rows, categories, scope);
     if ('reason' in step) return { ok: false, reason: step.reason };
     if (step.write) writes.push(step.write);
   }
@@ -68,8 +80,12 @@ export function planUndo(
 }
 
 /** One row's part, and what it leaves in `rows` for the rows taken back after it. */
-function undoRow(c: RowChange, rows: Map<string, Transaction>, categories: Pick<Category, 'id' | 'group'>[]): { write: UndoWrite | null } | { reason: string } {
+function undoRow(c: RowChange, rows: Map<string, Transaction>, categories: Pick<Category, 'id' | 'group'>[], scope: UndoScope): { write: UndoWrite | null } | { reason: string } {
   const now = rows.get(c.id);
+  // Not read there doesn't mean gone (an added row isn't "deleted already"), and nothing may be written back there.
+  if (!scope.spaces.has(c.space)) {
+    return { reason: `${named(now ?? (c.kind === 'delete' ? c.before : c.after))} is in a business you can’t change any more.` };
+  }
   switch (c.kind) {
     case 'add': {
       // Gone already: nothing to take back.
@@ -113,6 +129,8 @@ function undoRow(c: RowChange, rows: Map<string, Transaction>, categories: Pick<
     }
     case 'delete': {
       if (now) return { reason: `${named(now)} is back already.` };
+      // Its account was deleted since, with its rows: put back, it would be on no account, where nothing shows it.
+      if (!scope.accounts.has(c.before.accountId)) return { reason: `${named(c.before)}’s account was deleted since, so there’s nowhere to put it back.` };
       const other = c.relink ? rows.get(c.relink.id) : undefined;
       // Linked back only to a side that's still free (or already linked to this row): one linked elsewhere since keeps that link.
       const relink = c.relink && other && (other.transferId == null || other.transferId === c.id) ? c.relink : undefined;

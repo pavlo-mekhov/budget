@@ -20,6 +20,7 @@ import * as z from 'zod/v4';
 
 import { createFirestoreRoot } from '@/data/firestore-store';
 import { categoriesOfSpace, createMergedStore, mergeCategories, personSpaces, type MergedStore } from '@/data/merged-store';
+import type { SpaceStore } from '@/data/space-store';
 import { deleteTransaction } from '@/data/transfer-actions';
 import { businessOf, categoryGroupsFor } from '@/lib/business';
 import { BANK_FIELDS, CHANGE_KEEP_MS, MAX_ROWS_PER_CHANGE, type ChangeTool, type EditableFields, type RowChange } from '@/lib/connector-changes';
@@ -59,8 +60,9 @@ async function withStore<T>(db: Firestore, uid: string, world: World, run: (stor
   const root = createFirestoreRoot(db, uid, { onRejected: (message) => rejected.push(message) }, db.app);
   // As FinanceProvider builds it: on layout 2 every business the person can open, with their role; in legacy mode none.
   const roles = new Map(world.legacyMode ? [] : world.businesses.map((b) => [b.id, b.role] as const));
-  const spaces = new Map([...roles.keys()].map((id) => [id, root.spaceFor(id)]));
-  const store = createMergedStore(root.personal, spaces, {
+  const accountsOf = (space: string) => world.accountsBySpace.get(space) ?? [];
+  const spaces = new Map([...roles.keys()].map((id) => [id, fromServer(root.spaceFor(id), accountsOf(id))]));
+  const store = createMergedStore(fromServer(root.personal, accountsOf(PERSONAL)), spaces, {
     layout: world.legacyMode ? 1 : 2,
     roles,
     moveAccount: root.sharing.moveAccount,
@@ -73,6 +75,22 @@ async function withStore<T>(db: Firestore, uid: string, world: World, run: (stor
   await new Promise((resolve) => setTimeout(resolve, 0));
   if (rejected.length) throw new Refused(`The change was refused and nothing was kept: ${rejected.join(' ')}`);
   return result;
+}
+
+/**
+ * `store` with what the merged store routes a write by (an account's space, a row's) read from the server. In the app
+ * its watches keep them; here none are open, and the SDK answers a one-off watch or getDoc from its cache, without an
+ * error, once it thinks it's offline, and the session's cache is next to empty: a business's account would read as
+ * no business's, and a row added to it would go to the person's own money. Its accounts are the world's, read from
+ * the server (reads.ts); a row is looked up as getTransactionsById reads it, online (firestore-store getDocsOnline).
+ */
+function fromServer<S extends SpaceStore>(store: S, accounts: Account[]): S {
+  const watchAccounts: SpaceStore['watchAccounts'] = (cb) => {
+    cb(accounts);
+    return () => undefined;
+  };
+  const getTransaction: SpaceStore['getTransaction'] = async (id) => (await store.getTransactionsById([id]))[0] ?? null;
+  return { ...store, watchAccounts, getTransaction };
 }
 
 /** Logs a change (connectorChanges) with admin access: the person can't be made to see a change that isn't there. */

@@ -3,8 +3,12 @@
  * their own space (users/{uid}), the businesses they're a member of (businesses/{b}) and their shared groups
  * (groups/{g}). Shaped as the app's merged store shapes them (src/data/merged-store.ts), so the app's own
  * functions in src/lib give the same answers here as on its screens.
+ *
+ * Every read is from the server, or fails: the full SDK's getDocs answers from its cache, without an error, once it
+ * thinks it's offline (one failed attempt to connect does it), and a session's cache holds next to nothing, so a
+ * dropped connection would read as no money at all.
  */
-import { collection, doc, getDoc, getDocs, orderBy, query, where, type Firestore } from 'firebase/firestore';
+import { collection, doc, getDocFromServer, getDocsFromServer, orderBy, query, where, type Firestore } from 'firebase/firestore';
 
 import { legacyBusinesses } from '@/lib/business';
 import type { Group, GroupExpense, Settlement } from '@/lib/groups';
@@ -28,7 +32,7 @@ export interface Profile {
 }
 
 export async function loadProfile(db: Firestore, uid: string): Promise<Profile> {
-  const snap = await getDoc(doc(db, 'users', uid));
+  const snap = await getDocFromServer(doc(db, 'users', uid));
   const d = snap.data() ?? {};
   return {
     name: typeof d.displayName === 'string' ? d.displayName : typeof d.name === 'string' ? d.name : null,
@@ -44,7 +48,7 @@ export async function loadProfile(db: Firestore, uid: string): Promise<Profile> 
  */
 export async function loadBusinesses(db: Firestore, uid: string, profile: Pick<Profile, 'legacyBusinesses'>): Promise<(BusinessAccess & Partial<Pick<BusinessDoc, 'status'>>)[]> {
   if (profile.legacyBusinesses) return [...profile.legacyBusinesses].sort((a, b) => a.name.localeCompare(b.name));
-  const snap = await getDocs(query(collection(db, 'businesses'), where('memberUids', 'array-contains', uid)));
+  const snap = await getDocsFromServer(query(collection(db, 'businesses'), where('memberUids', 'array-contains', uid)));
   return snap.docs
     .map((d) => ({ id: d.id, ...(d.data() as Omit<BusinessDoc, 'id'>) }))
     .filter((b) => b.status === 'active')
@@ -53,7 +57,7 @@ export async function loadBusinesses(db: Firestore, uid: string, profile: Pick<P
 }
 
 export async function loadGroups(db: Firestore, uid: string): Promise<Group[]> {
-  const snap = await getDocs(query(collection(db, 'groups'), where('memberUids', 'array-contains', uid)));
+  const snap = await getDocsFromServer(query(collection(db, 'groups'), where('memberUids', 'array-contains', uid)));
   return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Group, 'id'>) })).sort((a, b) => a.name.localeCompare(b.name));
 }
 
@@ -62,7 +66,7 @@ export async function loadGroups(db: Firestore, uid: string): Promise<Group[]> {
  * merged store does: businessOf then counts their rows as the business's unless a row says otherwise.
  */
 export async function loadAccounts(db: Firestore, uid: string, space: string): Promise<(Account & { space: string })[]> {
-  const snap = await getDocs(collection(db, `${spaceBase(uid, space)}/accounts`));
+  const snap = await getDocsFromServer(collection(db, `${spaceBase(uid, space)}/accounts`));
   return snap.docs.map((d) => {
     const a = { id: d.id, ...(d.data() as Omit<Account, 'id'>) };
     return { ...a, businessId: space === PERSONAL ? (a.businessId ?? null) : space, space };
@@ -70,13 +74,13 @@ export async function loadAccounts(db: Firestore, uid: string, space: string): P
 }
 
 export async function loadCategories(db: Firestore, uid: string, space: string): Promise<Category[]> {
-  const snap = await getDocs(collection(db, `${spaceBase(uid, space)}/categories`));
+  const snap = await getDocsFromServer(collection(db, `${spaceBase(uid, space)}/categories`));
   return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Category, 'id'>) })).sort((a, b) => a.order - b.order);
 }
 
 /** A space's rows dated from `from` to `to`, both "YYYY-MM-DD" and included. */
 export async function loadTransactions(db: Firestore, uid: string, space: string, from: string, to: string): Promise<(Transaction & { space: string })[]> {
-  const snap = await getDocs(
+  const snap = await getDocsFromServer(
     query(collection(db, `${spaceBase(uid, space)}/transactions`), where('date', '>=', from), where('date', '<=', to), orderBy('date', 'desc'))
   );
   return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Transaction, 'id'>), space }));
@@ -84,14 +88,14 @@ export async function loadTransactions(db: Firestore, uid: string, space: string
 
 /** A space's imports: computedBalance reads which statement a balance is from, and when it was imported. */
 export async function loadImports(db: Firestore, uid: string, space: string): Promise<ImportBatch[]> {
-  const snap = await getDocs(collection(db, `${spaceBase(uid, space)}/imports`));
+  const snap = await getDocsFromServer(collection(db, `${spaceBase(uid, space)}/imports`));
   return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ImportBatch, 'id'>) }));
 }
 
 export async function loadGroupMoney(db: Firestore, groupId: string): Promise<{ expenses: GroupExpense[]; settlements: Settlement[] }> {
   const [expenses, settlements] = await Promise.all([
-    getDocs(collection(db, `groups/${groupId}/expenses`)),
-    getDocs(collection(db, `groups/${groupId}/settlements`)),
+    getDocsFromServer(collection(db, `groups/${groupId}/expenses`)),
+    getDocsFromServer(collection(db, `groups/${groupId}/settlements`)),
   ]);
   return {
     expenses: expenses.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<GroupExpense, 'id'>) })),

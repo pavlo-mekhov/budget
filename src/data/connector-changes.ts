@@ -6,7 +6,7 @@
 import { collection, doc, limit, onSnapshot, orderBy, query, updateDoc, waitForPendingWrites, where, type Unsubscribe } from 'firebase/firestore';
 
 import type { ConnectorChange } from '@/lib/connector-changes';
-import { planUndo, rowsToRead, rowsWritten, undoLanded } from '@/lib/connector-undo';
+import { planUndo, rowsToRead, rowsWritten, undoLanded, type UndoScope } from '@/lib/connector-undo';
 import type { Category, Transaction } from '@/lib/types';
 
 import { getFirebase } from './firebase';
@@ -60,12 +60,12 @@ export function watchConnectorChanges(uid: string, cb: (changes: ConnectorChange
  * written back whole, its transfer relinked where the other side is still free. Then the change is marked undone.
  *
  * Reads the rows from the server first, so it needs a connection. Rejects with the reason, writing nothing, when
- * any row was changed since (planUndo). The store's writes resolve once shown here, and the server may still turn
+ * any row was changed since, or is where the person can't take it back now (`scope`: planUndo). The store's writes resolve once shown here, and the server may still turn
  * them down (store.ts), so the change is marked undone only once the server has them all: it waits for them
  * (offline, until the connection is back) and reads the rows back. One it turned down was rolled back here, and the
  * change stays as it was, to be undone again.
  */
-export async function undoConnectorChange(store: FinanceStore, categories: Category[], change: ConnectorChange): Promise<void> {
+export async function undoConnectorChange(store: FinanceStore, categories: Category[], scope: UndoScope, change: ConnectorChange): Promise<void> {
   let rows: Transaction[];
   try {
     rows = await store.getTransactionsById(rowsToRead(change));
@@ -73,7 +73,7 @@ export async function undoConnectorChange(store: FinanceStore, categories: Categ
     console.error('Reading the rows to undo failed', e);
     throw new Error('Undoing needs a connection. Check it and try again.');
   }
-  const plan = planUndo(change, rows, categories);
+  const plan = planUndo(change, rows, categories, scope);
   if (!plan.ok) throw new Error(plan.reason);
 
   // In order (planUndo's: last row first). Updates next to each other go as one write, all or none of them.
