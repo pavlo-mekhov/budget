@@ -93,6 +93,14 @@ function undoRow(c: RowChange, rows: Map<string, Transaction>, categories: Pick<
       const fields = (Object.keys(c.after) as EditableField[]).filter((f) => EDITABLE_FIELDS.includes(f));
       if (!fields.length) return { write: null };
       if (fields.some((f) => !same(now, c.after, f))) return { reason: `${named(now)} was changed since, so putting it back would undo that too.` };
+      // As the connector's own checks (editProblem), which held when it wrote: a split row's category and amount are
+      // its parts', and a linked transfer's category, date and amount go with its other side's.
+      if (now.splits?.length && fields.some((f) => f === 'categoryId' || f === 'amountCents')) {
+        return { reason: `${named(now)} was split in parts since: change it with its parts, in the app.` };
+      }
+      if (now.transferId && fields.some((f) => f === 'categoryId' || f === 'date' || f === 'amountCents')) {
+        return { reason: `${named(now)} was linked as a transfer since: unlink it first if you still want it put back.` };
+      }
       const patch: EditableFields = {};
       for (const f of fields) {
         const was = c.before[f] ?? BLANK[f];

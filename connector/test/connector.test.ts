@@ -142,6 +142,12 @@ beforeAll(async () => {
   await db.doc('businesses/bobco').set({ ...business('bob', 'Bob Co'), members: { bob: { role: 'owner', name: 'bob' }, erin: { role: 'viewer', name: 'Erin' } }, memberUids: ['bob', 'erin'] });
   await db.doc('businesses/bobco/accounts/bchq').set({ name: 'Bob Co chequing', institution: 'Neo', type: 'chequing', currency: 'CAD', balanceCents: 0, balanceUpdatedAt: now, createdAt: now });
   await db.doc('businesses/bobco/transactions/b1').set({ ...row, accountId: 'bchq', date: '2026-11-05', amountCents: -900, description: 'BOB COFFEE', categoryId: null });
+  // Erin's own business, and a business category left in her personal space from before businesses were shared.
+  await db.doc('users/erin/categories/meals').set({ name: 'Meals', group: 'business', monthlyLimitCents: null, order: 4 });
+  await db.doc('businesses/eshop').set(business('erin', 'Erin Shop'));
+  await db.doc('businesses/eshop/categories/office').set({ name: 'Office', group: 'business', monthlyLimitCents: null, order: 1, t2125: { line: '8810', kind: 'expense' } });
+  await db.doc('businesses/eshop/accounts/eshq').set({ name: 'Shop chequing', institution: 'Neo', type: 'chequing', currency: 'CAD', balanceCents: 0, balanceUpdatedAt: now, createdAt: now });
+  await db.doc('businesses/eshop/transactions/es1').set({ ...row, accountId: 'eshq', date: '2026-11-05', amountCents: -3000, description: 'STAPLES', categoryId: null });
   await db.doc('businesses/dshop/transactions/d2').set(d2);
 });
 
@@ -631,6 +637,29 @@ describe('changing the budget over MCP', () => {
       expect(await row('e6')).toMatchObject({ date: '2026-11-10', amountCents: -10000 });
     } finally {
       await split.delete();
+      await client.close();
+    }
+  });
+
+  it('files money only under a category of its kind: a business\'s under business ones, personal money never under them', async () => {
+    const { access_token } = await connect('erin', undefined, WRITE);
+    const client = await mcpClient(access_token);
+    const shopRow = async () => (await getFirestore().doc('businesses/eshop/transactions/es1').get()).data();
+    await refused(client, 'update_transaction', { id: 'es1', category_id: 'groceries' });
+    await refused(client, 'categorize_transactions', { ids: ['es1'], category_id: 'dining' });
+    await refused(client, 'update_transaction', { id: 'e2', category_id: 'meals' });
+    await refused(client, 'categorize_transactions', { ids: ['e2'], category_id: 'office' });
+    const add = { request_id: 'shop-lunch-01', account_id: 'eshq', date: '2026-11-10', amount: -12, description: 'Lunch' };
+    await refused(client, 'add_transaction', { ...add, category_id: 'groceries' });
+    await refused(client, 'add_transaction', { ...add, account_id: 'echq', category_id: 'meals' });
+    expect((await shopRow())!.categoryId).toBeNull();
+    expect(await tool(client, 'update_transaction', { id: 'es1', category_id: 'office' })).toMatchObject({ changed: true });
+    expect((await shopRow())!.categoryId).toBe('office');
+    const added = await tool(client, 'add_transaction', { ...add, category_id: 'office' });
+    try {
+      expect(added).toMatchObject({ added: true });
+    } finally {
+      await getFirestore().doc(`businesses/eshop/transactions/${added.id}`).delete();
       await client.close();
     }
   });

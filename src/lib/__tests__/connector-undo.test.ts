@@ -125,6 +125,40 @@ describe('planUndo: update', () => {
       writes: [{ kind: 'update', id: 'a', patch: { date: '2026-11-01', amountCents: -500 } }],
     });
   });
+
+  const split = [
+    { amountCents: -4000, categoryId: 'food' },
+    { amountCents: -2000, categoryId: 'fun' },
+  ];
+
+  it('refuses to put back an amount or category on a row split in parts since, whose parts add up to it', () => {
+    const amount = change([{ kind: 'update', space: 'personal', id: 'a', before: { amountCents: -5000 }, after: { amountCents: -6000 } }]);
+    const plan = planUndo(amount, [tx('a', { amountCents: -6000, splits: split })]);
+    expect(!plan.ok && plan.reason).toMatch(/split in parts since/);
+    // Filed as uncategorized by the app, then split (which leaves the category blank): not filed back under one.
+    const filed = change([{ kind: 'update', space: 'personal', id: 'a', before: { categoryId: 'food' }, after: { categoryId: null } }]);
+    expect(planUndo(filed, [tx('a', { splits: split })]).ok).toBe(false);
+  });
+
+  it('still puts back a date or description on a row split since: its parts carry neither', () => {
+    const dated = change([{ kind: 'update', space: 'personal', id: 'a', before: { date: '2026-11-01', description: 'A' }, after: { date: '2026-11-02', description: 'B' } }]);
+    expect(planUndo(dated, [tx('a', { date: '2026-11-02', description: 'B', splits: split })]).ok).toBe(true);
+  });
+
+  it.each([
+    ['amountCents', { amountCents: -5000 }, { amountCents: -6000 }],
+    ['date', { date: '2026-11-01' }, { date: '2026-11-02' }],
+    ['categoryId', { categoryId: null }, { categoryId: 'food' }],
+  ])('refuses to put back its %s on a row linked as a transfer since', (_field, before, after) => {
+    const c = change([{ kind: 'update', space: 'personal', id: 'a', before, after }]);
+    const plan = planUndo(c, [tx('a', { ...after, transferId: 'b' })]);
+    expect(!plan.ok && plan.reason).toMatch(/linked as a transfer since/);
+  });
+
+  it('still puts back the notes on a row linked as a transfer since', () => {
+    const c = change([{ kind: 'update', space: 'personal', id: 'a', before: { notes: '' }, after: { notes: 'rent' } }]);
+    expect(planUndo(c, [tx('a', { notes: 'rent', transferId: 'b' })])).toEqual({ ok: true, writes: [{ kind: 'update', id: 'a', patch: { notes: '' } }] });
+  });
 });
 
 describe('planUndo: delete', () => {

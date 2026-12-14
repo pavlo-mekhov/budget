@@ -19,11 +19,12 @@ import { waitForPendingWrites, type Firestore } from 'firebase/firestore';
 import * as z from 'zod/v4';
 
 import { createFirestoreRoot } from '@/data/firestore-store';
-import { createMergedStore, type MergedStore } from '@/data/merged-store';
+import { categoriesOfSpace, createMergedStore, mergeCategories, personSpaces, type MergedStore } from '@/data/merged-store';
 import { deleteTransaction } from '@/data/transfer-actions';
-import { businessOf } from '@/lib/business';
+import { businessOf, categoryGroupsFor } from '@/lib/business';
 import { BANK_FIELDS, CHANGE_KEEP_MS, MAX_ROWS_PER_CHANGE, type ChangeTool, type EditableFields, type RowChange } from '@/lib/connector-changes';
-import { MAX_DESCRIPTION_LENGTH, MAX_NOTES_LENGTH, type NewTransaction, type Transaction } from '@/lib/types';
+import { filingBusiness } from '@/lib/members';
+import { MAX_DESCRIPTION_LENGTH, MAX_NOTES_LENGTH, type Account, type Category, type NewTransaction, type Transaction } from '@/lib/types';
 
 import { PERSONAL } from '../data/reads';
 import { categoryOf, DATE, dollars, loadWorld, problem, text, UNTRUSTED, type ToolContext, type World } from './world';
@@ -115,6 +116,23 @@ function placeOf(world: World, row: Transaction) {
   return { account, space, owner };
 }
 
+/**
+ * The category `categoryId` as money of `owner` on `account` may be filed under, or null: one the app's picker offers
+ * it, from the provider's categoriesOf(filingBusiness) in categoryGroupsFor(owner)'s groups. Never a business's on
+ * personal money (the budget can't count it), a personal one on a business's (no T2125 line), or another person's.
+ */
+function filingCategory(world: World, owner: string, account: Pick<Account, 'businessId'> | undefined, categoryId: string): Category | null {
+  const ownerId = owner === PERSONAL ? null : owner;
+  const roleOf = (id: string) => world.businesses.find((b) => b.id === id)?.role ?? null;
+  const filing = filingBusiness(ownerId, account, roleOf);
+  const owned = new Set(world.businesses.filter((b) => b.role === 'owner').map((b) => b.id));
+  const offered =
+    !world.legacyMode && filing && world.categoriesBySpace.has(filing)
+      ? categoriesOfSpace(world.categoriesBySpace, filing, !owned.has(filing))
+      : mergeCategories(personSpaces(world.categoriesBySpace, null, owned));
+  return offered.find((c) => c.id === categoryId && categoryGroupsFor(ownerId).includes(c.group)) ?? null;
+}
+
 /** Reads rows by ID from the server, as the app does before changing one; a missing one is refused. */
 async function readRows(store: MergedStore, ids: string[]): Promise<Map<string, Transaction>> {
   const rows = await store.getTransactionsById(ids);
@@ -126,14 +144,14 @@ async function readRows(store: MergedStore, ids: string[]): Promise<Map<string, 
 
 /** Why `row` can't take `fields`, or null. */
 function editProblem(world: World, row: Transaction, fields: EditableFields): string | null {
-  const { space, owner } = placeOf(world, row);
+  const { account, space, owner } = placeOf(world, row);
   if (row.source === 'mirror') return `${row.id} is a business's copy of a member's own purchase: only they can change it.`;
   if (!canWrite(world, space)) return `${row.id} is in a business where the person can only look.`;
   if ('categoryId' in fields) {
     if (row.splits?.length) return `${row.id} is split in parts: change its parts' categories in the app.`;
     if (row.transferId) return `${row.id} is a linked transfer: unlink it in the app first.`;
     if (fields.categoryId !== null && fields.categoryId !== undefined) {
-      const category = categoryOf(world, owner, space, fields.categoryId);
+      const category = filingCategory(world, owner, account, fields.categoryId);
       if (!category) return `No category ${fields.categoryId} for ${owner === PERSONAL ? 'personal money' : 'that business'}: see list_categories.`;
       if (category.group === 'transfer') return 'Filing a row as a transfer is done by linking its two sides, in the app.';
     }
@@ -201,7 +219,7 @@ export function registerWriteTools(server: McpServer, ctx: ToolContext): void {
       };
       const owner = businessOf(row, world.accountsById, world.businesses) ?? PERSONAL;
       if (row.categoryId) {
-        const category = categoryOf(world, owner, account.space, row.categoryId);
+        const category = filingCategory(world, owner, account, row.categoryId);
         if (!category) return problem(`No category ${row.categoryId} for that account's money: see list_categories.`);
         if (category.group === 'transfer') return problem('A transfer is added in the app, which links its two sides.');
       }
