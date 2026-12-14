@@ -16,7 +16,7 @@ import {
   type OAuthMetadata,
 } from '@modelcontextprotocol/server';
 
-import { MCP_URL, SCOPES } from '../config';
+import { MCP_URL, SCOPES, type Scope } from '../config';
 import { AccountUnavailableError, drop, firestoreAs } from '../data/as-user';
 import { authorizationServerMetadata, CORS } from '../oauth/http';
 import { revokeGrant, verifyAccessToken } from '../oauth/store';
@@ -56,16 +56,31 @@ async function verifier(token: string): Promise<AuthInfo> {
     scopes: access.scopes,
     expiresAt: Math.floor(access.expiresAt / 1000),
     resource: new URL(access.resource),
-    extra: { uid: access.uid, grantId: access.grantId },
+    extra: { uid: access.uid, grantId: access.grantId, clientName: access.clientName, clientHost: access.clientHost },
   };
 }
 
-const gate = requireBearerAuth({
+const requireRead = requireBearerAuth({
   verifier: { verifyAccessToken: verifier },
   requiredScopes: ['budget.read'],
   resourceMetadataUrl,
   expectedResource: MCP_URL,
 });
+
+/**
+ * Every call needs budget.read; writing and deleting are checked per tool (only those allowed are listed). A client
+ * asks for the scopes a 401's challenge names (MCP authorization, scope selection), so it names them all: the person
+ * picks which to allow on the consent page.
+ */
+async function gate(request: Request): Promise<AuthInfo | Response> {
+  const auth = await requireRead(request);
+  if (!(auth instanceof Response) || auth.status !== 401) return auth;
+  const challenge = auth.headers.get('www-authenticate');
+  if (!challenge) return auth;
+  const headers = new Headers(auth.headers);
+  headers.set('www-authenticate', challenge.replace(/scope="[^"]*"/, `scope="${SCOPES.join(' ')}"`));
+  return new Response(auth.body, { status: auth.status, statusText: auth.statusText, headers });
+}
 
 /** The MCP handler, made once per instance with the web API key the client SDK signs in with. */
 let handler: ReturnType<typeof createMcpHandler> | null = null;
@@ -74,12 +89,15 @@ function handlerFor(apiKey: string) {
   if (handler) return handler;
   handler = createMcpHandler(
     ({ authInfo }) => {
-      const { uid, grantId } = (authInfo?.extra ?? {}) as { uid?: string; grantId?: string };
-      if (!uid || !grantId) throw new Error('A request reached the MCP server without a verified token.');
+      const { uid, grantId, clientName, clientHost } = (authInfo?.extra ?? {}) as { uid?: string; grantId?: string; clientName?: string; clientHost?: string | null };
+      if (!uid || !grantId || !authInfo) throw new Error('A request reached the MCP server without a verified token.');
+      const scopes = authInfo.scopes as Scope[];
       return buildServer({
         uid,
+        scopes,
+        connection: { grantId, clientName: clientName ?? 'An app', clientHost: clientHost ?? null },
         db: () =>
-          firestoreAs(uid, grantId, apiKey).catch(async (e) => {
+          firestoreAs(uid, grantId, scopes, apiKey).catch(async (e) => {
             // The account was deleted or switched off: the connection goes with it.
             if (e instanceof AccountUnavailableError) {
               drop(grantId);

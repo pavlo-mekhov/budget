@@ -4,7 +4,7 @@
  * (groups/{g}). Shaped as the app's merged store shapes them (src/data/merged-store.ts), so the app's own
  * functions in src/lib give the same answers here as on its screens.
  */
-import { collection, doc, getDoc, getDocs, orderBy, query, where, type Firestore } from 'firebase/firestore/lite';
+import { collection, doc, getDoc, getDocs, orderBy, query, where, type Firestore } from 'firebase/firestore';
 
 import { legacyBusinesses } from '@/lib/business';
 import type { Group, GroupExpense, Settlement } from '@/lib/groups';

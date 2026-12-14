@@ -6,20 +6,22 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { Icon } from '@/components/icon';
 import { SignInStep } from '@/components/sign-in-step';
 import { ThemedText } from '@/components/themed-text';
+import { ToggleRow } from '@/components/toggle';
 import { Badge, Button, Card, InlineError, Loading, Skeleton } from '@/components/ui';
 import { APP_NAME } from '@/constants/app';
 import { Spacing } from '@/constants/theme';
 import { useAuth } from '@/data/auth';
-import { approveConnect, denyConnect, getConnectRequest, isTooManyConnections, type ConnectRequest } from '@/data/connector';
+import { approveConnect, chosenScopes, denyConnect, getConnectRequest, isTooManyConnections, SCOPE_DELETE as DELETE, SCOPE_READ as READ, SCOPE_WRITE as WRITE, type ConnectRequest } from '@/data/connector';
 import { useTheme } from '@/hooks/use-theme';
 
 /** The ID the authorization server's link carries (connector/src/oauth/http.ts, handleAuthorize). */
 const REQUEST_ID = /^[A-Za-z0-9_-]{43}$/;
 
 /**
- * Where an AI app (Claude, or another that speaks MCP) sends the person to allow it to read their budget
+ * Where an AI app (Claude, or another that speaks MCP) sends the person to allow it to use their budget
  * (/connect?request=…, from the connector's /oauth/authorize). Opened signed in or out: they sign in here, see who's
- * asking and what it may do, and allow or deny. Either way they're sent back to the app.
+ * asking and what it may do, turn off changing or deleting if they'd rather it only read, and allow or deny. Either
+ * way they're sent back to the app.
  */
 export default function ConnectScreen() {
   const theme = useTheme();
@@ -94,6 +96,9 @@ function ConsentStep({ request }: { request: string }) {
   // At the most connected apps there can be: the way to Settings, to disconnect one (this request waits).
   const [full, setFull] = useState(false);
   const [leaving, setLeaving] = useState(false);
+  // Changing and deleting, where asked for: on until the person turns them off. Deleting needs changing.
+  const [write, setWrite] = useState(true);
+  const [del, setDel] = useState(true);
 
   useEffect(() => {
     let live = true;
@@ -116,7 +121,7 @@ function ConsentStep({ request }: { request: string }) {
     setError(null);
     setFull(false);
     try {
-      const url = kind === 'allow' ? await approveConnect(request, info.scopes.map((s) => s.id)) : await denyConnect(request);
+      const url = kind === 'allow' ? await approveConnect(request, chosenScopes(info.scopes.map((s) => s.id), write, del)) : await denyConnect(request);
       setLeaving(true);
       goBack(url);
     } catch (e) {
@@ -159,10 +164,16 @@ function ConsentStep({ request }: { request: string }) {
     );
   }
 
+  const asksWrite = info.scopes.some((s) => s.id === WRITE);
+  const asksDelete = info.scopes.some((s) => s.id === DELETE);
+  const writing = asksWrite && write;
+  const deleting = writing && asksDelete && del;
+  const busyNow = busy !== null;
+
   return (
     <Card>
       <ThemedText type="subtitle" accessibilityRole="header" style={styles.heading}>
-        {info.clientName} wants to read your budget
+        {info.clientName} wants to {asksWrite ? 'use' : 'read'} your budget
       </ThemedText>
       {info.clientHost ? (
         <ThemedText themeColor="textSecondary">
@@ -182,24 +193,46 @@ function ConsentStep({ request }: { request: string }) {
         <ThemedText type="small" themeColor="textSecondary">
           It will be able to:
         </ThemedText>
-        {info.scopes.map((s) => (
-          <View key={s.id} style={styles.scope}>
-            <Icon name="check" size={18} color={theme.text} />
-            <ThemedText style={styles.flex}>{s.label}</ThemedText>
-          </View>
-        ))}
+        {info.scopes.map((s) =>
+          s.id === WRITE ? (
+            <ToggleRow key={s.id} label={s.label} value={write} onChange={setWrite} disabled={busyNow} />
+          ) : s.id === DELETE ? (
+            <ToggleRow
+              key={s.id}
+              label={s.label}
+              note={asksWrite && !write ? 'Needs changing turned on' : undefined}
+              value={deleting}
+              onChange={setDel}
+              disabled={busyNow || !writing}
+            />
+          ) : (
+            <View key={s.id} style={styles.scope}>
+              <Icon name="check" size={18} color={theme.text} />
+              <View style={styles.flex}>
+                <ThemedText>{s.label}</ThemedText>
+                {s.id === READ && asksWrite ? (
+                  <ThemedText type="caption" themeColor="textSecondary">
+                    Always, to connect
+                  </ThemedText>
+                ) : null}
+              </View>
+            </View>
+          )
+        )}
       </View>
 
       <ThemedText type="small" themeColor="textSecondary" style={styles.pretty}>
-        It reads as {email ?? 'you'}: what you can see in {APP_NAME}, and nothing more. It can’t change anything. Disconnect it any time in Settings, Connected apps.
+        {writing
+          ? `It works as ${email ?? 'you'}, with what you can see in ${APP_NAME}, and nothing more. It can add transactions and change them${deleting ? ', and delete them' : ''}. Every change it makes is listed in Settings, Connected apps, where you can undo it. Disconnect it any time there.`
+          : `It reads as ${email ?? 'you'}: what you can see in ${APP_NAME}, and nothing more. It can’t change anything. Disconnect it any time in Settings, Connected apps.`}
       </ThemedText>
 
       <InlineError message={error} />
       {full ? <Button label="Open Settings" icon="settings" onPress={() => router.push('/settings')} style={{ alignSelf: 'flex-start' }} /> : null}
       <View style={styles.row}>
-        <Button variant="primary" label="Allow" icon="check" onPress={() => answer('allow')} loading={busy === 'allow'} disabled={busy !== null} />
-        <Button label="Deny" onPress={() => answer('deny')} loading={busy === 'deny'} disabled={busy !== null} />
-        <Button variant="ghost" label="Use another account" onPress={signOut} disabled={busy !== null} />
+        <Button variant="primary" label="Allow" icon="check" onPress={() => answer('allow')} loading={busy === 'allow'} disabled={busyNow} />
+        <Button label="Deny" onPress={() => answer('deny')} loading={busy === 'deny'} disabled={busyNow} />
+        <Button variant="ghost" label="Use another account" onPress={signOut} disabled={busyNow} />
       </View>
     </Card>
   );

@@ -32,16 +32,20 @@ export const MCP_URL = new URL(`${ORIGIN}/mcp`);
 export const CONSENT_PATH = '/connect';
 
 /**
- * What a connection may do. Read only for now: write and delete come in their own scopes, so a connection made
- * before them never gains them without being allowed again.
+ * What a connection may do: read; add and change transactions (write); delete them (delete, only with write). The
+ * person picks on the consent page, and a connection made with fewer never gains more without being allowed again.
+ * firestore.rules check the same scopes, from the custom token's connectorScopes claim (data/as-user.ts).
  */
-export const SCOPES = ['budget.read'] as const;
+export const SCOPES = ['budget.read', 'budget.write', 'budget.delete'] as const;
 export type Scope = (typeof SCOPES)[number];
-export const DEFAULT_SCOPES: Scope[] = ['budget.read'];
+/** Asked for when a client names none: everything, for the person to narrow on the consent page. */
+export const DEFAULT_SCOPES: Scope[] = [...SCOPES];
 
-/** What each scope means, for the consent page and the discovery documents. */
+/** What each scope means, for the consent page and Settings. */
 export const SCOPE_LABELS: Record<Scope, string> = {
   'budget.read': 'See your accounts, transactions, categories, businesses and shared groups',
+  'budget.write': 'Add transactions and change their category, description, notes, date or amount',
+  'budget.delete': 'Delete transactions (each can be put back from Settings)',
 };
 
 /** Lifetimes, in milliseconds. */

@@ -535,6 +535,8 @@ export const exportMyData = onCall({ region: REGION, memory: '512MiB', timeoutSe
     createdAt: d.get('createdAt') ?? null,
     lastUsedAt: d.get('lastUsedAt') ?? null,
   }));
+  // What those apps changed, and what each change undid or put back (src/lib/connector-changes.ts).
+  const connectorChanges = (await db.collection('connectorChanges').where('uid', '==', uid).get()).docs.map((d) => ({ id: d.id, ...d.data() }));
   const result = {
     exportedAt: new Date().toISOString(),
     uid,
@@ -544,6 +546,7 @@ export const exportMyData = onCall({ region: REGION, memory: '512MiB', timeoutSe
     businesses,
     groups,
     connectedApps,
+    connectorChanges,
   };
   if (Buffer.byteLength(JSON.stringify(result)) > MAX_EXPORT_BYTES) {
     throw new HttpsError('resource-exhausted', 'Your data is too big to download in one go. Ask the app’s owner for a copy.');
@@ -601,8 +604,9 @@ export const deleteMyData = onCall({ region: REGION, memory: '512MiB', timeoutSe
         }
       }
     }
-    // The AI apps they connected (README, "Connector"): the connections, their tokens and any code not yet used.
-    for (const name of ['connectorTokens', 'connectorCodes', 'connectorGrants']) {
+    // The AI apps they connected (README, "Connector"): the connections, their tokens, any code not yet used, and the
+    // log of what they changed.
+    for (const name of ['connectorTokens', 'connectorCodes', 'connectorGrants', 'connectorChanges']) {
       const docs = (await db.collection(name).where('uid', '==', uid).get()).docs;
       for (let i = 0; i < docs.length; i += 400) {
         const batch = db.batch();

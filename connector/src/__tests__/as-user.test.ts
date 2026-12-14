@@ -9,7 +9,7 @@ const mockGetUser = jest.fn();
 jest.mock('firebase-admin/auth', () => ({ getAuth: () => ({ getUser: mockGetUser, createCustomToken: async () => 'custom-token' }) }));
 jest.mock('firebase/app', () => ({ initializeApp: () => ({}), deleteApp: async () => undefined }));
 jest.mock('firebase/auth', () => ({ getAuth: () => ({}), connectAuthEmulator: () => undefined, signInWithCustomToken: async () => undefined }));
-jest.mock('firebase/firestore/lite', () => ({ getFirestore: (app: unknown) => ({ app }), connectFirestoreEmulator: () => undefined }));
+jest.mock('firebase/firestore', () => ({ getFirestore: (app: unknown) => ({ app }), connectFirestoreEmulator: () => undefined }));
 
 /** An error as the Admin SDK throws it. */
 const authError = (code: string) => Object.assign(new Error(code), { code });
@@ -17,7 +17,7 @@ const authError = (code: string) => Object.assign(new Error(code), { code });
 let n = 0;
 const connect = () => {
   const grantId = `grant-${++n}`;
-  return firestoreAs('alice', grantId, 'key').finally(() => drop(grantId));
+  return firestoreAs('alice', grantId, ['budget.read'], 'key').finally(() => drop(grantId));
 };
 
 beforeAll(() => {

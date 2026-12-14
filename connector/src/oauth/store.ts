@@ -423,6 +423,9 @@ export interface VerifiedAccess {
   resource: string;
   /** Milliseconds since the epoch. */
   expiresAt: number;
+  /** What the app called itself when connected, for the log of its changes (connectorChanges). */
+  clientName: string;
+  clientHost: string | null;
 }
 
 /** Last-used times are written at most this often per connection, not on every call. */
@@ -440,7 +443,16 @@ export async function verifyAccessToken(token: string): Promise<VerifiedAccess |
   if (Date.now() - (grant.get('lastUsedAt') ?? 0) > LAST_USED_EVERY_MS) {
     grant.ref.update({ lastUsedAt: Date.now() }).catch(() => undefined);
   }
-  return { uid: t.uid, grantId: t.grantId, clientId: t.clientId, scopes: t.scopes, resource: t.resource, expiresAt: t.expiresAt };
+  return {
+    uid: t.uid,
+    grantId: t.grantId,
+    clientId: t.clientId,
+    scopes: t.scopes,
+    resource: t.resource,
+    expiresAt: t.expiresAt,
+    clientName: grant.get('clientName') ?? 'An app',
+    clientHost: grant.get('clientHost') ?? null,
+  };
 }
 
 /**
@@ -505,7 +517,8 @@ export async function disconnectAll(uid: string): Promise<number> {
 /** Old records: requests and codes past their time, access tokens expired, by the hour (cleanUpConnector). */
 export async function deleteExpired(now = Date.now()): Promise<number> {
   let deleted = 0;
-  for (const name of [REQUESTS, CODES, TOKENS]) {
+  // connectorChanges: the log of what connected apps changed (src/lib/connector-changes.ts), kept 90 days.
+  for (const name of [REQUESTS, CODES, TOKENS, 'connectorChanges']) {
     // Codes are kept a day past their minute, so a replay soon after is still caught.
     const before = name === CODES ? now - 24 * 60 * 60_000 : now;
     const snap = await db().collection(name).where('expiresAt', '<', before).limit(450).get();
