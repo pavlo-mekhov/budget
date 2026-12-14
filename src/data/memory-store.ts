@@ -348,9 +348,10 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo', groups: GroupSt
       async receiptUrl() {
         return null;
       },
-      async deleteTransaction(id) {
+      async deleteTransaction(id, free) {
         assertRowId(id);
-        update(key, { transactions: s().transactions.filter((t) => t.id !== id) });
+        if (free) assertRowId(free.id);
+        update(key, { transactions: s().transactions.filter((t) => t.id !== id).map((t) => (t.id === free?.id ? { ...t, ...free.patch } : t)) });
       },
       async restoreTransaction(row, relink) {
         assertRowId(row.id);
@@ -649,6 +650,15 @@ export function createMemoryRoot(seed: () => Seed, uid = 'demo', groups: GroupSt
       const next = { ...state.spaces, [sideSpace]: { ...target, transactions: sideRows } };
       const source = next[originalSpace] ?? EMPTY_SPACE;
       next[originalSpace] = { ...source, transactions: source.transactions.map((t) => (t.id === original.id ? { ...t, ...original.patch } : t)) };
+      commit({ ...state, spaces: next });
+    },
+    async deleteTransaction(id, rowSpace, free, freeSpace) {
+      assertRowId(id);
+      assertRowId(free.id);
+      const target = spaceOf(rowSpace);
+      const next = { ...state.spaces, [rowSpace]: { ...target, transactions: target.transactions.filter((t) => t.id !== id) } };
+      const other = next[freeSpace] ?? EMPTY_SPACE;
+      next[freeSpace] = { ...other, transactions: other.transactions.map((t) => (t.id === free.id ? { ...t, ...free.patch } : t)) };
       commit({ ...state, spaces: next });
     },
     async restoreTransaction(row, rowSpace, relink, relinkSpace) {

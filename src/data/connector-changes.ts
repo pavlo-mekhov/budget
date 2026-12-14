@@ -3,10 +3,10 @@
  * Settings, Connected apps, and taking one back. The connector writes the log; the app only reads its own documents
  * and marks one undone (firestore.rules: undoneAt, from null to a time, is all it may change).
  */
-import { collection, doc, limit, onSnapshot, orderBy, query, updateDoc, where, type Unsubscribe } from 'firebase/firestore';
+import { collection, doc, limit, onSnapshot, orderBy, query, updateDoc, waitForPendingWrites, where, type Unsubscribe } from 'firebase/firestore';
 
 import type { ConnectorChange } from '@/lib/connector-changes';
-import { planUndo, rowsToRead } from '@/lib/connector-undo';
+import { planUndo, rowsToRead, rowsWritten, undoLanded } from '@/lib/connector-undo';
 import type { Category, Transaction } from '@/lib/types';
 
 import { getFirebase } from './firebase';
@@ -60,7 +60,10 @@ export function watchConnectorChanges(uid: string, cb: (changes: ConnectorChange
  * written back whole, its transfer relinked where the other side is still free. Then the change is marked undone.
  *
  * Reads the rows from the server first, so it needs a connection. Rejects with the reason, writing nothing, when
- * any row was changed since (planUndo).
+ * any row was changed since (planUndo). The store's writes resolve once shown here, and the server may still turn
+ * them down (store.ts), so the change is marked undone only once the server has them all: it waits for them
+ * (offline, until the connection is back) and reads the rows back. One it turned down was rolled back here, and the
+ * change stays as it was, to be undone again.
  */
 export async function undoConnectorChange(store: FinanceStore, categories: Category[], change: ConnectorChange): Promise<void> {
   let rows: Transaction[];
@@ -70,7 +73,7 @@ export async function undoConnectorChange(store: FinanceStore, categories: Categ
     console.error('Reading the rows to undo failed', e);
     throw new Error('Undoing needs a connection. Check it and try again.');
   }
-  const plan = planUndo(change, rows);
+  const plan = planUndo(change, rows, categories);
   if (!plan.ok) throw new Error(plan.reason);
 
   // In order (planUndo's: last row first). Updates next to each other go as one write, all or none of them.
@@ -98,8 +101,20 @@ export async function undoConnectorChange(store: FinanceStore, categories: Categ
     i++;
   }
 
+  // Each write above is one batch, all or none of its rows (planUndo's for one change: one kind of row each).
+  const db = getFirebase().db;
+  let landed: boolean;
   try {
-    await updateDoc(doc(getFirebase().db, COLLECTION, change.id), { undoneAt: Date.now() });
+    await waitForPendingWrites(db);
+    landed = undoLanded(writes, await store.getTransactionsById(rowsWritten(writes)));
+  } catch (e) {
+    console.error('Reading back an undo failed', e);
+    throw new Error('Couldn’t check that it was taken back. Check your connection, then look at the transactions before trying again.');
+  }
+  if (!landed) throw new Error('The server didn’t keep it, so nothing was taken back. Reload and try again.');
+
+  try {
+    await updateDoc(doc(db, COLLECTION, change.id), { undoneAt: Date.now() });
   } catch (e) {
     console.error('Marking a connected app’s change undone failed', e);
     throw Object.assign(new Error('It’s taken back, but the list couldn’t be updated to say so. Reload to see it.'), { code: NOT_MARKED });

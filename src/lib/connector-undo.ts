@@ -8,7 +8,8 @@
  * person is told why. It never overwrites what the person (or another app) did since.
  */
 import { EDITABLE_FIELDS, type ConnectorChange, type EditableField, type EditableFields, type RowChange } from './connector-changes';
-import type { Transaction } from './types';
+import { freedSide } from './transfers';
+import type { Category, Transaction } from './types';
 
 /** One write that takes back part of a change, in the order they're to run. */
 export type UndoWrite =
@@ -16,15 +17,18 @@ export type UndoWrite =
   | { kind: 'delete'; row: Transaction }
   /** Put fields the app changed back as they were. */
   | { kind: 'update'; id: string; patch: EditableFields }
-  /** Write a row the app deleted back whole, and link its transfer's other side back to it where that's still free. */
+  /**
+   * Write a row the app deleted back whole, and link its transfer's other side back to it where that's still free.
+   * Where it isn't (gone, or linked elsewhere since), the row comes back freed, as unlinking frees a side.
+   */
   | { kind: 'restore'; row: Transaction; relink?: { id: string; patch: Partial<Transaction> } };
 
 export type UndoPlan = { ok: true; writes: UndoWrite[] } | { ok: false; reason: string };
 
-/** The rows to read before deciding: every row the change touched, and the other sides it would link back. */
+/** The rows to read before deciding: every row the change touched, and the other sides a deleted one was linked to. */
 export function rowsToRead(change: Pick<ConnectorChange, 'changes'>): string[] {
-  const ids = change.changes.flatMap((c) => (c.kind === 'delete' && c.relink ? [c.id, c.relink.id] : [c.id]));
-  return [...new Set(ids)];
+  const ids = change.changes.flatMap((c) => (c.kind === 'delete' ? [c.id, c.relink?.id, c.before.transferId] : [c.id]));
+  return [...new Set(ids.filter((id): id is string => !!id))];
 }
 
 /** What a missing field reads as: no category, no notes. */
@@ -43,15 +47,20 @@ const named = (row: Partial<Transaction> | undefined) => {
 /**
  * Decides how to take `change` back, from `current`: the rows it touched as they are now (rowsToRead's IDs; a row
  * that isn't there is gone). Rows are taken back last first, each against the state the ones before it leave, so a
- * change that deleted both sides of a transfer puts both back, linked.
+ * change that deleted both sides of a transfer puts both back, linked. `categories`: the transfer categories, for a
+ * deleted row that comes back freed (freedSide).
  */
-export function planUndo(change: Pick<ConnectorChange, 'changes' | 'undoneAt'>, current: Iterable<Transaction> | Map<string, Transaction>): UndoPlan {
+export function planUndo(
+  change: Pick<ConnectorChange, 'changes' | 'undoneAt'>,
+  current: Iterable<Transaction> | Map<string, Transaction>,
+  categories: Pick<Category, 'id' | 'group'>[]
+): UndoPlan {
   if (change.undoneAt != null) return { ok: false, reason: 'It was undone already.' };
   if (!change.changes.length) return { ok: false, reason: 'There’s nothing to undo in it.' };
   const rows = current instanceof Map ? new Map(current) : new Map([...current].map((t) => [t.id, t]));
   const writes: UndoWrite[] = [];
   for (const c of [...change.changes].reverse()) {
-    const step = undoRow(c, rows);
+    const step = undoRow(c, rows, categories);
     if ('reason' in step) return { ok: false, reason: step.reason };
     if (step.write) writes.push(step.write);
   }
@@ -59,7 +68,7 @@ export function planUndo(change: Pick<ConnectorChange, 'changes' | 'undoneAt'>, 
 }
 
 /** One row's part, and what it leaves in `rows` for the rows taken back after it. */
-function undoRow(c: RowChange, rows: Map<string, Transaction>): { write: UndoWrite | null } | { reason: string } {
+function undoRow(c: RowChange, rows: Map<string, Transaction>, categories: Pick<Category, 'id' | 'group'>[]): { write: UndoWrite | null } | { reason: string } {
   const now = rows.get(c.id);
   switch (c.kind) {
     case 'add': {
@@ -99,9 +108,42 @@ function undoRow(c: RowChange, rows: Map<string, Transaction>): { write: UndoWri
       const other = c.relink ? rows.get(c.relink.id) : undefined;
       // Linked back only to a side that's still free (or already linked to this row): one linked elsewhere since keeps that link.
       const relink = c.relink && other && (other.transferId == null || other.transferId === c.id) ? c.relink : undefined;
-      rows.set(c.id, c.before);
+      // Its link stays only with a side that links back to it: relinked here, or (none freed by the delete) still
+      // linked to it. A side freed by the delete and not linked back, or read linked elsewhere, would leave this row
+      // linked to nothing: counted as an internal transfer for good, and never suggested again. So it comes back freed.
+      // One not read at all, with nothing freed, stays as it was: it may be in money the person can't read (a
+      // business owner's own side), where it still links back.
+      const partner = c.before.transferId ? rows.get(c.before.transferId) : undefined;
+      const dangling = !!c.before.transferId && !relink && (c.relink ? true : !!partner && partner.transferId !== c.id);
+      const row: Transaction = dangling ? { ...c.before, ...freedSide(c.before, categories) } : c.before;
+      rows.set(c.id, row);
       if (relink && other) rows.set(other.id, { ...other, ...relink.patch } as Transaction);
-      return { write: { kind: 'restore', row: c.before, ...(relink ? { relink } : {}) } };
+      return { write: { kind: 'restore', row, ...(relink ? { relink } : {}) } };
     }
   }
+}
+
+/** The rows to read back once an undo's writes are through: each row they wrote, and each other side relinked. */
+export function rowsWritten(writes: UndoWrite[]): string[] {
+  const ids = writes.flatMap((w) => (w.kind === 'update' ? [w.id] : w.kind === 'restore' && w.relink ? [w.row.id, w.relink.id] : [w.row.id]));
+  return [...new Set(ids)];
+}
+
+/**
+ * Whether the server has an undo's writes, from the rows they wrote as read back from it (rowsWritten). Each is a
+ * background write (store.ts), which the server may turn down after it shows here: a change is marked undone only
+ * once this says they all stayed.
+ */
+export function undoLanded(writes: UndoWrite[], current: Iterable<Transaction>): boolean {
+  const rows = new Map([...current].map((t) => [t.id, t]));
+  return writes.every((w) => {
+    if (w.kind === 'delete') return !rows.has(w.row.id);
+    if (w.kind === 'update') {
+      const now = rows.get(w.id);
+      return !!now && (Object.keys(w.patch) as EditableField[]).every((f) => same(now, w.patch, f));
+    }
+    const now = rows.get(w.row.id);
+    if (!now || (now.transferId ?? null) !== (w.row.transferId ?? null)) return false;
+    return !w.relink || rows.get(w.relink.id)?.transferId === w.row.id;
+  });
 }

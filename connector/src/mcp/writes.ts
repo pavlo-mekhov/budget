@@ -141,6 +141,8 @@ function editProblem(world: World, row: Transaction, fields: EditableFields): st
   const bankFields = BANK_FIELDS.filter((f) => f in fields);
   if (bankFields.length && row.source !== 'manual') return `${row.id} came from the bank: its date and amount stay as the bank said.`;
   if (bankFields.length && row.transferId) return `${row.id} is a linked transfer: change its date or amount in the app.`;
+  // Its parts add up to its amount (splitProblem), and carry no date of their own.
+  if ('amountCents' in fields && row.splits?.length) return `${row.id} is split in parts: change its amount with its parts, in the app.`;
   return null;
 }
 

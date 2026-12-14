@@ -106,7 +106,11 @@ export interface FinanceStore {
   addTransferSide(side: NewTransaction, original: { id: string; patch: TransactionPatch }): Promise<void>;
   /** Set a category on many transactions at once (used when a new rule is learned). */
   recategorize(ids: string[], categoryId: string | null): Promise<void>;
-  deleteTransaction(id: string): Promise<void>;
+  /**
+   * `free`: its transfer's other side, freed in the same write (transfer-actions deleteTransaction), so the row is
+   * never gone while the other side stays linked to it, nor freed while the row stays.
+   */
+  deleteTransaction(id: string, free?: { id: string; patch: TransactionPatch }): Promise<void>;
   /**
    * Writes a just-deleted row back whole, by its ID, as it was read (its importId, receiptId, splits, link and
    * createdAt kept): deleting one's undo. Unlike addTransactions it doesn't look the ID up first, so it's a

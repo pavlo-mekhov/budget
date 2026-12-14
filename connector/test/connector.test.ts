@@ -606,6 +606,35 @@ describe('changing the budget over MCP', () => {
     await client.close();
   });
 
+  it('keeps a split row\'s amount, as its parts add up to it, and changes its date', async () => {
+    const { access_token } = await connect('erin', undefined, WRITE);
+    const client = await mcpClient(access_token);
+    const split = getFirestore().doc('users/erin/transactions/e6');
+    await split.set({
+      notes: '',
+      source: 'manual',
+      createdAt: Date.now(),
+      accountId: 'echq',
+      date: '2026-11-09',
+      amountCents: -10000,
+      description: 'COSTCO',
+      categoryId: null,
+      splits: [
+        { amountCents: -6000, categoryId: 'groceries' },
+        { amountCents: -4000, categoryId: 'dining' },
+      ],
+    });
+    try {
+      await refused(client, 'update_transaction', { id: 'e6', amount: -120 });
+      expect(await row('e6')).toMatchObject({ amountCents: -10000 });
+      expect(await tool(client, 'update_transaction', { id: 'e6', date: '2026-11-10' })).toMatchObject({ changed: true });
+      expect(await row('e6')).toMatchObject({ date: '2026-11-10', amountCents: -10000 });
+    } finally {
+      await split.delete();
+      await client.close();
+    }
+  });
+
   it('files rows all or nothing', async () => {
     const { access_token } = await connect('erin', undefined, WRITE);
     const client = await mcpClient(access_token);
@@ -627,6 +656,26 @@ describe('changing the budget over MCP', () => {
     const [logged] = await changes(grantOf(refresh_token));
     expect(logged.changes[0]).toMatchObject({ kind: 'delete', id: 'e3', before: { description: 'TO SAVINGS', transferId: 'e4' }, relink: { id: 'e4', patch: { transferId: 'e3', categoryId: 'move' } } });
     await client.close();
+  });
+
+  it('deletes a linked side and frees the other in one write: one the server turns down keeps both, and logs nothing', async () => {
+    const { access_token, refresh_token } = await connect('erin', undefined, ALL);
+    const client = await mcpClient(access_token);
+    const db = getFirestore();
+    const base = { notes: '', source: 'manual', createdAt: Date.now(), date: '2026-11-11', categoryId: 'move', categoryBeforeTransfer: null };
+    await db.doc('users/erin/transactions/e7').set({ ...base, accountId: 'echq', amountCents: -5000, description: 'TO SAVINGS AGAIN', transferId: 'e8' });
+    // A row the rules won't take an update to (it has no description): freeing it is turned down, as a row in a
+    // business the person may not change would be.
+    await db.doc('users/erin/transactions/e8').set({ ...base, accountId: 'esav', amountCents: 5000, transferId: 'e7' });
+    try {
+      await refused(client, 'delete_transaction', { id: 'e7' });
+      expect(await row('e7')).toMatchObject({ transferId: 'e8' });
+      expect(await row('e8')).toMatchObject({ transferId: 'e7' });
+      expect(await changes(grantOf(refresh_token))).toEqual([]);
+    } finally {
+      await Promise.all(['e7', 'e8'].map((id) => db.doc(`users/erin/transactions/${id}`).delete()));
+      await client.close();
+    }
   });
 
   it('a connection allowed only to read can\'t call a write tool', async () => {

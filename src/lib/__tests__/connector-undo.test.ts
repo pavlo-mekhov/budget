@@ -1,5 +1,5 @@
 import type { ConnectorChange, RowChange } from '../connector-changes';
-import { planUndo, rowsToRead } from '../connector-undo';
+import { planUndo as planWith, rowsToRead, rowsWritten, undoLanded, type UndoWrite } from '../connector-undo';
 import type { Transaction } from '../types';
 
 const tx = (id: string, extra: Partial<Transaction> = {}): Transaction => ({
@@ -14,6 +14,12 @@ const tx = (id: string, extra: Partial<Transaction> = {}): Transaction => ({
   createdAt: 1,
   ...extra,
 });
+
+const categories = [
+  { id: 'move', group: 'transfer' as const },
+  { id: 'food', group: 'needs' as const },
+];
+const planUndo = (c: Parameters<typeof planWith>[0], current: Parameters<typeof planWith>[1]) => planWith(c, current, categories);
 
 const change = (changes: RowChange[], extra: Partial<ConnectorChange> = {}): ConnectorChange => ({
   id: 'c1',
@@ -38,6 +44,11 @@ describe('rowsToRead', () => {
       { kind: 'add', space: 'personal', id: 'c', after: tx('c') },
     ]);
     expect(rowsToRead(c)).toEqual(['a', 'b', 'c']);
+  });
+
+  it('lists the other side a deleted row was linked to, relinked or not', () => {
+    const c = change([{ kind: 'delete', space: 'personal', id: 'a', before: tx('a', { transferId: 'z' }) }]);
+    expect(rowsToRead(c)).toEqual(['a', 'z']);
   });
 });
 
@@ -138,10 +149,25 @@ describe('planUndo: delete', () => {
     expect(planUndo(c, [tx('b', { transferId: 'a' })])).toEqual({ ok: true, writes: [{ kind: 'restore', row: was, relink }] });
   });
 
-  it('restores without the relink when the other side is gone or linked to something else', () => {
+  it('restores it freed, without the relink, when the other side is gone or linked to something else', () => {
     const c = change([{ kind: 'delete', space: 'personal', id: 'a', before: was, relink }]);
+    const freed = { ...was, transferId: null };
+    expect(planUndo(c, [])).toEqual({ ok: true, writes: [{ kind: 'restore', row: freed }] });
+    expect(planUndo(c, [tx('b', { transferId: 'z' })])).toEqual({ ok: true, writes: [{ kind: 'restore', row: freed }] });
+  });
+
+  it('frees it as unlinking does: its category from before the link, and no word of whose the other side was', () => {
+    const linked = tx('a', { categoryId: 'move', categoryBeforeTransfer: 'food', transferId: 'b', transferOwner: 'b1' });
+    const c = change([{ kind: 'delete', space: 'personal', id: 'a', before: linked, relink }]);
+    expect(planUndo(c, [])).toEqual({ ok: true, writes: [{ kind: 'restore', row: { ...linked, transferId: null, categoryId: 'food', transferOwner: null } }] });
+  });
+
+  it('with nothing freed by the delete, keeps its link to a side that still links back, or that it can\'t read', () => {
+    const c = change([{ kind: 'delete', space: 'personal', id: 'a', before: was }]);
+    expect(planUndo(c, [tx('b', { transferId: 'a' })])).toEqual({ ok: true, writes: [{ kind: 'restore', row: was }] });
     expect(planUndo(c, [])).toEqual({ ok: true, writes: [{ kind: 'restore', row: was }] });
-    expect(planUndo(c, [tx('b', { transferId: 'z' })])).toEqual({ ok: true, writes: [{ kind: 'restore', row: was }] });
+    // One read linked elsewhere: freed.
+    expect(planUndo(c, [tx('b', { transferId: 'z' })])).toEqual({ ok: true, writes: [{ kind: 'restore', row: { ...was, transferId: null } }] });
   });
 
   it('puts both sides of a transfer deleted in one call back, linked', () => {
@@ -198,5 +224,31 @@ describe('planUndo: several rows', () => {
     expect(planUndo(c, rows).ok).toBe(true);
     // The caller's map isn't changed.
     expect(rows.get('a')?.categoryId).toBe('food');
+  });
+});
+
+describe('undoLanded', () => {
+  const writes: UndoWrite[] = [
+    { kind: 'update', id: 'a', patch: { categoryId: null, notes: '' } },
+    { kind: 'delete', row: tx('n') },
+    { kind: 'restore', row: tx('r', { transferId: 'b' }), relink: { id: 'b', patch: { transferId: 'r' } } },
+  ];
+  const landed = [tx('a'), tx('r', { transferId: 'b' }), tx('b', { transferId: 'r' })];
+
+  it('reads back each row written, and each other side relinked', () => {
+    expect(rowsWritten(writes)).toEqual(['a', 'n', 'r', 'b']);
+  });
+
+  it('says yes once the server has every write', () => {
+    expect(undoLanded(writes, landed)).toBe(true);
+  });
+
+  it.each([
+    ['a field put back', [tx('a', { categoryId: 'food' }), ...landed.slice(1)]],
+    ['a row deleted', [...landed, tx('n')]],
+    ['a row restored', landed.filter((t) => t.id !== 'r')],
+    ['an other side relinked', [...landed.slice(0, 2), tx('b', { transferId: null })]],
+  ])('says no when the server didn\'t keep %s', (_what, rows) => {
+    expect(undoLanded(writes, rows)).toBe(false);
   });
 });
