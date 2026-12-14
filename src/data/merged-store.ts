@@ -606,9 +606,14 @@ export function createMergedStore(personal: PersonalStore, spaces: Map<string, S
       // A rule learned from a row re-files the rows like it on screen; a mirror among them is its payer's to file.
       await bySpace(ids.filter((id) => !mirrorIds.has(id)), (store, group) => store.recategorize(group, categoryId));
     },
-    async deleteTransaction(id) {
+    async deleteTransaction(id, free) {
       assertNotMirror(id);
-      await storeOf(await txSpaceOf(id)).deleteTransaction(id);
+      if (free) assertNotMirror(free.id);
+      const rowSpace = await txSpaceOf(id);
+      // Its other side freed where that is: in the same space's write, or one across the two.
+      const freeSpace = free ? await txSpaceOf(free.id) : rowSpace;
+      if (!free || freeSpace === rowSpace) await storeOf(rowSpace).deleteTransaction(id, free);
+      else await across.deleteTransaction(id, rowSpace, free, freeSpace);
     },
 
     canReadReceipts: () => personal.canReadReceipts(),

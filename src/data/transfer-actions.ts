@@ -351,8 +351,9 @@ export async function deleteTransaction(
   // Only a partner still linked to this row is freed, and linked back: one linked elsewhere since keeps that link.
   const [other] = otherId ? await store.getTransactionsById([otherId]) : [];
   const partner = other?.transferId === t.id ? other : undefined;
-  if (partner) await store.updateTransactions([{ id: partner.id, patch: freedSide(partner, categories) }]);
-  await store.deleteTransaction(t.id);
+  // In one write: the server may turn down freeing the other side (a row it won't let this user change) and not the
+  // delete, which would leave the other side linked to a row that's gone.
+  await store.deleteTransaction(t.id, partner ? { id: partner.id, patch: freedSide(partner, categories) } : undefined);
   if (t.receiptId) return null;
   // Whose the other side was (shared businesses), as freeing it cleared it.
   const owner = partner?.transferOwner !== undefined ? { transferOwner: partner.transferOwner } : {};

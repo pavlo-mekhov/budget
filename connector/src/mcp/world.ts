@@ -58,7 +58,9 @@ export async function loadWorld(ctx: ToolContext) {
   const madeUp = (legacyMode ? [] : paidByAccounts(businesses as Pick<BusinessDoc, 'id' | 'status' | 'members'>[], ctx.uid)).map((a) => ({ ...a, space: a.businessId ?? PERSONAL }));
   const accountsById = new Map<string, Account & { space: string }>([...accounts, ...madeUp].map((a) => [a.id, a]));
   const categoriesBySpace = new Map(stored.map((s, i) => [s, categoryLists[i]]));
-  return { db, businesses, spaces, legacyMode, stored, oldCopies, accounts, accountsById, categoriesBySpace };
+  // Each space's as stored, for the write tools' store (writes.ts), which routes a write by them.
+  const accountsBySpace = new Map(stored.map((s, i) => [s, accountLists[i]]));
+  return { db, businesses, spaces, legacyMode, stored, oldCopies, accounts, accountsById, categoriesBySpace, accountsBySpace };
 }
 export type World = Awaited<ReturnType<typeof loadWorld>>;
 

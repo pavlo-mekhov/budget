@@ -168,6 +168,19 @@ function crossSpaceWrites(db: Firestore, uid: string, notices: WriteNotices): Cr
       batch.update(rowRef(originalSpace, original.id), clean(original.patch));
       await batch.commit();
     },
+    async deleteTransaction(id, rowSpace, free, freeSpace) {
+      assertRowId(id);
+      assertRowId(free.id);
+      // As a space's deleteTransaction with its other side: one background write.
+      const batch = writeBatch(db);
+      batch.delete(rowRef(rowSpace, id));
+      batch.update(rowRef(freeSpace, free.id), clean(free.patch));
+      batch.commit().catch((e) => {
+        console.error('Write failed', e);
+        const message = rejectedWriteMessage(e, 'delete the transaction');
+        if (message) notices.onRejected?.(message);
+      });
+    },
     async restoreTransaction({ id, ...data }, rowSpace, relink, relinkSpace) {
       assertRowId(id);
       assertRowId(relink.id);
@@ -720,9 +733,15 @@ export function createFirestoreStore(db: Firestore, uid: string, notices: WriteN
         return null;
       }
     },
-    async deleteTransaction(id) {
+    async deleteTransaction(id, free) {
       assertRowId(id);
-      inBackground(deleteDoc(doc(col('transactions'), id)), 'delete the transaction');
+      if (!free) return inBackground(deleteDoc(doc(col('transactions'), id)), 'delete the transaction');
+      assertRowId(free.id);
+      // Both or neither: the server may turn down the other side's write (a row it can't change) and not the delete.
+      const batch = writeBatch(db);
+      batch.delete(doc(col('transactions'), id));
+      batch.update(doc(col('transactions'), free.id), clean(free.patch));
+      inBackground(batch.commit(), 'delete the transaction');
     },
     async restoreTransaction({ id, ...data }, relink) {
       assertRowId(id);

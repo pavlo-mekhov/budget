@@ -5,7 +5,9 @@ import { Spacing } from '@/constants/theme';
 import { useAuth } from '@/data/auth';
 import { isUndoneButNotMarked, undoConnectorChange, watchConnectorChanges } from '@/data/connector-changes';
 import { useFinance } from '@/data/finance';
+import { PERSONAL } from '@/data/space-store';
 import type { ConnectorChange } from '@/lib/connector-changes';
+import { canEditAs } from '@/lib/members';
 import type { Transaction } from '@/lib/types';
 
 import { ThemedText } from './themed-text';
@@ -47,7 +49,7 @@ function singleRow(change: ConnectorChange): Transaction | null {
  */
 export function ConnectorChangesList() {
   const { user } = useAuth();
-  const { store, categories, accountsById } = useFinance();
+  const { store, categories, accountsById, businesses } = useFinance();
   const toast = useUndo();
   const uid = user?.uid ?? null;
   const [changes, setChanges] = useState<ConnectorChange[] | null>(null);
@@ -85,7 +87,9 @@ export function ConnectorChangesList() {
     });
     queue.current = queue.current.then(async () => {
       try {
-        await undoConnectorChange(store, categories, change);
+        // Where it may be taken back: the person's own money and the businesses they may change, on accounts still there.
+        const spaces = new Set([PERSONAL, ...businesses.filter((b) => canEditAs(b.role)).map((b) => b.id)]);
+        await undoConnectorChange(store, categories, { spaces, accounts: accountsById }, change);
         toast({ message: `Undone: ${change.summary || `${change.clientName}’s change`}` });
       } catch (e) {
         const reason = e instanceof Error ? e.message : 'That couldn’t be undone.';

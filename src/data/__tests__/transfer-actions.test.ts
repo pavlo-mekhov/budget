@@ -197,7 +197,12 @@ describe('transfer actions', () => {
     ]);
     await linkPair(store, findTransferPairs([...(await byId()).values()])[0], accountsById, categories, []);
     let rows = await byId();
+    const bulk = jest.spyOn(store, 'updateTransactions');
+    const deletes = jest.spyOn(store, 'deleteTransaction');
     const undo = await deleteTransaction(store, rows.get('refund')!, categories, yes);
+    // In one write: a server that turns down freeing the other side keeps the row too.
+    expect(bulk).not.toHaveBeenCalled();
+    expect(deletes.mock.calls).toEqual([['refund', { id: 'loblaws', patch: { transferId: null, categoryId: 'groceries' } }]]);
     rows = await byId();
     expect(rows.has('refund')).toBe(false);
     expect([rows.get('loblaws')?.transferId, rows.get('loblaws')?.categoryId]).toEqual([null, 'groceries']);

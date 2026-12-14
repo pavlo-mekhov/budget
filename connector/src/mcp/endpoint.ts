@@ -89,22 +89,32 @@ function handlerFor(apiKey: string) {
   if (handler) return handler;
   handler = createMcpHandler(
     ({ authInfo }) => {
-      const { uid, grantId, clientName, clientHost } = (authInfo?.extra ?? {}) as { uid?: string; grantId?: string; clientName?: string; clientHost?: string | null };
-      if (!uid || !grantId || !authInfo) throw new Error('A request reached the MCP server without a verified token.');
+      const { uid, grantId, clientName, clientHost, held } = (authInfo?.extra ?? {}) as {
+        uid?: string;
+        grantId?: string;
+        clientName?: string;
+        clientHost?: string | null;
+        held?: (() => void)[];
+      };
+      if (!uid || !grantId || !authInfo || !held) throw new Error('A request reached the MCP server without a verified token.');
       const scopes = authInfo.scopes as Scope[];
       return buildServer({
         uid,
         scopes,
         connection: { grantId, clientName: clientName ?? 'An app', clientHost: clientHost ?? null },
-        db: () =>
-          firestoreAs(uid, grantId, scopes, apiKey).catch(async (e) => {
+        db: () => {
+          // Held until the request is answered (handleMcp), so its writes and their log entry aren't cut short.
+          const session = firestoreAs(uid, grantId, scopes, apiKey);
+          held.push(session.release);
+          return session.db.catch(async (e) => {
             // The account was deleted or switched off: the connection goes with it.
             if (e instanceof AccountUnavailableError) {
               drop(grantId);
               await revokeGrant(grantId);
             }
             throw e;
-          }),
+          });
+        },
       });
     },
     // One JSON answer per request: Hosting doesn't stream, and no tool sends progress.
@@ -118,7 +128,17 @@ export async function handleMcp(request: Request, apiKey: string): Promise<Respo
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
   const auth = await gate(request);
   if (auth instanceof Response) return withCors(auth);
-  return withCors(await handlerFor(apiKey).fetch(request, { authInfo: auth }));
+  // The sessions this request's tools use (firestoreAs): let go once its answer is written in full, which is after its
+  // tool call has finished. A 2025-era client's answer is an event stream (responseMode is only for 2026-era ones),
+  // returned as soon as the call starts: read to its end here. It isn't streamed on anyway (index.ts buffers it).
+  const held: (() => void)[] = [];
+  try {
+    const response = await handlerFor(apiKey).fetch(request, { authInfo: { ...auth, extra: { ...auth.extra, held } } });
+    const body = response.body ? await response.arrayBuffer() : null;
+    return withCors(new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers }));
+  } finally {
+    for (const release of held) release();
+  }
 }
 
 function withCors(response: Response): Response {

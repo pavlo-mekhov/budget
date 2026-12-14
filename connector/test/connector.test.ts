@@ -15,6 +15,7 @@ import { getFirestore } from 'firebase-admin/firestore';
 
 import { ACCESS_TTL_MS, MAX_GRANTS_PER_USER, MCP_URL, ORIGIN, REFRESH_REUSE_GRACE_MS, REFRESH_TTL_MS } from '../src/config';
 import { grantIdOfRefreshToken } from '../src/oauth/core';
+import { drop } from '../src/data/as-user';
 import { approveRequest, readRequest, TooManyConnectionsError } from '../src/oauth/store';
 import { route } from '../src/router';
 
@@ -142,6 +143,12 @@ beforeAll(async () => {
   await db.doc('businesses/bobco').set({ ...business('bob', 'Bob Co'), members: { bob: { role: 'owner', name: 'bob' }, erin: { role: 'viewer', name: 'Erin' } }, memberUids: ['bob', 'erin'] });
   await db.doc('businesses/bobco/accounts/bchq').set({ name: 'Bob Co chequing', institution: 'Neo', type: 'chequing', currency: 'CAD', balanceCents: 0, balanceUpdatedAt: now, createdAt: now });
   await db.doc('businesses/bobco/transactions/b1').set({ ...row, accountId: 'bchq', date: '2026-11-05', amountCents: -900, description: 'BOB COFFEE', categoryId: null });
+  // Erin's own business, and a business category left in her personal space from before businesses were shared.
+  await db.doc('users/erin/categories/meals').set({ name: 'Meals', group: 'business', monthlyLimitCents: null, order: 4 });
+  await db.doc('businesses/eshop').set(business('erin', 'Erin Shop'));
+  await db.doc('businesses/eshop/categories/office').set({ name: 'Office', group: 'business', monthlyLimitCents: null, order: 1, t2125: { line: '8810', kind: 'expense' } });
+  await db.doc('businesses/eshop/accounts/eshq').set({ name: 'Shop chequing', institution: 'Neo', type: 'chequing', currency: 'CAD', balanceCents: 0, balanceUpdatedAt: now, createdAt: now });
+  await db.doc('businesses/eshop/transactions/es1').set({ ...row, accountId: 'eshq', date: '2026-11-05', amountCents: -3000, description: 'STAPLES', categoryId: null });
   await db.doc('businesses/dshop/transactions/d2').set(d2);
 });
 
@@ -201,11 +208,15 @@ async function askToConnect(client_id: string, scopes = ['budget.read']) {
   return { requestId, verifier };
 }
 
-async function mcpClient(accessToken: string, mode: 'legacy' | 'auto' = 'auto') {
+/** `answered`: called as each of its requests is answered, before the client reads the answer. */
+async function mcpClient(accessToken: string, mode: 'legacy' | 'auto' = 'auto', answered?: () => void) {
   const client = new Client({ name: 'connector-test', version: '1.0.0' }, { versionNegotiation: { mode } });
-  await client.connect(
-    new StreamableHTTPClientTransport(MCP_URL, { fetch: (url, init) => call(url, init), requestInit: { headers: { authorization: `Bearer ${accessToken}` } } })
-  );
+  const fetch = async (url: string | URL, init?: RequestInit) => {
+    const response = await call(url, init);
+    answered?.();
+    return response;
+  };
+  await client.connect(new StreamableHTTPClientTransport(MCP_URL, { fetch, requestInit: { headers: { authorization: `Bearer ${accessToken}` } } }));
   return client;
 }
 
@@ -606,6 +617,58 @@ describe('changing the budget over MCP', () => {
     await client.close();
   });
 
+  it('keeps a split row\'s amount, as its parts add up to it, and changes its date', async () => {
+    const { access_token } = await connect('erin', undefined, WRITE);
+    const client = await mcpClient(access_token);
+    const split = getFirestore().doc('users/erin/transactions/e6');
+    await split.set({
+      notes: '',
+      source: 'manual',
+      createdAt: Date.now(),
+      accountId: 'echq',
+      date: '2026-11-09',
+      amountCents: -10000,
+      description: 'COSTCO',
+      categoryId: null,
+      splits: [
+        { amountCents: -6000, categoryId: 'groceries' },
+        { amountCents: -4000, categoryId: 'dining' },
+      ],
+    });
+    try {
+      await refused(client, 'update_transaction', { id: 'e6', amount: -120 });
+      expect(await row('e6')).toMatchObject({ amountCents: -10000 });
+      expect(await tool(client, 'update_transaction', { id: 'e6', date: '2026-11-10' })).toMatchObject({ changed: true });
+      expect(await row('e6')).toMatchObject({ date: '2026-11-10', amountCents: -10000 });
+    } finally {
+      await split.delete();
+      await client.close();
+    }
+  });
+
+  it('files money only under a category of its kind: a business\'s under business ones, personal money never under them', async () => {
+    const { access_token } = await connect('erin', undefined, WRITE);
+    const client = await mcpClient(access_token);
+    const shopRow = async () => (await getFirestore().doc('businesses/eshop/transactions/es1').get()).data();
+    await refused(client, 'update_transaction', { id: 'es1', category_id: 'groceries' });
+    await refused(client, 'categorize_transactions', { ids: ['es1'], category_id: 'dining' });
+    await refused(client, 'update_transaction', { id: 'e2', category_id: 'meals' });
+    await refused(client, 'categorize_transactions', { ids: ['e2'], category_id: 'office' });
+    const add = { request_id: 'shop-lunch-01', account_id: 'eshq', date: '2026-11-10', amount: -12, description: 'Lunch' };
+    await refused(client, 'add_transaction', { ...add, category_id: 'groceries' });
+    await refused(client, 'add_transaction', { ...add, account_id: 'echq', category_id: 'meals' });
+    expect((await shopRow())!.categoryId).toBeNull();
+    expect(await tool(client, 'update_transaction', { id: 'es1', category_id: 'office' })).toMatchObject({ changed: true });
+    expect((await shopRow())!.categoryId).toBe('office');
+    const added = await tool(client, 'add_transaction', { ...add, category_id: 'office' });
+    try {
+      expect(added).toMatchObject({ added: true });
+    } finally {
+      await getFirestore().doc(`businesses/eshop/transactions/${added.id}`).delete();
+      await client.close();
+    }
+  });
+
   it('files rows all or nothing', async () => {
     const { access_token } = await connect('erin', undefined, WRITE);
     const client = await mcpClient(access_token);
@@ -626,6 +689,37 @@ describe('changing the budget over MCP', () => {
     expect((await row('e4'))!.transferId).toBeNull();
     const [logged] = await changes(grantOf(refresh_token));
     expect(logged.changes[0]).toMatchObject({ kind: 'delete', id: 'e3', before: { description: 'TO SAVINGS', transferId: 'e4' }, relink: { id: 'e4', patch: { transferId: 'e3', categoryId: 'move' } } });
+    await client.close();
+  });
+
+  it('deletes a linked side and frees the other in one write: one the server turns down keeps both, and logs nothing', async () => {
+    const { access_token, refresh_token } = await connect('erin', undefined, ALL);
+    const client = await mcpClient(access_token);
+    const db = getFirestore();
+    const base = { notes: '', source: 'manual', createdAt: Date.now(), date: '2026-11-11', categoryId: 'move', categoryBeforeTransfer: null };
+    await db.doc('users/erin/transactions/e7').set({ ...base, accountId: 'echq', amountCents: -5000, description: 'TO SAVINGS AGAIN', transferId: 'e8' });
+    // A row the rules won't take an update to (it has no description): freeing it is turned down, as a row in a
+    // business the person may not change would be.
+    await db.doc('users/erin/transactions/e8').set({ ...base, accountId: 'esav', amountCents: 5000, transferId: 'e7' });
+    try {
+      await refused(client, 'delete_transaction', { id: 'e7' });
+      expect(await row('e7')).toMatchObject({ transferId: 'e8' });
+      expect(await row('e8')).toMatchObject({ transferId: 'e7' });
+      expect(await changes(grantOf(refresh_token))).toEqual([]);
+    } finally {
+      await Promise.all(['e7', 'e8'].map((id) => db.doc(`users/erin/transactions/${id}`).delete()));
+      await client.close();
+    }
+  });
+
+  it('a 2025-era client\'s write finishes and is logged, though its session is retired as soon as it\'s answered', async () => {
+    const { access_token, refresh_token } = await connect('erin', undefined, WRITE);
+    // As another request finding the session expired, or evicting it, would: the session must still be in use until
+    // the tool call is done, or deleting it cuts the write off before its log entry.
+    const client = await mcpClient(access_token, 'legacy', () => drop(grantOf(refresh_token)));
+    expect(await tool(client, 'update_transaction', { id: 'e1', notes: 'flat white' })).toMatchObject({ changed: true });
+    expect((await row('e1'))!.notes).toBe('flat white');
+    expect(await changes(grantOf(refresh_token))).toEqual([expect.objectContaining({ tool: 'update_transaction', changes: [expect.objectContaining({ id: 'e1', after: { notes: 'flat white' } })] })]);
     await client.close();
   });
 

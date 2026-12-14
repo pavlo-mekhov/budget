@@ -18,9 +18,16 @@ import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 export class AccountUnavailableError extends Error {}
 
 interface Session {
-  app: FirebaseApp;
+  app: FirebaseApp | null;
   db: Promise<Firestore>;
   at: number;
+  /**
+   * Calls using it now. A session replaced, evicted or dropped while in use is deleted only once its last call is
+   * done: deleting it terminates its client, and a write still on its way would hang there and never reach the log of
+   * changes (mcp/writes.ts), so the person couldn't see or undo it.
+   */
+  users: number;
+  retired: boolean;
 }
 
 const sessions = new Map<string, Session>();
@@ -62,9 +69,10 @@ async function start(uid: string, grantId: string, scopes: readonly string[], ap
 
 /**
  * Firestore signed in as `uid`, for connection `grantId` with `scopes` (its access token's: a refresh may narrow them,
- * so a session is kept per connection and scopes).
+ * so a session is kept per connection and scopes). The caller holds the session until it calls `release`, once it's
+ * done with it, so the session isn't deleted under it.
  */
-export function firestoreAs(uid: string, grantId: string, scopes: readonly string[], apiKey: string): Promise<Firestore> {
+export function firestoreAs(uid: string, grantId: string, scopes: readonly string[], apiKey: string): { db: Promise<Firestore>; release: () => void } {
   const now = Date.now();
   const key = `${grantId} ${[...scopes].sort().join(' ')}`;
   const existing = sessions.get(key);
@@ -72,35 +80,58 @@ export function firestoreAs(uid: string, grantId: string, scopes: readonly strin
     // Most recently used last, so the first in the map is the one to drop.
     sessions.delete(key);
     sessions.set(key, existing);
-    return existing.db;
+    return hold(existing);
   }
-  if (existing) dropSession(key);
-  while (sessions.size >= MAX_SESSIONS) dropSession(sessions.keys().next().value as string);
+  if (existing) retire(key);
+  while (sessions.size >= MAX_SESSIONS) retire(sessions.keys().next().value as string);
 
   const name = `grant-${grantId}-${now}`;
-  // The app is made inside start(); kept here once it's there, so drop() can delete it.
-  const session: Session = { app: undefined as unknown as FirebaseApp, db: Promise.resolve(undefined as unknown as Firestore), at: now };
+  // The app is made inside start(); kept here once it's there, so it can be deleted.
+  const session: Session = { app: null, db: Promise.resolve(undefined as unknown as Firestore), at: now, users: 0, retired: false };
   session.db = start(uid, grantId, scopes, apiKey, name).then(
     (db) => {
       session.app = db.app;
+      deleteIfDone(session);
       return db;
     },
     (e) => {
-      sessions.delete(key);
+      if (sessions.get(key) === session) sessions.delete(key);
       throw e;
     }
   );
   sessions.set(key, session);
-  return session.db;
+  return hold(session);
 }
 
-function dropSession(key: string): void {
+function hold(session: Session): { db: Promise<Firestore>; release: () => void } {
+  session.users++;
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    session.users--;
+    deleteIfDone(session);
+  };
+  return { db: session.db, release };
+}
+
+/** No new call gets `key`'s session: it's deleted once the calls using it are done. */
+function retire(key: string): void {
   const session = sessions.get(key);
   sessions.delete(key);
-  if (session?.app) deleteApp(session.app).catch(() => undefined);
+  if (!session) return;
+  session.retired = true;
+  deleteIfDone(session);
 }
 
-/** Ends a connection's sessions on this instance (it was revoked). */
+function deleteIfDone(session: Session): void {
+  if (!session.retired || session.users > 0 || !session.app) return;
+  const { app } = session;
+  session.app = null;
+  deleteApp(app).catch(() => undefined);
+}
+
+/** Ends a connection's sessions on this instance (it was revoked); calls already using one finish first. */
 export function drop(grantId: string): void {
-  for (const key of [...sessions.keys()]) if (key.startsWith(`${grantId} `)) dropSession(key);
+  for (const key of [...sessions.keys()]) if (key.startsWith(`${grantId} `)) retire(key);
 }
